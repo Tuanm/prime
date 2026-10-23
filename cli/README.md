@@ -110,7 +110,7 @@ environment, so code-mcp's own subprocesses never inherit it.
   device id    anon-0123456789abcdef
   device code  XXXXXX
   gateway      https://prime.tuanm.workers.dev
-  connect url  https://prime.tuanm.workers.dev/mcp/anon-0123456789abcdef?token=XXXXXX
+  connect url  https://prime.tuanm.workers.dev/device/anon-0123456789abcdef?token=XXXXXX
 ```
 
 - **Reuse.** The saved device for that gateway is reused on every later run - the
