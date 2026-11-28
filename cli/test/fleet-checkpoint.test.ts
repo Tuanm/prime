@@ -110,9 +110,6 @@ describe("publishing", () => {
   defaultChain();
   const FILES = 150;
   async function fleet(root: string) {
-    // Which gateways said nothing of the fleet's incarnation is remembered for a minute by the whole process: what an earlier test
-    // left there must not be a clock that runs out in the middle of this one (see "a gateway that starts to say ..." below).
-    forgetIncarnationAnswers();
     const gateway = new FakeGateway();
     const work = join(root, "primary");
     mkdirSync(work, { recursive: true });
