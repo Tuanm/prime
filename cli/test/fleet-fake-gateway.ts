@@ -2,7 +2,9 @@ import { createHash, verify as cryptoVerify } from "node:crypto";
 import { publicKeyFromRaw } from "../src/caller-key";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
-import { type FleetCredentials } from "../src/fleet-transport";
+import { resetEpochThrottle } from "../src/fleet-epoch";
+import { forgetInline, type FleetCredentials } from "../src/fleet-transport";
+import { forgetIncarnationAnswers, forgetRosterAnswers } from "../src/fleet-trust";
 
 /**
  * A gateway that stores bytes and never reads them.
@@ -403,6 +405,13 @@ export function credsFor(deviceId: string): FleetCredentials {
 }
 
 export function useFakeGateway(gateway: FakeGateway): void {
+  // What the process remembers of a gateway (that it did not say which fleet it is of, a roster it was shown, what a socket brought,
+  // when an epoch key was last made) is for minutes, by the clock: it must not be what an earlier test left, running out in the middle
+  // of this one. Every test that has a fake gateway starts from nothing.
+  forgetIncarnationAnswers();
+  forgetRosterAnswers();
+  forgetInline();
+  resetEpochThrottle();
   // The real fetch, kept from the first time: a test that makes two worlds installs a second fake over the
   // first, and putting back "what was there before" would then put back the first fake for every file after.
   const g = globalThis as { __realFetch?: typeof fetch };
