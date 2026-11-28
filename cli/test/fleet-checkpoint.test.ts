@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RETAINED_SNAPSHOTS, ROUTE_STEP_COST, chainWantsWhole, checkpointPolicy, loadOrCreateKeyPair, publish, pull, sinceWholeFrom, sinceWholeOf, type MemberPaths, type SinceWhole } from "../src/fleet-agent";
 import { mergeFleetState } from "../src/fleets";
+import { forgetIncarnationAnswers, noteIncarnationAnswer } from "../src/fleet-trust";
 
 import { FakeGateway, credsFor, fingerprint, sameTree, useFakeGateway } from "./fleet-fake-gateway";
 import { applyTestTimeout } from "./setup";
@@ -109,6 +110,9 @@ describe("publishing", () => {
   defaultChain();
   const FILES = 150;
   async function fleet(root: string) {
+    // Which gateways said nothing of the fleet's incarnation is remembered for a minute by the whole process: what an earlier test
+    // left there must not be a clock that runs out in the middle of this one (see "a gateway that starts to say ..." below).
+    forgetIncarnationAnswers();
     const gateway = new FakeGateway();
     const work = join(root, "primary");
     mkdirSync(work, { recursive: true });
@@ -205,6 +209,33 @@ describe("publishing", () => {
     }
   }, 120_000);
 
+  test("a gateway that was found not to say which fleet it is, and then does, makes one whole tree, and says why", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fleet-ckpt-"));
+    try {
+      const { gateway, work, primary, noise } = await fleet(root);
+      gateway.indexEnabled = false;
+      Object.assign(checkpointPolicy, { fallbackModulo: 1000 });
+      // What the process has just learnt of this gateway: not asked which fleet it is, so the snapshots do not say.
+      noteIncarnationAnswer(credsFor("primary-device"), "x", false);
+      let last = await publish(credsFor("primary-device"), "x", primary, null, 0, 2);
+      writeFileSync(join(work, "f1.txt"), noise());
+      last = await publish(credsFor("primary-device"), "x", primary, last.commit, last.seq, 2, last.roster);
+      expect(last.full).toBe(false);
+      // The minute is over (or the gateway was upgraded): it is asked, and the head, which does not say, cannot be built on.
+      forgetIncarnationAnswers();
+      writeFileSync(join(work, "f2.txt"), noise());
+      last = await publish(credsFor("primary-device"), "x", primary, last.commit, last.seq, 2, last.roster);
+      expect(last.full).toBe(true);
+      expect(last.fullBecause).toContain("does not say which fleet it is of");
+      // Once: the next is built on one that does.
+      writeFileSync(join(work, "f3.txt"), noise());
+      last = await publish(credsFor("primary-device"), "x", primary, last.commit, last.seq, 2, last.roster);
+      expect(last.full).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   test("a fleet whose gateway has no index is counted by sequence, every fourth here", async () => {
     const root = mkdtempSync(join(tmpdir(), "fleet-ckpt-"));
     try {
@@ -213,12 +244,17 @@ describe("publishing", () => {
       gateway.indexEnabled = false;
       let last = await publish(credsFor("primary-device"), "x", primary, null, 0, 2);
       const wholes = [1];
+      const why: string[] = [];
       for (let seq = 2; seq <= 9; seq++) {
         writeFileSync(join(work, "f" + (seq % FILES) + ".txt"), noise());
         last = await publish(credsFor("primary-device"), "x", primary, last.commit, last.seq, 2, last.roster);
-        if (last.full) wholes.push(seq);
+        if (last.full) {
+          wholes.push(seq);
+          why.push(seq + ": " + (last.fullBecause ?? "no reason given"));
+        }
       }
-      expect(wholes).toEqual([1, 4, 8]);
+      // (The reason of each whole tree is in the message: a failure says why.)
+      expect(wholes, why.join("; ")).toEqual([1, 4, 8]);
       expect(last.sinceWhole).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
