@@ -112,6 +112,30 @@ describe("CallerAuth: the policy", () => {
     expect(t.auth.admit(t.frame(LIST)).action).toBe("run");
   });
 
+  test("without a mode, a missing callers file, one that lists nobody, and a fleet file that lists nobody and does not say enforce never make a device enforce", () => {
+    const fleetFile = (t: ReturnType<typeof setup>, body: Record<string, unknown>) =>
+      writeFileSync(join(dirname(t.callers), "fleet-callers.json"), JSON.stringify({ version: 1, fleet: "acme", primary: true, primarySince: 1, writtenAt: Date.now(), callers: [], ...body }));
+    const t = setup(undefined);
+    // no file at all
+    expect(existsSync(t.callers)).toBe(false);
+    expect(t.auth.mode).toBe("warn");
+    expect(t.auth.admit(t.frame(BASH)).action).toBe("run");
+    // a file that lists nobody (what the last revoke leaves)
+    writeFileSync(t.callers, JSON.stringify({ version: 1, callers: [] }));
+    expect(t.auth.mode).toBe("warn");
+    expect(t.auth.admit(t.frame(BASH)).action).toBe("run");
+    // the fleet's file: an open roster, a refused one, a signed one with no callers, none of them saying enforce
+    for (const body of [{ roster: "open" }, { roster: "refused", note: "the agent has not read the roster yet" }, { roster: "signed", head: { n: 0, hash: "x" } }, { roster: "signed", head: { n: 0, hash: "x" }, enforce: false }]) {
+      fleetFile(t, body);
+      expect(t.auth.mode).toBe("warn");
+      expect(t.auth.admit(t.frame(BASH)).action).toBe("run");
+    }
+    // ...and it is only what the member's own trust file says (enforce), or a listed caller, that changes it
+    fleetFile(t, { roster: "refused", note: "x", enforce: true });
+    expect(t.auth.mode).toBe("enforce");
+    expect(refusedWith(t.auth.admit(t.frame(BASH)))).toBe("unsigned");
+  });
+
   test("without a mode a callers file that cannot be read enforces; a mode that is given is kept", () => {
     const t = setup(undefined);
     writeFileSync(t.callers, "{ nope");
