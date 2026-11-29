@@ -82,6 +82,25 @@ export interface FleetAgentState {
   replica?: ReplicaMode;
   /** What the agent runs with, so that a start that asks for something else can tell. */
   settings?: EffectiveSettings;
+  /** The spaces that hold their fleet's lease as of `updated_at`. A space that is not listed is not known to be the primary. */
+  primary_spaces?: string[];
+  /** When the agent last wrote this file. */
+  updated_at?: string;
+}
+
+/** How long the agent's word on who holds a lease is believed: it writes every poll, so an older file is a stuck or gone agent's. */
+export const PRIMARY_STATE_MAX_AGE_MS = 120_000;
+
+/**
+ * The spaces this machine's agent says hold their fleet's lease right now, or undefined when that is not known
+ * (no agent, a dead one, or one that has not written lately). Read from a local file: no network.
+ */
+export function livePrimarySpaces(configPath: string, now: number = Date.now()): Set<string> | undefined {
+  const state = readFleetAgentState(configPath);
+  if (!state || !pidAlive(state.pid) || !state.updated_at || !Array.isArray(state.primary_spaces)) return undefined;
+  const at = Date.parse(state.updated_at);
+  if (!Number.isFinite(at) || now - at > PRIMARY_STATE_MAX_AGE_MS || at - now > PRIMARY_STATE_MAX_AGE_MS) return undefined;
+  return new Set(state.primary_spaces.filter((n): n is string => typeof n === "string"));
 }
 
 export interface FleetAgentOptions {
@@ -2567,6 +2586,8 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
       ...(lastAction ? { last_action: lastAction } : {}),
       ...(timing ? { timing } : {}),
       ...pushState(),
+      primary_spaces: [...loops].filter(([, l]) => l.primary).map(([n]) => n).sort(),
+      updated_at: new Date().toISOString(),
     };
     // An agent that lost its lock must not overwrite the one that won it (it runs for a moment more).
     if (ownsAgentState(configPath)) writeAgentState(configPath, state);

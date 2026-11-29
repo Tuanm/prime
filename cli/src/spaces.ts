@@ -22,7 +22,7 @@ import { formatBytes } from "./files.ts";
 import { connectUrlFor, probeCredential, registerAnonymous, type AnonymousDevice } from "./connect.ts";
 import { fleetWorkDir, planFleetJoin, setupFleetSpace } from "./fleet-space.ts";
 import { readCodeArg } from "./fleet-claim.ts";
-import { SettingsPendingError, ensureFleetAgent, readyFleetAgent, type ReadyAgentDeps } from "./fleet-daemon.ts";
+import { SettingsPendingError, ensureFleetAgent, livePrimarySpaces, readyFleetAgent, type ReadyAgentDeps } from "./fleet-daemon.ts";
 import { enrolHostCaller, memberIsPinned } from "./fleet-enrol.ts";
 import { fleetKeyFile } from "./fleets.ts";
 import { ENV, fleetCallExample, resolveGateway } from "./target.ts";
@@ -1666,7 +1666,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
     printJson({
       started: true,
       name,
-      space,
+      space: redactSpace(space, false),
       url,
       boot_ms: Date.now() - started,
       ...(expose && space.gateway && space.gateway_device && space.remote_token
@@ -1740,11 +1740,29 @@ async function spaceIsPrimary(space: SpaceEntry): Promise<boolean | "viewer" | u
 }
 
 /** The local space that is the primary of a fleet, if this machine has it. */
-function primarySpaceName(config: Config, fleet: string): string | undefined {
+function primarySpaceName(config: Config, fleet: string, live: Set<string> | undefined): string | undefined {
+  // Only the agent's live word counts: `fleet_role` is what the space was when it joined, and the lease moves.
+  if (!live) return undefined;
   for (const [name, space] of Object.entries(config.spaces)) {
-    if (space.fleet === fleet && space.fleet_role === "primary") return name;
+    if (space.fleet === fleet && live.has(name)) return name;
   }
   return undefined;
+}
+
+/** The FLEET column: the fleet, and "(primary)" only when the local agent says this space holds the lease now. */
+export function fleetCell(space: SpaceEntry, name: string, live: Set<string> | undefined): string {
+  if (!space.fleet) return "-";
+  return space.fleet + (live?.has(name) ? " (primary)" : "");
+}
+
+/** Credentials are never printed by default: a value is replaced, an absent one stays absent. */
+export const REDACTED = "***";
+const CREDENTIAL_FIELDS = ["token", "remote_token", "gateway_token", "broker_token"] as const;
+export function redactSpace<T extends object>(space: T, reveal: boolean): T {
+  if (reveal) return space;
+  const copy = { ...space } as Record<string, unknown>;
+  for (const key of CREDENTIAL_FIELDS) if (copy[key] !== undefined && copy[key] !== "") copy[key] = REDACTED;
+  return copy as T;
 }
 
 /** Open a shell in a running space, or run one command after `--`. */
@@ -1758,7 +1776,7 @@ export async function spacesEnter(ctx: Ctx): Promise<void> {
   if (space.fleet) {
     const primary = await spaceIsPrimary(space);
     if (primary !== true) {
-      const other = primarySpaceName(ctx.config, space.fleet);
+      const other = primarySpaceName(ctx.config, space.fleet, livePrimarySpaces(ctx.configPath));
       fail(
         'space "' + name + '" is ' + (primary === "viewer" ? "a viewer" : primary === false ? "a replica" : "not known to be the primary") + " of fleet " + space.fleet,
         primary === "viewer"
@@ -1893,16 +1911,17 @@ export async function spacesList(ctx: Ctx): Promise<void> {
     }
     rows.push({ name, space, state, url });
   }
+  const live = livePrimarySpaces(ctx.configPath);
   if (ctx.json) {
     printJson({
       config_path: ctx.configPath,
       spaces: rows.map((row) => ({
         name: row.name,
-        ...row.space,
+        ...redactSpace(row.space, bool(ctx.parsed, "show-secrets")),
         state: row.state,
         url: row.url,
         device: row.space.id,
-        ...(row.space.fleet ? { fleet: row.space.fleet } : {}),
+        ...(row.space.fleet ? { fleet: row.space.fleet, primary: live?.has(row.name) ?? null } : {}),
         persistent: row.space.mode === "persistent",
         allow_rootful: row.space.allow_rootful === true,
         allow_no_limits: row.space.allow_no_limits === true,
@@ -1920,7 +1939,7 @@ export async function spacesList(ctx: Ctx): Promise<void> {
     row.space.gateway_device ?? dim("-"),
     // A space in a fleet is one of its members: which fleet, and whether
     // it is the one that writes.
-    row.space.fleet ? row.space.fleet + (row.space.fleet_role === "primary" ? dim(" (primary)") : "") : dim("-"),
+    row.space.fleet ? fleetCell(row.space, row.name, live).replace(" (primary)", dim(" (primary)")) : dim("-"),
     row.space.image,
   ]);
   ctx.out(table(["NAME", "MODE", "STATUS", "DEVICE", "URL", "EXPOSED", "FLEET", "IMAGE"], tableRows));
