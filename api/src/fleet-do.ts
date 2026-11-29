@@ -3254,8 +3254,10 @@ export class FleetDO implements DurableObject {
     const caps = cleanCaps(body.caps);
     let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
     let announce: number | undefined;
-    try {
-      await this.state.blockConcurrencyWhile(async () => {
+    // A refusal is caught inside the lock and handed out as the answer: an error that leaves `blockConcurrencyWhile` resets the object and
+    // the caller gets the platform's HTML error page, whatever catches it outside (as the roster route does the same, in its own lock).
+    await this.state.blockConcurrencyWhile(async () => {
+      try {
         if (!(await this.exists())) {
           out = Response.json({ error: "no such fleet" }, { status: 404 });
           return;
@@ -3270,11 +3272,12 @@ export class FleetDO implements DurableObject {
         const done = signed ? await this.claimInChain(caller, signed, entries, state, fleetId, label, caps) : await this.claimHeld(caller, heldClaim!, state, fleetId, label, caps);
         out = done.out;
         announce = done.announce;
-      });
-    } catch (error) {
-      if (error instanceof RosterRefusal) return Response.json({ error: error.message, ...(error.extra ?? {}) }, { status: error.status });
-      throw error;
-    }
+      } catch (error) {
+        if (!(error instanceof RosterRefusal)) throw error;
+        out = Response.json({ error: error.message, ...(error.extra ?? {}) }, { status: error.status });
+        announce = undefined;
+      }
+    });
     if (announce !== undefined) this.broadcast({ type: "roster", n: announce });
     await this.syncCallerKeeps(fleetId);
     return out;

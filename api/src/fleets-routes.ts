@@ -765,7 +765,21 @@ function isCreateRoute(method: string, action: string | undefined): boolean {
   return method === "POST" && action === undefined;
 }
 
+/**
+ * The fleet routes. Whatever goes wrong under them (an object that was reset, a call that threw) is answered as JSON, which is what every
+ * client reads: left alone it would reach the caller as the platform's HTML error page. A response that is returned (a refusal, a 4xx) passes
+ * through as it is; only a thrown error is turned into the 502.
+ */
 export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | null> {
+  try {
+    return await routeFleet(deps);
+  } catch (error) {
+    console.error("fleet route failed: " + deps.request.method + " " + deps.url.pathname + ": " + String(error));
+    return Response.json({ error: "the gateway failed on this request: try again", code: "gateway-error" }, { status: 502 });
+  }
+}
+
+async function routeFleet(deps: FleetDeps): Promise<Response | null> {
   const { request, env, url, cfg } = deps;
   const match = FLEET_PATH.exec(url.pathname);
   if (!match) return null;

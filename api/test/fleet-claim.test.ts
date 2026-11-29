@@ -140,8 +140,15 @@ function world(env: Record<string, unknown> = { FLEET_SIGNED_INVITES: "on" }) {
   const sent: Array<Record<string, any>> = [];
   const state = {
     storage,
+    // As the platform does it in the one way that matters here: what a callback throws is not what its caller gets (the object is reset, and an
+    // outer `catch` cannot tell a refusal from any other failure), so a refusal has to be answered from inside. It does not model the rest of a
+    // reset: memory kept by the object is not dropped, other requests are not failed, and nothing written is rolled back.
     blockConcurrencyWhile: <T>(fn: () => Promise<T>): Promise<T> => {
-      const run = tail.then(fn, fn);
+      const guarded = (): Promise<T> =>
+        fn().catch(() => {
+          throw new Error("Durable Object reset because its code threw");
+        });
+      const run = tail.then(guarded, guarded);
       tail = run.catch(() => undefined);
       return run;
     },
@@ -1259,4 +1266,38 @@ describe("the registry is told which devices are callers", () => {
     expect((await post(w, chain.make("caller", { spub: keyOf("another-caller").pub, extra: "x" }))).status).toBe(200);
     expect(rec.asked).toEqual(["mac kept"]);
   });
+});
+
+describe("a claim the chain refuses is answered as JSON, by whichever credential presents it", () => {
+  /** A roster as an owner builds it: four members, two caller keys the owner added, and an open caller invite. */
+  async function withCallers() {
+    const { w, chain } = await signedFleet({ names: ["owner-m", "dev-a", "dev-b", "dev-c"] });
+    for (const [i, label] of ["mac", "host"].entries()) {
+      const added = chain.make("caller", { spub: keyOf("added-caller-" + i).pub, extra: label, at: Date.now() + i });
+      expect((await post(w, added)).status).toBe(200);
+      chain.accept(added);
+    }
+    expect((await postInvite(w, chain, "inv-c", { role: "caller", at: Date.now() + 10 })).status).toBe(200);
+    return { w, chain };
+  }
+
+  for (const device of ["acme", "anon-device"]) {
+    test("★ " + (device === "acme" ? "the fleet's own token" : "an anonymous device") + ": a key the chain already lists is refused (400 claim-key-reused), not failed", async () => {
+      const { w, chain } = await withCallers();
+      const res = await postClaim(w, chain, "inv-c", device, { role: "caller", spub: "added-caller-0", label: "acme-ai", at: Date.now() + 1000 });
+      expect([res.status, res.json.code]).toEqual([400, "claim-key-reused"]);
+      // nothing was taken, and the same invite is claimed with a key of its own
+      expect(w.data.get("roster")).toHaveLength(chain.entries.length);
+      const again = await postClaim(w, chain, "inv-c", device, { role: "caller", spub: "fresh-caller", label: "acme-ai", at: Date.now() + 1000 });
+      expect([again.status, again.json.role]).toEqual([200, "caller"]);
+    });
+
+    test("★ " + (device === "acme" ? "the fleet's own token" : "an anonymous device") + ": a claim dated before its invite is refused (claim-before-invite), a proof of another key is (401 claim-bad-pop)", async () => {
+      const { w, chain } = await withCallers();
+      const early = await postClaim(w, chain, "inv-c", device, { role: "caller", spub: "early-caller", at: Date.now() + 5 });
+      expect([early.status, early.json.code]).toEqual([400, "claim-before-invite"]);
+      const badPop = await postClaim(w, chain, "inv-c", device, { role: "caller", spub: "pop-caller", popBy: keyOf("another-key"), at: Date.now() + 1000 });
+      expect([badPop.status, badPop.json.code]).toEqual([401, "claim-bad-pop"]);
+    });
+  }
 });

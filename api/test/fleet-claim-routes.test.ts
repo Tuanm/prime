@@ -28,11 +28,12 @@ interface Seen {
 async function through(
   path: string,
   method: string,
-  opts: { body?: unknown; as?: "operator" | "device" | "fleet-token"; device?: string; paused?: boolean; token?: boolean; headers?: Record<string, string> } = {},
+  opts: { body?: unknown; as?: "operator" | "device" | "fleet-token"; device?: string; paused?: boolean; token?: boolean; fail?: boolean; headers?: Record<string, string> } = {},
 ) {
   const seen: Seen[] = [];
   const stub = {
     async fetch(input: Request | string, init?: RequestInit) {
+      if (opts.fail) throw new Error("Durable Object reset because its code threw");
       const request = typeof input === "string" ? undefined : input;
       const url = typeof input === "string" ? input : input.url;
       const headers = new Headers(init?.headers ?? request?.headers);
@@ -66,6 +67,15 @@ async function through(
 }
 
 describe("the routes of invites and claims, by their names", () => {
+  test("a claim that the object fails on is answered as JSON (502 gateway-error), through each credential", async () => {
+    for (const as of ["device", "fleet-token"] as const) {
+      const r = await through("/fleets/acme/claim", "POST", { as, fail: true, body: { entry: [], sig: "", caps: ["invite1"] } });
+      expect(r.res.status).toBe(502);
+      expect(r.res.headers.get("content-type")).toContain("application/json");
+      expect(await r.res.json()).toMatchObject({ code: "gateway-error" });
+    }
+  });
+
   test("a claim is posted to the object by a proven device, as that device", async () => {
     const r = await through("/fleets/acme/claim", "POST", { as: "device", body: { entry: [], sig: "", caps: ["invite1"] } });
     expect(r.res.status).toBe(200);
