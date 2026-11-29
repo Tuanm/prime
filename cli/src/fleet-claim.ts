@@ -70,6 +70,8 @@ export interface ClaimOutcome {
   n?: number;
   /** The claim was posted before, by this device: nothing new was made. */
   again?: boolean;
+  /** A caller whose key the roster lists already: no claim was made (`n` is the entry that lists it). */
+  alreadyCaller?: boolean;
 }
 
 interface Answer {
@@ -99,7 +101,7 @@ async function ask(creds: FleetCredentials, method: string, path: string, body?:
     json = JSON.parse(text);
   } catch {
     // A page that is not JSON (the platform's error page, a proxy's) is the gateway failing, and none of it is worth showing.
-    if (/^\s*</.test(text)) throw new CliError("the gateway failed (HTTP " + res.status + ")", "Nothing was changed here. Run the command again; if it fails again, tell the operator of the gateway.");
+    if (/^\s*</.test(text)) throw new CliError("the gateway failed (HTTP " + res.status + ")", "The claim may or may not have been taken. Run the command again; if it fails again, tell the operator of the gateway.");
     json = { error: text.slice(0, 200) };
   }
   return { status: res.status, json };
@@ -157,6 +159,33 @@ export function cleanClaimLabel(text: string | undefined): string {
 /** This machine's name as a caller's label. */
 export function hostLabel(): string {
   return cleanClaimLabel(hostname().split(".")[0]) || "machine";
+}
+
+/**
+ * The outcome for a machine whose caller key the roster lists already. The fleet's own token is a way in of its own, and a device is let through as a
+ * caller only when it presented the claim of its key (a key the owner added by hand has no device): then it is refused here, in words, and nothing is sent.
+ */
+async function alreadyCaller(opts: ClaimOptions, fleet: string, n: number, incarnation: string, invitePub: string): Promise<ClaimOutcome> {
+  const { creds } = opts;
+  if (creds.deviceId !== fleet) {
+    const couldNotAsk = (why: string): CliError => new CliError("could not ask the gateway whether this machine gets through as a caller of " + fleet + " (" + why + "): the code was not used", "Run the command again.");
+    let me: Answer;
+    try {
+      me = await ask(creds, "GET", "/fleets/" + encodeURIComponent(fleet) + "/me");
+    } catch (err) {
+      if (err instanceof CliError) throw couldNotAsk(err.message);
+      throw err;
+    }
+    // Only an answer that says what this device is can refuse it: a failure, a limit or a route an older gateway lacks says nothing of it.
+    if (me.status !== 200 || typeof me.json?.status !== "string") throw couldNotAsk("HTTP " + me.status);
+    if (me.json.status !== "caller" && me.json.status !== "member") {
+      throw new CliError(
+        "this machine's caller key is listed in the roster (entry " + n + "), but the gateway does not let this machine's device (" + creds.deviceId + ") call " + fleet + " as that caller: the code was not used",
+        "A key is claimed once, so this key cannot claim this code. Give this machine another caller key (set PRIME_CALLER_KEY to a new file, which is made on first use, for this join and for every call) and run the join again with the same code; or call from the device that claimed the key.",
+      );
+    }
+  }
+  return { mode: "chain", status: "member", role: "caller", fleet, incarnation, invitePub, n, again: true, alreadyCaller: true };
 }
 
 const MAX_RESIGN = 5;
@@ -218,6 +247,15 @@ export async function claimInvite(opts: ClaimOptions): Promise<ClaimOutcome> {
     } catch (err) {
       if (err instanceof InviteError) throw new CliError("the roster the gateway shows holds no invite this code made: " + err.message, "Nothing was sent. Ask the operator for the code again.");
       throw err;
+    }
+
+    // A machine whose caller key the verified roster lists has nothing to claim (the gateway refuses it: a key is claimed once). The roster was
+    // checked against the owner key the code names, so what it lists is proof that the key is allowed. Whether this device is let through as its
+    // caller is the gateway's to say, and it is asked: a key the owner added by hand is linked to no device. This is decided before the invite's
+    // times are looked at, so that a local clock that reads the invite as ended does not refuse a machine that is a caller already (an ended invite that the gateway reports is read before this).
+    if (role === "caller") {
+      const listed = v.callers.find((c) => c.spub === opts.keysFor(role).key.publicKey);
+      if (listed !== undefined) return alreadyCaller(opts, fleet, listed.n, v.incarnation, pub);
     }
 
     const headSeq = typeof read.json?.headSeq === "number" ? read.json.headSeq : undefined;

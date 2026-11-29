@@ -1097,7 +1097,12 @@ async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
     await readyFleetMachine(ctx, { noService: bool(ctx.parsed, "no-service") });
   }
   if (ctx.json) {
-    printJson({ fleet: fleetId, status: outcome.status, role: outcome.role, mode: outcome.mode, ...(outcome.n !== undefined ? { entry: outcome.n } : {}), ownerFingerprint: code.ownerFp });
+    printJson({ fleet: fleetId, status: outcome.status, role: outcome.role, mode: outcome.mode, ...(outcome.n !== undefined ? { entry: outcome.n } : {}), ...(outcome.alreadyCaller === true ? { alreadyCaller: true } : {}), ownerFingerprint: code.ownerFp });
+    return;
+  }
+  if (outcome.role === "caller" && outcome.alreadyCaller === true) {
+    ctx.out(green("this machine's caller key is already allowed to call " + fleetId) + dim(" (entry " + outcome.n + "): nothing to do; the code was not used"));
+    ctx.out(dim("replies of the fleet are checked against the owner key " + code.ownerFp + "; try: " + fleetCallExample(fleetId)));
     return;
   }
   if (outcome.role === "caller") {

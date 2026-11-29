@@ -347,20 +347,130 @@ describe("prime fleets invite and a machine that joins with the code", () => {
 });
 
 describe("a claim the gateway cannot take", () => {
-  test("a caller key the roster lists already is refused in words (the machine that made the fleet claims its own invite)", async () => {
+  test("a caller key that the owner added by hand has no device linked to it: the join says so and fails, sends no claim, and the code is not used", async () => {
     const { op, fleet } = await createdFleet();
     await fleetsInvite(ctxOf(op, "invite", [fleet], { caller: true }));
     const code = codeOf();
     const m = machine([]);
     m.config = { ...m.config, defaults: { gateway: gw.url } } as never;
     usePrompts({ interactive: () => false, secret: async () => code });
-    // this machine's caller key is the one the roster lists from the start
+    // this machine's caller key is the one the roster lists from the start (create added it), and no device of this machine claimed it
     const err = await fleetsJoin(ctxOf(m, "join", [], { code: "-", label: "acme-ai" })).then(
       () => undefined,
       (e: unknown) => e as Error,
     );
-    expect(err?.message).toMatch(/already a key of this fleet/);
-    expect(err?.message).not.toContain("<");
+    expect(err?.message).toMatch(/listed in the roster \(entry 1\), but the gateway does not let this machine's device/);
+    expect(err?.message).toContain("the code was not used");
+    expect((err as { hint?: string }).hint).toContain("PRIME_CALLER_KEY");
+    expect(said()).not.toContain("nothing to do");
+    // nothing was posted: the roster is as it was, and the invite is open still
+    const { v, ops } = await chainOf(fleet);
+    expect(ops).toEqual(["genesis", "caller", "invite"]);
+    expect([...v.invites.values()].every((i) => i.claimedBy === undefined)).toBe(true);
+    expect(gw.calls.some((c) => c.endsWith("/claim"))).toBe(false);
+  });
+
+  test("a caller whose key was claimed by this machine's device has nothing to claim again: it is said so, and the gateway lets the device through", async () => {
+    const { op, fleet } = await createdFleet();
+    const m = machine([]);
+    m.config = { ...m.config, defaults: { gateway: gw.url } } as never;
+    const operatorKey = process.env.PRIME_CALLER_KEY;
+    // a key of its own: the operator's machine's is in the roster already
+    process.env.PRIME_CALLER_KEY = join(dir, "again-caller.pem");
+    try {
+      await fleetsInvite(ctxOf(op, "invite", [fleet], { caller: true }));
+      const first = codeOf();
+      usePrompts({ interactive: () => false, secret: async () => first });
+      await fleetsJoin(ctxOf(m, "join", [], { code: "-", label: "mac" }));
+      expect((await chainOf(fleet)).ops).toEqual(["genesis", "caller", "invite", "claim"]);
+      // a second code, and the same machine joins with it
+      out.length = 0;
+      await fleetsInvite(ctxOf(op, "invite", [fleet], { caller: true }));
+      const second = codeOf();
+      usePrompts({ interactive: () => false, secret: async () => second });
+      await fleetsJoin(ctxOf(m, "join", [], { code: "-", label: "mac" }));
+      expect(said()).toContain("already allowed to call " + fleet);
+      expect(said()).toContain("nothing to do");
+      expect((await chainOf(fleet)).ops).toEqual(["genesis", "caller", "invite", "claim", "invite"]);
+      // and it is true: the device is let through as a caller
+      const [deviceId, entry] = Object.entries(m.config.devices)[0] as [string, { token: string }];
+      const me = await fetch(gw.url + "/fleets/" + fleet + "/me", { headers: { "x-prime-device": deviceId, "x-device-token": entry.token } });
+      expect(((await me.json()) as { status: string }).status).toBe("caller");
+      // a script can tell it from a claim
+      out.length = 0;
+      await fleetsInvite(ctxOf(op, "invite", [fleet], { caller: true }));
+      const third = codeOf();
+      usePrompts({ interactive: () => false, secret: async () => third });
+      out.length = 0;
+      const written: string[] = [];
+      const realWrite = process.stdout.write;
+      process.stdout.write = ((chunk: string | Uint8Array) => (written.push(String(chunk)), true)) as typeof process.stdout.write;
+      try {
+        await fleetsJoin(ctxOf(m, "join", [], { code: "-", label: "mac" }, true));
+      } finally {
+        process.stdout.write = realWrite;
+      }
+      expect(JSON.parse(written.join(""))).toMatchObject({ role: "caller", status: "member", alreadyCaller: true, entry: 3 });
+    } finally {
+      process.env.PRIME_CALLER_KEY = operatorKey;
+    }
+  });
+
+  test("a failure of the gateway when it is asked whether the device gets through is not a refusal of the key: run it again, the code is not used", async () => {
+    const { op, fleet } = await createdFleet();
+    await fleetsInvite(ctxOf(op, "invite", [fleet], { caller: true }));
+    const parsed = parseInviteCodeV1(codeOf());
+    const dev = gw.device();
+    const real = globalThis.fetch;
+    let status = 502;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/me")) return Response.json({ error: "the gateway failed on this request: try again", code: "gateway-error" }, { status });
+      return real(input, init);
+    }) as typeof fetch;
+    try {
+      for (status of [502, 429, 404]) {
+        // the operator's caller key is the one the roster lists from the start
+        const err = await claimInvite({ creds: { gateway: gw.url, deviceId: dev.deviceId, deviceToken: dev.token }, code: parsed, keysFor: () => callerClaimKeys() }).then(
+          () => undefined,
+          (e: unknown) => e as Error,
+        );
+        expect(err?.message).toContain("could not ask the gateway whether this machine gets through");
+        expect(err?.message).toContain("HTTP " + status);
+        expect((err as { hint?: string }).hint).toBe("Run the command again.");
+      }
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect((await chainOf(fleet)).ops).toEqual(["genesis", "caller", "invite"]);
+  });
+
+  test("the fleet's own token is a way in of its own: a listed caller key is allowed without asking who the device is, and nothing is posted", async () => {
+    const { op, fleet } = await createdFleet();
+    await fleetsInvite(ctxOf(op, "invite", [fleet], { caller: true }));
+    const parsed = parseInviteCodeV1(codeOf());
+    const dev = gw.device();
+    const real = globalThis.fetch;
+    const asked: string[] = [];
+    // The fleet's token is not something this gateway stand-in knows: what reads the roster is done as a device of its own, and every call is noted.
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      asked.push((init?.method ?? "GET") + " " + new URL(url).pathname);
+      const headers = new Headers(init?.headers);
+      if (headers.get("x-prime-device") === fleet) {
+        headers.set("x-prime-device", dev.deviceId);
+        headers.set("x-device-token", dev.token);
+      }
+      return real(input, { ...init, headers });
+    }) as typeof fetch;
+    try {
+      const outcome = await claimInvite({ creds: { gateway: gw.url, deviceId: fleet, deviceToken: "fleet-token" }, code: parsed, keysFor: () => callerClaimKeys() });
+      expect(outcome).toMatchObject({ status: "member", role: "caller", alreadyCaller: true, n: 1 });
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect(asked.some((c) => c.endsWith("/me"))).toBe(false);
+    expect(asked.some((c) => c.startsWith("POST") && c.endsWith("/claim"))).toBe(false);
     expect((await chainOf(fleet)).ops).toEqual(["genesis", "caller", "invite"]);
   });
 
@@ -370,6 +480,9 @@ describe("a claim the gateway cannot take", () => {
     const code = codeOf();
     const parsed = parseInviteCodeV1(code);
     const dev = gw.device();
+    // a key of its own: the operator's machine's is in the roster already
+    const operatorKey = process.env.PRIME_CALLER_KEY;
+    process.env.PRIME_CALLER_KEY = join(dir, "html-caller.pem");
     const real = globalThis.fetch;
     globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -384,6 +497,7 @@ describe("a claim the gateway cannot take", () => {
       expect(err?.message).toBe("the gateway failed (HTTP 500)");
     } finally {
       globalThis.fetch = real;
+      process.env.PRIME_CALLER_KEY = operatorKey;
     }
   });
 });

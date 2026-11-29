@@ -118,7 +118,8 @@ function fleetWorld(fleetId: string, env: Record<string, unknown>, keeps: Keeps)
   const sent: Array<Record<string, any>> = [];
   const state = {
     storage,
-    // As the platform does it: a callback that throws resets the object, and the caller gets the reset, not what was thrown.
+    // As the platform does it in the one way that matters here: the caller gets a reset, not what the callback threw, so a refusal has to be answered
+    // from inside. It does not model the rest of a reset (memory is kept, other requests are not failed, nothing written is rolled back).
     blockConcurrencyWhile: <T>(fn: () => Promise<T>): Promise<T> => {
       const guarded = (): Promise<T> =>
         fn().catch(() => {
