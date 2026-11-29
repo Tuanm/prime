@@ -2976,6 +2976,20 @@ describe("the Worker answers for a paused fleet", () => {
     }
   });
 
+  test("★ the head is not moved by a request from outside: head advance is refused for a member and for the operator, whether or not the fleet is paused, and the object is not touched", async () => {
+    for (const opts of [{ paused: false }, { paused: false, bearer: "op-secret" }, { paused: false, bearer: "gw-secret" }]) {
+      const { answer, fetched } = route({ ...opts, path: "/fleets/acme/head/advance" });
+      const res = (await answer)!;
+      expect(res.status).toBe(404);
+      expect(((await res.json()) as { error: string }).error).toMatch(/POST \/fleets\/acme\/snapshot/);
+      expect(fetched).toEqual([]);
+    }
+    // Reading the head is still served.
+    const read = route({ paused: false, path: "/fleets/acme/head", method: "GET" });
+    expect((await read.answer)!.status).toBe(200);
+    expect(read.fetched.length).toBe(1);
+  });
+
   test("a fleet that is not paused reaches its object", async () => {
     const { answer, fetched } = route({ paused: false, path: "/fleets/acme/bootstrap" });
     expect((await answer)!.status).toBe(200);

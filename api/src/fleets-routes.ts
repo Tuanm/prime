@@ -863,6 +863,12 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
     caller = { admin: true, deviceId: named };
   }
 
+  // The head is moved by `POST /snapshot`, which checks the manifest (its parent, its pieces, its size) before it asks the object to. The
+  // object's own advance is for the Worker alone: reached from outside it would take a snapshot none of those checks had seen.
+  if (action === "head/advance") {
+    return Response.json({ error: "no such fleet action: a snapshot is published with POST /fleets/" + fleetId + "/snapshot" }, { status: 404 });
+  }
+
   const namespace = env.FLEET;
   if (!namespace) return Response.json({ error: "fleets are not enabled on this gateway" }, { status: 503 });
 
