@@ -45,8 +45,9 @@ class Chain {
     this.entries.push(signed);
     return signed;
   }
-  add(device: string, xpub: string, role = "member", seqAt = 0): void {
-    this.push({ op: "add", device, xpub, spub: generateOwnerKey().publicKey, role, seqAt });
+  /** A member's place. `keyFile` is the member's own key file: the roster names the signing key it holds (a member refuses a roster that does not); without it the key is made up. */
+  add(device: string, xpub: string, role = "member", seqAt = 0, keyFile?: string): void {
+    this.push({ op: "add", device, xpub, spub: keyFile !== undefined ? loadOrCreateSignKey(keyFile).publicKey : generateOwnerKey().publicKey, role, seqAt });
   }
   copy(n = this.entries.length): SignedEntry[] {
     return this.entries.slice(0, n);
@@ -87,8 +88,8 @@ function world(options: { signed?: boolean } = {}): World {
   gateway.seed("replica-device", rk);
   const owner = generateOwnerKey();
   const chain = new Chain(owner);
-  chain.add("primary-device", pk);
-  chain.add("replica-device", rk);
+  chain.add("primary-device", pk, "member", 0, primary.keyFile);
+  chain.add("replica-device", rk, "member", 0, replica.keyFile);
   let last: { seq: number; commit: string } | null = null;
   const w: World = {
     root,
@@ -194,8 +195,8 @@ describe("a fleet whose roster is signed", () => {
     const w = world();
     w.chain.entries.length = 0;
     w.chain.push({ op: "genesis", seqAt: 0, extra: w.owner.publicKey });
-    w.chain.add("primary-device", loadOrCreateKeyPair(w.primary.keyFile).publicKey, "viewer");
-    w.chain.add("replica-device", loadOrCreateKeyPair(w.replica.keyFile).publicKey);
+    w.chain.add("primary-device", loadOrCreateKeyPair(w.primary.keyFile).publicKey, "viewer", 0, w.primary.keyFile);
+    w.chain.add("replica-device", loadOrCreateKeyPair(w.replica.keyFile).publicKey, "member", 0, w.replica.keyFile);
     w.serve(w.chain.copy());
     await expect(w.next("one\n")).rejects.toThrow(/does not let this member publish/);
   });
