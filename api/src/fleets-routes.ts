@@ -114,18 +114,30 @@ async function noteWhilePaused(deps: FleetDeps, fleetId: string, deviceId: strin
   }
 }
 
-/** Tell the registry that a roll-call window is open until `until`. Whether it was told: without it the Worker never forwards a note. */
-async function noteRollCall(deps: FleetDeps, fleetId: string, until: number): Promise<boolean> {
+/**
+ * Tell the registry that a roll-call window of `ms` has been opened. `null` when it was told; otherwise why not, which is also
+ * logged: without the registry's copy the Worker never forwards a note, and the operator must be able to see why.
+ */
+async function noteRollCall(deps: FleetDeps, fleetId: string, ms: number): Promise<string | null> {
+  let reason: string;
   try {
-    if (!deps.env.REGISTRY) return false;
-    const reg = deps.env.REGISTRY.get(deps.env.REGISTRY.idFromName("global"));
-    const told = await reg.fetch("https://registry/fleet-roll-call?id=" + encodeURIComponent(fleetId) + "&until=" + until, { method: "POST" });
-    if (!told.ok) return false;
-    deps.registryChanged?.();
-    return true;
-  } catch {
-    return false;
+    if (!deps.env.REGISTRY) {
+      reason = "the gateway has no registry binding";
+    } else {
+      const reg = deps.env.REGISTRY.get(deps.env.REGISTRY.idFromName("global"));
+      const told = await reg.fetch("https://registry/fleet-roll-call?id=" + encodeURIComponent(fleetId) + "&ms=" + ms, { method: "POST" });
+      if (told.ok) {
+        deps.registryChanged?.();
+        return null;
+      }
+      const said = (await told.text().catch(() => "")).slice(0, 200);
+      reason = "the registry answered " + told.status + (said ? ": " + said : "");
+    }
+  } catch (e) {
+    reason = "the registry could not be reached: " + String(e instanceof Error ? e.message : e).slice(0, 200);
   }
+  console.warn("roll-call: the registry was not told of the window for fleet " + fleetId + ": " + reason);
+  return reason;
 }
 
 // ---- payloads ----------------------------------------------------------
@@ -1018,12 +1030,19 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
 
   // The operator opened a roll-call: the registry is told, so the Worker lets a paused fleet's members' keys through to the object.
   if (action === "roll-call" && response.ok) {
-    const opened = (await response.clone().json().catch(() => ({}))) as { until?: unknown };
-    if (typeof opened.until === "number" && !(await noteRollCall(deps, fleetId, opened.until))) {
+    const opened = (await response.clone().json().catch(() => ({}))) as { ms?: unknown };
+    // The length the object gave the window, so that the registry counts it from its own clock.
+    const ms = typeof opened.ms === "number" && Number.isSafeInteger(opened.ms) && opened.ms > 0 ? opened.ms : 0;
+    const reason = ms > 0 ? await noteRollCall(deps, fleetId, ms) : "the fleet's object did not say how long the window is";
+    if (reason !== null) {
       // A window the Worker does not know of would be open in the object and never used: take it back, and say so.
       await stub.fetch("https://fleet/roll-call", { method: "POST", headers, body: JSON.stringify({ cancel: true }) }).catch(() => null);
       return Response.json(
-        { error: "the roll-call could not be opened: the registry was not told, so the gateway would not take the keys. Try again", code: "roll-call-registry-unavailable" },
+        {
+          error: "the roll-call could not be opened: the registry was not told, so the gateway would not take the keys. Try again",
+          code: "roll-call-registry-unavailable",
+          reason,
+        },
         { status: 503, headers: { "retry-after": "5" } },
       );
     }
