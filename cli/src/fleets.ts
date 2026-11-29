@@ -693,6 +693,10 @@ export async function fleetsInvite(ctx: Ctx): Promise<void> {
       made = { code: formatInviteCode(code), invitePub, expMs, mode };
     }
   }
+  // A machine that calls the fleet on a build before 26.11.54 cannot read a roster that holds invites: the gateway cannot count them (they report nothing).
+  if (made.mode === "chain" && v.callers.length > 0 && !ctx.json) {
+    ctx.note(yellow(v.callers.length + " machine(s) call this fleet by a caller key") + dim(": one that is on a build before 26.11.54 cannot read a roster that holds an invite, so update every machine that calls " + fleetId + " first, or make the invite held with 'prime fleets invite " + fleetId + " --approve'"));
+  }
   recordInvite(file, { pub: made.invitePub, role, exp: made.expMs, mode: made.mode, ...(made.n !== undefined ? { n: made.n } : {}), ...(label !== undefined ? { label } : {}), createdAt: Date.now() });
 
   if (ctx.json) {
@@ -1102,7 +1106,7 @@ async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
     return;
   }
   if (outcome.status === "member") {
-    ctx.out(green("joined fleet ") + bold(fleetId) + dim(" as a " + outcome.role + "  (entry " + outcome.n + " of the roster; owner key " + code.ownerFp + " is pinned)"));
+    ctx.out(green("joined fleet ") + bold(fleetId) + dim(" as a " + outcome.role + "  (" + (outcome.n !== undefined ? "entry " + outcome.n + " of the roster; " : "") + "owner key " + code.ownerFp + " is pinned)"));
   } else {
     ctx.out(yellow("the claim is recorded; waiting for the operator's machine to admit it"));
     ctx.out(dim("  the operator's 'prime fleets invite' (or 'prime fleets approve " + fleetId + "') signs it"));
