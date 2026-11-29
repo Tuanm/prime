@@ -680,6 +680,24 @@ describe("how long an invite lasts", () => {
   });
 });
 
+describe("the device that runs the fleet, with no operator credential", () => {
+  test("makes an invite from a device that is the fleet's owner device and no member: the roster is read, the head is told, the code works", async () => {
+    const { op, dev, fleet } = await createdFleet();
+    gw.setHead(fleet, 6);
+    // The same machine as far as the key goes, with only the device's own credential (no operator token).
+    const runner = machine([dev]);
+    runner.config = { ...runner.config, defaults: { gateway: gw.url } } as never;
+    expect(Object.keys(gw.world(fleet).data.get("members") ?? {})).not.toContain(dev.deviceId);
+    const ctx = ctxOf(runner, "invite", [fleet], { "owner-key": op.ownerKey(fleet) });
+    await fleetsInvite(ctx);
+    const { entries, ops } = await chainOf(fleet);
+    expect(ops).toEqual(["genesis", "caller", "invite"]);
+    expect(entries[2]!.entry[11]).toBe(6);
+    const j = await joinWith(fleet, codeOf(), "s1");
+    expect((await j.claim()).status).toBe("member");
+  });
+});
+
 describe("an invite that is taken back", () => {
   test("revoke signs an `uninvite` for a chain invite and deletes a held one: neither can be claimed after", async () => {
     const { op, fleet } = await createdFleet();

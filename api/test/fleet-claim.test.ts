@@ -677,6 +677,20 @@ describe("the roster, for the mode an invite is made in and for a device that ho
     expect((await call(none.w, "/roster", "opdev", "admin", {}, "GET")).json.headSeq).toBe(0);
   });
 
+  test("the owner device reads the whole roster whether or not it is a member; a device that is neither is refused", async () => {
+    const { w } = await signedFleet({ head: 7 });
+    // The device that runs the fleet is named by the operator (as `create` and `secure` do) and is no member.
+    expect((await call(w, "/owner-device", "opdev", "admin", { deviceId: "runner" })).status).toBe(200);
+    expect(members(w).runner).toBeUndefined();
+    const read = await call(w, "/roster", "runner", "device", {}, "GET");
+    expect(read.status).toBe(200);
+    expect(read.json.mode).toBe("signed");
+    expect(read.json.headSeq).toBe(7);
+    expect(read.json.entries.length).toBe(3);
+    expect(read.json.invites).toEqual({ chain: true });
+    expect((await call(w, "/roster", "stranger", "device", {}, "GET")).status).toBe(403);
+  });
+
   test("a device that is no member reads the chain, the head and the gateway's clock behind an invite key, and nothing without one", async () => {
     const { w, chain } = await signedFleet({ head: 7 });
     await postInvite(w, chain, "inv-1", { seqAt: 7 });

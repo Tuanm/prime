@@ -3282,7 +3282,8 @@ export class FleetDO implements DurableObject {
   private async rosterGet(caller: Caller, url: URL, fleetId: string): Promise<Response> {
     const asked = url.searchParams.get("invite");
     if (asked !== null) return this.rosterOfInvite(caller, asked, fleetId);
-    if (caller.kind !== "admin" && !(await this.members())[caller.deviceId]) return this.deny();
+    // The operator, a member, or the device that runs the fleet (it has the owner's powers whether or not it is a member).
+    if (caller.kind !== "admin" && !(await this.members())[caller.deviceId] && !(await this.isOwnerDevice(caller.deviceId))) return this.deny();
     const entries = (await this.storage.get<SignedEntry[]>("roster")) ?? [];
     const afterAsked = url.searchParams.get("after");
     const after = afterAsked !== null && Number.isSafeInteger(Number(afterAsked)) ? Number(afterAsked) : -1;
