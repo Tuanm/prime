@@ -65,6 +65,8 @@ export interface Defaults {
   fleet_operator_token?: string;
   token?: string;
   timeout_ms?: number;
+  /** false: a machine that joins a fleet is not given the fleet agent as a login service by itself (`prime fleets agent install` still does). */
+  fleet_agent_service?: boolean;
 }
 
 /** code-mcp's own options (flag names without "--"); see code-mcp-options.ts. */
@@ -180,6 +182,7 @@ export function parseConfig(text: string, source: string): Config {
     fleet_operator_token: asString(defaults.fleet_operator_token),
     token: asString(defaults.token),
     timeout_ms: typeof defaults.timeout_ms === "number" ? defaults.timeout_ms : undefined,
+    fleet_agent_service: typeof defaults.fleet_agent_service === "boolean" ? defaults.fleet_agent_service : undefined,
   };
 
   for (const [id, value] of Object.entries(asRecord(doc.devices))) {
@@ -282,11 +285,11 @@ export function yamlScalar(value: string | number | boolean): string {
   return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/[\x00-\x1f\x7f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`)}"`;
 }
 
-function emitSection(name: string, entries: Record<string, string | number | undefined>): string {
+function emitSection(name: string, entries: Record<string, string | number | boolean | undefined>): string {
   const pairs = Object.entries(entries).filter(([, v]) => v !== undefined);
   if (pairs.length === 0) return "";
   let out = `${name}:\n`;
-  for (const [key, value] of pairs) out += `  ${key}: ${yamlScalar(value as string | number)}\n`;
+  for (const [key, value] of pairs) out += `  ${key}: ${yamlScalar(value as string | number | boolean)}\n`;
   return out;
 }
 
@@ -300,6 +303,7 @@ export function serializeConfig(config: Config): string {
     fleet_operator_token: config.defaults.fleet_operator_token,
     token: config.defaults.token,
     timeout_ms: config.defaults.timeout_ms,
+    fleet_agent_service: config.defaults.fleet_agent_service,
   });
   if (defaults) out += `\n${defaults}`;
 

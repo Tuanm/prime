@@ -22,7 +22,9 @@ import { formatBytes } from "./files.ts";
 import { connectUrlFor, probeCredential, registerAnonymous, type AnonymousDevice } from "./connect.ts";
 import { fleetWorkDir, planFleetJoin, setupFleetSpace } from "./fleet-space.ts";
 import { readCodeArg } from "./fleet-claim.ts";
-import { SettingsPendingError, ensureFleetAgent } from "./fleet-daemon.ts";
+import { SettingsPendingError, ensureFleetAgent, readyFleetAgent, type ReadyAgentDeps } from "./fleet-daemon.ts";
+import { enrolHostCaller, memberIsPinned } from "./fleet-enrol.ts";
+import { fleetKeyFile } from "./fleets.ts";
 import { ENV, resolveGateway } from "./target.ts";
 import { allVaultCompanies, brokerScopeFor } from "./vaults.ts";
 import { type BrokerScope, ensureBroker, registerBrokerScope, unregisterBrokerScope } from "./vault-broker.ts";
@@ -624,6 +626,66 @@ export function ensureSpaceAuth(ctx: Ctx, secretDir: string, options: { enrol?: 
     addCaller(file, { pub: loadOrCreateCallerKey().publicKey, label: "host" });
   } catch (err) {
     ctx.note(yellow("  warning: this machine's caller key was not allowed in the space: " + (err instanceof Error ? err.message : String(err))));
+  }
+}
+
+/**
+ * A space of a fleet lets this machine's own caller key call it, once the member is pinned to the fleet's signed roster (it enforces the
+ * roster and this file whatever they hold, so the key is let in now: the machine that made the space could not call it otherwise). A member
+ * that is not pinned yet (a join with an old code, which names no owner) is let in by its agent when it is. A callers file that is there is
+ * left as it is. `--no-enrol` leaves the file to the operator. Never throws: a key that cannot be written is said.
+ */
+export function enrolFleetSpace(ctx: Ctx, space: { fleet: string; name: string; secretDir: string; noEnrol?: boolean }): "enrolled" | "left" | "skipped" {
+  if (space.noEnrol === true) return "skipped";
+  if (!memberIsPinned(fleetKeyFile(ctx.configPath, space.fleet, space.name))) return "skipped";
+  try {
+    if (!enrolHostCaller(spaceCallersFile(space.secretDir))) return "left";
+    ctx.note(dim("  this machine's caller key is allowed in the space: 'prime tools call --fleet " + space.fleet + " ...' works from here"));
+    return "enrolled";
+  } catch (err) {
+    ctx.note(yellow("  warning: this machine's caller key was not allowed in the space: " + (err instanceof Error ? err.message : String(err))));
+    ctx.note(dim("    to do it by hand: prime devices allow-caller --space " + space.name + " --self"));
+    return "skipped";
+  }
+}
+
+let agentReadiness: ReadyAgentDeps | undefined;
+/** Replace what makes a machine's fleet agent ready (a test installs and starts nothing); no argument puts it back. */
+export function useAgentReadiness(deps?: ReadyAgentDeps): void {
+  agentReadiness = deps;
+}
+
+/**
+ * A machine with a space in a fleet needs its agent running, and running again after a login or a reboot: the agent is installed as a
+ * login service when there is none (`--no-service`, `PRIME_FLEET_AGENT_SERVICE=0` or `defaults.fleet_agent_service: false` leave that
+ * out), and started. What cannot be done is said with the one command left to run; the agent not starting is not an error of the join.
+ */
+export async function readyFleetMachine(ctx: Ctx, opts: { noService?: boolean; deps?: ReadyAgentDeps } = {}): Promise<void> {
+  try {
+    const out = await readyFleetAgent(ctx.configPath, {
+      noService: opts.noService === true,
+      ...(ctx.config.defaults.fleet_agent_service === false ? { configDefault: false } : {}),
+      ...agentReadiness,
+      ...opts.deps,
+    });
+    switch (out.service) {
+      case "installed":
+        ctx.note(dim("  installed the fleet agent as a login service ('prime fleets agent uninstall' removes it)"));
+        break;
+      case "skipped":
+        ctx.note(dim("  the fleet agent runs, but not as a login service (" + out.reason + "): it stops at a logout or a reboot; 'prime fleets agent install' makes it a service"));
+        break;
+      case "failed":
+        ctx.note(yellow("  the fleet agent runs, but not as a login service: " + out.reason));
+        ctx.note(dim("    to make it one once that is put right: prime fleets agent install"));
+        break;
+      case "present":
+        break;
+    }
+  } catch (err) {
+    // A refusal to change the settings of an agent that is running is not a failure to start it.
+    ctx.note(yellow(err instanceof SettingsPendingError ? "  the fleet agent is running; settings pending: " + err.message : "  the fleet agent did not start: " + (err instanceof Error ? err.message : String(err))));
+    if (!(err instanceof SettingsPendingError)) ctx.note(dim("    to start it: prime fleets agent start"));
   }
 }
 
@@ -1247,6 +1309,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
         create: plan.code === undefined && plan.invite === undefined && plan.selfJoin === undefined,
       });
       space.fleet_role = setup.role;
+      enrolFleetSpace(ctx, { fleet, name, secretDir, noEnrol: bool(ctx.parsed, "no-enrol") });
       if (setup.role === "pending") {
         // The operator has not admitted this space yet. It says so, because
         // otherwise the space looks as if it were in the fleet.
@@ -1336,14 +1399,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
   // A space in a fleet needs the agent that keeps it in step. It is started
   // the same way the vault broker is: on demand, and only when there is
   // something for it to do.
-  if (space.fleet) {
-    try {
-      await ensureFleetAgent(ctx.configPath);
-    } catch (err) {
-      // A refusal to change the settings of an agent that is running is not a failure to start it.
-      ctx.note(yellow(err instanceof SettingsPendingError ? "  the fleet agent is running; settings pending: " + err.message : "  the fleet agent did not start: " + (err instanceof Error ? err.message : String(err))));
-    }
-  }
+  if (space.fleet) await readyFleetMachine(ctx, { noService: bool(ctx.parsed, "no-service") });
   if (ctx.json) {
     printJson({
       created: true,
@@ -1539,6 +1595,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
   }
   ensureSecret(space.secret_dir, space.token, expose || space.fleet ? space.remote_token : undefined);
   ensureSpaceAuth(ctx, space.secret_dir, { enrol: !space.fleet });
+  if (space.fleet) enrolFleetSpace(ctx, { fleet: space.fleet, name, secretDir: space.secret_dir, noEnrol: bool(ctx.parsed, "no-enrol") });
   let pendingBroker: PendingBroker | undefined;
   try {
     pendingBroker = await prepareVault(ctx, space, runtime);

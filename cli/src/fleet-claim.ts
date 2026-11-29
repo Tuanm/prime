@@ -113,7 +113,9 @@ function refusedMessage(a: Answer, fleet: string): CliError {
     case "invite-used":
       return new CliError(
         "this code was used by " + (typeof j.by === "string" ? "device " + j.by : "a caller key") + (typeof j.n === "number" ? " at entry " + j.n : "") + ": someone else had it",
-        "Tell the operator: prime fleets remove " + fleet + " --member " + (typeof j.by === "string" ? j.by : "<device>") + "   (then ask for a new code)",
+        typeof j.by === "string"
+          ? "Tell the operator: prime fleets remove " + fleet + " --member " + j.by + "   (then ask for a new code)"
+          : "If this machine joined with this code before, it is in the fleet already (try: prime tools call --fleet " + fleet + " ...). If not, tell the operator, and ask for a new code.",
       );
     case "invite-expired":
       return new CliError("this invite ended at " + when(j.exp) + ", and it is " + when(j.gatewayNow) + " by the gateway's clock", "Ask the operator for a new code: prime fleets invite " + fleet);
@@ -134,6 +136,16 @@ function refusedMessage(a: Answer, fleet: string): CliError {
       return new CliError("the gateway says the claim is not signed as it should be (" + j.code + ")", "The code may be mistyped: ask for it again.");
     default:
       return new CliError("the gateway did not take the claim: " + (typeof j.error === "string" ? j.error : "HTTP " + a.status) + (typeof j.code === "string" ? " (" + j.code + ")" : ""), typeof j.hint === "string" ? j.hint : undefined);
+  }
+}
+
+/** Whether the device that used an invite is this machine's (a member's claim: the keys it holds are the ones the claim named). */
+function ownDevice(opts: ClaimOptions, by: string): boolean {
+  try {
+    return opts.keysFor("member").device === by;
+  } catch {
+    // This machine has no place to join as (a caller's machine, or none named): the code was used by someone else.
+    return false;
   }
 }
 
@@ -167,7 +179,13 @@ export async function claimInvite(opts: ClaimOptions): Promise<ClaimOutcome> {
 
   for (let attempt = 0; attempt < MAX_RESIGN + 1; attempt++) {
     const read = await ask(creds, "GET", path + "/roster?invite=" + encodeURIComponent(pub));
-    if (read.status >= 400) throw refusedMessage(read, fleet);
+    if (read.status >= 400) {
+      // The gateway shows no chain by an invite that was used, and says which device used it: when that is this one, this is the same command run again
+      // (the answer was lost, or what came after the claim failed), and the claim that is in the roster is checked as it was the first time.
+      const own = read.status === 409 && read.json?.code === "invite-used" && typeof read.json.by === "string" ? ownDevice(opts, read.json.by) : false;
+      if (own) return finishChain(opts, { fleet, role: "member", invitePub: pub, inviteKey, again: true });
+      throw refusedMessage(read, fleet);
+    }
     const entries: unknown[] = Array.isArray(read.json?.entries) ? read.json.entries : [];
 
     // M1: the fingerprint in the code is what is believed, so the chain is read against it before anything else is taken from it.
@@ -302,7 +320,9 @@ async function finishChain(
       throw err;
     }
   }
-  return { mode: "chain", status: "member", role: f.role, fleet: f.fleet, incarnation: v.incarnation, invitePub: f.invitePub, ...(f.witness ? { witness: f.witness } : {}), n, ...(f.again ? { again: true } : {}) };
+  // A member that came back to its own claim does not know which role the invite gave: the roster says.
+  const role = f.again === true && f.role === "member" ? (v.tenures.find((t) => t.device === keys.device && t.until === null)?.role ?? f.role) : f.role;
+  return { mode: "chain", status: "member", role: role === "owner" ? f.role : role, fleet: f.fleet, incarnation: v.incarnation, invitePub: f.invitePub, ...(f.witness ? { witness: f.witness } : {}), n, ...(f.again ? { again: true } : {}) };
 }
 
 /** The keys a space's key file holds, as a claim names them. */
@@ -323,9 +343,10 @@ export function callerClaimKeys(): ClaimKeys {
  * incarnation is the genesis's, the witness is the one the invite named, and replies of the fleet are checked against the owner. A new membership
  * starts knowing nothing of the fleet (what an earlier one left beside the key is not this fleet's). Call it after the claim is in the roster.
  */
-export function recordJoin(keyFile: string | undefined, creds: FleetCredentials, code: InviteCode, out: Pick<ClaimOutcome, "incarnation" | "witness">): void {
+export function recordJoin(keyFile: string | undefined, creds: FleetCredentials, code: InviteCode, out: Pick<ClaimOutcome, "incarnation" | "witness" | "again">): void {
   if (keyFile !== undefined) {
-    FleetTrust.forget(keyFile);
+    // A claim that was made before (the same command run again) is a membership that already knows things of the fleet: they stay.
+    if (out.again !== true) FleetTrust.forget(keyFile);
     FleetTrust.pinOwner(keyFile, code.ownerFp);
     FleetTrust.pinAtJoin(keyFile, out.incarnation);
     // The first checkpoint, with the proof that this machine was invited, goes out with its first take-in (the agent does it), so only the address is kept here.

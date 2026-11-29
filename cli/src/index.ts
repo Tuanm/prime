@@ -156,6 +156,8 @@ const SPACE_CREATE_FLAGS: FlagSpec[] = [
   flag("expose", "boolean", "Publish the space through the gateway as an anonymous device"),
   flag("fleet", "string", "Put the space in this fleet; it joins and takes its place", { placeholder: "<fleet-id>" }),
   flag("code", "string", "Invite code, when joining a fleet that already exists (- reads it at a prompt that does not echo; a code names its fleet, so --fleet may be left out)", { placeholder: "<code>" }),
+  flag("no-enrol", "boolean", "A space in a fleet: do not let this machine's own caller key call it (the callers file is left to the operator)"),
+  flag("no-service", "boolean", "A space in a fleet: do not install the fleet agent as a login service (PRIME_FLEET_AGENT_SERVICE=0 and defaults.fleet_agent_service: false say the same)"),
   flag("sso", "boolean", "For a machine that holds the fleet's owner key and joins its own space: sign in through Cloudflare Access (the default at a terminal)"),
   flag("no-sso", "boolean", "Use the operator token of the environment instead of signing in"),
   flag("gateway", "string", "Gateway for --expose (default: saved default or the managed gateway)", { placeholder: "<url>" }),
