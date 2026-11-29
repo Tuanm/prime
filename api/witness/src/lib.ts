@@ -83,7 +83,7 @@ export interface Checkpoint {
 export type ProofResult =
   | { kind: "owner"; owner: string; device: string; n: number }
   | { kind: "rotate"; by: string; device: string; n: number }
-  | { kind: "claim"; owner: string; device: string; n: number; invite: string };
+  | { kind: "claim"; owner: string; device: string; n: number; invite: string; /** the invite entry's own (owner-signed) position */ inviteN: number };
 
 const JSON_HEADERS = { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" };
 
@@ -220,7 +220,7 @@ async function checkClaim(c: Checkpoint, proof: Proof, fleetKey: string): Promis
   if (!(await verify(invitePub, proof.sig, e))) return { ok: false, error: "claim signature does not verify" };
   const pop = ["prime-claim-pop-v1", fleet, incarnation, invitePub, device, e[8], c.spub, e[10], null];
   if (!(await verify(c.spub, x[2]!, pop))) return { ok: false, error: "proof of possession does not verify" };
-  return { ok: true, result: { kind: "claim", owner, device, n, invite: invitePub } };
+  return { ok: true, result: { kind: "claim", owner, device, n, invite: invitePub, inviteN: inv[3] as number } };
 }
 
 /**
