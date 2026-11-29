@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { readCallers, loadOrCreateCallerKey, keyIdOf } from "../src/caller-key.ts";
 import { CliError } from "../src/errors.ts";
@@ -75,7 +75,8 @@ function machine(over: Partial<ReadyAgentDeps> = {}): { deps: ReadyAgentDeps; ca
 }
 
 describe("the fleet agent as a login service, once a machine has a space in a fleet", () => {
-  const CONFIG = "/home/u/.prime/config.yaml";
+  // resolved, as a configuration path is (a service definition's path is compared as the file system names it)
+  const CONFIG = resolve("/home/u/.prime/config.yaml");
 
   test("★ none is installed: it is installed and started by the manager, and nothing else starts the agent", async () => {
     const m = machine();
@@ -161,7 +162,7 @@ describe("what a join says about the service and the agent", () => {
     const notes: string[] = [];
     // eslint-disable-next-line no-control-regex
     const plain = (t: string): string => t.replace(/\u001b\[[0-9;]*m/g, "");
-    const ctx = { config: { defaults, devices: {}, spaces: {}, codeMcp: {} }, configPath: "/home/u/.prime/config.yaml", note: (t: string) => void notes.push(plain(t)), json: false, quiet: false } as unknown as Ctx;
+    const ctx = { config: { defaults, devices: {}, spaces: {}, codeMcp: {} }, configPath: resolve("/home/u/.prime/config.yaml"), note: (t: string) => void notes.push(plain(t)), json: false, quiet: false } as unknown as Ctx;
     return { ctx, notes };
   };
 
