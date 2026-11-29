@@ -405,15 +405,28 @@ export class RegistryDO extends DurableObject<Env> {
     // The operator has opened a roll-call on a paused fleet: its members' keys are noted for `ms` from now. The window is
     // short and bounded here too, so that a caller of this route cannot open one longer than the fleet's object would. It is
     // given as a length and not as a time: the object that opened it and this one keep their own clocks, and the window must
-    // not be refused because the two do not agree to the second.
+    // not be refused because the two do not agree to the second (it is counted from here, after the round trip). A caller of an
+    // earlier build also sends `until`, which is ignored.
     if (request.method === "POST" && path === "/fleet-roll-call") {
       const id = url.searchParams.get("id") || "";
       if (!validFleetId(id)) return Response.json({ error: "invalid fleet id" }, { status: 400 });
-      const ms = Number(url.searchParams.get("ms"));
-      if (!Number.isSafeInteger(ms) || ms <= 0 || ms > ROLL_CALL_MS) {
-        return Response.json({ error: "ms must be a whole number of milliseconds, at most " + ROLL_CALL_MS }, { status: 400 });
+      const asked = url.searchParams.get("ms");
+      let until: number;
+      if (asked !== null) {
+        const ms = Number(asked);
+        if (!Number.isSafeInteger(ms) || ms <= 0 || ms > ROLL_CALL_MS) {
+          return Response.json({ error: "ms must be a whole number of milliseconds, at most " + ROLL_CALL_MS }, { status: 400 });
+        }
+        until = Date.now() + ms;
+      } else {
+        // A caller of an earlier build gives only the end, and it is held to the earlier rule: soon, and not far off.
+        const given = Number(url.searchParams.get("until"));
+        const now = Date.now();
+        if (!Number.isSafeInteger(given) || given <= now || given > now + ROLL_CALL_MS + 60_000) {
+          return Response.json({ error: "ms is a whole number of milliseconds, at most " + ROLL_CALL_MS }, { status: 400 });
+        }
+        until = given;
       }
-      const until = Date.now() + ms;
       this.rollCalls.set(id, until);
       await this.persistRollCalls();
       return Response.json({ ok: true, until });
