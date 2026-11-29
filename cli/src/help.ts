@@ -790,7 +790,6 @@ export function helpFor(topic: string | undefined, sub: string | undefined): str
 /** One-line usage hint shown when a command is invoked incorrectly. */
 export function usageLine(topic: string, sub?: string): string {
   if (topic === "fleets") {
-    if (sub === "create") return "Usage: prime fleets create <fleet-id>";
     if (sub === "create") return "Usage: prime fleets create <fleet-id> [--no-caller] [--witness <url>] [--sso | --no-sso]";
     if (sub === "secure") return "Usage: prime fleets secure <fleet-id> [--yes --expect <n>] [--wait <time>] [--without <id,...>] [--accept <device>=<fp>] [--compare] [--no-caller] [--witness <url>]";
     if (sub === "invite") return "Usage: prime fleets invite <fleet-id> [--caller | --viewer | --role <member|viewer>] [--label <text>] [--ttl <time>] [--approve] [--wait | --no-wait] [--list]";

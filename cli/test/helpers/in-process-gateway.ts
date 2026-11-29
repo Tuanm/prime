@@ -54,7 +54,10 @@ interface FleetWorld {
   sent: Array<Record<string, any>>;
 }
 
-function fleetWorld(fleetId: string, env: Record<string, unknown>): FleetWorld {
+/** What the fleet told the registry about the devices of its callers (`POST /anon/keep`): the devices that are kept from idle collection, by fleet. */
+type Keeps = Map<string, Set<string>>;
+
+function fleetWorld(fleetId: string, env: Record<string, unknown>, keeps: Keeps): FleetWorld {
   const data = new Map<string, unknown>();
   let tail: Promise<unknown> = Promise.resolve();
   const storage = {
@@ -95,7 +98,23 @@ function fleetWorld(fleetId: string, env: Record<string, unknown>): FleetWorld {
       return { objects: [...objects.keys()].filter((k) => k.startsWith(o.prefix ?? "")).map((k) => ({ key: k })), truncated: false };
     },
   };
-  const registry = { idFromName: () => "global", get: () => ({ fetch: async () => Response.json({ ok: true }) }) };
+  const registry = {
+    idFromName: () => "global",
+    get: () => ({
+      fetch: async (input: string | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === "string" ? input : input.url);
+        if (url.pathname === "/anon/keep" && (init?.method ?? "POST") === "POST") {
+          const fleet = url.searchParams.get("fleet") ?? "";
+          const set = keeps.get(fleet) ?? new Set<string>();
+          const id = url.searchParams.get("id") ?? "";
+          if (url.searchParams.get("on") === "1") set.add(id);
+          else set.delete(id);
+          keeps.set(fleet, set);
+        }
+        return Response.json({ ok: true });
+      },
+    }),
+  };
   const sent: Array<Record<string, any>> = [];
   const state = {
     storage,
@@ -128,6 +147,8 @@ export interface InProcessGateway {
   onRollCall: ((fleet: string) => void) | undefined;
   /** A device the gateway knows (an anonymous one): its id and token. */
   device(id?: string): { deviceId: string; token: string };
+  /** The devices the fleet has told the registry to keep from idle collection, because they are the devices of its callers. */
+  keptDevices(fleet: string): string[];
   /** The requests made, as `METHOD /path`. */
   calls: string[];
   /** Whether the next chain claim or invite is refused as a gateway with the flag off would. */
@@ -145,13 +166,14 @@ export function inProcessGateway(env: Record<string, unknown> = { FLEET_SIGNED_I
   const primaries = new Map<string, string>();
   const devices = new Map<string, string>();
   const calls: string[] = [];
+  const keeps: Keeps = new Map();
   let counter = 0;
   const realFetch = globalThis.fetch;
   const full: Record<string, unknown> = { ...env };
 
   const world = (fleet: string): FleetWorld => {
     let w = worlds.get(fleet);
-    if (!w) worlds.set(fleet, (w = fleetWorld(fleet, full)));
+    if (!w) worlds.set(fleet, (w = fleetWorld(fleet, full, keeps)));
     return w;
   };
   const device = (id?: string): { deviceId: string; token: string } => {
@@ -174,6 +196,7 @@ export function inProcessGateway(env: Record<string, unknown> = { FLEET_SIGNED_I
     },
     device,
     world,
+    keptDevices: (fleet) => [...(keeps.get(fleet) ?? [])],
     install() {
       globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         const request = new Request(input as never, init);
