@@ -616,7 +616,9 @@ With `--approve`, each claim is shown with its device, label, key fingerprints, 
 
 - `--ttl` takes `90s`, `10m`, `600000ms`, or a number of seconds. The default is 10 minutes and the most is 1 hour.
 - A chain claim that reaches the gateway after the invite's expiry is refused. A held claim cannot arrive after expiry: the gateway refuses it. The owner's machine has its own one-minute grace when it signs. A claim it sees more than a minute after expiry is left for `prime fleets approve`, which asks y/N, and `invite --wait` leaves it pending.
-- A code works once. A second join with it is refused, and the refusal names the device that used it. When the same machine runs its own join again, the command checks the claim and signs nothing new.
+- A code works once. A second join with it is refused, and the refusal names the device that used it.
+- **Running the same join again on the same machine** (the answer was lost, or something after the claim failed) signs nothing new. The command checks the claim that is in the roster and finishes the set-up. The pin and the roster head that this machine already has are kept.
+- **Pins on a re-run.** A machine that pinned an owner key for the fleet refuses a code that names another one, and changes nothing. A machine that is already a member and pinned another owner key also refuses a new invite that names a different one. To accept a new owner key on purpose, run `prime fleets trust pin <fleet> --space <name> --owner <fingerprint>` first, then join again.
 - `prime fleets invite acme --list` shows the invites this machine made.
 - `prime fleets revoke acme` takes back every open invite. A chain invite is taken back by an `uninvite` entry, and a held one is deleted at the gateway. An invite that was already claimed is not taken back: the command says which device has it, and `prime fleets remove acme --member <device>` drops that device.
 
@@ -664,6 +666,7 @@ An entry is a thirteen-place array (`prime-roster-v1`, fleet, incarnation, n, pr
   name is refused without having to have been learnt first.
 - **Its own keys (M3).** From 26.11.54 a member refuses a chain that names other keys for its own device. The live place of this device must carry its own sealing key and its own signing key, either the current pair or the one before a rotation. Builds before 26.11.54 do not check this.
 - **Late claims (M2).** A member records the last time it saw the roster's head. It refuses a claim appended after an invite expired when it saw the head more than 10 minutes after that expiry. The agent re-reads the roster every ten minutes, so this record stays current on an idle replica too.
+- **A refused roster is shown, not hidden.** When a member's agent does not accept the roster (a rollback, a fork, another owner's chain, or a key the roster names for this device that is not this machine's own), the space lists nobody for the fleet, so calls to it are refused. `prime fleets status <fleet>` and `prime fleets agent status` then print a `ROSTER REFUSED` block with the time it started, the reason, and what to compare. `--json` gives it as `rosterRefused` (status) and `roster_refused` (agent status). For a key mismatch the block prints the `prime fleets approve ... --rotate` command with this machine's own keys, to use only if the operator means them. The block goes when the agent accepts a roster again.
 - **No way back.** A member that pinned an owner key or saw a signed chain refuses a gateway that says the roster is not
   signed, a chain that does not contain the newest entry it saw, and a chain of another owner.
 
