@@ -366,13 +366,13 @@ describe("a machine that only calls the fleet", () => {
     expect(said()).toContain("this machine may call the fleet");
     expect(svc.calls).toEqual([]);
     const ops = opsOf(fleet);
-    // The roster cannot be read by a caller, so its own claim cannot be told from another's: the code is said to be used, and the hint says what to try.
+    // The gateway names no device for a caller's claim, so this machine's own cannot be told from another's: the code is said to be used, and the hint says what to try.
     const again = await fleetsJoin(ctxOf(m, "join", [], { code: "-", label: "mac" })).then(
       () => undefined,
       (e: CliError) => e,
     );
     expect(again?.message).toContain("this code was used by a caller key");
-    expect(again?.hint).toContain("it is in the fleet already (try: prime tools call --fleet " + fleet);
+    expect(again?.hint).toContain("it is in the fleet already (try: prime tools call fleet:" + fleet + ".<tool> '<json>')");
     expect(opsOf(fleet)).toEqual(ops);
     expect(svc.calls).toEqual([]);
   });

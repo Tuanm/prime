@@ -373,13 +373,13 @@ export function findSavedAnonymous(config: Config, gateway: string): { deviceId:
 }
 
 /** Record an anonymous device in the config (gateway always stored explicitly). */
-export function rememberAnonymous(config: Config, gateway: string, device: { deviceId: string; token: string }, gatewayToken: string | undefined, now: string): void {
+export function rememberAnonymous(config: Config, gateway: string, device: { deviceId: string; token: string }, gatewayToken: string | undefined, now: string, note = "anonymous device created by 'prime connect'"): void {
   config.devices[device.deviceId] = {
     gateway,
     ...(gatewayToken ? { gateway_token: gatewayToken } : {}),
     token: device.token,
     connected_at: now,
-    note: "anonymous device created by 'prime connect'",
+    note,
     anonymous: true,
   };
 }

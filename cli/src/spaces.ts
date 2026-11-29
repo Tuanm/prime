@@ -25,7 +25,7 @@ import { readCodeArg } from "./fleet-claim.ts";
 import { SettingsPendingError, ensureFleetAgent, readyFleetAgent, type ReadyAgentDeps } from "./fleet-daemon.ts";
 import { enrolHostCaller, memberIsPinned } from "./fleet-enrol.ts";
 import { fleetKeyFile } from "./fleets.ts";
-import { ENV, resolveGateway } from "./target.ts";
+import { ENV, fleetCallExample, resolveGateway } from "./target.ts";
 import { allVaultCompanies, brokerScopeFor } from "./vaults.ts";
 import { type BrokerScope, ensureBroker, registerBrokerScope, unregisterBrokerScope } from "./vault-broker.ts";
 
@@ -640,7 +640,7 @@ export function enrolFleetSpace(ctx: Ctx, space: { fleet: string; name: string; 
   if (!memberIsPinned(fleetKeyFile(ctx.configPath, space.fleet, space.name))) return "skipped";
   try {
     if (!enrolHostCaller(spaceCallersFile(space.secretDir))) return "left";
-    ctx.note(dim("  this machine's caller key is allowed in the space: 'prime tools call --fleet " + space.fleet + " ...' works from here"));
+    ctx.note(dim("  this machine's caller key is allowed in the space: '" + fleetCallExample(space.fleet) + "' works from here"));
     return "enrolled";
   } catch (err) {
     ctx.note(yellow("  warning: this machine's caller key was not allowed in the space: " + (err instanceof Error ? err.message : String(err))));
