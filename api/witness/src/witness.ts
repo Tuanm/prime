@@ -162,6 +162,7 @@ export default {
       proof = checked.result;
     }
 
+    let admittedVia: AdmittedVia | undefined; // what the registry decided for a fleet it has just let in
     if (!(await known())) {
       if (proof?.kind !== "owner") return json({ error: "a fleet's first checkpoint must carry the owner's roster proof (proof.genesis, proof.entry, proof.sig)", reason: PROOF_REQUIRED }, 400);
       // A fleet costs the witness an object and a registry row: with the limiter binding down, do not make one.
@@ -175,9 +176,11 @@ export default {
         return REGISTRY_DOWN();
       }
       if (!made.ok) return made;
+      const via = ((await made.json()) as { via?: unknown }).via;
+      if (isAdmittedVia(via)) admittedVia = via;
       rememberKnown(fleetKey, now);
     }
-    const stored = await fleet().fetch("https://witness/store", { method: "POST", body: JSON.stringify({ checkpoint: { cp: c.cp, sig: c.sig, spub: c.spub }, proof }) });
+    const stored = await fleet().fetch("https://witness/store", { method: "POST", body: JSON.stringify({ checkpoint: { cp: c.cp, sig: c.sig, spub: c.spub }, proof, via: admittedVia }) });
     if (stored.status === 400 || stored.status === 403) forgetKnown(fleetKey); // the fleet is not what this isolate was told
     return stored;
   },
@@ -425,16 +428,17 @@ export class WitnessDO implements DurableObject {
     }
     if (path === "/list") return this.list();
     if (req.method === "POST" && path === "/store") {
-      const { checkpoint, proof } = JSON.parse(await req.text()) as { checkpoint: Checkpoint; proof: ProofResult | null };
+      const { checkpoint, proof, via: hint } = JSON.parse(await req.text()) as { checkpoint: Checkpoint; proof: ProofResult | null; via?: unknown };
       this.init();
       this.migrate();
       // Asked of the registry (if at all) before the decisions below, which must not await.
-      let via: AdmittedVia | null = null;
+      // The Worker's hint is the way the registry just let this fleet in, so that the registry's count and the object's record agree.
+      let via: AdmittedVia | null = isAdmittedVia(hint) ? hint : null;
       try {
         const h = this.held();
         if (h) {
           if (!(await this.allowed(h, false))) return json({ error: "this witness no longer holds the fleets of this owner" }, 403);
-        } else if (proof?.kind === "owner") {
+        } else if (proof?.kind === "owner" && !via) {
           via = admissionVia(this.env, proof.owner, staticOwner(this.env, proof.owner) ? false : await registryHasOwner(this.env, proof.owner));
           if (!via) return json({ error: "this witness holds only the fleets of the owners it is set up for" }, 403);
         }

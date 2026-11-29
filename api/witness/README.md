@@ -24,7 +24,10 @@ post, reads, later posts and the daily alarm, uses the same three places:
 - the daily alarm asks the owners table about `static` and `registry` fleets and deletes a fleet only on an explicit "not
   registered". **A registry that errors, times out or answers oddly never deletes anything**; the check repeats next day.
   A registry that does not answer a read or a post that needs it gives 503 (`retry-after: 30`), never 404 or 403;
-- `unlisted` fleets follow only the yearly idle rule.
+- `unlisted` fleets follow only the yearly idle rule: turning the quota off does not remove the ones already held.
+- The registry decides how a new fleet is let in and the Worker hands that to the fleet's object, so the two records agree.
+- Invites and owner proofs are verified under the genesis owner key (form 1 is too), so a claim made after an owner-rotate
+  cannot be witnessed.
 
 **`POST /owners`** `{"owner": <base64url key>, "label": <text, at most 100>}` and **`DELETE /owners/<owner>?confirm=1`**
 take `authorization: Bearer <WITNESS_ADMIN_TOKEN>` (compared in constant time; 401 for a missing or wrong token, and for
@@ -108,6 +111,9 @@ or the owner registry did not answer (`retry-after`), 507 a tier or the witness 
   record's slot (retiring the claimer's key) when `n > ownerN` or `ownerN` is null, so it beats a squatter whatever `n`
   the claim chose; a claim's own `n` orders nothing, and a member's rotate-self leaves a claim record a claim. An old public
   `add` cannot take a slot back from a newer owner entry. The same holds for `/remove`.
+- A claim record has no owner-signed n, so any owner-signed add/rotate for that device id beats it, including an old public
+  one with the old tenure's key. That needs the same device id to have been in the fleet before with its `remove` never posted
+  here: post every `remove` to `/remove` when it is signed.
 - **A squatted slot** (someone with this joiner's code posts its claim first, so the joiner gets the 409) is repaired by the
   owner signing a `rotate` with unchanged keys, which is a form-1 proof.
 - **Slots are per device.** The roster's owner-signed entries name a `device` and a key. Up to 64 live devices per fleet
