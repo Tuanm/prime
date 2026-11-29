@@ -7,11 +7,13 @@ import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 import type { CallerEntry } from "./caller-key.ts";
 import { loadOrCreateSignKey } from "./fleet-agent.ts";
+import { agentMayEnrolHost, enrolHostCaller } from "./fleet-enrol.ts";
+import { readKeyPair } from "./fleet-keyfile.ts";
 import { readControlledFile } from "./safe-file.ts";
 import { REPLY_CERT_RENEW_MS, REPLY_CERT_TTL_MS, parseReplyCert, publicKeyOfPem, signReplyCert } from "./fleet-reply-cert.ts";
 import { type FleetCallersFile, FLEET_CALLERS_FILE, FLEET_CALLERS_RENEW_MS, FLEET_ROSTER_KEEP_MS, FLEET_ROSTER_REFRESH_MS, FLEET_CALLERS_VERSION, callersOfRoster, replyKeyFileOf } from "./fleet-callers.ts";
 import type { FleetCredentials } from "./fleet-transport.ts";
-import { FleetTrust, RosterRefusedError } from "./fleet-trust.ts";
+import { FleetTrust, RosterRefusedError, ownKeysOf, type OwnKeys } from "./fleet-trust.ts";
 import type { VerifiedRoster } from "./fleet-roster.ts";
 
 /** What the agent knows of a space's place in the fleet, and writes where the space reads it. */
@@ -68,6 +70,14 @@ export class FleetCallersWriter {
     if (this.enforce && !enforce) this.log("fleet callers: this member no longer has an owner pinned or a roster seen, so its space no longer enforces (an operator's unpin, or a trust file that was removed)");
     this.enforce = enforce;
   }
+
+  /** The gateway said the roster grew: it is read again at the next look, not when the time is up. */
+  markStale(): void {
+    this.rosterAt = 0;
+  }
+
+  /** Whether the host's key was looked after for this space (once per agent: a file that was there, or removed, is the operator's). */
+  hostEnrolled = false;
 
   /** Whether the roster is to be read again: when the space has just become the primary, and then every FLEET_ROSTER_REFRESH_MS. */
   wantsRoster(primary: boolean): boolean {
@@ -145,6 +155,19 @@ function trustFileReadable(keyFile: string): boolean {
   }
 }
 
+/**
+ * What this member knows of its own keys, to check that the roster names them for its device (M3): its key file's pairs. undefined when
+ * the file is not there or cannot be read (nothing is judged then; the join made it, so it is there for every member that took part).
+ */
+export function ownKeysOfFile(keyFile: string): OwnKeys | undefined {
+  try {
+    const pair = readKeyPair(keyFile);
+    return pair === undefined ? undefined : ownKeysOf(pair);
+  } catch {
+    return undefined;
+  }
+}
+
 /** The file of a space (it is in the space's secret directory, which the space can read and not write). */
 export function fleetCallersFileOf(secretDir: string): string {
   return join(secretDir, FLEET_CALLERS_FILE);
@@ -162,7 +185,7 @@ export async function refreshFleetCallers(loop: CallersLoop, log: (text: string)
   const writer = (loop.callersWriter ??= new FleetCallersWriter(fleetCallersFileOf(dir), loop.fleet, log));
   if (writer.wantsRoster(loop.primary)) {
     try {
-      const v = await FleetTrust.beside(loop.paths.keyFile).verifiedRoster(loop.creds, loop.fleet);
+      const v = await FleetTrust.beside(loop.paths.keyFile).verifiedRoster(loop.creds, loop.fleet, ownKeysOfFile(loop.paths.keyFile));
       writer.setRoster(v ?? { open: true });
     } catch (err) {
       if (err instanceof RosterRefusedError) writer.setRoster({ refused: err.message });
@@ -173,12 +196,29 @@ export async function refreshFleetCallers(loop: CallersLoop, log: (text: string)
   // Every member says it, a replica too: what is read here is this member's own pin and the head it has seen, not the gateway's word.
   try {
     const trust = FleetTrust.beside(loop.paths.keyFile);
-    writer.setEnforce(trustFileReadable(loop.paths.keyFile) ? trust.ownerFp !== undefined || trust.rosterHead !== undefined : undefined);
+    const enforce = trustFileReadable(loop.paths.keyFile) ? trust.ownerFp !== undefined || trust.rosterHead !== undefined : undefined;
+    writer.setEnforce(enforce);
+    if (enforce === true) enrolHost(writer, dir, log);
   } catch (err) {
     // A trust file that cannot be read says nothing: what was known stays.
     log(`cannot read the trust file beside ${loop.paths.keyFile}: ${err instanceof Error ? err.message : String(err)}`);
   }
   writer.update(loop.primary);
+}
+
+/**
+ * A space that enforces and has no callers file yet gets this machine's own caller key, once: the member made the space on this machine,
+ * and its owner could not call it otherwise. A file that is there (empty or not) is not touched, and `PRIME_FLEET_ENROL_HOST=0` stops it.
+ */
+function enrolHost(writer: FleetCallersWriter, secretDir: string, log: (text: string) => void): void {
+  if (writer.hostEnrolled) return;
+  writer.hostEnrolled = true;
+  if (!agentMayEnrolHost()) return;
+  try {
+    if (enrolHostCaller(join(secretDir, "callers.json"))) log("this machine's caller key is allowed in the space (its callers file was not made yet)");
+  } catch (err) {
+    log(`this machine's caller key was not allowed in the space: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 let replyKeyFileSaid = false;
@@ -219,8 +259,14 @@ export function issueReplyCert(loop: CallersLoop & { creds: { deviceId: string }
   }
 }
 
-/** Refresh a space's file now and then. Returns what stops it (it writes "not the primary" once more). */
-export function startFleetCallers(loop: CallersLoop, log: (text: string) => void = () => undefined, tickMs = FLEET_CALLERS_TICK_MS): () => void {
+/** How often an agent reads the roster of each space again, whatever else it does: a member that has nothing to do must still look (see `FleetTrust.refreshRoster`). */
+export const FLEET_ROSTER_RECHECK_MS = 10 * 60_000;
+
+/**
+ * Refresh a space's file now and then, and read its roster again every `recheckMs` (whatever the space is doing: a replica has no other reason to look).
+ * Returns what stops both (it writes "not the primary" once more).
+ */
+export function startFleetCallers(loop: CallersLoop, log: (text: string) => void = () => undefined, tickMs = FLEET_CALLERS_TICK_MS, recheckMs = FLEET_ROSTER_RECHECK_MS): () => void {
   let busy = false;
   const timer = setInterval(() => {
     if (busy) return;
@@ -228,9 +274,38 @@ export function startFleetCallers(loop: CallersLoop, log: (text: string) => void
     void refreshFleetCallers(loop, log).finally(() => void (busy = false));
   }, tickMs);
   timer.unref?.();
+  let rechecking = false;
+  const recheck = setInterval(() => {
+    if (rechecking) return;
+    rechecking = true;
+    void recheckRoster(loop, log).finally(() => void (rechecking = false));
+  }, recheckMs);
+  recheck.unref?.();
   void refreshFleetCallers(loop, log);
   return () => {
     clearInterval(timer);
+    clearInterval(recheck);
     loop.callersWriter?.update(false);
   };
+}
+
+/**
+ * Read a space's roster afresh (only what came after the chain this member kept), as the member does: pinned, and with its own keys checked
+ * (M3). That is what keeps `rosterHeadSeenAt` up to date on a replica, which the late-claim rule (M2) goes by. A roster that is refused is
+ * written down for the space, so that it lists nobody; a gateway that cannot be reached leaves what was verified last.
+ */
+export async function recheckRoster(loop: CallersLoop, log: (text: string) => void = () => undefined): Promise<void> {
+  const dir = loop.space.secret_dir;
+  if (!dir) return;
+  const writer = (loop.callersWriter ??= new FleetCallersWriter(fleetCallersFileOf(dir), loop.fleet, log));
+  try {
+    const v = await FleetTrust.beside(loop.paths.keyFile).refreshRoster(loop.creds, loop.fleet, ownKeysOfFile(loop.paths.keyFile));
+    writer.setRoster(v ?? { open: true });
+  } catch (err) {
+    if (err instanceof RosterRefusedError) {
+      writer.setRoster({ refused: err.message });
+      log(err.message);
+    }
+    // Anything else is the network: what was verified last stays.
+  }
 }
