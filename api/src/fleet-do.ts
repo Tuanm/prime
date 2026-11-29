@@ -196,6 +196,36 @@ const CALLER_KEYS_PER_DEVICE = 8;
 const LEFT_KEYS_KEPT = 256;
 const EMPTY_HEAD: Head = { seq: 0, manifestKey: "", manifestHash: "", epoch: 0 };
 
+/** The code of a refusal because the snapshot names a different snapshot than the head as the one it follows. */
+export const PARENT_MISMATCH = "parent-mismatch";
+
+/**
+ * Why a snapshot's link to the one before it is wrong, or undefined when it is right (or not said: `parent` is absent).
+ *
+ * A snapshot names the head it was published on top of (its manifest and its sequence). The first one of a fleet follows
+ * nothing, and a whole tree may leave the link out (nobody walks through it); a change on its own may not, since it is of no use
+ * to a member that cannot tell which snapshot it applies to.
+ */
+export function parentProblem(parent: unknown, head: Head, full: boolean): string | undefined {
+  if (parent === undefined) return undefined;
+  if (parent === null) {
+    if (head.seq === 0 || full) return undefined;
+    return (
+      "this snapshot is a change and does not say which snapshot it follows, and the head is snapshot " + head.seq +
+      ": a change has to name the head it is built on. Upgrade prime on this member (it names it from prime 26.11.49 on)"
+    );
+  }
+  const said = typeof parent === "object" ? (parent as { manifest?: unknown; seq?: unknown }) : {};
+  const manifest = typeof said.manifest === "string" ? said.manifest : undefined;
+  const seq = typeof said.seq === "number" ? said.seq : undefined;
+  if (head.seq > 0 && manifest === head.manifestKey && seq === head.seq) return undefined;
+  const short = (m: string | undefined): string => (m === undefined || m === "" ? "none" : m.slice(m.lastIndexOf("/") + 1, m.lastIndexOf("/") + 13));
+  return (
+    "this snapshot says it follows snapshot " + (seq ?? "none") + " (manifest " + short(manifest) + "), but the head is snapshot " + head.seq +
+    " (manifest " + short(head.manifestKey) + "): a snapshot has to follow the head it is published on. Upgrade prime on this member (before 26.11.49 it named the last snapshot it had made itself)"
+  );
+}
+
 /**
  * How long a place in a fleet lasts without being renewed.
  *
@@ -2557,6 +2587,13 @@ export class FleetDO implements DurableObject {
     const currentHead = current ? ((await current.json()) as Head) : { ...EMPTY_HEAD };
     if (currentHead.seq !== expectedSeq) {
       return Response.json({ error: "stale sequence", current: currentHead.seq }, { status: 409 });
+    }
+    // The snapshot a publish says it follows is the head it is published on top of: members that were away walk back along
+    // this link, and a seal binds it, so a wrong one can never be put right afterwards. The Worker passes what the manifest
+    // says (`parent`: null for none); a caller that says nothing about it is not asked.
+    const wrongParent = parentProblem(body.parent, currentHead, meta.full);
+    if (wrongParent) {
+      return Response.json({ error: wrongParent, code: PARENT_MISMATCH, expectedParentSeq: currentHead.seq, expectedParentManifest: currentHead.manifestKey }, { status: 409 });
     }
     // A fleet whose snapshots are sealed does not go back to ones that are not. The members check the
     // seal, and one that has seen it refuses a snapshot without; an old build that was promoted would

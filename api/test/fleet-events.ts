@@ -212,7 +212,7 @@ try {
   if (firstB.json.role === "primary") await member("/fleets/e2e/lease/release", "dev-b", "token-b-1234", {});
   await member("/fleets/e2e/bootstrap", "dev-a", "token-a-1234", {});
   const pack = new TextEncoder().encode("a small sealed pack");
-  const manifestBytes = new TextEncoder().encode(JSON.stringify({ seq: 2, full: false, seal: "tag", packBytes: pack.length }));
+  const manifestBytes = new TextEncoder().encode(JSON.stringify({ seq: 2, full: false, seal: "tag", parentManifest: "m1", parentSeq: 1, packBytes: pack.length }));
   const frame = new Uint8Array(4 + manifestBytes.length + pack.length);
   new DataView(frame.buffer).setUint32(0, manifestBytes.length);
   frame.set(manifestBytes, 4);
