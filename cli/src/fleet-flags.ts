@@ -4,13 +4,14 @@ import { flag, type FlagSpec } from "./args.ts";
 
 const FLEET_FLAGS: FlagSpec[] = [
   flag("gateway", "string", "Gateway origin", { placeholder: "<url>" }),
-  flag("operator-token", "string", "The gateway's fleet operator credential (FLEET_OPERATOR_TOKEN), for running fleets as the operator; not the gateway token", { placeholder: "<token>" }),
+  flag("operator-token", "string", "The gateway's fleet operator credential (FLEET_OPERATOR_TOKEN), for running fleets as the operator; not the gateway token. A value on the command line is deprecated (it stays in the shell's history): use - to read it from stdin, or PRIME_FLEET_OPERATOR_TOKEN", { placeholder: "<token>" }),
   flag("gateway-token", "string", "Not used by fleet commands any more (the gateway token does not run fleets): see --operator-token", { placeholder: "<token>" }),
   flag("device", "string", "Device id this call speaks as", { placeholder: "<id>" }),
   flag("token", "string", "Device token (X-Device-Token)", { placeholder: "<token>" }),
   flag("space", "string", "Take the device credentials from this space", { placeholder: "<name>" }),
   flag("timeout", "number", "Per-request timeout in milliseconds", { placeholder: "<ms>" }),
-  flag("sso", "boolean", "Speak as yourself: sign in through Cloudflare Access (cloudflared) instead of using the operator token (PRIME_FLEET_SSO=1 does it always)"),
+  flag("sso", "boolean", "Speak as yourself: sign in through Cloudflare Access (cloudflared) instead of using the operator token (the default at a terminal for the operator's commands; PRIME_FLEET_SSO=1 does it always)"),
+  flag("no-sso", "boolean", "Use the operator token of the environment (PRIME_FLEET_OPERATOR_TOKEN) at a terminal too, instead of signing in"),
 ];
 
 const FLEET_LOG_FLAGS: FlagSpec[] = [
@@ -24,6 +25,25 @@ const FLEET_LOG_FLAGS: FlagSpec[] = [
 /** The owner key of a fleet's signed roster: where this machine keeps it. */
 const OWNER_KEY_FLAG = flag("owner-key", "string", "The file holding the fleet's owner key (default: PRIME_FLEET_OWNER_KEY, or ~/.prime/fleet-owner/)", { placeholder: "<file>" });
 
+const WITNESS_FLAG = flag("witness", "string", "The witness's address, an https URL (or PRIME_FLEET_WITNESS): the owner key is registered there, and an invite names it for the joiner", { placeholder: "<url>" });
+
+const FLEET_CREATE_FLAGS: FlagSpec[] = [
+  ...FLEET_FLAGS,
+  OWNER_KEY_FLAG,
+  WITNESS_FLAG,
+  flag("no-caller", "boolean", "Do not put this machine's caller key into the roster"),
+];
+
+const FLEET_SECURE_FLAGS: FlagSpec[] = [
+  ...FLEET_CREATE_FLAGS,
+  flag("yes", "boolean", "Sign without asking (the table is still shown)"),
+  flag("compare", "boolean", "Show the table and the checks to make on each machine, and sign nothing"),
+  flag("wait", "string", "How long to wait for the members' keys (a roll-call of a paused fleet): 3m by default; 0 does not wait", { placeholder: "<time>" }),
+  flag("without", "string", "Leave these members out (comma separated); they join again later with an invite", { placeholder: "<id,...>", repeatable: true }),
+  flag("expect", "string", "Refuse unless the fleet has exactly this many members", { placeholder: "<n>" }),
+  flag("accept", "string", "For a member that offered two signing keys: sign the one the gateway kept, which you compared on its machine", { placeholder: "<device>=<fingerprint>", repeatable: true }),
+];
+
 const FLEET_ROSTER_FLAGS: FlagSpec[] = [
   ...FLEET_FLAGS,
   OWNER_KEY_FLAG,
@@ -32,12 +52,24 @@ const FLEET_ROSTER_FLAGS: FlagSpec[] = [
   flag("yes", "boolean", "Sign and send; without it `roster init` only shows what it would do"),
   flag("expect", "string", "With --yes: the digest `roster init` printed for the rows you compared", { placeholder: "<digest>" }),
   flag("witness", "string", "The witness's address, to tell it of a removal (or PRIME_FLEET_WITNESS)", { placeholder: "<url>" }),
+  flag("register-owner", "boolean", "With `witness`: register the fleet's owner key at the witness (needs the witness admin token)"),
+  flag("reprove", "string", "With `witness`: the owner signs a member's place again (same keys), to give the witness an owner's proof", { placeholder: "<device>" }),
 ];
 
 const FLEET_INVITE_FLAGS: FlagSpec[] = [
   ...FLEET_FLAGS,
   OWNER_KEY_FLAG,
-  flag("ttl", "number", "How long the invite stays valid, in seconds", { placeholder: "<s>" }),
+  WITNESS_FLAG,
+  flag("ttl", "number", "How long the invite stays valid, in seconds (default 600, at most 3600)", { placeholder: "<s>" }),
+  flag("role", "string", "What the machine becomes: member or viewer (default member)", { placeholder: "<member|viewer>" }),
+  flag("viewer", "boolean", "The machine becomes a viewer: it reads the fleet and never writes it"),
+  flag("caller", "boolean", "For a machine that only calls the fleet's tools (it holds no work): it joins with `prime fleets join --code -`"),
+  flag("label", "string", "A name for the invite, shown in --list and to the owner's machine", { placeholder: "<text>" }),
+  flag("approve", "boolean", "Hold the invite: this machine shows each claim and asks y/N before it signs the machine in"),
+  flag("wait", "boolean", "Wait for the claim of a held invite (the default at a terminal)"),
+  flag("no-wait", "boolean", "Print the code and return; 'prime fleets approve' admits the claim later"),
+  flag("list", "boolean", "List the invites this machine made, instead of making one"),
+  flag("yes", "boolean", "Not allowed with --approve: a person answers each claim"),
 ];
 
 const FLEET_JOIN_FLAGS: FlagSpec[] = [
@@ -45,6 +77,8 @@ const FLEET_JOIN_FLAGS: FlagSpec[] = [
   flag("code", "string", "Invite code from the operator", { placeholder: "<code>" }),
   flag("label", "string", "A name for this machine, shown to the operator", { placeholder: "<label>" }),
 ];
+
+const FLEET_REVOKE_FLAGS: FlagSpec[] = [...FLEET_FLAGS, OWNER_KEY_FLAG];
 
 const FLEET_APPROVE_FLAGS: FlagSpec[] = [
   ...FLEET_FLAGS,
@@ -55,6 +89,7 @@ const FLEET_APPROVE_FLAGS: FlagSpec[] = [
   flag("role", "string", "Admit it as, or change a member to: member or viewer (the owner is not changed)", { placeholder: "<member|viewer>" }),
   flag("signing-key", "string", "In a fleet whose roster is signed: the fingerprint of the signing key the member prints on its own machine, in full (approve takes it with --key)", { placeholder: "<fingerprint>" }),
   flag("key", "string", "For a member's request for a new key: the fingerprint of the key approved (the KEY of `prime fleets pending`)", { placeholder: "<fingerprint>" }),
+  flag("yes", "boolean", "Not allowed for an invite made with --approve"),
 ];
 
 const FLEET_REMOVE_FLAGS: FlagSpec[] = [
@@ -93,6 +128,9 @@ const FLEET_AGENT_FLAGS: FlagSpec[] = [
 
 /** The flags that `prime fleets <sub>` is parsed with. */
 export function fleetFlagsFor(sub: string | undefined): FlagSpec[] {
+  if (sub === "create") return FLEET_CREATE_FLAGS;
+  if (sub === "secure") return FLEET_SECURE_FLAGS;
+  if (sub === "revoke") return FLEET_REVOKE_FLAGS;
   if (sub === "invite") return FLEET_INVITE_FLAGS;
   if (sub === "join") return FLEET_JOIN_FLAGS;
   if (sub === "approve") return FLEET_APPROVE_FLAGS;

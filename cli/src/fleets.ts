@@ -16,13 +16,13 @@
 // is what every machine and client of the gateway holds, and it does not run fleets.
 
 import { createHash } from "node:crypto";
-import { bool, num, str } from "./args.ts";
+import { bool, num, str, strList } from "./args.ts";
 import type { Config, SpaceEntry } from "./config.ts";
 import type { Ctx } from "./context.ts";
 import { CliError, UsageError } from "./errors.ts";
 import { bold, dim, green, printJson, red, table, yellow } from "./output.ts";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { loadOrCreateKeyPair, loadOrCreateSignKey, manifestIdOf, mapLimit, previousKeyPair, pull, publish, rosterOf, rotateKeyPair, withChain, type MemberPaths, type Position, type SinceWhole } from "./fleet-agent.ts";
 import { positions } from "./fleet-replica.ts";
@@ -30,6 +30,22 @@ import { keyFingerprintOf, keyIdOf as sealingKeyIdOf, openSnapshotMeta } from ".
 import { actorFrom, type SnapshotActor } from "./fleet-actor.ts";
 import { FleetTrust, metaBindingOf } from "./fleet-trust.ts";
 import { lookAtWitness, normalizeWitnessUrl, readWitnessState, updateWitnessState, witnessUrlOf } from "./fleet-witness.ts";
+import {
+  InviteError,
+  checkHeldClaim,
+  codeFingerprint,
+  deriveInviteKey,
+  formatInviteCode,
+  newSecret,
+  positionAfter,
+  signHeldInvite,
+  signInvite,
+  signUninvite,
+  verifyHeldClaim,
+  type HeldClaim,
+  type InviteCode,
+} from "./fleet-invite.ts";
+import { heldOpen, readInvites, recordInvite, updateInvite, type InviteMode, type InviteRecord } from "./fleet-invite-store.ts";
 import {
   RosterError,
   checkSigned,
@@ -62,6 +78,10 @@ import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, resetAgentSettin
 import { DEFAULT_GATEWAY, ENV, normalizeGateway } from "./target.ts";
 import { pinFleetOwner, unpinFleetOwner } from "./fleet-reply-trust.ts";
 import { accessToken, defaultAccessRunner, type AccessRunner } from "./access-login.ts";
+import { prompts } from "./prompt.ts";
+import { callerClaimKeys, claimInvite, memberClaimKeys, noteRosterHead, readCodeArg, recordJoin, registrationFor } from "./fleet-claim.ts";
+import { registerAnonymous } from "./connect.ts";
+import { WITNESS_ADMIN_TOKEN_ENV, ownerLabel, registerWitnessOwner, witnessAdminTokenFile } from "./fleet-witness-admin.ts";
 
 /** How the Access token is fetched; tests replace it. */
 let accessRunner: AccessRunner = defaultAccessRunner;
@@ -205,7 +225,62 @@ function failOn(status: number, json: any, what: string): void {
   throw new CliError(what + ": " + message, typeof json?.hint === "string" ? json.hint : undefined);
 }
 
+/** The commands whose `--operator-token <value>` was said to be deprecated already (once for each). */
+const warnedOperatorToken = new WeakSet<object>();
+/** The commands whose operator token was read from stdin (`--operator-token -`): that form is the safe one, and is not warned of. */
+const tokenFromStdin = new WeakSet<object>();
+
+/**
+ * Read what must be read before a command runs: `--operator-token -` takes the token from the first line of stdin, so that it stays out of the shell's history and
+ * of `ps`. The commands of `prime fleets` call it first; it changes the flag in place.
+ */
+export async function prepareFleetCredentials(ctx: Ctx): Promise<void> {
+  if (str(ctx.parsed, "operator-token") !== "-") return;
+  const line = ((await prompts().stdin()).split(/\r?\n/)[0] ?? "").trim();
+  if (line === "") throw new UsageError("--operator-token - read nothing from stdin", "Pipe the token in: echo \"$TOKEN\" | prime fleets ... --operator-token -");
+  ctx.parsed.flags.set("operator-token", line);
+  tokenFromStdin.add(ctx.parsed);
+}
+
+/** A token on the command line is in the shell's history and in `ps`: said once, and it will be removed. */
+function warnDeprecatedOperatorToken(ctx: Ctx): void {
+  if (str(ctx.parsed, "operator-token") === undefined || tokenFromStdin.has(ctx.parsed) || warnedOperatorToken.has(ctx.parsed)) return;
+  warnedOperatorToken.add(ctx.parsed);
+  ctx.note(
+    yellow("--operator-token <value> is deprecated: a token on the command line stays in the shell's history and is shown by ps, and it will be removed.") +
+      dim(" Use --sso (the default at a terminal), PRIME_FLEET_OPERATOR_TOKEN, or --operator-token - to read it from stdin."),
+  );
+}
+
+/**
+ * The credential of a command that is the operator's (it makes a fleet, signs its genesis, opens a roll-call): the person's own, through
+ * Cloudflare Access, when a person is at a terminal (`--no-sso` or `--operator-token` ask for the token instead), and the token of the environment
+ * when nobody is (a script, a service). The device the call names (for the fleet's owner device) is whatever device this machine has, as for any command.
+ */
+function operatorTarget(ctx: Ctx, spaceName?: string): FleetTarget {
+  const noSso = bool(ctx.parsed, "no-sso");
+  const asked = bool(ctx.parsed, "sso") || process.env.PRIME_FLEET_SSO === "1";
+  if (noSso && bool(ctx.parsed, "sso")) throw new UsageError("--sso and --no-sso ask for different things");
+  if (!noSso && str(ctx.parsed, "operator-token") === undefined && (asked || prompts().interactive())) {
+    const base = resolveFleetTarget(
+      ctx.config,
+      { gateway: str(ctx.parsed, "gateway"), device: str(ctx.parsed, "device"), token: str(ctx.parsed, "token"), timeout: ctx.parsed.flags.has("timeout") ? Number(ctx.parsed.flags.get("timeout")) : undefined },
+      spaceName,
+    );
+    return { ...base, operatorToken: undefined, sso: true };
+  }
+  const t = target(ctx, spaceName);
+  if (!t.sso && !t.operatorToken) {
+    throw new CliError(
+      "this is the operator's: it needs the operator's credential, and there is none",
+      "Run it at a terminal to sign in (--sso), or set PRIME_FLEET_OPERATOR_TOKEN (or pipe the token: --operator-token -).",
+    );
+  }
+  return t;
+}
+
 function target(ctx: Ctx, spaceName?: string): FleetTarget {
+  warnDeprecatedOperatorToken(ctx);
   const t = resolveFleetTarget(
     ctx.config,
     {
@@ -318,23 +393,101 @@ export async function fleetsList(ctx: Ctx): Promise<void> {
   if (local.size === 0) ctx.out(dim("this machine has no space in a fleet"));
 }
 
+/** The label of this machine's caller key in a roster it is listed in: `operator@<host>`. */
+function hostCallerLabel(): string {
+  return ("operator@" + hostname().split(".")[0]).slice(0, 100);
+}
+
+/**
+ * Put this machine's caller key into the roster, so that it may call the fleet (`prime tools call --fleet`), unless it is there. The owner key signs it;
+ * returns where the chain ends now.
+ */
+async function ensureHostCaller(t: FleetTarget, fleetId: string, owner: OwnerKey, v: { head: { n: number; hash: string }; incarnation: string; callers: Array<{ spub: string }> }): Promise<{ head: { n: number; hash: string }; added: boolean }> {
+  const spub = loadOrCreateCallerKey().publicKey.toString("base64url");
+  if (v.callers.some((c) => c.spub === spub)) return { head: v.head, added: false };
+  const done = await appendEntry(t, fleetId, owner, v.head, v.incarnation, { op: "caller", spub, extra: hostCallerLabel() });
+  return { head: { n: done.n, hash: done.hash }, added: true };
+}
+
+/** Tell the witness about this owner key, if a witness is named; says what became of it (a fleet is never stopped by it). */
+async function registerOwnerAtWitness(ctx: Ctx, fleetId: string, owner: OwnerKey): Promise<{ witness?: string; status: "registered" | "no-token" | "failed" | "no-witness"; error?: string }> {
+  const witness = witnessUrl(ctx);
+  if (!witness) return { status: "no-witness" };
+  const done = await registerWitnessOwner(witness, owner.publicKey, ownerLabel(fleetId));
+  return { witness, status: done.status, ...(done.status === "failed" ? { error: done.error } : {}) };
+}
+
+function sayWitnessOwner(ctx: Ctx, fleetId: string, r: Awaited<ReturnType<typeof registerOwnerAtWitness>>): void {
+  if (r.status === "registered") ctx.out(green("registered the owner key at the witness") + dim("  " + r.witness));
+  else if (r.status === "no-token")
+    ctx.out(yellow("the owner key is not registered at the witness: this machine has no admin token") + dim("  (put it in " + witnessAdminTokenFile() + " or " + WITNESS_ADMIN_TOKEN_ENV + ", then: prime fleets roster witness " + fleetId + " --register-owner --witness " + r.witness + ")"));
+  else if (r.status === "failed") ctx.out(yellow("the owner key was not registered at the witness (" + r.error + ")") + dim("  retry: prime fleets roster witness " + fleetId + " --register-owner --witness " + r.witness));
+}
+
+/**
+ * `prime fleets create <fleet>`: a fleet that is signed from the start. The operator's credential makes the fleet and sends its genesis, which names the owner
+ * key this machine makes (kept at ~/.prime/fleet-owner/, never replaced); this machine's caller key goes into the roster, the owner is pinned for
+ * replies, and the owner key is registered at the witness when there is one and this machine holds its admin token. The device named in the call is the
+ * fleet's owner device. A create that stopped after the fleet was made (an empty fleet, no roster) is picked up where it stopped by the same command.
+ */
 export async function fleetsCreate(ctx: Ctx): Promise<void> {
   const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
-  const t = target(ctx, spaceArg(ctx));
+  const t = operatorTarget(ctx, spaceArg(ctx));
+  const file = ownerKeyPath(ctx, fleetId, t.gateway);
   const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId), {});
   if (res.status === 403) {
     throw new CliError(
       "only the operator may create a fleet",
-      "A fleet is set up in the admin interface, where the operator admits the spaces that join it.",
+      "Sign in as the operator (--sso, the default at a terminal) or set PRIME_FLEET_OPERATOR_TOKEN.",
     );
   }
-  failOn(res.status, res.json, "could not create the fleet");
+  let resumed = false;
+  if (res.status === 409 && /already exists/i.test(String(res.json?.error ?? ""))) resumed = true;
+  else failOn(res.status, res.json, "could not create the fleet");
+
+  const state = await getRosterState(t, fleetId);
+  let owner: OwnerKey | undefined = existsSync(file) ? readOwnerKey(file) : undefined;
+  let head: { n: number; hash: string } | null = null;
+  let verified: VerifiedRoster | undefined;
+  if (resumed) {
+    if (state.entries.length > 0) {
+      if (!owner) throw new CliError("the fleet " + fleetId + " exists and its roster is signed by another key", "Its owner key is not on this machine (" + file + "). Use the machine that holds it, or --owner-key <file>.");
+      verified = verifiedForOwner(state.entries, fleetId, owner, state.incarnation);
+    } else {
+      const members = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/members");
+      failOn(members.status, members.json, "could not read the members");
+      if (((members.json?.members ?? []) as unknown[]).length > 0) {
+        throw new CliError("the fleet " + fleetId + " exists and has members", "Sign its roster with 'prime fleets secure " + fleetId + "'.");
+      }
+    }
+  }
+  if (verified === undefined) {
+    const incarnation = state.incarnation;
+    if (incarnation === undefined) throw new CliError("the gateway does not say which fleet of this name this is: deploy a gateway that has a signed roster first");
+    owner ??= createOwnerKeyFile(file);
+    const g = await appendEntry(t, fleetId, owner, null, incarnation, { op: "genesis", seqAt: 0, extra: owner.publicKey });
+    head = { n: g.n, hash: g.hash };
+    verified = { head, incarnation, callers: [] } as unknown as VerifiedRoster;
+  }
+  let callerAdded = false;
+  if (!bool(ctx.parsed, "no-caller")) {
+    const done = await ensureHostCaller(t, fleetId, owner!, verified);
+    head = done.head;
+    callerAdded = done.added;
+  }
+  const fp = ownerFingerprint(owner!.publicKey);
+  pinFleetOwner(t.gateway, fleetId, fp);
+  const witness = await registerOwnerAtWitness(ctx, fleetId, owner!);
   if (ctx.json) {
-    printJson({ fleet: fleetId, member: res.json.member });
+    printJson({ fleet: fleetId, ownerFingerprint: fp, ownerKey: file, ownerDevice: t.device ?? null, resumed, caller: callerAdded, witness: witness.status });
     return;
   }
-  ctx.out(green("created fleet ") + " " + bold(fleetId));
-  ctx.out(dim("this device is the owner; it can mint invites and approve members"));
+  ctx.out(green(resumed ? "went on with fleet " : "created fleet ") + bold(fleetId) + dim("  signed from the start"));
+  ctx.out("owner key " + bold(fp) + dim("  kept at " + file + " (it is the fleet's authority: back it up, and never share it)"));
+  ctx.out(t.device ? "owner device " + bold(t.device) : yellow("no owner device") + dim(": this machine has no device the gateway knows yet; name one later with --device <id>"));
+  if (callerAdded) ctx.out(green("this machine may call the fleet") + dim("  (caller " + hostCallerLabel() + "; replies are checked against the owner)"));
+  sayWitnessOwner(ctx, fleetId, witness);
+  ctx.out(dim("this machine joins with: prime spaces create --name <name> --fleet " + fleetId + "      another one: prime fleets invite " + fleetId));
 }
 
 /**
@@ -392,10 +545,377 @@ export async function fleetsSet(ctx: Ctx): Promise<void> {
   ctx.out(green("the lease of ") + bold(fleetId) + green(" is " + (now === null ? "the gateway's own" : now / 1000 + " s")) + (typeof now === "number" ? dim("  (the primary renews every " + Math.round(now / 3000) + " s)") : ""));
 }
 
+// ---- invites of the owner key (see fleet-invite.ts, and docs/fleets.md, "Joining") ---------------------------------------------------
+
+const DEFAULT_INVITE_TTL_MS = 600_000;
+/** The origin of a witness as an invite may name it: https, a host, a port; the owner signs it, and the joiner posts its checkpoints there. */
+const WITNESS_ORIGIN_RE = /^https:\/\/[A-Za-z0-9.-]{1,200}(?::\d{1,5})?$/;
+const BUDGET_WARN = 0.8;
+/** How soon after an invite ends the owner's machine still signs its claim without asking (the owner's clock, H3). */
+const HELD_SIGN_GRACE_MS = 60_000;
+
+/** How the commands that wait look for a claim: tests make it short. */
+export const claimWait = { pollMs: 2000 };
+
+function inviteRole(ctx: Ctx): "member" | "viewer" | "caller" {
+  const caller = bool(ctx.parsed, "caller");
+  const asked = askedRole(ctx.parsed);
+  if (caller && asked !== undefined) throw new UsageError("--caller and --" + (bool(ctx.parsed, "viewer") ? "viewer" : "role") + " ask for different things", "A caller key calls the fleet's tools; it is no member and holds no work.");
+  return caller ? "caller" : (asked ?? "member");
+}
+
+function inviteTtlMs(ctx: Ctx): number {
+  if (!ctx.parsed.flags.has("ttl")) return DEFAULT_INVITE_TTL_MS;
+  const seconds = Number(ctx.parsed.flags.get("ttl"));
+  if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600) throw new UsageError("--ttl is a number of seconds, from 1 to 3600", "An invite is short-lived; make another when it has ended.");
+  return Math.round(seconds * 1000);
+}
+
+/** The reason the gateway gave for not taking invites that are entries of the roster, in words. */
+function whyNotChain(advice: InviteAdvice): string {
+  if (advice.reason === "flag-off") return "the gateway has them off";
+  if (advice.reason === "members-lack-cap") return "members that lack the cap" + (advice.members && advice.members.length > 0 ? ": " + advice.members.join(", ") : advice.count ? " (" + advice.count + ")" : "");
+  return advice.reason ?? "not taken";
+}
+
+const heldLine = (reason: string, fleetId: string): string =>
+  "auto invites are not available here (" + reason + "): this invite is held; this command waits and admits the claim (Ctrl-C: prime fleets approve " + fleetId + " later)";
+
+interface MadeInvite {
+  code: string;
+  invitePub: string;
+  expMs: number;
+  mode: InviteMode;
+  /** The chain entry that holds it (chain mode). */
+  n?: number;
+}
+
+/**
+ * `prime fleets invite <fleet>`: the owner key signs an invite, and the code that comes of it is all a machine needs to join.
+ *
+ * The way it is made is chosen before anything is signed, from what the gateway says (`invites` in its roster answer): when the roster takes invites that
+ * are entries of it, the invite is one and a claim admits the machine with nobody online (chain). Otherwise, or with `--approve`, it is a held
+ * invite: it is kept at the gateway in a form of its own that is never an entry, the claim waits there, and this machine signs an ordinary `add` for it,
+ * at once (held-auto, when it was a fallback) or after a yes to each claim (held-approve). A chain post the gateway refuses after all (the flag,
+ * or a member that lacks the cap) makes a new code for a held invite: the secret of the refused one was never shown.
+ */
 export async function fleetsInvite(ctx: Ctx): Promise<void> {
   const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
+  if (bool(ctx.parsed, "list")) return invitesList(ctx, fleetId);
+  const approve = bool(ctx.parsed, "approve");
+  if (approve && bool(ctx.parsed, "yes")) {
+    throw new UsageError("--yes cannot go with --approve", "--approve is a person's yes to each claim: nothing answers it for them.");
+  }
+  if (approve && bool(ctx.parsed, "no-wait")) throw new UsageError("--approve and --no-wait ask for different things", "The claim is answered while this command waits, or later by 'prime fleets approve " + fleetId + "'.");
+  const role = inviteRole(ctx);
+  const ttlMs = inviteTtlMs(ctx);
   const t = target(ctx, spaceArg(ctx));
-  const ttlMs = ctx.parsed.flags.has("ttl") ? Number(ctx.parsed.flags.get("ttl")) : undefined;
+  const state = await getRosterState(t, fleetId);
+  // An open roster, or a gateway from before invites of the owner key, has the old kind only: a code the device presents and waits to have approved.
+  if (state.mode !== "signed" || state.entries.length === 0 || state.invites === undefined) {
+    if (approve || role !== "member") {
+      throw new CliError(
+        approve ? "--approve needs a fleet whose roster is signed by an owner key, on a gateway that takes invites" : "this fleet's roster is not signed, or its gateway takes no invites of the owner key: it has only the old invite, for a member",
+        state.mode !== "signed" ? "Sign it first: prime fleets secure " + fleetId : "Update the gateway first.",
+      );
+    }
+    return legacyInvite(ctx, fleetId, t);
+  }
+  const file = ownerKeyPath(ctx, fleetId, t.gateway);
+  const owner = requireOwnerKey(ctx, fleetId, t.gateway);
+  let v = verifiedForOwner(state.entries, fleetId, owner, state.incarnation);
+  const advice = state.invites;
+  const label = str(ctx.parsed, "label");
+  if (label !== undefined && !/^[A-Za-z0-9._-]{0,60}$/.test(label)) throw new UsageError("--label is up to 60 letters, digits, . _ -");
+  const witness = (() => {
+    const url = witnessUrl(ctx);
+    return url !== undefined && WITNESS_ORIGIN_RE.test(url) ? url : undefined;
+  })();
+  const fp = codeFingerprint(v.genesisOwner);
+
+  let mode: InviteMode = approve ? "held-approve" : advice.chain ? "chain" : "held-auto";
+  if (mode === "held-auto") ctx.note(yellow(heldLine(whyNotChain(advice), fleetId)));
+  else if (mode === "held-approve" && !ctx.json) ctx.note(dim("this invite is held: you are asked about each claim, here or with 'prime fleets approve " + fleetId + "'"));
+
+  let made: MadeInvite | undefined;
+  for (let attempt = 0; made === undefined; attempt++) {
+    if (attempt > 4) throw new CliError("the fleet's roster kept moving while the invite was signed: 5 attempts were refused", "Run the command again.");
+    const code: InviteCode = { fleet: fleetId, secret: newSecret(), ownerFp: fp };
+    const invitePub = deriveInviteKey(code).publicKey;
+    if (mode === "chain") {
+      // Dated at the latest `at` of the chain at least: an invite dated before it is refused by every member (R1), whatever a member's clock did.
+      const at = Math.max(Date.now(), v.maxAt);
+      const expMs = at + ttlMs;
+      const seqAt = role === "caller" ? null : await headSeqOf(t, fleetId);
+      const signed = signInvite(owner, positionAfter(v), { at, role, invitePub, expMs, seqAt, ...(witness !== undefined ? { witness } : {}) });
+      const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/roster", signed);
+      if (res.status < 400) {
+        made = { code: formatInviteCode(code), invitePub, expMs, mode: "chain", n: signed.entry[3] };
+        v = { ...v, head: { n: signed.entry[3], hash: entryHash(signed) } };
+        break;
+      }
+      // Taken out of the chain mode after all (the flag, a member without the cap): this secret was never shown, so nothing was lost by it.
+      if (res.json?.code === "invites-off" || res.json?.code === "members-lack-cap") {
+        mode = "held-auto";
+        ctx.note(yellow(heldLine(res.json.code === "invites-off" ? "the gateway has them off" : "members that lack the cap", fleetId)));
+        continue;
+      }
+      if (res.json?.code === "head-moved" || res.json?.code === "ahead-of-head") continue;
+      // The roster has an entry that this one did not know of: read it again and sign on top of it.
+      const again = await getRosterState(t, fleetId);
+      const next = verifiedForOwner(again.entries, fleetId, owner, again.incarnation);
+      if (res.status === 409 && next.head.n !== v.head.n) {
+        v = next;
+        continue;
+      }
+      failOn(res.status, res.json, "the gateway did not take the invite");
+    } else {
+      const now = Date.now();
+      const expMs = now + ttlMs;
+      const held = signHeldInvite(owner, { fleet: fleetId, incarnation: v.incarnation, invitePub, role, expMs, label: label ?? null, createdAt: now, gate: mode === "held-approve" ? "approve" : "auto" });
+      const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/invite", { held });
+      failOn(res.status, res.json, "the gateway did not take the invite");
+      if (typeof res.json?.invitePub !== "string") throw new CliError("the gateway took no held invite: it is from before invites of the owner key", "Update the gateway first.");
+      made = { code: formatInviteCode(code), invitePub, expMs, mode };
+    }
+  }
+  recordInvite(file, { pub: made.invitePub, role, exp: made.expMs, mode: made.mode, ...(made.n !== undefined ? { n: made.n } : {}), ...(label !== undefined ? { label } : {}), createdAt: Date.now() });
+
+  if (ctx.json) {
+    printJson({ fleet: fleetId, code: made.code, expiresAt: made.expMs, mode: made.mode, role, ...(made.n !== undefined ? { entry: made.n } : {}) });
+  } else {
+    ctx.out(yellow("invite code (single use, " + role + ", expires in " + Math.round((made.expMs - Date.now()) / 1000) + "s" + (made.mode === "chain" ? "; nobody has to be online when it is used" : "; held: this machine admits it") + ")"));
+    ctx.out("  " + bold(made.code));
+    ctx.out(dim(role === "caller" ? "on the machine that calls the fleet:   prime fleets join --code -      (paste the code at the prompt)" : "on the new machine:   prime spaces create --name <name> --code -      (paste the code at the prompt)"));
+    if (state.chainBudget && state.chainBudget.used >= state.chainBudget.max * BUDGET_WARN) {
+      ctx.out(yellow("the roster has " + state.chainBudget.used + " of " + state.chainBudget.max + " entries") + dim(": when it is full the fleet needs a new genesis (invites in chain mode and claims use entries; a held invite uses one only when it is admitted)"));
+    }
+  }
+  if (made.mode === "chain") return;
+  // A held invite waits for its claim, here: on a terminal by default (`--no-wait` leaves it to 'prime fleets approve').
+  const waits = bool(ctx.parsed, "wait") || (!bool(ctx.parsed, "no-wait") && !ctx.json && prompts().interactive());
+  if (!waits) {
+    if (!ctx.json) ctx.out(dim("the claim waits at the gateway: 'prime fleets approve " + fleetId + "' admits it" + (made.mode === "held-approve" ? ", after a yes" : "")));
+    return;
+  }
+  await waitForClaim(ctx, t, fleetId, owner, file, { pub: made.invitePub, role, exp: made.expMs, mode: made.mode, createdAt: Date.now() });
+}
+
+/** The claim of a held invite, if one waits at the gateway. */
+async function readHeldClaim(t: FleetTarget, fleetId: string, pub: string): Promise<{ held: HeldClaim; label?: string; claimedAt?: number } | undefined> {
+  const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/claims?invite=" + encodeURIComponent(pub));
+  if (res.status === 404) return undefined;
+  failOn(res.status, res.json, "could not look for the claim");
+  try {
+    return { held: checkHeldClaim(res.json?.held), ...(typeof res.json?.label === "string" ? { label: res.json.label } : {}), ...(typeof res.json?.claimedAt === "number" ? { claimedAt: res.json.claimedAt } : {}) };
+  } catch (err) {
+    if (err instanceof InviteError) throw new CliError("the gateway sent a claim that is not one: " + err.message);
+    throw err;
+  }
+}
+
+/** What the owner's machine does with the claim of a held invite. */
+type HeldOutcome = "admitted" | "declined" | "left" | "refused";
+
+/**
+ * H1 to H4: the claim is signed for only if its key is one of this machine's open held invites (the claim's own signature and proof hold, the fleet and the
+ * role are right, and the device is not in the roster), on the owner's own clock; a held-approve invite shows the claim and asks. What is signed is read from the
+ * claim, never from what the gateway lists as pending. `late`: the question that a claim presented after its invite ended is asked ("admit anyway?"), which
+ * `--wait` does not ask (it stops at the end of the invite).
+ */
+async function admitHeldClaim(
+  ctx: Ctx,
+  t: FleetTarget,
+  fleetId: string,
+  owner: OwnerKey,
+  file: string,
+  record: InviteRecord,
+  found: { held: HeldClaim; label?: string; claimedAt?: number },
+  how: { waiting: boolean },
+): Promise<HeldOutcome> {
+  const claim = found.held;
+  const short = ownerFingerprint(record.pub).slice(0, 11);
+  const refuse = (why: string): HeldOutcome => {
+    ctx.out(red("not admitted") + " the claim of invite " + short + ": " + why);
+    return "refused";
+  };
+  // H1/H2: the invite is this machine's, open, and the claim is what it should be.
+  if (claim.form[3] !== record.pub) return refuse("it is for another invite key");
+  const checked = verifyHeldClaim(claim);
+  if (!checked.sig) return refuse("it is not signed by the invite key");
+  if (!checked.pop) return refuse("it does not carry the proof that the key it adds is held by the one who claims");
+  const state = await getRosterState(t, fleetId);
+  const v = verifiedForOwner(state.entries, fleetId, owner, state.incarnation);
+  if (claim.form[1] !== fleetId || claim.form[2] !== v.incarnation) return refuse("it is for another fleet, or an earlier fleet of this name");
+  const [, , , , device, xpub, spub, role, claimAt, claimLabel] = claim.form;
+  if (role !== record.role) return refuse("it asks to be a " + role + ", and the invite is for a " + record.role);
+  if (device !== null && liveMembers(v).some((m) => m.device === device)) return refuse(device + " is in the roster already");
+  // H3: the owner's clock decides, not the claim's own date.
+  const now = Date.now();
+  const late = now > record.exp + HELD_SIGN_GRACE_MS;
+  if (late && how.waiting) {
+    ctx.out(yellow("a claim came after the invite ended (" + new Date(record.exp).toISOString() + ", and it is " + new Date(now).toISOString() + "): it is left, and 'prime fleets approve " + fleetId + "' asks about it"));
+    return "left";
+  }
+  const what = (device ?? "a caller key") + (claimLabel ?? found.label ? " (" + (claimLabel ?? found.label) + ")" : "");
+  if (late) {
+    if (!prompts().interactive()) {
+      ctx.out(yellow("the claim of " + what + " was presented after its invite ended (" + new Date(record.exp).toISOString() + "; it is " + new Date(now).toISOString() + "): it is left; run this at a terminal to be asked"));
+      return "left";
+    }
+    if (!(await prompts().yesNo("this claim was presented to you after its invite expired (it ended " + new Date(record.exp).toISOString() + ", it is " + new Date(now).toISOString() + "); admit " + what + " anyway?"))) return "declined";
+  }
+  // H4: the gate. A held-auto invite is signed at once; a held-approve one shows what is claimed, and asks.
+  if (record.mode === "held-approve") {
+    ctx.out(bold("claim of invite " + short));
+    ctx.out("  " + (device !== null ? "device " + device : "caller key") + (claimLabel ?? found.label ? "   label " + (claimLabel ?? found.label) : "") + "   role " + role);
+    if (xpub !== null) ctx.out("  key " + keyFingerprintOf(xpub));
+    ctx.out("  signing key " + ownerFingerprint(spub));
+    ctx.out("  dated " + new Date(claimAt).toISOString() + " by the claim, " + new Date(now).toISOString() + " by this machine");
+    if (!prompts().interactive()) {
+      ctx.out(yellow("nothing was signed: there is no terminal to ask at") + dim("  (the claim stays pending; run 'prime fleets approve " + fleetId + "' at a terminal)"));
+      return "left";
+    }
+    if (!(await prompts().yesNo("admit " + what + " as a " + role + "?"))) {
+      ctx.out(dim("left pending: 'prime fleets approve " + fleetId + "' asks again, 'prime fleets remove " + fleetId + " --member " + (device ?? "<device>") + "' drops it"));
+      return "declined";
+    }
+  }
+  // The `add` (or `caller`) the owner signs: the head as the gateway says it (twice: it goes forward and no further), signed again if it moved.
+  let head: { n: number; hash: string } = v.head;
+  if (role === "caller") {
+    const done = await appendEntry(t, fleetId, owner, head, v.incarnation, { op: "caller", spub, extra: claimLabel ?? found.label ?? "" });
+    updateInvite(file, record.pub, (r) => void (r.used = { device: null, at: Date.now() }));
+    ctx.out(green("allowed") + " " + what + dim("  entry " + done.n + " of the roster"));
+    return "admitted";
+  }
+  let seqAt = 0;
+  let done: { n: number } | undefined;
+  let moved: number | undefined;
+  for (let attempt = 0; done === undefined; attempt++) {
+    const before = await headSeqOf(t, fleetId, moved);
+    seqAt = await headSeqOf(t, fleetId, moved);
+    if (seqAt < before) throw new CliError("the gateway's head went back from " + before + " to " + seqAt + " while this was being signed");
+    const sent = await postEntry(t, fleetId, owner, head, v.incarnation, { op: "add", device: device!, xpub: xpub!, spub, role: role as "member" | "viewer", seqAt });
+    if (sent.res.status === 409 && headMoved(sent.res.json) && attempt < 3) {
+      moved = movedTo(sent.res.json);
+      continue;
+    }
+    failOn(sent.res.status, sent.res.json, "the gateway did not take the roster entry " + sent.entry[3] + " (" + sent.entry[6] + ")");
+    done = { n: sent.entry[3] };
+  }
+  updateInvite(file, record.pub, (r) => void (r.used = { device: device!, at: Date.now() }));
+  ctx.out(green("admitted") + " " + what + dim(" as " + role + "; entry " + done.n + " of the roster, effective from snapshot " + seqAt));
+  return "admitted";
+}
+
+/** Wait for the claim of a held invite (the owner's clock: until a minute after it ends), and answer it. */
+async function waitForClaim(ctx: Ctx, t: FleetTarget, fleetId: string, owner: OwnerKey, file: string, record: InviteRecord): Promise<void> {
+  if (!ctx.json) ctx.out(dim("waiting for the claim until " + new Date(record.exp).toISOString() + "  (Ctrl-C: it stays pending; 'prime fleets approve " + fleetId + "' signs it later)"));
+  for (;;) {
+    const found = await readHeldClaim(t, fleetId, record.pub);
+    if (found) {
+      const outcome = await admitHeldClaim(ctx, t, fleetId, owner, file, record, found, { waiting: true });
+      if (ctx.json) printJson({ fleet: fleetId, claim: outcome });
+      if (outcome === "refused") throw new CliError("the claim was not admitted");
+      return;
+    }
+    if (Date.now() > record.exp + HELD_SIGN_GRACE_MS) {
+      if (!ctx.json) ctx.out(yellow("the invite ended and nobody claimed it"));
+      throw new CliError("nobody claimed the invite before it ended");
+    }
+    await Bun.sleep(claimWait.pollMs);
+  }
+}
+
+/** `prime fleets approve <fleet>` without `--member`: the claims of the held invites this machine made, one by one. */
+async function approveHeldClaims(ctx: Ctx, t: FleetTarget, fleetId: string, file: string, open: InviteRecord[]): Promise<void> {
+  if (bool(ctx.parsed, "yes") && open.some((r) => r.mode === "held-approve")) {
+    throw new UsageError("--yes cannot answer for a person", "An invite made with --approve asks about each claim.");
+  }
+  const owner = requireOwnerKey(ctx, fleetId, t.gateway);
+  let admitted = 0;
+  let refused = 0;
+  let waiting = 0;
+  for (const record of open) {
+    const found = await readHeldClaim(t, fleetId, record.pub);
+    if (!found) {
+      waiting++;
+      continue;
+    }
+    const outcome = await admitHeldClaim(ctx, t, fleetId, owner, file, record, found, { waiting: false });
+    if (outcome === "admitted") admitted++;
+    else if (outcome === "refused") refused++;
+  }
+  if (ctx.json) {
+    printJson({ fleet: fleetId, admitted, refused, waiting });
+    return;
+  }
+  if (admitted === 0 && refused === 0) ctx.out(dim(waiting > 0 ? "no claim has come for the " + waiting + " open invite(s) yet" : "nothing to admit"));
+  if (refused > 0) throw new CliError(refused + " claim(s) were not admitted");
+}
+
+/** What `openSelfJoin` hands to the space that is joining: the code it claims with, and the owner's side of its admission. */
+export interface SelfJoin {
+  code: InviteCode;
+  /** Once the claim is at the gateway: the owner's machine (this one) signs the `add` for it. */
+  admit(): Promise<void>;
+}
+
+/**
+ * A machine that holds a fleet's owner key joins a space of its own without a code: it makes a held invite for itself, the space claims it, and the `add`
+ * is signed here, all in one run. One chain entry (an `add`, which every member can read: no `invite1` is needed), and no secret ever printed. undefined when
+ * this machine is not the owner of a fleet whose roster is signed (the fleet is made or joined another way).
+ */
+export async function openSelfJoin(ctx: Ctx, fleetId: string, gateway: string): Promise<SelfJoin | undefined> {
+  const file = ownerKeyPath(ctx, fleetId, gateway);
+  if (!existsSync(file)) return undefined;
+  const t = operatorTarget(ctx, undefined);
+  const state = await getRosterState(t, fleetId);
+  if (state.mode !== "signed" || state.entries.length === 0) return undefined;
+  const owner = readOwnerKey(file);
+  const v = verifiedForOwner(state.entries, fleetId, owner, state.incarnation);
+  const code: InviteCode = { fleet: fleetId, secret: newSecret(), ownerFp: codeFingerprint(v.genesisOwner) };
+  const invitePub = deriveInviteKey(code).publicKey;
+  const now = Date.now();
+  const expMs = now + DEFAULT_INVITE_TTL_MS;
+  const held = signHeldInvite(owner, { fleet: fleetId, incarnation: v.incarnation, invitePub, role: "member", expMs, label: null, createdAt: now, gate: "auto" });
+  const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/invite", { held });
+  failOn(res.status, res.json, "the gateway did not take the invite for this machine's own space");
+  if (typeof res.json?.invitePub !== "string") throw new CliError("the gateway took no held invite: it is from before invites of the owner key", "Update the gateway first.");
+  const record: InviteRecord = { pub: invitePub, role: "member", exp: expMs, mode: "held-auto", createdAt: now };
+  recordInvite(file, record);
+  return {
+    code,
+    async admit() {
+      const found = await readHeldClaim(t, fleetId, invitePub);
+      if (!found) throw new CliError("the claim of this machine's own space did not reach the gateway");
+      const outcome = await admitHeldClaim({ ...ctx, out: () => undefined }, t, fleetId, owner, file, record, found, { waiting: false });
+      if (outcome !== "admitted") throw new CliError("this machine's own space was not admitted (" + outcome + ")");
+    },
+  };
+}
+
+/** `prime fleets invite <fleet> --list`: what this machine remembers of the invites it made. */
+function invitesList(ctx: Ctx, fleetId: string): void {
+  const t = resolveFleetTarget(ctx.config, { gateway: str(ctx.parsed, "gateway") }, spaceArg(ctx));
+  const records = readInvites(ownerKeyPath(ctx, fleetId, t.gateway));
+  const now = Date.now();
+  const state = (r: InviteRecord): string => (r.used ? "used by " + (r.used.device ?? "a caller key") : r.closed ? "withdrawn" : r.exp <= now ? "ended" : "open");
+  if (ctx.json) {
+    printJson({ fleet: fleetId, invites: records.map((r) => ({ ...r, state: state(r) })) });
+    return;
+  }
+  if (records.length === 0) {
+    ctx.out(dim("this machine made no invites of " + fleetId));
+    return;
+  }
+  ctx.out(table(["INVITE", "ROLE", "MODE", "LABEL", "ENDS", "STATE"], records.map((r) => [ownerFingerprint(r.pub).slice(0, 11), r.role, r.mode, r.label ?? "-", new Date(r.exp).toISOString(), state(r)])));
+}
+
+/** An invite of the old kind: a code the gateway makes, which the device that presents it waits to have approved. For a roster that is open, or a gateway from before invites of the owner key. */
+async function legacyInvite(ctx: Ctx, fleetId: string, t: FleetTarget): Promise<void> {
+  const ttlMs = ctx.parsed.flags.has("ttl") ? Number(ctx.parsed.flags.get("ttl")) * 1000 : undefined;
   const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/invite", { ttlMs });
   failOn(res.status, res.json, "could not mint an invite");
   const invite = res.json as FleetInvite;
@@ -433,12 +953,17 @@ export async function fleetsInvite(ctx: Ctx): Promise<void> {
   }
 }
 
+/**
+ * `prime fleets join [<fleet>] --code <code>`. A code of the new form (`pf1.`) is all a machine needs: it names the fleet, the owner key to believe, and the
+ * invite key that signs the claim. The code is best given as `--code -`, which asks for it at a prompt that does not echo.
+ */
 export async function fleetsJoin(ctx: Ctx): Promise<void> {
+  const given = await readCodeArg(ctx.parsed, { promptWhenAbsent: true });
+  if (given?.kind === "pf1") return joinWithCode(ctx, given.code);
   const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
-  const given = str(ctx.parsed, "code");
   if (!given) throw new UsageError("missing --code", "Run 'prime fleets invite <fleet>' on the operator's machine and pass the code it prints.");
   // The code may carry the fingerprint of the fleet's owner key after a "~": it is pinned, and never sent to the gateway.
-  const { code, ownerFp } = parseInvite(given);
+  const { code, ownerFp } = given;
   const t = target(ctx, spaceArg(ctx));
 
   // The member's key. The fleet seals every snapshot for the keys its
@@ -485,6 +1010,63 @@ export async function fleetsJoin(ctx: Ctx): Promise<void> {
   }
 }
 
+/** A machine joins with a code of the new form: a member or viewer for the space it names, or a caller (a machine that only calls the fleet). */
+async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
+  const fleetId = requireFleetId(code.fleet);
+  const named = ctx.parsed.positionals[2];
+  if (named !== undefined && named !== fleetId) throw new UsageError("the code is for the fleet " + fleetId + ", not " + named, "A code names its fleet: leave the fleet out of the command.");
+  const spaceName = spaceArg(ctx);
+  const base = resolveFleetTarget(
+    ctx.config,
+    { gateway: str(ctx.parsed, "gateway"), device: str(ctx.parsed, "device"), token: str(ctx.parsed, "token"), timeout: ctx.parsed.flags.has("timeout") ? Number(ctx.parsed.flags.get("timeout")) : undefined },
+    spaceName,
+  );
+  const gatewayToken = str(ctx.parsed, "gateway-token") ?? process.env[ENV.gatewayToken] ?? ctx.config.defaults.gateway_token;
+  // A member is a space's device. A caller is a machine: any device of it speaks for the claim, and one is made (for this code) when it has none.
+  let device = base.device;
+  let deviceToken = base.deviceToken;
+  if (spaceName !== undefined && (device === undefined || deviceToken === undefined)) throw new UsageError("the space \"" + spaceName + "\" has no device on the gateway");
+  if (device === undefined || deviceToken === undefined) {
+    const made = await registerAnonymous(base.gateway, gatewayToken, registrationFor(code));
+    device = made.deviceId;
+    deviceToken = made.token;
+  }
+  const creds: FleetCredentials = { gateway: base.gateway, deviceId: device, deviceToken, timeoutMs: base.timeoutMs };
+  const space = spaceName ?? spaceOfDevice(ctx.config, device);
+  const keyFile = space !== undefined ? fleetKeyFile(ctx.configPath, fleetId, space) : undefined;
+  const outcome = await claimInvite({
+    creds,
+    code,
+    keysFor: (role) => {
+      if (role === "caller") return callerClaimKeys();
+      if (keyFile === undefined || space === undefined) {
+        throw new UsageError("this invite is for a " + role + " of the fleet, which is a space's device", "Name the space that joins: prime fleets join --code - --space <name>");
+      }
+      return memberClaimKeys(keyFile, device!);
+    },
+    ...(str(ctx.parsed, "label") !== undefined ? { label: str(ctx.parsed, "label")! } : space !== undefined ? { label: space } : {}),
+  });
+  recordJoin(outcome.role === "caller" ? undefined : keyFile, creds, code, outcome);
+  if (outcome.status === "member" && outcome.role !== "caller" && keyFile !== undefined) {
+    await noteRosterHead(keyFile, creds, fleetId).catch((err: unknown) => ctx.note(yellow("could not read the roster as a member yet: " + (err instanceof Error ? err.message : String(err)))));
+  }
+  if (ctx.json) {
+    printJson({ fleet: fleetId, status: outcome.status, role: outcome.role, mode: outcome.mode, ...(outcome.n !== undefined ? { entry: outcome.n } : {}), ownerFingerprint: code.ownerFp });
+    return;
+  }
+  if (outcome.role === "caller") {
+    ctx.out(green(outcome.status === "member" ? "this machine may call the fleet " : "the claim is recorded; the operator's machine lets this machine call the fleet ") + bold(fleetId));
+    ctx.out(dim("replies of the fleet are now checked against the owner key " + code.ownerFp + "; try: prime tools call --fleet " + fleetId + " ..."));
+    return;
+  }
+  if (outcome.status === "member") {
+    ctx.out(green("joined fleet ") + bold(fleetId) + dim(" as a " + outcome.role + "  (entry " + outcome.n + " of the roster; owner key " + code.ownerFp + " is pinned)"));
+  } else {
+    ctx.out(yellow("the claim is recorded; waiting for the operator's machine to admit it"));
+    ctx.out(dim("  the operator's 'prime fleets invite' (or 'prime fleets approve " + fleetId + "') signs it"));
+  }
+}
+
 /**
  * Whether the gateway refused a new member's add for its place in the sequence, which signing it again at the head puts right. A gateway that
  * says so with a code (`head-moved`) is believed by the code; one from before it said only a sentence, and that is read as it was.
@@ -510,7 +1092,14 @@ export function askedRole(parsed: Ctx["parsed"]): "member" | "viewer" | undefine
 export async function fleetsApprove(ctx: Ctx): Promise<void> {
   const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
   const deviceId = str(ctx.parsed, "member");
-  if (!deviceId) throw new UsageError("missing --member", "The device id of the request to approve, as shown by 'prime fleets pending <fleet>'.");
+  if (!deviceId) {
+    // Without a member: the claims of the held invites this machine made (see `fleetsInvite`).
+    const t = target(ctx, spaceArg(ctx));
+    const file = ownerKeyPath(ctx, fleetId, t.gateway);
+    const open = heldOpen(file).filter((r) => r.exp + 86_400_000 > Date.now());
+    if (open.length === 0) throw new UsageError("missing --member", "The device id of the request to approve, as shown by 'prime fleets pending <fleet>'. (This machine has no held invite of " + fleetId + " whose claim could be waiting.)");
+    return approveHeldClaims(ctx, t, fleetId, file, open);
+  }
   const asked = askedRole(ctx.parsed);
   const t = target(ctx, spaceArg(ctx));
   // A member that asks to replace its key is approved for the key that was read in the list: `--key` names it
@@ -767,16 +1356,58 @@ export async function fleetsDelete(ctx: Ctx): Promise<void> {
   ctx.out(green("deleted fleet ") + " " + bold(fleetId));
 }
 
+/**
+ * `prime fleets revoke <fleet>`: every invite that is open stops working. The invites of the owner key are taken back by the owner: one that is an entry of
+ * the roster by an `uninvite` entry, a held one by deleting it at the gateway; the old kind of invite by the gateway's own route. An invite that was
+ * claimed meanwhile cannot be taken back, and the answer says who has it.
+ */
 export async function fleetsRevoke(ctx: Ctx): Promise<void> {
   const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
   const t = target(ctx, spaceArg(ctx));
+  const file = ownerKeyPath(ctx, fleetId, t.gateway);
+  const state = existsSync(file) ? await getRosterState(t, fleetId).catch(() => undefined) : undefined;
+  const ofOwner = state !== undefined && state.mode === "signed" && state.entries.length > 0 && state.invites !== undefined;
+  const taken: string[] = [];
+  const lost: string[] = [];
+  if (ofOwner) {
+    const owner = requireOwnerKey(ctx, fleetId, t.gateway);
+    let v = verifiedForOwner(state!.entries, fleetId, owner, state!.incarnation);
+    const now = Date.now();
+    for (const inv of [...v.invites.values()].filter((i) => i.claimedBy === undefined && i.closedBy === undefined && i.exp > now)) {
+      const signed = signUninvite(owner, positionAfter(v), { at: Math.max(Date.now(), v.maxAt), invitePub: inv.pub });
+      const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/roster", signed);
+      if (res.status < 400) {
+        v = { ...v, head: { n: signed.entry[3], hash: entryHash(signed) } };
+        taken.push(inv.pub);
+        updateInvite(file, inv.pub, (r) => void (r.closed = true));
+        continue;
+      }
+      // It was claimed while this was signed: the roster says by whom.
+      const again = await getRosterState(t, fleetId);
+      const seen = verifiedForOwner(again.entries, fleetId, owner, again.incarnation).invites.get(inv.pub);
+      if (seen?.claimedBy) {
+        lost.push("invite of entry " + inv.n + " was already claimed by " + (seen.claimedBy.device ?? "a caller key") + " at entry " + seen.claimedBy.n + (seen.claimedBy.device ? " -> prime fleets remove " + fleetId + " --member " + seen.claimedBy.device : ""));
+        continue;
+      }
+      failOn(res.status, res.json, "could not take back the invite of entry " + inv.n);
+    }
+    for (const rec of heldOpen(file).filter((r) => r.exp > now)) {
+      const res = await call(t, "DELETE", "/fleets/" + encodeURIComponent(fleetId) + "/invite?pub=" + encodeURIComponent(rec.pub));
+      failOn(res.status, res.json, "could not take back a held invite");
+      if (res.json?.removed === true) taken.push(rec.pub);
+      updateInvite(file, rec.pub, (r) => void (r.closed = true));
+    }
+  }
   const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/revoke", {});
-  failOn(res.status, res.json, "could not revoke the invites");
+  if (!ofOwner || res.status < 400) failOn(res.status, res.json, "could not revoke the invites");
+  const old = res.status < 400 && typeof res.json?.revoked === "number" ? res.json.revoked : 0;
   if (ctx.json) {
-    printJson({ fleet: fleetId, revoked: res.json.revoked });
+    printJson({ fleet: fleetId, revoked: old + taken.length, withdrawn: taken.length, claimed: lost });
     return;
   }
-  ctx.out(green("revoked") + " " + res.json.revoked + " invite(s)");
+  ctx.out(green("revoked") + " " + (old + taken.length) + " invite(s)");
+  for (const line of lost) ctx.out(yellow(line));
+  if (lost.length > 0) throw new CliError(lost.length + " invite(s) could not be taken back: someone has them");
 }
 
 /**
@@ -1380,10 +2011,22 @@ function refuseOtherPin(keyFile: string, ownerFp: string): void {
   }
 }
 
+/** What the gateway says of the way an invite is made: chain mode (an entry of the roster, no human needed to admit) or only held. */
+interface InviteAdvice {
+  chain: boolean;
+  reason?: "flag-off" | "members-lack-cap" | string;
+  /** The members that lack the cap, named to the operator and the owner only. */
+  members?: string[];
+  count?: number;
+}
+
 interface RosterState {
   mode: "open" | "signed";
   incarnation?: string;
   entries: SignedEntry[];
+  /** Absent: a gateway from before invites, which takes none. */
+  invites?: InviteAdvice;
+  chainBudget?: { used: number; max: number };
 }
 
 /** The roster as the gateway keeps it. A gateway that has none says 404: the roster is then open, as it always was. */
@@ -1399,20 +2042,34 @@ async function getRosterState(t: FleetTarget, fleetId: string, after?: number): 
       throw new CliError("the gateway sent a roster entry that is not one: " + (err instanceof Error ? err.message : String(err)));
     }
   }
+  const advice = res.json?.invites;
+  const budget = res.json?.chainBudget;
   return {
     mode: res.json?.mode === "signed" ? "signed" : "open",
     ...(typeof res.json?.incarnation === "string" ? { incarnation: res.json.incarnation } : {}),
     entries,
+    ...(advice && typeof advice === "object" && typeof advice.chain === "boolean"
+      ? { invites: { chain: advice.chain, ...(typeof advice.reason === "string" ? { reason: advice.reason } : {}), ...(Array.isArray(advice.members) ? { members: advice.members.filter((m: unknown): m is string => typeof m === "string") } : {}), ...(typeof advice.count === "number" ? { count: advice.count } : {}) } }
+      : {}),
+    ...(budget && Number.isSafeInteger(budget.used) && Number.isSafeInteger(budget.max) ? { chainBudget: { used: budget.used, max: budget.max } } : {}),
   };
 }
 
-async function headSeqOf(t: FleetTarget, fleetId: string): Promise<number> {
+/**
+ * The snapshot the fleet is at. Only a member's credential may read it: the operator's own does not (the answer is 403), and the head is then taken to be 0 (an
+ * invite's floor), while an `add` that is below its floor is answered with the head, which the caller signs again with (`hint`).
+ */
+async function headSeqOf(t: FleetTarget, fleetId: string, hint?: number): Promise<number> {
+  if (hint !== undefined) return hint;
   const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/head");
-  if (res.status === 404) return 0;
+  if (res.status === 404 || res.status === 403) return 0;
   failOn(res.status, res.json, "could not read the head");
   const seq = res.json?.head?.seq;
   return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
 }
+
+/** What a `head-moved` answer says the head is, for the entry to be signed again with. */
+const movedTo = (json: Record<string, unknown> | undefined): number | undefined => (typeof json?.head === "number" && Number.isSafeInteger(json.head) ? json.head : undefined);
 
 /** Check a chain the gateway sent, as the operator: it must be the fleet's, and signed from the key this machine holds. */
 function verifiedForOwner(chain: SignedEntry[], fleetId: string, owner: OwnerKey, incarnation?: string): VerifiedRoster {
@@ -1530,9 +2187,10 @@ async function approveSigned(ctx: Ctx, t: FleetTarget, fleetId: string, deviceId
   // A new member's place begins at the head (the gateway refuses a lower one), and a snapshot published meanwhile moves it: signed again.
   let seqAt = 0;
   let done: { n: number; hash: string; signed: SignedEntry } | undefined;
+  let moved: number | undefined;
   for (let attempt = 0; done === undefined; attempt++) {
-    const before = await headSeqOf(t, fleetId);
-    seqAt = await headSeqOf(t, fleetId);
+    const before = await headSeqOf(t, fleetId, moved);
+    seqAt = await headSeqOf(t, fleetId, moved);
     if (seqAt < before) throw new CliError("the gateway's head went back from " + before + " to " + seqAt + " while this was being signed");
     const sent = await postEntry(t, fleetId, owner, v.head, v.incarnation, {
       op: live ? "rotate" : "add",
@@ -1542,7 +2200,10 @@ async function approveSigned(ctx: Ctx, t: FleetTarget, fleetId: string, deviceId
       ...(live ? {} : { role }),
       seqAt,
     });
-    if (sent.res.status === 409 && headMoved(sent.res.json) && attempt < 3) continue;
+    if (sent.res.status === 409 && headMoved(sent.res.json) && attempt < 3) {
+      moved = movedTo(sent.res.json);
+      continue;
+    }
     failOn(sent.res.status, sent.res.json, "the gateway did not take the roster entry " + sent.entry[3] + " (" + sent.entry[6] + ")");
     done = { n: sent.entry[3], hash: entryHash(sent.signed), signed: sent.signed };
   }
@@ -1694,7 +2355,7 @@ const ROSTER_USAGE =
   "Usage: prime fleets roster init <fleet-id> [--owner-key <file>] [--yes --expect <digest>]\n" +
   "       prime fleets roster show <fleet-id> [--space <name>]\n" +
   "       prime fleets roster pin <fleet-id> --space <name> --owner <fingerprint> | --clear\n" +
-  "       prime fleets roster witness <fleet-id> --witness <url>\n" +
+  "       prime fleets roster witness <fleet-id> --witness <url> [--register-owner | --reprove <device>]\n" +
   "       prime fleets roster add-caller <fleet-id> --key <public-key> | --self [--label <text>]\n" +
   "       prime fleets roster remove-caller <fleet-id> --key <public-key> | --self\n" +
   "       prime fleets roster pin-caller <fleet-id> --owner <fingerprint> | --clear [--gateway <url>]";
@@ -1729,6 +2390,8 @@ interface MemberRow {
   pubkey?: string;
   spub?: string;
   label?: string;
+  /** A second signing key the member was heard with during a roll-call (the gateway keeps the first). */
+  spubConflict?: { spub: string; at: number };
 }
 
 /**
@@ -1737,7 +2400,7 @@ interface MemberRow {
  * or sent: it shows what would be. Run again after a failure it goes on from where the gateway's chain ends.
  */
 async function rosterInit(ctx: Ctx, fleetId: string): Promise<void> {
-  const t = target(ctx, spaceArg(ctx));
+  const t = operatorTarget(ctx, spaceArg(ctx));
   const yes = bool(ctx.parsed, "yes");
   const file = ownerKeyPath(ctx, fleetId, t.gateway);
   const state = await getRosterState(t, fleetId);
@@ -1758,6 +2421,14 @@ async function rosterInit(ctx: Ctx, fleetId: string): Promise<void> {
     throw new CliError(
       "these members have not told the gateway their keys: " + unsigned.map((m) => m.deviceId).join(", "),
       "The roster names each member's signing key. Upgrade prime on those machines to a release that makes one and let their agents run.",
+    );
+  }
+
+  const twoKeys = members.filter((m) => m.spubConflict !== undefined);
+  if (twoKeys.length > 0) {
+    throw new CliError(
+      "these members offered two signing keys: " + twoKeys.map((m) => m.deviceId).join(", "),
+      "The one the gateway kept may be a planted one. 'prime fleets secure " + fleetId + "' shows both and takes --accept <device>=<fingerprint> for the one that is the machine's own.",
     );
   }
 
@@ -1809,9 +2480,47 @@ async function rosterInit(ctx: Ctx, fleetId: string): Promise<void> {
   }
 
   if (!owner) owner = createOwnerKeyFile(file);
-  // The members that are there when the chain begins were members before it: their place is from the start, so that the
-  // snapshots they published before this are theirs under the chain (the operator vouches for them by comparing their keys).
+  const signed = await signMembersIn(t, fleetId, owner, incarnation, head, todo);
+  head = signed.head;
+  const added = signed.added;
+  if (ctx.json) {
+    printJson({ fleet: fleetId, ownerFingerprint: ownerFingerprint(owner.publicKey), entries: head.n + 1, added });
+    return;
+  }
+  ctx.out("");
+  ctx.out(green("the roster of " + fleetId + " is signed") + dim("  " + (head.n + 1) + " entries, " + added.length + " member(s) added"));
+  ctx.out("Every member pins the owner key with: prime fleets trust pin " + fleetId + " --space <name> --owner " + ownerFingerprint(owner.publicKey));
+}
+
+// ---- `prime fleets secure`: put a fleet that exists under an owner key (see docs/fleets.md, "The signed roster") -----------------------
+
+/** How `secure` waits for the members' keys: tests make it short. */
+export const secureTiming = { pollMs: 5000 };
+const DEFAULT_SECURE_WAIT_MS = 180_000;
+
+interface SecureMember extends MemberRow {
+  addedAt?: number;
+  spubAt?: number;
+  spubConflict?: { spub: string; at: number };
+  caps?: string[];
+}
+
+/** A wait as a person writes it (`3m`, `90s`, `2500ms`, a number of seconds; 0 is no wait). */
+function parseWait(text: string): number {
+  const t = text.trim().toLowerCase();
+  if (/^0+(\.0+)?(ms|s|m)?$/.test(t)) return 0;
+  const ms = parseLease(t);
+  return ms === null ? DEFAULT_SECURE_WAIT_MS : ms;
+}
+
+const shortWhen = (ms: number | undefined): string => (ms === undefined ? "-" : new Date(ms).toISOString().slice(0, 16).replace("T", " "));
+
+/** The genesis (when the chain has none) and an `add` for each of these members, in this order; returns where the chain ends. */
+async function signMembersIn(t: FleetTarget, fleetId: string, owner: OwnerKey, incarnation: string, from: { n: number; hash: string } | null, todo: MemberRow[]): Promise<{ head: { n: number; hash: string }; added: string[] }> {
+  // The members that are there when the chain begins were members before it: their place is from the start, so that the snapshots they
+  // published before this are theirs under the chain (the operator vouches for them by comparing their keys).
   const seqAt = 0;
+  let head = from;
   if (head === null) {
     const g = await appendEntry(t, fleetId, owner, null, incarnation, { op: "genesis", seqAt, extra: owner.publicKey });
     head = { n: g.n, hash: g.hash };
@@ -1829,13 +2538,184 @@ async function rosterInit(ctx: Ctx, fleetId: string): Promise<void> {
     head = { n: done.n, hash: done.hash };
     added.push(m.deviceId);
   }
+  return { head, added };
+}
+
+/** Ask the gateway to open a roll-call (see api/README.md): a paused fleet's members tell their keys for ten minutes. */
+async function openRollCall(ctx: Ctx, t: FleetTarget, fleetId: string): Promise<"open" | "not-paused" | "unknown"> {
+  const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/roll-call", {});
+  if (res.status === 200) {
+    if (!ctx.json) ctx.out(dim("opened a roll-call: the members of the paused fleet tell their keys for the next 10 minutes"));
+    return "open";
+  }
+  // A window opened a moment ago is still open.
+  if (res.status === 429) return "open";
+  if (res.status === 409) return "not-paused";
+  if (res.status === 404 || res.status === 405) {
+    ctx.note(yellow("this gateway has no roll-call: a member tells its key when its agent runs and the fleet is not paused"));
+    return "unknown";
+  }
+  failOn(res.status, res.json, "could not open a roll-call");
+  return "unknown";
+}
+
+/**
+ * `prime fleets secure <fleet>`: put a fleet that exists under an owner key made on this machine. For a paused one too: a roll-call lets the members say their keys, the
+ * table shows what would be signed (and refuses a member that offered two signing keys), and after a yes the genesis and an `add` for each member are signed,
+ * this machine's caller key is put in, the owner is pinned for replies and registered at the witness. It signs old ops only, so every member can read the result.
+ * The fleet is left as it was (a paused one stays paused): each member pins the owner key (`prime fleets trust pin`) before it is resumed.
+ */
+export async function fleetsSecure(ctx: Ctx): Promise<void> {
+  const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
+  const t = operatorTarget(ctx, spaceArg(ctx));
+  const yes = bool(ctx.parsed, "yes");
+  const dry = bool(ctx.parsed, "compare");
+  const waitMs = ctx.parsed.flags.has("wait") ? parseWait(String(ctx.parsed.flags.get("wait"))) : DEFAULT_SECURE_WAIT_MS;
+  const without = new Set(strList(ctx.parsed, "without").flatMap((x) => x.split(",")).map((x) => x.trim()).filter(Boolean));
+  const accepted = new Map<string, string>();
+  for (const a of strList(ctx.parsed, "accept")) {
+    const eq = a.indexOf("=");
+    if (eq < 1 || !isFingerprint(a.slice(eq + 1))) throw new UsageError("--accept is <device>=<signing key fingerprint>", "As 'prime fleets members " + fleetId + "' prints the signing key on that machine.");
+    accepted.set(a.slice(0, eq), normalizeFingerprint(a.slice(eq + 1)));
+  }
+  let expectCount: number | undefined;
+  if (ctx.parsed.flags.has("expect")) {
+    const raw = String(ctx.parsed.flags.get("expect"));
+    if (!/^\d+$/.test(raw)) throw new UsageError("--expect is the number of members you expect to sign, as a number", "'prime fleets roster init' takes a digest instead.");
+    expectCount = Number(raw);
+  }
+  const file = ownerKeyPath(ctx, fleetId, t.gateway);
+
+  // What is there decides where this goes on from: a roster of another owner key is not ours to extend.
+  const state = await getRosterState(t, fleetId);
+  let owner: OwnerKey | undefined = existsSync(file) ? readOwnerKey(file) : undefined;
+  let head: { n: number; hash: string } | null = null;
+  let known = new Set<string>();
+  let verified: VerifiedRoster | undefined;
+  let incarnation = state.incarnation;
+  if (state.mode === "signed" || state.entries.length > 0) {
+    if (!owner) throw new CliError("this fleet's roster is already signed, and there is no owner key at " + file, "Use the machine that holds the key, or --owner-key <file>.");
+    verified = verifiedForOwner(state.entries, fleetId, owner, state.incarnation);
+    head = verified.head;
+    incarnation = verified.incarnation;
+    known = new Set(liveMembers(verified).map((m) => m.device));
+  }
+
+  const listMembers = async (): Promise<SecureMember[]> => {
+    const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/members");
+    failOn(res.status, res.json, "could not read the members");
+    if (incarnation === undefined && typeof res.json?.incarnation === "string") incarnation = res.json.incarnation;
+    return (res.json?.members ?? []) as SecureMember[];
+  };
+  let members = await listMembers();
+  if (members.length === 0) throw new CliError("the fleet has no members to put in a roster", "A fleet that has none is made signed: prime fleets create " + fleetId);
+  const unknownWithout = [...without].filter((w) => !members.some((m) => m.deviceId === w));
+  if (unknownWithout.length > 0) throw new UsageError("--without names a device that is not a member: " + unknownWithout.join(", "));
+
+  // The members that have not told their keys: ask a paused fleet's members to (a roll-call) and wait for them.
+  const lacking = (list: SecureMember[]): SecureMember[] => list.filter((m) => !without.has(m.deviceId) && !known.has(m.deviceId) && (!m.pubkey || !m.spub));
+  let rollCall: "open" | "not-paused" | "unknown" | undefined;
+  if (lacking(members).length > 0) {
+    rollCall = await openRollCall(ctx, t, fleetId);
+    const deadline = Date.now() + waitMs;
+    let said = "";
+    for (;;) {
+      members = await listMembers();
+      const waiting = lacking(members);
+      if (waiting.length === 0) break;
+      const line = "keys: " + (members.filter((m) => !without.has(m.deviceId)).length - waiting.length) + "/" + members.filter((m) => !without.has(m.deviceId)).length + ", waiting for " + waiting.map((m) => m.label ?? m.deviceId).join(", ");
+      if (line !== said && !ctx.json) ctx.out(dim(line));
+      said = line;
+      if (Date.now() >= deadline) {
+        throw new CliError(
+          "these members have not told the gateway their keys: " + waiting.map((m) => m.deviceId).join(", ") + ". Nothing was signed.",
+          "Is the agent running on each (prime fleets agent status), and is prime 26.11.53 or later on it? '--without <id>' leaves a member out of the roster; it joins again later with an invite.",
+        );
+      }
+      await Bun.sleep(secureTiming.pollMs);
+    }
+  }
+
+  const rows = members.filter((m) => !without.has(m.deviceId));
+  const todo = rows.filter((m) => !known.has(m.deviceId));
+  // A member that offered two signing keys is not signed, whatever --yes says: which one is its own is for the operator to find out on that machine.
+  const conflicts = todo.filter((m) => m.spubConflict !== undefined && accepted.get(m.deviceId) !== normalizeFingerprint(ownerFingerprint(m.spub!)));
+  if (!ctx.json) {
+    ctx.out(bold("fleet " + fleetId) + dim("  " + (head === null ? "not signed yet" : "signed; " + todo.length + " member(s) to add")));
+    ctx.out(
+      table(
+        ["DEVICE", "LABEL", "ROLE", "KEY", "SIGNING KEY", "FIRST SEEN", "KEYS SEEN", "CAPS", ""],
+        rows.map((m) => [m.deviceId, m.label ?? "-", m.role ?? "member", keyFingerprintOf(m.pubkey!), ownerFingerprint(m.spub!), shortWhen(m.addedAt), shortWhen(m.spubAt), m.caps && m.caps.length > 0 ? m.caps.join(",") : "-", known.has(m.deviceId) ? "in the roster" : m.spubConflict ? "TWO SIGNING KEYS" : "to add"]),
+      ),
+    );
+  }
+  if (conflicts.length > 0) {
+    for (const m of conflicts) {
+      if (!ctx.json) {
+        ctx.out(red(m.deviceId + " offered two signing keys") + ": the gateway kept " + bold(ownerFingerprint(m.spub!)) + " (first seen " + shortWhen(m.spubAt) + ") and was also offered " + bold(ownerFingerprint(m.spubConflict!.spub)) + " (" + shortWhen(m.spubConflict!.at) + ")");
+        ctx.out("  on that machine: prime fleets members " + fleetId + " --space " + (m.label ?? "<space>") + "      the signing key it prints is its own; if it is " + ownerFingerprint(m.spub!) + ", then: --accept " + m.deviceId + "=" + ownerFingerprint(m.spub!));
+      }
+    }
+    throw new CliError(conflicts.length + " member(s) offered two signing keys, and nothing was signed", "The key the gateway kept may be a planted one. Compare on each machine, then --accept <device>=<fingerprint> for the one that is its own.");
+  }
+  if (expectCount !== undefined && rows.length !== expectCount) {
+    throw new CliError("the fleet has " + rows.length + " member(s) now, and --expect said " + expectCount + ": nothing was signed", "A member that you did not expect is a reason to look, not to sign.");
+  }
+  // A member from before the build that checks its own keys (M3) is told by nobody what keys the roster holds for it: so say, per member, what to check.
+  const old = rows.filter((m) => !(m.caps ?? []).includes("invite1"));
+  if (!ctx.json && old.length > 0) {
+    ctx.out("");
+    ctx.out(yellow("these members are from before 26.11.54 (they do not check which keys the roster names for them): compare what they print with the table") + dim(", on each machine, not through the gateway:"));
+    for (const m of old) ctx.out("  prime fleets members " + fleetId + " --space " + (m.label ?? "<space>") + "      key " + keyFingerprintOf(m.pubkey!) + "   signing key " + ownerFingerprint(m.spub!));
+  }
+  if (todo.length === 0 && head !== null) {
+    if (!ctx.json) ctx.out(dim("every member is in the roster already"));
+  } else {
+    if (dry) {
+      if (ctx.json) printJson({ fleet: fleetId, wouldAdd: todo.map((m) => m.deviceId), signed: false });
+      else ctx.out(yellow("nothing was signed or sent.") + dim("  (--compare shows only)"));
+      return;
+    }
+    if (!yes) {
+      if (!prompts().interactive()) {
+        if (ctx.json) printJson({ fleet: fleetId, wouldAdd: todo.map((m) => m.deviceId), signed: false });
+        else ctx.out(yellow("nothing was signed or sent: there is no terminal to ask at.") + dim("  Compare the rows, then run it again with --yes" + (expectCount === undefined ? " --expect " + rows.length : "") + "."));
+        return;
+      }
+      if (!(await prompts().yesNo("Sign these " + todo.length + " member(s) into a roster of " + fleetId + "? (a signed fleet does not go back to an open one)"))) {
+        ctx.out(dim("nothing was signed"));
+        return;
+      }
+    }
+  }
+  if (incarnation === undefined) throw new CliError("the gateway does not say which fleet of this name this is (it has no signed roster yet): deploy a gateway that has one first");
+
+  if (!owner) owner = createOwnerKeyFile(file);
+  const signed = await signMembersIn(t, fleetId, owner, incarnation, head, todo);
+  head = signed.head;
+  let callerAdded = false;
+  if (!bool(ctx.parsed, "no-caller")) {
+    // Where the chain ends now, as the gateway keeps it (a caller listed already is not listed twice).
+    const after = await getRosterState(t, fleetId);
+    const v = verifiedForOwner(after.entries, fleetId, owner, after.incarnation);
+    const done = await ensureHostCaller(t, fleetId, owner, v);
+    head = done.head;
+    callerAdded = done.added;
+  }
+  const fp = ownerFingerprint(owner.publicKey);
+  pinFleetOwner(t.gateway, fleetId, fp);
+  const witness = await registerOwnerAtWitness(ctx, fleetId, owner);
   if (ctx.json) {
-    printJson({ fleet: fleetId, ownerFingerprint: ownerFingerprint(owner.publicKey), entries: head.n + 1, added });
+    printJson({ fleet: fleetId, ownerFingerprint: fp, entries: head.n + 1, added: signed.added, caller: callerAdded, witness: witness.status, rollCall: rollCall ?? null });
     return;
   }
   ctx.out("");
-  ctx.out(green("the roster of " + fleetId + " is signed") + dim("  " + (head.n + 1) + " entries, " + added.length + " member(s) added"));
-  ctx.out("Every member pins the owner key with: prime fleets trust pin " + fleetId + " --space <name> --owner " + ownerFingerprint(owner.publicKey));
+  ctx.out(green("the roster of " + fleetId + " is signed") + dim("  " + (head.n + 1) + " entries, " + signed.added.length + " member(s) added"));
+  ctx.out("owner key " + bold(fp) + dim("  kept at " + file));
+  if (callerAdded) ctx.out(green("this machine may call the fleet") + dim("  (caller " + hostCallerLabel() + ")"));
+  sayWitnessOwner(ctx, fleetId, witness);
+  ctx.out("pin it on every member" + (rollCall === "open" ? " before the fleet is resumed (it is still paused)" : "") + ", on that member's machine:");
+  for (const m of rows) ctx.out("  prime fleets trust pin " + fleetId + " --space " + (m.label ?? "<space>") + " --owner " + fp + dim("     # " + m.deviceId));
 }
 
 /** A digest of the rows `roster init` would sign: what the operator compares and takes to the run that signs. */
@@ -1952,10 +2832,64 @@ async function rosterPinCaller(ctx: Ctx, fleetId: string): Promise<void> {
   ctx.out(dim("replies of " + fleetId + " are now accepted as a member's only when the member's key in the owner's signed roster vouches for them"));
 }
 
+/** `prime fleets roster witness <fleet> --register-owner`: tell the witness this fleet's owner key may have a fleet there (what `create` and `secure` do when they can). */
+async function rosterRegisterOwner(ctx: Ctx, fleetId: string, witness: string): Promise<void> {
+  const gateway = resolveFleetTarget(ctx.config, { gateway: str(ctx.parsed, "gateway") }, spaceArg(ctx)).gateway;
+  const owner = requireOwnerKey(ctx, fleetId, gateway);
+  const done = await registerWitnessOwner(witness, owner.publicKey, ownerLabel(fleetId));
+  if (done.status === "no-token") {
+    throw new CliError("this machine has no admin token for the witness", "Put it in " + witnessAdminTokenFile() + " (mode 600) or " + WITNESS_ADMIN_TOKEN_ENV + ". It is the witness operator's, and a gateway never holds it.");
+  }
+  if (done.status === "failed") throw new CliError("the witness did not register the owner key: " + done.error);
+  if (ctx.json) printJson({ fleet: fleetId, witness, owner: ownerFingerprint(owner.publicKey), registered: true });
+  else ctx.out(green("registered the owner key " + ownerFingerprint(owner.publicKey) + " at the witness") + dim("  " + witness));
+}
+
+/**
+ * `prime fleets roster witness <fleet> --reprove <device>`: the owner signs a `rotate` for a member with the keys it has. It changes nothing for the member
+ * (the gateway sees that the keys are the same) and is not a change of the owner's key, so no invite is closed by it; it is an owner's proof of the member's place,
+ * which the witness takes over a place a claim made first (a form of the witness's own that a squatter could have used before this member's first checkpoint).
+ */
+async function rosterReprove(ctx: Ctx, fleetId: string, deviceId: string): Promise<void> {
+  const t = target(ctx, spaceArg(ctx));
+  const owner = requireOwnerKey(ctx, fleetId, t.gateway);
+  const state = await getRosterState(t, fleetId);
+  const v = verifiedForOwner(state.entries, fleetId, owner, state.incarnation);
+  const there = liveMembers(v).find((m) => m.device === deviceId);
+  if (!there) throw new CliError(deviceId + " is not a member in the signed roster of " + fleetId);
+  if (there.xpub === null || there.spub === null) throw new CliError(deviceId + " has no signing key in the roster, so there is nothing to prove");
+  // A key change that waits for this member would be taken by the rotate (the gateway refuses it): answer that first.
+  const pendingRes = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/pending");
+  failOn(pendingRes.status, pendingRes.json, "could not list the requests");
+  if (((pendingRes.json?.pending ?? []) as Array<{ deviceId: string; keyChange?: boolean }>).some((p) => p.deviceId === deviceId && p.keyChange === true)) {
+    throw new CliError("a key change is waiting for " + deviceId + ": approve or decline it first", "'prime fleets pending " + fleetId + "' shows it; 'prime fleets approve " + fleetId + " --member " + deviceId + " --rotate ...' or 'prime fleets remove " + fleetId + " --member " + deviceId + " --key-change'.");
+  }
+  let done: { n: number } | undefined;
+  let moved: number | undefined;
+  for (let attempt = 0; done === undefined; attempt++) {
+    const before = await headSeqOf(t, fleetId, moved);
+    const read = await headSeqOf(t, fleetId, moved);
+    if (read < before) throw new CliError("the gateway's head went back from " + before + " to " + read + " while this was being signed");
+    // Not from before the place began: the head is not readable by the operator's credential, and the place's own start is the least it can say.
+    const seqAt = Math.max(read, there.from);
+    const sent = await postEntry(t, fleetId, owner, v.head, v.incarnation, { op: "rotate", device: deviceId, xpub: there.xpub, spub: there.spub, seqAt });
+    if (sent.res.status === 409 && headMoved(sent.res.json) && attempt < 3) {
+      moved = movedTo(sent.res.json);
+      continue;
+    }
+    failOn(sent.res.status, sent.res.json, "the gateway did not take the roster entry " + sent.entry[3] + " (" + sent.entry[6] + ")");
+    done = { n: sent.entry[3] };
+  }
+  if (ctx.json) printJson({ fleet: fleetId, reproved: deviceId, entry: done.n });
+  else ctx.out(green("signed the place of " + deviceId + " again") + dim("  entry " + done.n + " of the roster, its keys are the same; its agent shows the witness this with its next checkpoint"));
+}
+
 /** `prime fleets roster witness <fleet> --witness <url>`: tell the witness of every removal in the chain (they are public; again is harmless). */
 async function rosterWitness(ctx: Ctx, fleetId: string): Promise<void> {
+  if (str(ctx.parsed, "reprove") !== undefined) return rosterReprove(ctx, fleetId, str(ctx.parsed, "reprove")!);
   const witness = witnessUrl(ctx);
   if (!witness) throw new UsageError("missing --witness", "The witness's address (or PRIME_FLEET_WITNESS).");
+  if (bool(ctx.parsed, "register-owner")) return rosterRegisterOwner(ctx, fleetId, witness);
   const t = target(ctx, spaceArg(ctx));
   const state = await getRosterState(t, fleetId);
   if (state.entries.length === 0) throw new CliError("the roster of " + fleetId + " is not signed: there is nothing to tell the witness");

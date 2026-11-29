@@ -50,7 +50,9 @@ import {
   fleetsRemove,
   fleetsReap,
   fleetsRotateKey,
+  fleetsSecure,
   fleetsWitness,
+  prepareFleetCredentials,
   fleetsRevoke,
   fleetsSet,
   fleetsDelete,
@@ -153,7 +155,9 @@ const SPACE_CREATE_FLAGS: FlagSpec[] = [
   flag("trusted", "boolean", "Allow secrets/codes into this space (only for trusted clients)"),
   flag("expose", "boolean", "Publish the space through the gateway as an anonymous device"),
   flag("fleet", "string", "Put the space in this fleet; it joins and takes its place", { placeholder: "<fleet-id>" }),
-  flag("code", "string", "Invite code, when joining a fleet that already exists", { placeholder: "<code>" }),
+  flag("code", "string", "Invite code, when joining a fleet that already exists (- reads it at a prompt that does not echo; a code names its fleet, so --fleet may be left out)", { placeholder: "<code>" }),
+  flag("sso", "boolean", "For a machine that holds the fleet's owner key and joins its own space: sign in through Cloudflare Access (the default at a terminal)"),
+  flag("no-sso", "boolean", "Use the operator token of the environment instead of signing in"),
   flag("gateway", "string", "Gateway for --expose (default: saved default or the managed gateway)", { placeholder: "<url>" }),
   flag("gateway-token", "string", "Gateway credential for --expose, only if the gateway needs one", { placeholder: "<token>" }),
   flag("allow-no-limits", "boolean", "Start even if cpu/memory limits cannot be enforced"),
@@ -405,11 +409,15 @@ async function main(argv: string[]): Promise<void> {
           );
       }
     case "fleets":
+      // `--operator-token -` takes the token from stdin before any command looks for a credential.
+      await prepareFleetCredentials(ctx);
       switch (sub) {
         case "list":
           return fleetsList(ctx);
         case "create":
           return fleetsCreate(ctx);
+        case "secure":
+          return fleetsSecure(ctx);
         case "invite":
           return fleetsInvite(ctx);
         case "join":
@@ -453,7 +461,7 @@ async function main(argv: string[]): Promise<void> {
         case "witness":
           return fleetsWitness(ctx);
         default:
-          throw new UsageError(`unknown fleets command "${sub}"`, "Usage: prime fleets <create|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|roster|witness|log|secrets|snapshots|status> [args]");
+          throw new UsageError(`unknown fleets command "${sub}"`, "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|roster|witness|log|secrets|snapshots|status> [args]");
       }
     case "vaults":
       return vaultsCommand(ctx);

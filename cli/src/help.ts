@@ -34,7 +34,7 @@ COMMANDS
   vaults <cmd>                            Encrypted values, secrets and TOTP codes
   spaces create [--name <n>] [--persistent] A rootless Linux codespace running the device buddy
                [--setup <file>]             ...and run this script inside it once it is up
-  spaces create --fleet <id> [--code <c>]   Put the space in a fleet; it joins and catches up
+  spaces create --fleet <id> [--code <c>|--code -]   Put the space in a fleet; it joins and catches up (a code names its fleet)
   spaces list|start|stop|delete|logs|enter|top  Manage the codespaces (local devices)
   vaults <cmd>                            Encrypted values, secrets and TOTP
   service install [options]               Run the device buddy as a user service (starts at
@@ -537,17 +537,19 @@ const FLEETS = `prime fleets - groups of devices that hold the same work
 
 USAGE
   prime fleets list                              The fleets this machine knows
-  prime fleets create <fleet-id>                 Create a fleet; this device owns it
-  prime fleets invite <fleet-id> [options]      Mint a single-use invite code
-  prime fleets join <fleet-id> --code <code>     Join with an invite code
+  prime fleets create <fleet-id>                 Create a fleet that is signed from the start: the owner key, this machine's caller key, the owner device
+  prime fleets secure <fleet-id> [--yes] [--wait <time>] [--without <id,...>] [--expect <n>] [--compare] [--no-caller]  Put a fleet that exists (paused too) under an owner key: a roll-call for the members' keys, the table, then signs
+  prime fleets invite <fleet-id> [--caller|--viewer] [--label <text>] [--ttl <s>] [--approve] [--no-wait] [--list]  Mint a single-use code; it is all a machine needs to join
+  prime fleets join --code -                     A machine that only calls the fleet joins with the code (read at a prompt); for a member: prime spaces create --code -
+  prime fleets join <fleet-id> --code <code>     Join with an invite code of the old kind
   prime fleets pending <fleet-id>                List the requests waiting for approval
-  prime fleets approve <fleet-id> --member <id> [--viewer|--role <member|viewer>] [--key <fp> --signing-key <fp>]   Admit a waiting device (as a viewer that only reads, or not), change a member's role, or take a new key
+  prime fleets approve <fleet-id> [--member <id> [--viewer|--role <member|viewer>] [--key <fp> --signing-key <fp>]]   Admit a waiting device (as a viewer that only reads, or not), change a member's role, or take a new key; with no --member, answer the claims of the held invites this machine made
   prime fleets rotate-key <fleet-id> --space <name>   New key pair for a space; the agent proves it is the space's own
   prime fleets witness set|status|clear <fleet-id> --space <name> [--witness <url>] [--check]   The witness that holds each member's newest checkpoint, outside the gateway
   prime fleets members <fleet-id>                Show the roster
   prime fleets remove <fleet-id> --member <id> [--key-change]  Remove a member (or decline its request for a new key)
   prime fleets leave <fleet-id>                  Leave the fleet
-  prime fleets revoke <fleet-id>                 Invalidate every outstanding invite
+  prime fleets revoke <fleet-id>                 Take back every open invite (an uninvite entry, or a held invite deleted)
   prime fleets set <fleet-id> --lease <time>      How long a place in the fleet lasts (30s to 180s; "default" for the gateway's)
   prime fleets delete <fleet-id>                  Remove the fleet and everything in it
   prime fleets sync <fleet-id> --space <name>     One round: publish if primary; if replica, fetch and apply what is missing
@@ -556,7 +558,8 @@ USAGE
   prime fleets agent install                    Run the agent as a login service (it starts at login)
   prime fleets status <fleet-id>                 Show this device's standing in the fleet
   prime fleets log <fleet-id> [--tail <n>|--after <n>|--all]  What was done to the fleet, by whom; checks the log's hash chain
-  (any operator command)  --sso                 Speak as yourself through Cloudflare Access (cloudflared) rather than with the operator token
+  (operator commands)  --sso / --no-sso         Speak as yourself through Cloudflare Access (the default at a terminal), or with PRIME_FLEET_OPERATOR_TOKEN (the default in a script).
+                                                 --operator-token <value> on the command line is deprecated (shell history, ps): use - to read it from stdin
   prime fleets secrets list|allow|disallow <fleet-id> --space <name> [<glob>...]  Files left out of snapshots as secrets, and which are let through
   prime fleets snapshots <fleet-id> --space <name> [--limit <n>]  Who made each snapshot and which tools ran for it (read from the sealed metadata)
   prime fleets trust accept <fleet-id> --space <name> --manifest <hash>  Take one snapshot that has no seal (see docs/fleets.md)
@@ -564,7 +567,7 @@ USAGE
   prime fleets roster init <fleet-id> [--yes --expect <digest>]    Sign the fleet's roster with an owner key made on this machine (shows first)
   prime fleets roster show <fleet-id> [--space <name>]  Check the signed roster and print who is in it
   prime fleets roster pin <fleet-id> --space <name> --owner <fingerprint>  The same as 'trust pin'
-  prime fleets roster witness <fleet-id> --witness <url>  Tell the witness of the removals in the chain
+  prime fleets roster witness <fleet-id> --witness <url> [--register-owner | --reprove <device>]  Tell the witness of the removals in the chain; register the owner key; or give a member's place an owner's proof again
   prime fleets roster add-caller <fleet-id> --key <public-key> | --self [--label <text>]  Let a machine's caller key call the fleet's primary (the owner key signs it)
   prime fleets roster remove-caller <fleet-id> --key <public-key> | --self  Take it out again
   prime fleets roster pin-caller <fleet-id> --owner <fingerprint> | --clear  On a machine that calls the fleet: whose roster its replies are checked against
@@ -573,13 +576,18 @@ The agent holds the fleet's lease while it runs, so it belongs in a service:
 'prime fleets agent install' is what keeps a member a member across a reboot.
 
 A fleet holds one primary and any number of replicas. The primary has the
-lease and may write; the replicas mirror it. Membership takes two steps: the
-operator mints an invite, the device presents it and waits for approval.
+lease and may write; the replicas mirror it. A fleet is signed by an owner key
+from the start. The operator mints a code ('prime fleets invite'); the code is
+all a machine needs ('prime spaces create --code -'). When every member reads
+invites, the code admits the machine with nobody online; otherwise (or with
+--approve) the operator's machine admits the claim: at once, or after a y/N.
 Knowing the fleet name is never enough to join.
 
-The operator commands need the gateway's fleet operator token (FLEET_OPERATOR_TOKEN:
---operator-token, PRIME_FLEET_OPERATOR_TOKEN, or defaults.fleet_operator_token in the
-config); it is not the gateway token, which every client holds. The member commands
+The operator commands (create, secure) are the operator's: --sso signs in through
+Cloudflare Access (the default at a terminal), or PRIME_FLEET_OPERATOR_TOKEN /
+defaults.fleet_operator_token (FLEET_OPERATOR_TOKEN of the gateway; the default in a
+script; '--operator-token -' reads it from stdin, and a value on the command line is
+deprecated); it is not the gateway token, which every client holds. The member commands
 need the device's own token. Pass --device and --token, or --space to take them from
 a space that was created for a fleet. The owner of a fleet needs no operator token
 for the commands that run its own fleet.
@@ -726,7 +734,7 @@ OPTIONS (create)
   --offline           internal network only (no internet), host still connects
   --expose            publish through the gateway as an anonymous device
   --fleet <id>        put the space in this fleet; it joins and takes its place
-  --code <code>       invite code, when joining a fleet that already exists
+  --code <code>       invite code, when joining a fleet that already exists (- reads it at a prompt that does not echo; a code names its fleet: no --fleet needed)
   --vault <company>   let the run tool use a company's values/secrets/codes (repeatable)
   --vault-all         assign every vault company
   --vault-kind <k>    limit to values, secrets or codes (repeatable)
@@ -750,8 +758,9 @@ EXAMPLES
   prime spaces top dev                              # live cpu/mem/processes (q quits)
   prime spaces create --name pub --expose           # reachable through the gateway
   prime spaces create --name dev --fleet acme      # the space joins the fleet
-  prime fleets invite acme                          # the operator mints a code
-  prime spaces create --name w2 --fleet acme --code <code>
+  prime fleets create acme                          # a fleet that is signed from the start
+  prime fleets invite acme                          # the operator mints a code (single use, 10 minutes)
+  prime spaces create --name w2 --code -            # on the other machine: paste the code at the prompt
   prime fleets sync --space w2                      # the replica catches up
 `;
 export function rootHelp(): string {
@@ -781,13 +790,15 @@ export function helpFor(topic: string | undefined, sub: string | undefined): str
 export function usageLine(topic: string, sub?: string): string {
   if (topic === "fleets") {
     if (sub === "create") return "Usage: prime fleets create <fleet-id>";
-    if (sub === "invite") return "Usage: prime fleets invite <fleet-id> [--ttl <s>]";
-    if (sub === "join") return "Usage: prime fleets join <fleet-id> --code <code> [--label <label>]";
+    if (sub === "create") return "Usage: prime fleets create <fleet-id> [--no-caller] [--witness <url>] [--sso | --no-sso]";
+    if (sub === "secure") return "Usage: prime fleets secure <fleet-id> [--yes] [--wait <time>] [--without <id,...>] [--expect <n>] [--accept <device>=<fp>] [--compare] [--no-caller] [--witness <url>]";
+    if (sub === "invite") return "Usage: prime fleets invite <fleet-id> [--caller | --viewer | --role <member|viewer>] [--label <text>] [--ttl <s>] [--approve] [--wait | --no-wait] [--list]";
+    if (sub === "join") return "Usage: prime fleets join --code - [--space <name>] [--label <label>]      (the old kind of code: prime fleets join <fleet-id> --code <code>)";
     if (sub === "approve") return "Usage: prime fleets approve <fleet-id> --member <id> [--viewer | --role <member|viewer>] [--key <fingerprint>] [--signing-key <fingerprint>]";
     if (sub === "remove") return "Usage: prime fleets remove <fleet-id> --member <id> [--key-change]";
     if (sub === "rotate-key") return "Usage: prime fleets rotate-key <fleet-id> --space <name>";
     if (sub === "witness") return "Usage: prime fleets witness <set|status|clear> <fleet-id> --space <name> [--witness <url> | --clear] [--check]";
-    return "Usage: prime fleets <create|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|status> [args]";
+    return "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|status> [args]";
   }
   if (topic === "devices") {
     if (sub === "connect") return "Usage: prime devices connect <device-id> [--token <t>] [--gateway <url>]";
