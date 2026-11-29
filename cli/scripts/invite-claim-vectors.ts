@@ -247,6 +247,14 @@ const ok: OkCase[] = [
     },
   },
   {
+    name: "claim-before-owner-rotate",
+    note: "an invite that was used before the owner key changed stays used: the owner-rotate closes only the open ones",
+    build: (c) => {
+      c.invite("m1").claim("m1", "dev-b");
+      c.push({ op: "owner-rotate", extra: OWNER2.publicKey });
+    },
+  },
+  {
     name: "rotated-owner-invites",
     note: "an invite signed by the owner key an owner-rotate named is the owner's",
     build: (c) => {
@@ -337,6 +345,26 @@ const bad: BadCase[] = [
   { name: "uninvite-claimed", code: "uninvite-claimed", note: "an invite that was used is not withdrawn: the owner removes the member", build: (c) => c.invite("x").claim("x", "dev-b").uninvite("x") },
   { name: "uninvite-twice", code: "uninvite-twice", note: "an invite is withdrawn once", build: (c) => c.invite("x").uninvite("x").uninvite("x") },
   { name: "uninvite-not-by-owner", code: "bad-signature", note: "an uninvite is the owner's signature", build: (c) => c.invite("x").uninvite("x", { by: keyOf("invite/x") }) },
+  {
+    name: "claim-after-owner-rotate",
+    code: "invite-withdrawn",
+    note: "an owner-rotate closes the open invites of the old owner: a claim of one after it is refused",
+    build: (c) => {
+      c.invite("m1");
+      c.push({ op: "owner-rotate", extra: OWNER2.publicKey });
+      c.claim("m1", "dev-b");
+    },
+  },
+  {
+    name: "uninvite-after-owner-rotate",
+    code: "uninvite-twice",
+    note: "an invite the owner-rotate closed is already withdrawn: an uninvite of it is refused",
+    build: (c) => {
+      c.invite("m1");
+      c.push({ op: "owner-rotate", extra: OWNER2.publicKey });
+      c.uninvite("m1", { by: OWNER2 });
+    },
+  },
   { name: "uninvite-with-extra", code: "uninvite-fields", note: "an uninvite names only the invite key", build: (c) => c.invite("x").uninvite("x", { extra: "why" }) },
   { name: "uninvite-with-role", code: "uninvite-fields", note: "an uninvite names only the invite key", build: (c) => c.invite("x").uninvite("x", { role: "member" }) },
   // --- the held forms are never entries ---
