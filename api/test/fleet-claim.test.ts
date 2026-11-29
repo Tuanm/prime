@@ -569,6 +569,56 @@ describe("the gateway's owner device", () => {
     expect((await call(w, "/delete", "owner-m", "device", {})).status).toBe(200);
   });
 
+  test("no removal and no role makes a member the owner of a fleet under an owner key: a claimed member is never promoted when the owner member leaves", async () => {
+    const { w, chain } = await signedFleet();
+    await postInvite(w, chain, "inv-1");
+    expect((await postClaim(w, chain, "inv-1", "joiner")).status).toBe(200);
+    // The owner member leaves of its own accord: the longest-standing member is not handed the fleet.
+    expect((await call(w, "/remove", "owner-m", "device", { deviceId: "owner-m" })).status).toBe(200);
+    expect(members(w)["dev-a"].role).toBe("member");
+    expect(members(w).joiner.role).toBe("member");
+    expect((await call(w, "/delete", "joiner", "device", {})).status).toBe(403);
+    expect((await call(w, "/delete", "dev-a", "device", {})).status).toBe(403);
+    // The device the operator named still runs it.
+    expect((await call(w, "/delete", "opdev", "device", {})).status).toBe(200);
+  });
+
+  test("a signed role entry that makes a viewer a member does not make it the owner when the fleet has none", async () => {
+    const w = world();
+    await call(w, "/create", "opdev", "admin");
+    for (const [name, role] of [["owner-m", "member"], ["viewer-v", "viewer"]] as const) {
+      const code = (await call(w, "/invite", "opdev", "admin")).json.code;
+      await call(w, "/join", name, "device", { code, pubkey: xpubOf(name), spub: keyOf("spub:" + name).pub, caps: CAPS });
+      expect((await call(w, "/approve", "opdev", "admin", { deviceId: name, role })).status).toBe(200);
+    }
+    expect((await call(w, "/remove", "opdev", "admin", { deviceId: "owner-m" })).status).toBe(200);
+    expect(members(w)["viewer-v"].role).toBe("viewer");
+    const inc = (await call(w, "/roster", "opdev", "admin", {}, "GET")).json.incarnation as string;
+    const chain = new Chain("acme", inc);
+    for (const e of [chain.genesis()]) {
+      expect((await post(w, e)).status).toBe(200);
+      chain.accept(e);
+    }
+    const add = chain.make("add", { device: "viewer-v", xpub: xpubOf("viewer-v"), spub: keyOf("spub:viewer-v").pub, role: "viewer", seqAt: 0 });
+    expect((await post(w, add)).status).toBe(200);
+    chain.accept(add);
+    const up = chain.make("role", { device: "viewer-v", role: "member", seqAt: 0 });
+    expect((await post(w, up)).status).toBe(200);
+    expect(members(w)["viewer-v"].role).toBe("member");
+    expect((await call(w, "/delete", "viewer-v", "device", {})).status).toBe(403);
+  });
+
+  test("the fleet's own token claims a caller key and no member (403 fleet-token-claim), which a device's own claim of itself is not", async () => {
+    const { w, chain } = await signedFleet();
+    await postInvite(w, chain, "inv-1");
+    await postInvite(w, chain, "inv-c", { role: "caller" });
+    const asFleet = await claim(w, chain.claim("inv-1", { device: "acme", spub: "spub:acme" }), "acme");
+    expect([asFleet.status, asFleet.json.code]).toEqual([403, "fleet-token-claim"]);
+    expect(members(w).acme).toBeUndefined();
+    expect((await postClaim(w, chain, "inv-c", "acme", { role: "caller" })).status).toBe(200);
+    expect((await postClaim(w, chain, "inv-1", "joiner")).status).toBe(200);
+  });
+
   test("the operator names the device with POST /owner-device (audited), a device cannot, and the device named may run the fleet", async () => {
     const { w } = await signedFleet();
     expect((await call(w, "/owner-device", "dev-a", "device", { deviceId: "dev-a" })).status).toBe(403);
@@ -624,6 +674,12 @@ describe("the roster, for the mode an invite is made in and for a device that ho
     const missing = await call(w, "/roster?invite=" + keyOf("never-made").pub, "stranger", "device", {}, "GET");
     expect([missing.status, missing.json.code]).toEqual([404, "no-such-invite"]);
     expect((await call(w, "/roster?invite=short", "stranger", "device", {}, "GET")).status).toBe(400);
+    // An invite that ended is not read.
+    await postInvite(w, chain, "inv-short", { seqAt: 7, ttlMs: 30_000 });
+    setSystemTime(new Date(NOW.getTime() + 60_000));
+    const ended = await call(w, "/roster?invite=" + keyOf("inv-short").pub, "stranger", "device", {}, "GET");
+    expect([ended.status, ended.json.code]).toEqual([409, "invite-expired"]);
+    setSystemTime(NOW);
     // Once used it says so, and by whom.
     await postClaim(w, chain, "inv-1", "joiner", { seqAt: 7 });
     const used = await call(w, "/roster?invite=" + keyOf("inv-1").pub, "stranger", "device", {}, "GET");
@@ -708,6 +764,8 @@ describe("a held invite and its claim", () => {
     expect(res.status).toBe(202);
     expect(res.json.status).toBe("pending");
     // The owner's machine finds it by the invite key, and the gateway lists it as a request.
+    expect((await call(w, "/claims?invite=" + keyOf("held-1").pub, "dev-a", "device", {}, "GET")).status).toBe(403);
+    expect((await call(w, "/claims?invite=" + keyOf("held-1").pub, "joiner", "device", {}, "GET")).status).toBe(403);
     const found = await call(w, "/claims?invite=" + keyOf("held-1").pub, "owner-m", "device", {}, "GET");
     expect(found.status).toBe(200);
     expect(found.json).toMatchObject({ deviceId: "joiner", label: "new one", held: { form: c.form, sig: c.sig, pop: c.pop } });
@@ -823,6 +881,8 @@ describe("a held invite and its claim", () => {
     expect((await call(w, "/invite?pub=" + keyOf("held-3").pub, "opdev", "admin", {}, "DELETE")).json).toEqual({ ok: true, removed: true });
     expect((await call(w, "/invite?pub=" + keyOf("held-3").pub, "opdev", "admin", {}, "DELETE")).json).toEqual({ ok: true, removed: false });
     expect((await call(w, "/invite?pub=" + keyOf("held-3").pub, "stranger", "device", {}, "DELETE")).status).toBe(403);
+    // A member that does not run the fleet cannot take an invite back either.
+    expect((await call(w, "/invite?pub=" + keyOf("held-2").pub, "dev-a", "device", {}, "DELETE")).status).toBe(403);
     expect((await claimHeld(w, heldClaim(chain, "held-3"), "joiner")).status).toBe(404);
     setSystemTime(new Date(NOW.getTime() + 120_000));
     const late = await claimHeld(w, heldClaim(chain, "held-1", { at: Date.now() + 1 }), "joiner");

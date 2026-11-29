@@ -28,7 +28,7 @@ interface Seen {
 async function through(
   path: string,
   method: string,
-  opts: { body?: unknown; as?: "operator" | "device" | "fleet-token"; device?: string; paused?: boolean; token?: boolean } = {},
+  opts: { body?: unknown; as?: "operator" | "device" | "fleet-token"; device?: string; paused?: boolean; token?: boolean; headers?: Record<string, string> } = {},
 ) {
   const seen: Seen[] = [];
   const stub = {
@@ -48,7 +48,7 @@ async function through(
   const env = { FLEET: { idFromName: (n: string) => n, get: () => stub }, REGISTRY: registry, FLEET_OPERATOR_TOKEN: "op-secret" } as never;
   const url = new URL("https://gateway" + path);
   const as = opts.as ?? "operator";
-  const headers: Record<string, string> = { "content-type": "application/json" };
+  const headers: Record<string, string> = { "content-type": "application/json", ...opts.headers };
   if (as === "operator") headers.authorization = "Bearer op-secret";
   else headers["x-prime-device"] = opts.device ?? (as === "fleet-token" ? "acme" : "dev-known");
   const request = new Request(url, { method, headers, body: opts.body === undefined ? undefined : JSON.stringify(opts.body) });
@@ -123,6 +123,17 @@ describe("the routes of invites and claims, by their names", () => {
     const byDevice = await through("/fleets/acme/owner-device", "POST", { as: "device", body: { deviceId: "dev-known" } });
     expect(byDevice.seen[0]).toMatchObject({ url: "https://fleet/owner-device" });
     expect(byDevice.seen[0]!.headers["x-prime-caller"]).toBe("device");
+  });
+});
+
+describe("the device an operator names when it makes a fleet or puts it under an owner key", () => {
+  test("is passed on when the gateway knows it, and is not when it does not", async () => {
+    const known = await through("/fleets/acme", "POST", { headers: { "x-prime-device": "dev-known" } });
+    expect(known.seen[0]!.headers["x-prime-device"]).toBe("dev-known");
+    const unknown = await through("/fleets/acme", "POST", { headers: { "x-prime-device": "nobody" } });
+    expect(unknown.seen[0]!.headers["x-prime-device"]).toBe("");
+    const roster = await through("/fleets/acme/roster", "POST", { body: { entry: [], sig: "" }, headers: { "x-prime-device": "nobody" } });
+    expect(roster.seen[0]!.headers["x-prime-device"]).toBe("");
   });
 });
 
