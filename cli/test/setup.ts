@@ -9,6 +9,7 @@
 // Asked for by each file, not by a preload: a preload did not take effect on the Windows runner.
 // The same call starts the guard against a run that is stuck in a synchronous call (stall-guard.ts).
 import { setDefaultTimeout } from "bun:test";
+import { usePrompts } from "../src/prompt";
 import { callerFile, guardAgainstStalls } from "./stall-guard";
 
 const WINDOWS_MS = 60_000;
@@ -25,6 +26,8 @@ export function applyTestTimeout(): void {
   if (ms !== undefined) setDefaultTimeout(ms);
   // A test that blocks the runner's thread is beyond a time limit; see stall-guard.ts.
   guardAgainstStalls(callerFile());
+  // Nobody is at a terminal in a test, whatever the one that runs it is: the commands that ask (sign in, y/N, a hidden code) take the answers a test gives them.
+  usePrompts({ interactive: () => false });
 }
 
 export { SYNC_CHILD_MS } from "./sync-limit";
