@@ -1404,7 +1404,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
     printJson({
       created: true,
       name,
-      space,
+      space: redactSpace(space, bool(ctx.parsed, "show-secrets")),
       device: space.id,
       url,
       boot_ms: bootMs,
@@ -1413,7 +1413,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
             exposed: {
               device: exposed.deviceId,
               gateway: gateway!,
-              connect_url: connectUrlFor(gateway!, exposed.deviceId, exposed.token),
+              connect_url: secretOr(ctx, connectUrlFor(gateway!, exposed.deviceId, exposed.token)),
               online: exposedOnline,
               ...(exposed.rateLimit ? { rate_limit: exposed.rateLimit } : {}),
             },
@@ -1666,7 +1666,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
     printJson({
       started: true,
       name,
-      space: redactSpace(space, false),
+      space: redactSpace(space, bool(ctx.parsed, "show-secrets")),
       url,
       boot_ms: Date.now() - started,
       ...(expose && space.gateway && space.gateway_device && space.remote_token
@@ -1674,7 +1674,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
             exposed: {
               device: space.gateway_device,
               gateway: space.gateway,
-              connect_url: connectUrlFor(space.gateway, space.gateway_device, space.remote_token),
+              connect_url: secretOr(ctx, connectUrlFor(space.gateway, space.gateway_device, space.remote_token)),
               online: exposedOnline,
             },
           }
@@ -1757,6 +1757,10 @@ export function fleetCell(space: SpaceEntry, name: string, live: Set<string> | u
 
 /** Credentials are never printed by default: a value is replaced, an absent one stays absent. */
 export const REDACTED = "***";
+/** A value that carries a credential (a connect URL), shown only when --show-secrets asks. */
+export function secretOr(ctx: Ctx, value: string): string {
+  return bool(ctx.parsed, "show-secrets") ? value : REDACTED;
+}
 const CREDENTIAL_FIELDS = ["token", "remote_token", "gateway_token", "broker_token"] as const;
 export function redactSpace<T extends object>(space: T, reveal: boolean): T {
   if (reveal) return space;
@@ -2003,7 +2007,7 @@ export async function spacesDoctor(ctx: Ctx): Promise<void> {
               device: space.gateway_device,
               gateway: space.gateway,
               connect_url:
-                space.gateway && space.remote_token ? connectUrlFor(space.gateway, space.gateway_device, space.remote_token) : null,
+                space.gateway && space.remote_token ? secretOr(ctx, connectUrlFor(space.gateway, space.gateway_device, space.remote_token)) : null,
             }
           : null,
         limits_enforced:

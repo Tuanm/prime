@@ -14,7 +14,7 @@
 
 import { bool, flag, parseArgs, str, type FlagSpec } from "./args.ts";
 import { fleetFlagsFor } from "./fleet-flags.ts";
-import { SPACE_CREATE_FLAGS } from "./space-flags.ts";
+import { SHOW_SECRETS_FLAG, SPACE_CREATE_FLAGS } from "./space-flags.ts";
 import { runCodeMcp } from "./code-mcp-host.ts";
 import { serviceInstall, serviceStatusCommand, serviceUninstall } from "./service-command.ts";
 import { connectCommand } from "./connect.ts";
@@ -162,6 +162,7 @@ const SPACE_TOP_FLAGS: FlagSpec[] = [
 ];
 
 const SPACE_LIFECYCLE_FLAGS: FlagSpec[] = [
+  SHOW_SECRETS_FLAG,
   flag("allow-rootful", "boolean", "Permit rootful docker (not recommended)"),
   flag("allow-no-limits", "boolean", "Start even if cpu/memory limits cannot be enforced"),
   flag("gateway-token", "string", "Gateway credential, only if the gateway needs one", { placeholder: "<token>" }),
@@ -173,7 +174,7 @@ const SPACE_ENTER_FLAGS: FlagSpec[] = [
 ];
 
 const SPACE_LIST_FLAGS: FlagSpec[] = [
-  flag("show-secrets", "boolean", "With --json, include the space's tokens (redacted as *** by default)"),
+  SHOW_SECRETS_FLAG,
   flag("allow-rootful", "boolean", "Permit rootful docker (not recommended)"),
 ];
 

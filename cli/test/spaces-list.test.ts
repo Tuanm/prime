@@ -9,8 +9,8 @@ import { join } from "node:path";
 import { parseArgs } from "../src/args.ts";
 import type { Config, SpaceEntry } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
-import { PRIMARY_STATE_MAX_AGE_MS, fleetAgentDir, livePrimarySpaces, writeAgentState } from "../src/fleet-daemon.ts";
-import { REDACTED, fleetCell, redactSpace, spacesList } from "../src/spaces.ts";
+import { PRIMARY_STATE_MAX_AGE_MS, fleetAgentDir, livePrimarySpaces, primaryStateMaxAgeMs, writeAgentState } from "../src/fleet-daemon.ts";
+import { REDACTED, fleetCell, redactSpace, secretOr, spacesList } from "../src/spaces.ts";
 import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
@@ -81,6 +81,22 @@ describe("the fleet label", () => {
     expect(livePrimarySpaces(configPath)?.has("a")).toBe(true);
   });
 
+  test("a slow poll widens the window to twice the poll, never under the minimum", () => {
+    const slow = { settings: { pollMs: 300_000 } } as never;
+    expect(primaryStateMaxAgeMs(slow)).toBe(600_000);
+    expect(primaryStateMaxAgeMs({ settings: { pollMs: 1_000 } } as never)).toBe(PRIMARY_STATE_MAX_AGE_MS);
+    expect(primaryStateMaxAgeMs({})).toBe(PRIMARY_STATE_MAX_AGE_MS);
+    writeAgentState(configPath, {
+      pid: process.pid,
+      started_at: "x",
+      config_path: configPath,
+      settings: { pollMs: 300_000 } as never,
+      primary_spaces: ["a"],
+      updated_at: new Date(Date.now() - 400_000).toISOString(),
+    });
+    expect(livePrimarySpaces(configPath)?.has("a")).toBe(true);
+  });
+
   test("a space outside a fleet has none", () => {
     expect(fleetCell(space(), "a", new Set(["a"]))).toBe("-");
   });
@@ -99,6 +115,14 @@ describe("credentials in --json", () => {
     expect(redactSpace(space(), false).remote_token).toBeUndefined();
     expect(redactSpace(secret, true).remote_token).toBe("RT1");
     expect(secret.token).toBe("T1");
+  });
+
+  test("a connect URL, which embeds the token, is hidden unless asked for", () => {
+    const url = "https://gw/connect?token=RT1";
+    const ctxWith = (flags: string[]) =>
+      ({ parsed: parseArgs(flags, [{ name: "show-secrets", type: "boolean", description: "" }]) }) as unknown as Ctx;
+    expect(secretOr(ctxWith([]), url)).toBe(REDACTED);
+    expect(secretOr(ctxWith(["--show-secrets"]), url)).toBe(url);
   });
 
   test("the default list output carries no credential, and --show-secrets asks for them", async () => {

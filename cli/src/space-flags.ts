@@ -3,7 +3,11 @@
 import { flag, type FlagSpec } from "./args.ts";
 
 /** What `prime spaces create` is parsed with (its usage lines are checked against this by test/documented-flags.test.ts). */
+/** Credentials are left out of --json output unless this is given. */
+export const SHOW_SECRETS_FLAG: FlagSpec = flag("show-secrets", "boolean", "With --json, include tokens and the connect URL (redacted as *** by default)");
+
 export const SPACE_CREATE_FLAGS: FlagSpec[] = [
+  SHOW_SECRETS_FLAG,
   flag("name", "string", "Space name (default: a generated device id)", { placeholder: "<name>" }),
   flag("persistent", "boolean", "Keep the state across stop/start"),
   flag("ephemeral", "boolean", "Discard the state on stop (default)"),

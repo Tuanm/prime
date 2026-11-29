@@ -88,8 +88,14 @@ export interface FleetAgentState {
   updated_at?: string;
 }
 
-/** How long the agent's word on who holds a lease is believed: it writes every poll, so an older file is a stuck or gone agent's. */
+/** How long the agent's word on who holds a lease is believed at least: it writes every poll, so an older file is a stuck or gone agent's. */
 export const PRIMARY_STATE_MAX_AGE_MS = 120_000;
+
+/** The age past which the word is not believed: twice the agent's own poll interval, and never under the minimum. */
+export function primaryStateMaxAgeMs(state: Pick<FleetAgentState, "settings">): number {
+  const poll = state.settings?.pollMs;
+  return Math.max(PRIMARY_STATE_MAX_AGE_MS, typeof poll === "number" && Number.isFinite(poll) ? 2 * poll : 0);
+}
 
 /**
  * The spaces this machine's agent says hold their fleet's lease right now, or undefined when that is not known
@@ -99,7 +105,8 @@ export function livePrimarySpaces(configPath: string, now: number = Date.now()):
   const state = readFleetAgentState(configPath);
   if (!state || !pidAlive(state.pid) || !state.updated_at || !Array.isArray(state.primary_spaces)) return undefined;
   const at = Date.parse(state.updated_at);
-  if (!Number.isFinite(at) || now - at > PRIMARY_STATE_MAX_AGE_MS || at - now > PRIMARY_STATE_MAX_AGE_MS) return undefined;
+  const limit = primaryStateMaxAgeMs(state);
+  if (!Number.isFinite(at) || now - at > limit || at - now > limit) return undefined;
   return new Set(state.primary_spaces.filter((n): n is string => typeof n === "string"));
 }
 
