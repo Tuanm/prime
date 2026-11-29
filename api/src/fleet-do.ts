@@ -48,6 +48,7 @@ import {
   UPLOAD_KEEP_MS,
   UPLOADS_KEPT,
   RECENT_SNAPSHOTS,
+  ROLL_CALL_MS,
   MAX_PENDING,
   newInviteCode,
   validFleetId,
@@ -87,6 +88,11 @@ interface FleetMeta {
   disabled?: boolean;
   /** How long a place in the fleet lasts without being renewed (held between the bounds; see `effectiveLeaseMs`). */
   leaseMs?: number;
+  /**
+   * When the operator's roll-call window ends (see `rollCall`). It belongs to one pause: resuming ends it.
+   * Only while it is open does a paused fleet note its members' keys (see `pausedNote`).
+   */
+  rollCallUntil?: number;
 }
 
 /** The routes a paused fleet refuses. */
@@ -926,6 +932,8 @@ export class FleetDO implements DurableObject {
         else meta.label = label;
       }
       if (typeof body.disabled === "boolean") meta.disabled = body.disabled;
+      // A window belongs to one pause: resuming ends it, and pausing again does not bring it back.
+      if ((meta.disabled === true) !== wasPaused) delete meta.rollCallUntil;
       if (body.leaseMs === null) delete meta.leaseMs;
       else if (body.leaseMs !== undefined) {
         const asked = body.leaseMs;
@@ -952,6 +960,96 @@ export class FleetDO implements DurableObject {
     // A replica that only heard the lease in its first hello would go on asking for the place at that lease's pace;
     // a member of an earlier build ignores a frame it does not know.
     if (leaseChanged) this.broadcast({ type: "lease", leaseMs: effectiveLeaseMs(this.metaKept?.leaseMs, this.env) });
+    return out;
+  }
+
+  /**
+   * The operator opens a roll-call on a paused fleet: for ROLL_CALL_MS its members' bootstraps are noted (keys and caps; see
+   * `pausedNote`), and are answered "paused" all the same. The members' sockets are hung up, which wakes a member to
+   * ask at once instead of at its next turn; it is not told the pause is over, so it stays paused.
+   */
+  private async rollCall(caller: Caller): Promise<Response> {
+    const denied = await this.requireAdmin(caller);
+    if (denied) return denied;
+    let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
+    let until = 0;
+    await this.state.blockConcurrencyWhile(async () => {
+      if (!(await this.exists())) {
+        out = Response.json({ error: "no such fleet" }, { status: 404 });
+        return;
+      }
+      const meta = await this.meta();
+      if (meta.disabled !== true) {
+        out = Response.json({ error: "the fleet is not paused: a roll-call is for a paused fleet", paused: false }, { status: 409 });
+        return;
+      }
+      until = Date.now() + ROLL_CALL_MS;
+      meta.rollCallUntil = until;
+      await this.storage.put("meta", meta);
+      this.metaKept = { ...meta };
+      out = Response.json({ ok: true, until, ms: ROLL_CALL_MS });
+    });
+    if (until === 0) return out;
+    await this.audit(caller, "roll-call", undefined, { until });
+    this.hangUp("roll-call");
+    return out;
+  }
+
+  /**
+   * What a paused fleet notes of a member that asks for its place during a roll-call. Reached only from the Worker, which
+   * answers "paused" itself (see `noteWhilePaused` in fleets-routes) and ignores what this says.
+   *
+   * It reads the fleet's settings and the roster and nothing else (not the head: nothing here can fail for want of it),
+   * and writes the roster only for what is new:
+   * - `spub`, when the member has none, with the time (`spubAt`). A different one is never put in its place: it is
+   *   flagged (`spubConflict`), because the key is the member's caller key and the authority on its epoch keys, and the
+   *   operator signs what it finds here into the roster.
+   * - the caps, as a bootstrap says them.
+   * Nothing else changes: no lease, name, encryption key or epoch key. A fleet whose roster is signed keeps its keys as signed.
+   */
+  private async pausedNote(caller: Caller, body: Record<string, unknown>): Promise<Response> {
+    if (caller.kind !== "device") return this.deny();
+    const spub = cleanSpub(body.spub);
+    const caps = cleanCaps(body.caps);
+    let out: Response = Response.json({ ok: true, noted: false });
+    const audited: { action?: string } = {};
+    await this.state.blockConcurrencyWhile(async () => {
+      const meta = await this.meta();
+      const now = Date.now();
+      if (meta.disabled !== true || !(typeof meta.rollCallUntil === "number" && meta.rollCallUntil > now)) {
+        out = Response.json({ ok: true, noted: false, reason: "no roll-call" });
+        return;
+      }
+      const roster = await this.members();
+      const member = roster[caller.deviceId];
+      if (!member) {
+        out = this.deny();
+        return;
+      }
+      let changed = false;
+      if (spub && !(await this.rosterSigned())) {
+        if (!member.spub) {
+          member.spub = spub;
+          member.spubAt = now;
+          changed = true;
+          audited.action = "spub-noted";
+        } else if (member.spub !== spub && member.spubConflict?.spub !== spub) {
+          member.spubConflict = { spub, at: now };
+          changed = true;
+          audited.action = "spub-conflict";
+        }
+      }
+      // Written only when it differs, as a bootstrap does.
+      const held = member.caps ?? [];
+      if (held.length !== caps.length || held.some((c, i) => c !== caps[i])) {
+        if (caps.length > 0) member.caps = caps;
+        else delete member.caps;
+        changed = true;
+      }
+      if (changed) await this.storage.put("members", roster);
+      out = Response.json({ ok: true, noted: changed });
+    });
+    if (audited.action) await this.audit(caller, audited.action, caller.deviceId);
     return out;
   }
 
@@ -1091,6 +1189,8 @@ export class FleetDO implements DurableObject {
     if (path === "/primary" && request.method === "GET") return this.primary(caller, request);
     if (path === "/reap" && request.method === "POST") return this.reap(caller);
     if (path === "/meta" && request.method === "POST") return this.setMeta(caller, body);
+    if (path === "/roll-call" && request.method === "POST") return this.rollCall(caller);
+    if (path === "/paused-note" && request.method === "POST") return this.pausedNote(caller, body);
     if (path === "/bootstrap" && request.method === "POST") {
       await this.touch();
       return this.bootstrap(caller, request, body);
@@ -2562,6 +2662,8 @@ export class FleetDO implements DurableObject {
     if (!spub || !member || member.spub === spub) return false;
     if (await this.rosterSigned()) return false;
     member.spub = spub;
+    // When it was taken, so that the operator who signs the roster in can see a key that changed lately.
+    member.spubAt = Date.now();
     delete member.epochKey;
     return true;
   }

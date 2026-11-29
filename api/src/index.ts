@@ -72,6 +72,7 @@ interface RegistrySnapshot {
   buddies: Map<string, string>; // fleetId -> the token its clients present
   online: Set<string>; // which devices hold a tunnel right now
   paused: Set<string>; // the fleets the operator has paused
+  rollCall: Map<string, number>; // the paused fleets that are in a roll-call, and when each window ends
   blocked: Set<string>; // address keys that reach nothing (see ipBlockKey)
   disabled: Set<string>; // devices the operator switched off
 }
@@ -192,6 +193,7 @@ async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
     buddies: new Map(),
     online: new Set(),
     paused: new Set(),
+    rollCall: new Map(),
     blocked: new Set(),
     disabled: new Set(),
   };
@@ -206,6 +208,7 @@ async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
         buddies?: Record<string, string>;
         online?: string[];
         paused?: string[];
+        rollCall?: Record<string, number>;
         blocked?: string[];
         disabled?: string[];
       };
@@ -222,6 +225,7 @@ async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
       }
       for (const id of j.online || []) snap.online.add(id);
       for (const id of j.paused || []) snap.paused.add(id);
+      for (const [id, until] of Object.entries(j.rollCall || {})) if (typeof until === "number" && Number.isFinite(until)) snap.rollCall.set(id, until);
       for (const key of j.blocked || []) if (typeof key === "string" && key) snap.blocked.add(key);
       for (const id of j.disabled || []) if (validDeviceId(id)) snap.disabled.add(id);
     }
@@ -1167,6 +1171,8 @@ export default {
         },
         deviceOnline: (deviceId: string, since?: number) => deviceOnline(env, deviceId, since),
         fleetPaused: async (fleetId: string) => (await effectiveSnapshot(env)).paused.has(fleetId),
+        fleetRollCall: async (fleetId: string) => (await effectiveSnapshot(env)).rollCall.get(fleetId) ?? 0,
+        registryChanged: invalidateBlockedCache,
       });
       if (fleetResponse) return fleetResponse;
     }

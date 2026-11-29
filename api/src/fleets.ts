@@ -226,6 +226,9 @@ export class FleetCreationAllowance {
  */
 export type MemberRole = "owner" | "member" | "viewer";
 
+/** How long a roll-call window stays open: the time the operator gives a paused fleet's members to say their keys. */
+export const ROLL_CALL_MS = 10 * 60_000;
+
 export interface Member {
   deviceId: string;
   role: MemberRole;
@@ -245,6 +248,13 @@ export interface Member {
    * it with what the member's own machine prints and signed it in.
    */
   spub?: string;
+  /** When `spub` was first noted during a roll-call of a paused fleet (see `spub`). Absent for a key it came with. */
+  spubAt?: number;
+  /**
+   * A different signing key that was presented during a roll-call for a member that already had one. It is only a flag for
+   * the operator: `spub` is never replaced by it, and a fleet is not to be signed with a member that has one.
+   */
+  spubConflict?: { spub: string; at: number };
   /**
    * What the operator reads in the list: the space's name, as the space itself
    * gives it on every round. It is not an identity - the id is - and a space

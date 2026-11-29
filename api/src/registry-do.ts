@@ -11,7 +11,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./config";
-import { FleetCreationAllowance, validFleetId } from "./fleets";
+import { FleetCreationAllowance, ROLL_CALL_MS, validFleetId } from "./fleets";
 import {
   ANON_ID_RE,
   ANON_TOKEN_ALPHABET,
@@ -32,6 +32,8 @@ import {
 import { bucketBytes, costOf, HitMeter, meterStorage, monthlyBudget, projectMonth, ZERO_USAGE, type UsageCounts } from "./usage";
 import { fingerprint, isVerifier, pepperFrom, pepperMissingResponse, verifierFor, type TokenKind } from "./token-hash";
 
+/** The longest a roll-call window may be opened for through the registry: the object's own length, and a minute of slack for clocks. */
+const ROLL_CALL_MAX_MS = ROLL_CALL_MS + 60_000;
 const ONLINE_TTL_DEFAULT_MS = 150_000; // longer than keepalive timeout; swept on read
 const TOKEN_MAX = 256; // token length cap (sanity bound)
 const UNMIGRATED = "unmigrated"; // served in place of a value that is not a verifier yet
@@ -154,6 +156,9 @@ export class RegistryDO extends DurableObject<Env> {
   // the registry keeps a copy so the Worker can answer for a paused fleet without
   // waking the object, which is the whole point of pausing one.
   private pausedFleets = new Set<string>(); // fleetId (persisted)
+  // The paused fleets whose operator has opened a roll-call, and when each window ends (persisted). The Worker reads it
+  // from the snapshot, so a paused fleet's object is reached only inside a window.
+  private rollCalls = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -170,6 +175,11 @@ export class RegistryDO extends DurableObject<Env> {
       try {
         const paused = (await this.storage.get<string[]>("paused_fleets")) || [];
         for (const id of paused) if (validFleetId(id)) this.pausedFleets.add(id);
+      } catch {}
+      try {
+        const calls = (await this.storage.get<Record<string, number>>("roll_call_fleets")) || {};
+        const now = Date.now();
+        for (const [id, until] of Object.entries(calls)) if (validFleetId(id) && typeof until === "number" && until > now) this.rollCalls.set(id, until);
       } catch {}
       try {
         const buddies = (await this.storage.get<Record<string, string>>("fleet_buddies")) || {};
@@ -373,6 +383,7 @@ export class RegistryDO extends DurableObject<Env> {
         if (this.fleetBuddies.delete(id)) await this.persistFleetBuddies();
         // ...and a fleet that is gone is not paused: the name may be made again.
         if (this.pausedFleets.delete(id)) await this.persistPaused();
+        if (this.rollCalls.delete(id)) await this.persistRollCalls();
       }
       await this.persistFleets();
       return Response.json({ ok: true, fleets: this.fleets.size });
@@ -388,7 +399,24 @@ export class RegistryDO extends DurableObject<Env> {
       if (want && !had) this.pausedFleets.add(id);
       if (!want && had) this.pausedFleets.delete(id);
       if (want !== had) await this.persistPaused();
+      // A window belongs to one pause: resuming (or pausing again) ends it.
+      if (want !== had && this.rollCalls.delete(id)) await this.persistRollCalls();
       return Response.json({ ok: true, paused: want });
+    }
+
+    // The operator has opened a roll-call on a paused fleet: its members' keys are noted until `until`. The window is
+    // short and bounded here too, so that a caller of this route cannot open one for longer than the fleet's object would.
+    if (request.method === "POST" && path === "/fleet-roll-call") {
+      const id = url.searchParams.get("id") || "";
+      if (!validFleetId(id)) return Response.json({ error: "invalid fleet id" }, { status: 400 });
+      const until = Number(url.searchParams.get("until"));
+      const now = Date.now();
+      if (!Number.isSafeInteger(until) || until <= now || until > now + ROLL_CALL_MAX_MS) {
+        return Response.json({ error: "until must be a time within the next " + ROLL_CALL_MAX_MS + " ms" }, { status: 400 });
+      }
+      this.rollCalls.set(id, until);
+      await this.persistRollCalls();
+      return Response.json({ ok: true, until });
     }
 
     // Whether an id is already spoken for. A fleet is reached as a device
@@ -485,6 +513,8 @@ export class RegistryDO extends DurableObject<Env> {
         previous: Object.fromEntries([...this.prevTokens].filter(([, p]) => p.until > now).map(([id, p]) => [id, p.verifier])),
         buddies: RegistryDO.verifiersOnly(this.fleetBuddies),
         paused: [...this.pausedFleets],
+        // fleetId -> when its roll-call window ends: only the windows still open.
+        rollCall: Object.fromEntries([...this.rollCalls].filter(([id, until]) => until > now && this.pausedFleets.has(id))),
         // Read on every request the Worker gates, so they come in the same
         // answer instead of an ask of their own each.
         blocked: [...this.blockedIps].sort(),
@@ -1191,6 +1221,12 @@ export class RegistryDO extends DurableObject<Env> {
   private async persistPaused(): Promise<void> {
     try {
       await this.storage.put("paused_fleets", [...this.pausedFleets]);
+    } catch {}
+  }
+
+  private async persistRollCalls(): Promise<void> {
+    try {
+      await this.storage.put("roll_call_fleets", Object.fromEntries(this.rollCalls));
     } catch {}
   }
 

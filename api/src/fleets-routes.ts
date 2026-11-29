@@ -55,6 +55,7 @@ const ALLOWED_ACTIONS = new Set([
   "roster",
   "remove-fence",
   "epoch-key",
+  "roll-call",
 ]);
 const READ_ACTIONS = new Set(["members", "pending", "me", "role", "head", "keys", "index", "audit", "roster"]);
 
@@ -70,6 +71,8 @@ const PAUSED_ACTIONS = new Set(["join", "bootstrap", "head/advance", "snapshot"]
 const PAUSED_RETRY_MS = 60_000;
 /** How seldom the registry is told that a member of a paused fleet is alive. */
 const PAUSED_SEEN_MS = 60 * 60_000;
+/** How long the object may take to note a member's keys during a roll-call before the paused answer goes without it. */
+const PAUSED_NOTE_TIMEOUT_MS = 2_000;
 
 function pausedAnswer(): Response {
   return Response.json(
@@ -78,6 +81,48 @@ function pausedAnswer(): Response {
   );
 }
 
+
+/**
+ * While the operator has a roll-call open on a paused fleet, hand the member's bootstrap to the object to note its keys.
+ *
+ * The caller answers "paused" whatever this does: nothing here throws, a refusal or a failure is ignored, and it is given
+ * PAUSED_NOTE_TIMEOUT_MS. Outside a window the object is not reached at all (the registry's copy says there is none).
+ */
+async function noteWhilePaused(deps: FleetDeps, fleetId: string, deviceId: string): Promise<void> {
+  const { env, request } = deps;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (!deps.fleetRollCall || !env.FLEET) return;
+    const until = await deps.fleetRollCall(fleetId);
+    if (!(until > Date.now())) return;
+    const text = await readBoundedText(request, fleetBodyMax(env));
+    if (text instanceof Response) return;
+    const headers = new Headers({ "content-type": "application/json" });
+    headers.set("x-prime-caller", "device");
+    headers.set("x-prime-device", deviceId);
+    headers.set("x-prime-fleet", fleetId);
+    const stub = env.FLEET.get(env.FLEET.idFromName(fleetId));
+    const forwarded = stub.fetch("https://fleet/paused-note", { method: "POST", headers, body: text }).catch(() => null);
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), PAUSED_NOTE_TIMEOUT_MS);
+    });
+    await Promise.race([forwarded, timeout]);
+  } catch {
+    // ignored on purpose: see above
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** Tell the registry that a roll-call window is open until `until`. Best effort: the object keeps the window too. */
+async function noteRollCall(deps: FleetDeps, fleetId: string, until: number): Promise<void> {
+  try {
+    if (!deps.env.REGISTRY) return;
+    const reg = deps.env.REGISTRY.get(deps.env.REGISTRY.idFromName("global"));
+    await reg.fetch("https://registry/fleet-roll-call?id=" + encodeURIComponent(fleetId) + "&until=" + until, { method: "POST" });
+    deps.registryChanged?.();
+  } catch {}
+}
 
 // ---- payloads ----------------------------------------------------------
 
@@ -601,6 +646,10 @@ export interface FleetDeps {
   deviceOnline?: (deviceId: string, since?: number) => Promise<boolean>;
   /** whether the operator has paused this fleet, from the registry's copy. */
   fleetPaused?: (fleetId: string) => Promise<boolean>;
+  /** when the operator's roll-call window of a paused fleet ends, from the registry's copy; 0 (or absent) for none. */
+  fleetRollCall?: (fleetId: string) => Promise<number>;
+  /** called after this route has told the registry something the Worker keeps a copy of (the roll-call window). */
+  registryChanged?: () => void;
   unauthorized: () => Response;
 }
 
@@ -751,6 +800,8 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
     // devices, and must not be collected as such while the operator has the fleet paused.
     if (deps.fleetPaused && action !== undefined && PAUSED_ACTIONS.has(action) && (await deps.fleetPaused(fleetId))) {
       await markSeen(env, claimed, PAUSED_SEEN_MS);
+      // The answer is the same with or without the note, and is given whatever becomes of it.
+      if (action === "bootstrap" && request.method === "POST") await noteWhilePaused(deps, fleetId, claimed);
       return pausedAnswer();
     }
     // The device is alive: it just proved it. Without this a device that
@@ -959,6 +1010,12 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
         .catch(() => null);
       response = await stub.fetch(target.toString(), { method, headers, body });
     }
+  }
+
+  // The operator opened a roll-call: the registry is told, so the Worker lets a paused fleet's members' keys through to the object.
+  if (action === "roll-call" && response.ok) {
+    const opened = (await response.clone().json().catch(() => ({}))) as { until?: unknown };
+    if (typeof opened.until === "number") await noteRollCall(deps, fleetId, opened.until);
   }
 
   // Count the fleet only once it exists: a retry against a fleet that is
