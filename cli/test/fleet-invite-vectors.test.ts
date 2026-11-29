@@ -28,7 +28,8 @@ const vectors = JSON.parse(readFileSync(VECTORS_PATH, "utf8")) as Vectors;
 
 describe("the vectors file", () => {
   test("is what scripts/invite-claim-vectors.ts makes", () => {
-    expect(readFileSync(VECTORS_PATH, "utf8")).toBe(vectorsText());
+    // (A checkout that turns line ends into the platform's still holds the same file.)
+    expect(readFileSync(VECTORS_PATH, "utf8").replace(/\r\n/g, "\n")).toBe(vectorsText());
   });
 
   test("has the cases the gateway and the witness need: every refusal code, the held forms, the form 3 proofs", () => {
