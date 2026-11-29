@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { createPublicKey, hkdfSync, sign as cryptoSign, verify as cryptoVerify, createPrivateKey } from "node:crypto";
 
 import {
+  CLOCK_SKEW_MS,
   HELD_CLAIM_TAG,
   HELD_INVITE_TAG,
   InviteError,
@@ -168,6 +169,12 @@ describe("what a joiner dates its claim", () => {
     expect(pickClaimAt({ now: 5_000, maxAt: 100, invite })).toBe(5_000);
     expect(pickClaimAt({ now: 5_000, gatewayNow: 4_000, maxAt: 4_500, invite })).toBe(4_500);
     expect(pickClaimAt({ now: 10, gatewayNow: 10, maxAt: 0, invite })).toBe(1_001);
+  });
+
+  test("★ a gateway's clock that is far from this machine's is not taken: it would date the claim ahead and end the invites that end sooner", () => {
+    expect(pickClaimAt({ now: 1_000_000, gatewayNow: 1_000_000 + 4 * 60_000, maxAt: 0, invite: { at: 1_000, exp: 100_000_000 } })).toBe(1_000_000 + 4 * 60_000);
+    expect(pickClaimAt({ now: 1_000_000, gatewayNow: 1_000_000 + 30 * 60_000, maxAt: 0, invite: { at: 1_000, exp: 100_000_000 } })).toBe(1_000_000 + CLOCK_SKEW_MS);
+    expect(pickClaimAt({ now: 1_000_000, gatewayNow: 1_000_000 - 30 * 60_000, maxAt: 0, invite: { at: 1_000, exp: 100_000_000 } })).toBe(1_000_000 - CLOCK_SKEW_MS);
   });
 
   test("an invite that has ended is not claimed: the window closed", () => {
