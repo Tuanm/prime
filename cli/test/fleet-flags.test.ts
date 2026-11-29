@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bool, parseArgs, str } from "../src/args";
+import { bool, num, parseArgs, str } from "../src/args";
 import { fleetFlagsFor } from "../src/fleet-flags";
 import { applyTestTimeout } from "./setup";
 
@@ -39,5 +39,31 @@ describe("the flags of `prime fleets`", () => {
   test("`rotate-key`, `pending` and the operator's token take the common flags", () => {
     expect(str(parse("rotate-key", "acme", "--space", "work"), "space")).toBe("work");
     expect(str(parse("pending", "acme", "--operator-token", "op"), "operator-token")).toBe("op");
+  });
+
+  test("the commands of one-step joining take their flags: create, secure, invite --approve, join --code -, revoke", () => {
+    expect(bool(parse("create", "acme", "--no-caller", "--no-sso"), "no-caller")).toBe(true);
+    expect(bool(parse("create", "acme", "--sso"), "sso")).toBe(true);
+    const secure = parse("secure", "acme", "--yes", "--expect", "3", "--wait", "90s", "--without", "d1", "--without", "d2", "--accept", "d3=AAAA");
+    expect(bool(secure, "yes")).toBe(true);
+    expect(str(secure, "expect")).toBe("3");
+    expect(str(secure, "wait")).toBe("90s");
+    expect(secure.flags.get("without")).toEqual(["d1", "d2"]);
+    expect(secure.flags.get("accept")).toEqual(["d3=AAAA"]);
+    expect(bool(parse("secure", "acme", "--compare"), "compare")).toBe(true);
+    const invite = parse("invite", "acme", "--approve", "--ttl", "120", "--caller", "--label", "ci", "--no-wait");
+    expect(bool(invite, "approve")).toBe(true);
+    expect(num(invite, "ttl")).toBe(120);
+    expect(bool(invite, "caller")).toBe(true);
+    expect(bool(parse("invite", "acme", "--list"), "list")).toBe(true);
+    // a code of `-` is the prompt, not a flag
+    const join = parse("join", "--code", "-");
+    expect(str(join, "code")).toBe("-");
+    expect(join.positionals).toEqual(["fleets", "join"]);
+    expect(str(parse("create", "acme", "--operator-token", "-"), "operator-token")).toBe("-");
+    expect(bool(parse("revoke", "acme"), "force")).toBe(false);
+    expect(str(parse("roster", "witness", "acme", "--reprove", "dev-1"), "reprove")).toBe("dev-1");
+    expect(bool(parse("roster", "witness", "acme", "--register-owner"), "register-owner")).toBe(true);
+    expect(() => parse("secure", "acme", "--approve")).toThrow(/unknown option/);
   });
 });
