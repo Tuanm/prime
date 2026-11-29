@@ -1949,6 +1949,145 @@
    }
   },
   {
+   "name": "claim-before-owner-rotate",
+   "note": "an invite that was used before the owner key changed stays used: the owner-rotate closes only the open ones",
+   "chain": [
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      0,
+      null,
+      1700000000010,
+      "genesis",
+      null,
+      null,
+      null,
+      null,
+      0,
+      "E03yn8YlhoS_WMAzhx2UTHlSG9cTCBoA_9u5L6MpWnY"
+     ],
+     "sig": "GuMg8zZukytISHwQfFodJ09-FJyRI9ecOVdNEd70l3RNLRozVaCuATH_JM1dPbtvk8or7Uun-eOxsS2YDddIDA"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      1,
+      "sB77f1iKJuWit__CSvPhWyT1bsWTYWdChBXbdQiVQLE",
+      1700000000020,
+      "add",
+      "dev-a",
+      "OaeYmZZjWrK3RFYgGmaSxQMo1bkzTQnAr9PE7T/AX6w=",
+      "Ppx-7VM3a8blMNpe2eda0cXxU1r6EZRLkx8TpTKIShA",
+      "member",
+      0,
+      null
+     ],
+     "sig": "grFHdA987EWY9jTRVa70ZyxPaUqkK4UyAV0p_EUdo-rSRCdYeaTJJRQalTWnB4saIpKzrqadF38BAn7RPaNICQ"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      2,
+      "8B7tfkS2Mst12IUyHqwaFADwCVqyhxCYxVFZDav4X-0",
+      1700000000030,
+      "invite",
+      null,
+      null,
+      "L8z79dsuQ8lfnWBhOBXEdVYlkTM3ezj6FXqdgzeXIIU",
+      "member",
+      0,
+      "inv1:1700000600030"
+     ],
+     "sig": "ZweY3lNXIjIhTKleUOd7F4csy7goxq_3ehjLuTTP_nmTy7P54U24uXXRsEsdRzeux5fwpqIPDUynIuiLv_-RDg"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      3,
+      "GkR_JGpr2M1lWyiAHSvLwQjvV7c-MH4jDgA2phsWTWU",
+      1700000000040,
+      "claim",
+      "dev-b",
+      "0LppD4umkeV/BfBPDNFqcn6TmKSRSbzHI7Hw2fOfAQk=",
+      "ogF5Sp1HqYv4b4RSBmxlxcPQcAasyYyhWq1BaCd4dj0",
+      "member",
+      0,
+      "c1:L8z79dsuQ8lfnWBhOBXEdVYlkTM3ezj6FXqdgzeXIIU:YqeDKeukhNYHbxT3U-z2tJF3ImW2uzf30Tv-AHO4vmFFFE8IfY5bIbUtyJxxVoCgyJBQTO1ziydtho4td8yqDg"
+     ],
+     "sig": "5edu0ElD9vo2xQ1mVBMSJ24Mq_iBgZkFWoZ2XQifEpz7og8qzBZpGTPTZIC-2zKY_hnci9QEE9omlatZ_ZLJDQ"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      4,
+      "CtxEG4FrhAlfjVhzFI9VlMi6p_M4v22pOP1qc8cmlFg",
+      1700000000050,
+      "owner-rotate",
+      null,
+      null,
+      null,
+      null,
+      null,
+      "jt9vH24q7EJDM-xIM1NWAYSVtsujTXkoE4k-MLlMrsg"
+     ],
+     "sig": "03166zjx2j4fUzQ8zMIZGi836uY-BAxxsfSUFW1E2UI9RO_kJrhHmaEv8aqia67e0a-cxubW_Mb3JwDra6GvDg"
+    }
+   ],
+   "expect": {
+    "ok": true,
+    "head": {
+     "n": 4,
+     "hash": "6cOiFbg6meX0A2sZZ_VTJgYsB7iqIMcOSTLNwB0uuUU"
+    },
+    "maxAt": 1700000000050,
+    "tenures": [
+     {
+      "device": "dev-a",
+      "xpub": "OaeYmZZjWrK3RFYgGmaSxQMo1bkzTQnAr9PE7T/AX6w=",
+      "spub": "Ppx-7VM3a8blMNpe2eda0cXxU1r6EZRLkx8TpTKIShA",
+      "role": "member",
+      "from": 0,
+      "until": null,
+      "n": 1
+     },
+     {
+      "device": "dev-b",
+      "xpub": "0LppD4umkeV/BfBPDNFqcn6TmKSRSbzHI7Hw2fOfAQk=",
+      "spub": "ogF5Sp1HqYv4b4RSBmxlxcPQcAasyYyhWq1BaCd4dj0",
+      "role": "member",
+      "from": 0,
+      "until": null,
+      "n": 3
+     }
+    ],
+    "callers": [],
+    "invites": [
+     {
+      "pub": "L8z79dsuQ8lfnWBhOBXEdVYlkTM3ezj6FXqdgzeXIIU",
+      "n": 2,
+      "role": "member",
+      "at": 1700000000030,
+      "exp": 1700000600030,
+      "seqAt": 0,
+      "claimedBy": {
+       "n": 3,
+       "device": "dev-b"
+      }
+     }
+    ]
+   }
+  },
+  {
    "name": "rotated-owner-invites",
    "note": "an invite signed by the owner key an owner-rotate named is the owner's",
    "chain": [
@@ -7439,6 +7578,210 @@
     "code": "bad-signature",
     "failsAt": 3,
     "message": "entry 3 (uninvite) is not signed by the owner key"
+   }
+  },
+  {
+   "name": "claim-after-owner-rotate",
+   "note": "an owner-rotate closes the open invites of the old owner: a claim of one after it is refused",
+   "chain": [
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      0,
+      null,
+      1700000000010,
+      "genesis",
+      null,
+      null,
+      null,
+      null,
+      0,
+      "E03yn8YlhoS_WMAzhx2UTHlSG9cTCBoA_9u5L6MpWnY"
+     ],
+     "sig": "GuMg8zZukytISHwQfFodJ09-FJyRI9ecOVdNEd70l3RNLRozVaCuATH_JM1dPbtvk8or7Uun-eOxsS2YDddIDA"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      1,
+      "sB77f1iKJuWit__CSvPhWyT1bsWTYWdChBXbdQiVQLE",
+      1700000000020,
+      "add",
+      "dev-a",
+      "OaeYmZZjWrK3RFYgGmaSxQMo1bkzTQnAr9PE7T/AX6w=",
+      "Ppx-7VM3a8blMNpe2eda0cXxU1r6EZRLkx8TpTKIShA",
+      "member",
+      0,
+      null
+     ],
+     "sig": "grFHdA987EWY9jTRVa70ZyxPaUqkK4UyAV0p_EUdo-rSRCdYeaTJJRQalTWnB4saIpKzrqadF38BAn7RPaNICQ"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      2,
+      "8B7tfkS2Mst12IUyHqwaFADwCVqyhxCYxVFZDav4X-0",
+      1700000000030,
+      "invite",
+      null,
+      null,
+      "L8z79dsuQ8lfnWBhOBXEdVYlkTM3ezj6FXqdgzeXIIU",
+      "member",
+      0,
+      "inv1:1700000600030"
+     ],
+     "sig": "ZweY3lNXIjIhTKleUOd7F4csy7goxq_3ehjLuTTP_nmTy7P54U24uXXRsEsdRzeux5fwpqIPDUynIuiLv_-RDg"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      3,
+      "GkR_JGpr2M1lWyiAHSvLwQjvV7c-MH4jDgA2phsWTWU",
+      1700000000040,
+      "owner-rotate",
+      null,
+      null,
+      null,
+      null,
+      null,
+      "jt9vH24q7EJDM-xIM1NWAYSVtsujTXkoE4k-MLlMrsg"
+     ],
+     "sig": "Ln7mJBjSznezsKE7IieicurFsdduE8VjY6G8KyBdAFnELWpshFXx3Pr8IavIdX9T_f0k2jz31AM6H4X3SwgvCQ"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      4,
+      "QAdplsaTJ0h1PJPY2Im6hviW8HourmbHpg-7pp4uN7c",
+      1700000000050,
+      "claim",
+      "dev-b",
+      "0LppD4umkeV/BfBPDNFqcn6TmKSRSbzHI7Hw2fOfAQk=",
+      "ogF5Sp1HqYv4b4RSBmxlxcPQcAasyYyhWq1BaCd4dj0",
+      "member",
+      0,
+      "c1:L8z79dsuQ8lfnWBhOBXEdVYlkTM3ezj6FXqdgzeXIIU:YqeDKeukhNYHbxT3U-z2tJF3ImW2uzf30Tv-AHO4vmFFFE8IfY5bIbUtyJxxVoCgyJBQTO1ziydtho4td8yqDg"
+     ],
+     "sig": "UCnq6k6aa-u_Id0s9Xu6K8WzUTuXpt-p0GixaLTgzQ7gAbKbyUENMZ1N4AMg4dmuSbVoS5rVUyatSTr2vyWjBA"
+    }
+   ],
+   "expect": {
+    "ok": false,
+    "code": "invite-withdrawn",
+    "failsAt": 4,
+    "message": "entry 4 (claim) uses an invite that entry 3 withdrew"
+   }
+  },
+  {
+   "name": "uninvite-after-owner-rotate",
+   "note": "an invite the owner-rotate closed is already withdrawn: an uninvite of it is refused",
+   "chain": [
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      0,
+      null,
+      1700000000010,
+      "genesis",
+      null,
+      null,
+      null,
+      null,
+      0,
+      "E03yn8YlhoS_WMAzhx2UTHlSG9cTCBoA_9u5L6MpWnY"
+     ],
+     "sig": "GuMg8zZukytISHwQfFodJ09-FJyRI9ecOVdNEd70l3RNLRozVaCuATH_JM1dPbtvk8or7Uun-eOxsS2YDddIDA"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      1,
+      "sB77f1iKJuWit__CSvPhWyT1bsWTYWdChBXbdQiVQLE",
+      1700000000020,
+      "add",
+      "dev-a",
+      "OaeYmZZjWrK3RFYgGmaSxQMo1bkzTQnAr9PE7T/AX6w=",
+      "Ppx-7VM3a8blMNpe2eda0cXxU1r6EZRLkx8TpTKIShA",
+      "member",
+      0,
+      null
+     ],
+     "sig": "grFHdA987EWY9jTRVa70ZyxPaUqkK4UyAV0p_EUdo-rSRCdYeaTJJRQalTWnB4saIpKzrqadF38BAn7RPaNICQ"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      2,
+      "8B7tfkS2Mst12IUyHqwaFADwCVqyhxCYxVFZDav4X-0",
+      1700000000030,
+      "invite",
+      null,
+      null,
+      "L8z79dsuQ8lfnWBhOBXEdVYlkTM3ezj6FXqdgzeXIIU",
+      "member",
+      0,
+      "inv1:1700000600030"
+     ],
+     "sig": "ZweY3lNXIjIhTKleUOd7F4csy7goxq_3ehjLuTTP_nmTy7P54U24uXXRsEsdRzeux5fwpqIPDUynIuiLv_-RDg"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      3,
+      "GkR_JGpr2M1lWyiAHSvLwQjvV7c-MH4jDgA2phsWTWU",
+      1700000000040,
+      "owner-rotate",
+      null,
+      null,
+      null,
+      null,
+      null,
+      "jt9vH24q7EJDM-xIM1NWAYSVtsujTXkoE4k-MLlMrsg"
+     ],
+     "sig": "Ln7mJBjSznezsKE7IieicurFsdduE8VjY6G8KyBdAFnELWpshFXx3Pr8IavIdX9T_f0k2jz31AM6H4X3SwgvCQ"
+    },
+    {
+     "entry": [
+      "prime-roster-v1",
+      "acme",
+      "inc-1",
+      4,
+      "QAdplsaTJ0h1PJPY2Im6hviW8HourmbHpg-7pp4uN7c",
+      1700000000050,
+      "uninvite",
+      null,
+      null,
+      "L8z79dsuQ8lfnWBhOBXEdVYlkTM3ezj6FXqdgzeXIIU",
+      null,
+      null,
+      null
+     ],
+     "sig": "dx0C1zn1asUxac7a1LfsROMHF5JIL7h7tuxDJeaVCDL3fwYFWjOEI530pJLUwbmVdOb1ECSgWW9JxPdA4xR7Bw"
+    }
+   ],
+   "expect": {
+    "ok": false,
+    "code": "uninvite-twice",
+    "failsAt": 4,
+    "message": "entry 4 (uninvite) names an invite that entry 3 already withdrew"
    }
   },
   {
