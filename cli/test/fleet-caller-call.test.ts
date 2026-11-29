@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { OPERATOR_TOKEN, inProcessGateway, type InProcessGateway } from "./helpers/in-process-gateway";
-import { claimWait, fleetsApprove, fleetsCreate, fleetsInvite, fleetsJoin, fleetsLog, fleetsRoster, fleetsStatus } from "../src/fleets";
+import { claimWait, fleetKeyFile, fleetsApprove, fleetsCreate, fleetsInvite, fleetsJoin, fleetsLog, fleetsRoster, fleetsStatus } from "../src/fleets";
+import { claimInvite, memberClaimKeys } from "../src/fleet-claim";
+import { parseInviteCodeV1 } from "../src/fleet-invite";
 import { toolsCall } from "../src/tools";
 import { parseArgs } from "../src/args";
 import { loadConfig } from "../src/config";
@@ -293,6 +295,65 @@ describe("the same, with the invite held (the gateway has chain invites off)", (
   });
 });
 
+describe("a device that is on another gateway", () => {
+  test("★ its token is not shown to this one: only the devices of the gateway the call goes to are asked", async () => {
+    start();
+    const { op, fleet } = await fleetWithPrimary();
+    const m = callerMachine();
+    await joinAs(m, await inviteCaller(op, fleet));
+    const kept = Object.entries(m.config.devices)[0]!;
+    m.config.devices = { "elsewhere-device": { token: "TOKEN-OF-ANOTHER-GATEWAY", gateway: "https://other.example" }, ...m.config.devices } as never;
+    const shown: string[] = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const request = new Request(input as never, init);
+      shown.push(request.headers.get("x-device-token") ?? "");
+      return real(input as never, init);
+    }) as typeof fetch;
+    try {
+      expect(await fleetCaller(m.config, fleet, gw.url, {})).toEqual({ deviceId: kept[0], token: kept[1].token! });
+      // a machine with a device of no other gateway only, is told it has none
+      const only = await fleetCaller({ ...m.config, devices: { "elsewhere-device": m.config.devices["elsewhere-device"]! } } as never, fleet, gw.url, {}).then(
+        () => undefined,
+        (e: CliError) => e,
+      );
+      expect(only?.message).toBe("no device credential to call the fleet with");
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect(shown).not.toContain("TOKEN-OF-ANOTHER-GATEWAY");
+    expect(shown).toContain(kept[1].token!);
+  });
+});
+
+describe("a held claim, the same command run again by the device that made it", () => {
+  test("★ is told where its claim stands: waiting, and then in the fleet", async () => {
+    start({});
+    const { op, fleet } = await fleetWithPrimary();
+    out.length = 0;
+    await fleetsInvite(fleetsCtx(op, "invite", [fleet], { "no-wait": true }));
+    const code = parseInviteCodeV1(codeOf());
+    const device = gw.device();
+    const m = machine([device]);
+    const keyFile = fleetKeyFile(m.configPath, fleet, "s1");
+    const options = { creds: { gateway: gw.url, deviceId: device.deviceId, deviceToken: device.token }, code, keysFor: () => memberClaimKeys(keyFile, device.deviceId), label: "s1" };
+    expect(await claimInvite(options)).toMatchObject({ mode: "held", status: "pending" });
+    const waiting = await claimInvite(options);
+    expect(waiting).toMatchObject({ mode: "held", status: "pending", again: true, fleet });
+    expect(waiting.incarnation).toMatch(/\S+/);
+    await fleetsApprove(fleetsCtx(op, "approve", [fleet]));
+    const admitted = await claimInvite(options);
+    expect(admitted).toMatchObject({ mode: "held", status: "member", role: "member", again: true, incarnation: waiting.incarnation });
+    // another device that has the code is only told it was used
+    const other = gw.device();
+    const refused = await claimInvite({ ...options, creds: { ...options.creds, deviceId: other.deviceId, deviceToken: other.token } }).then(
+      () => undefined,
+      (e: CliError) => e,
+    );
+    expect(refused?.message).toContain("this code was used by device " + device.deviceId);
+  });
+});
+
 describe("what the commands print", () => {
   test("★ the hint that the join prints is a command that runs", async () => {
     start();
@@ -315,6 +376,21 @@ describe("what the commands print", () => {
   test("the example names the fleet the way the call does, and is the one every hint uses", () => {
     expect(fleetCallExample("acme")).toBe("prime tools call fleet:acme.<tool> '<json>'");
     expect(fleetCallExample("acme", "hello", "{}")).toBe("prime tools call fleet:acme.hello {}");
+  });
+
+  test("a chain invite on a fleet that has callers says that the machines that call it must be updated first; a held one does not", async () => {
+    start();
+    const { op, fleet } = await fleetWithPrimary();
+    notes.length = 0;
+    await inviteCaller(op, fleet);
+    expect(plain(notes.join("\n"))).toContain("before 26.11.54 cannot read a roster that holds an invite");
+    expect(plain(notes.join("\n"))).toContain("--approve");
+    gw.uninstall();
+    start({});
+    const held = await fleetWithPrimary("beta");
+    notes.length = 0;
+    await inviteCaller(held.op, "beta");
+    expect(plain(notes.join("\n"))).not.toContain("before 26.11.54 cannot read");
   });
 
   test("the log of a healthy chain says it is intact and does not say it is broken", async () => {

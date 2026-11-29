@@ -181,9 +181,7 @@ export async function claimInvite(opts: ClaimOptions): Promise<ClaimOutcome> {
       // (the answer was lost, or what came after the claim failed), and the claim that is in the roster is checked as it was the first time.
       const own = read.status === 409 && read.json?.code === "invite-used" && typeof read.json.by === "string" ? ownDevice(opts, read.json.by) : false;
       // A held invite leaves no entry in the chain to check the claim against: what the gateway keeps of it is that it was used, and by whom.
-      if (own && read.json?.held === true) {
-        throw new CliError("this machine used this code already: its claim is recorded", "The operator's machine admits it ('prime fleets approve " + fleet + "'); 'prime fleets status " + fleet + " --space <name>' says when it is in.");
-      }
+      if (own && read.json?.held === true) return heldAgain(opts, read.json, pub);
       if (own) return finishChain(opts, { fleet, role: "member", invitePub: pub, inviteKey, again: true });
       throw refusedMessage(read, fleet);
     }
@@ -270,6 +268,29 @@ export async function claimInvite(opts: ClaimOptions): Promise<ClaimOutcome> {
     return { mode: "held", status: "pending", role, fleet, incarnation: v.incarnation, invitePub: pub };
   }
   throw new CliError("the fleet kept moving while this claim was made: " + MAX_RESIGN + " attempts were refused for it", "Run the command again.");
+}
+
+/**
+ * The same command run again by the device that used a held invite: the gateway gives it the chain behind the code (to anyone else the invite is
+ * simply used), the chain is checked against the code's fingerprint as the first time, and what is left is to say where the claim stands: waiting for the
+ * owner's machine, or the owner has admitted it and the device is a member (the roster it reads as one is checked by the caller, as after a first join).
+ */
+async function heldAgain(opts: ClaimOptions, answer: { incarnation?: unknown; entries?: unknown }, invitePub: string): Promise<ClaimOutcome> {
+  const { creds, code } = opts;
+  const fleet = code.fleet;
+  let incarnation: string;
+  try {
+    const v = verifyChain(Array.isArray(answer.entries) ? answer.entries : [], { fleet, ownerFp: code.ownerFp });
+    incarnation = v.incarnation;
+  } catch (err) {
+    if (err instanceof RosterError) throw new CliError("the roster the gateway shows for " + fleet + " is not the one this code is for: " + err.message, "Nothing was changed. If the code was mistyped, ask for it again; if not, do not trust this gateway with it.");
+    throw err;
+  }
+  const me = await ask(creds, "GET", "/fleets/" + encodeURIComponent(fleet) + "/me");
+  const member = me.status === 200 && me.json?.status === "member" ? me.json.member : undefined;
+  if (member === undefined) return { mode: "held", status: "pending", role: "member", fleet, incarnation, invitePub, again: true };
+  const role = member.role === "viewer" ? "viewer" : "member";
+  return { mode: "held", status: "member", role, fleet, incarnation, invitePub, again: true };
 }
 
 /**

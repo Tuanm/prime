@@ -208,13 +208,24 @@ export async function fleetCaller(
   gateway: string,
   overrides: TargetOverrides,
 ): Promise<{ deviceId: string; token: string }> {
+  // A device's token is the gateway's that the device is registered on: it is shown to no other. A device that names no gateway of its own is
+  // taken to be on the one the call goes to (as every command takes it).
+  const here = normalizeGateway(gateway);
+  const belongs = (entry: Config["devices"][string]): boolean => {
+    if (entry.gateway === undefined) return true;
+    try {
+      return normalizeGateway(entry.gateway) === here;
+    } catch {
+      return false;
+    }
+  };
   const candidates: Array<{ deviceId: string; token: string }> = [];
   if (overrides.deviceToken) {
     const id = Object.keys(config.devices).find((d) => config.devices[d]?.token === overrides.deviceToken);
     if (id) candidates.push({ deviceId: id, token: overrides.deviceToken });
   }
   for (const [id, entry] of Object.entries(config.devices)) {
-    if (entry.token && !candidates.some((c) => c.deviceId === id)) candidates.push({ deviceId: id, token: entry.token });
+    if (entry.token && belongs(entry) && !candidates.some((c) => c.deviceId === id)) candidates.push({ deviceId: id, token: entry.token });
   }
   if (candidates.length === 0) {
     throw new UsageError(
