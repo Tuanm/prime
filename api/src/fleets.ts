@@ -228,6 +228,8 @@ export type MemberRole = "owner" | "member" | "viewer";
 
 /** How long a roll-call window stays open: the time the operator gives a paused fleet's members to say their keys. */
 export const ROLL_CALL_MS = 10 * 60_000;
+/** How soon after one roll-call another may be opened: each hangs up every member's socket. */
+export const ROLL_CALL_MIN_GAP_MS = 60_000;
 
 export interface Member {
   deviceId: string;

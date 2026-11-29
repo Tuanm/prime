@@ -146,11 +146,13 @@ async function world(opts: { bucket?: ReturnType<typeof fakeBucket>; sockets?: R
     },
   };
   const windows = new Map<string, number>();
+  const registryState = { down: false };
   const registry = {
     idFromName: () => "global",
     get: () => ({
       fetch: async (input: Request | string) => {
         const u = new URL(typeof input === "string" ? input : input.url);
+        if (u.pathname === "/fleet-roll-call" && registryState.down) throw new Error("the registry is down");
         if (u.pathname === "/fleet-roll-call") windows.set(u.searchParams.get("id")!, Number(u.searchParams.get("until")));
         return Response.json({ ok: true });
       },
@@ -181,7 +183,7 @@ async function world(opts: { bucket?: ReturnType<typeof fakeBucket>; sockets?: R
   const pause = () => call(doInstance, "/meta", { caller: "admin", device: "operator", body: { disabled: true } });
   const members = async () => (await call(doInstance, "/members", { caller: "admin", device: "operator" })).json.members as Array<Record<string, any>>;
   const two = async () => (await members()).find((m) => m.deviceId === "dev-two")!;
-  return { doInstance, state, bucket, reached, windows, route, pause, members, two, invalidated: () => invalidated };
+  return { doInstance, state, bucket, reached, windows, registryState, route, pause, members, two, invalidated: () => invalidated };
 }
 
 const say = (extra: Record<string, unknown> = {}) => ({ pubkey: KEY, spub: SPUB_1, caps: ["chunks", "invite1"], ...extra });
@@ -324,6 +326,64 @@ describe("a roll-call on a paused fleet", () => {
       expect(s.events()).toEqual([{ type: "bye", reason: "roll-call" }]);
       expect(s.closed).toEqual({ code: 1000, reason: "roll-call" });
     }
+  });
+
+  test("★ a second roll-call within a minute is a 429 and does not hang up the sockets again", async () => {
+    const sockets = [fakeSocket("dev-owner"), fakeSocket("dev-two")];
+    const w = await world({ sockets });
+    await w.pause();
+    const first = await w.route("roll-call", { operator: true, device: "operator" });
+    expect(first.status).toBe(200);
+    const until = ((await first.json()) as { until: number }).until;
+    sockets.forEach((s) => {
+      s.sent.length = 0;
+      s.closed = null;
+    });
+
+    const again = await w.route("roll-call", { operator: true, device: "operator" });
+    expect(again.status).toBe(429);
+    const refused = (await again.json()) as { code: string; retryAfterMs: number };
+    expect(refused.code).toBe("roll-call-too-soon");
+    expect(refused.retryAfterMs).toBeGreaterThan(0);
+    expect(refused.retryAfterMs).toBeLessThanOrEqual(60_000);
+    expect(again.headers.get("retry-after")).not.toBeNull();
+    for (const s of sockets) {
+      expect(s.sent).toEqual([]);
+      expect(s.closed).toBeNull();
+    }
+    // The window that is open is the first one, as it was.
+    expect(w.windows.get("acme")).toBe(until);
+    expect((w.state.data.get("meta") as { rollCallUntil: number }).rollCallUntil).toBe(until);
+
+    // A minute on it may be opened again, and then it hangs up and runs ten minutes from now.
+    const later = realNow() + 61_000;
+    Date.now = () => later;
+    const third = await w.route("roll-call", { operator: true, device: "operator" });
+    expect(third.status).toBe(200);
+    expect(((await third.json()) as { until: number }).until).toBe(later + ROLL_CALL_MS);
+    for (const s of sockets) expect(s.closed).toEqual({ code: 1000, reason: "roll-call" });
+  });
+
+  test("★ when the registry cannot be told, the roll-call is a 503 with a code, the window is taken back, and a retry is not refused as too soon", async () => {
+    const w = await world();
+    await w.pause();
+    w.registryState.down = true;
+    const failed = await w.route("roll-call", { operator: true, device: "operator" });
+    expect(failed.status).toBe(503);
+    expect(((await failed.json()) as { code: string }).code).toBe("roll-call-registry-unavailable");
+    expect(w.windows.size).toBe(0);
+    expect((w.state.data.get("meta") as { rollCallUntil?: number }).rollCallUntil).toBeUndefined();
+    // Nothing is noted: the Worker does not know of a window, and the object has none.
+    w.reached.length = 0;
+    expect((await w.route("bootstrap", { body: say() })).status).toBe(409);
+    expect(w.reached).toEqual([]);
+
+    w.registryState.down = false;
+    const retried = await w.route("roll-call", { operator: true, device: "operator" });
+    expect(retried.status).toBe(200);
+    expect(w.windows.size).toBe(1);
+    expect((await w.route("bootstrap", { body: say() })).status).toBe(409);
+    expect((await w.two()).spub).toBe(SPUB_1);
   });
 
   test("★ a window that has run out notes nothing: the Worker does not reach the object, and the object checks too", async () => {
