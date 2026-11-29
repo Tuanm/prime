@@ -70,7 +70,7 @@ import { agentRestartJson } from "./fleet-agent-handover.ts";
 
 // Replaced at build time by scripts/build.ts (--define). The fallback keeps
 // `bun run src/index.ts` working during development.
-const VERSION = process.env.MCP_CLI_VERSION ?? "26.11.53-dev";
+const VERSION = process.env.MCP_CLI_VERSION ?? "26.11.54-dev";
 
 // ---- per-command flag sets -------------------------------------------------
 
