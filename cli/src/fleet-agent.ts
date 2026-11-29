@@ -243,6 +243,11 @@ export interface PublishOptions {
   giveUp?: number;
   /** The tool server's journal: what ran since the last snapshot goes in the snapshot's sealed metadata (see fleet-actor.ts). */
   activity?: ActivitySource;
+  /**
+   * Publish the whole tree whatever the head is (`prime fleets sync --full`): a member that cannot follow the chain of snapshots to
+   * the head (it is behind a link that cannot be walked) starts from this one.
+   */
+  wholeTree?: boolean;
 }
 
 const warnedUnrostered = new Set<string>();
@@ -573,6 +578,7 @@ export async function publish(
   const chain = checkpointPolicy.bySequence ? null : await chainBefore(creds, fleet, head, options.sinceWhole);
   const checkpoint = chain === null ? checkpointPolicy.fallbackModulo > 0 && seq % checkpointPolicy.fallbackModulo === 0 : chainWantsWhole(chain);
   const noBase = base === null;
+  const asked = options.wholeTree === true;
   // A snapshot built on one that has no seal, none of the tags a sender makes for its members, or no
   // mark of its fleet (an old member took over, or this fleet is mid-upgrade), is a whole tree: a replica that
   // has seen them refuses that one, and a whole tree is the way around it - the replica starts
@@ -584,7 +590,7 @@ export async function publish(
   const hideMeta = role?.member === true && members.length > 0 && members.every((m) => m.caps?.includes(META_CAP) === true);
   // Why the head cannot be built on, when it cannot (the answer is the reason, kept so a whole tree can say why it is one).
   const headUnsealedWhy: string | undefined =
-    head !== null && !(noBase || membershipChanged || checkpoint)
+    head !== null && !(noBase || asked || membershipChanged || checkpoint)
       ? await fetchHeadManifest(creds, fleet, head.manifestKey).then(
           (m) =>
             m.seal === undefined
@@ -611,7 +617,7 @@ export async function publish(
         )
       : undefined;
   const headUnsealed = headUnsealedWhy !== undefined;
-  const wantFull = noBase || membershipChanged || checkpoint || headUnsealed;
+  const wantFull = noBase || asked || membershipChanged || checkpoint || headUnsealed;
 
   // The snapshot builds the packs that will travel: the whole tree when a member
   // needs one, only the change otherwise. A whole tree built on a snapshot of
@@ -831,7 +837,7 @@ export async function publish(
     manifestKey: moved.manifestKey ?? "",
     full: wantFull,
     ...(wantFull
-      ? { fullBecause: noBase ? "no base" : membershipChanged ? "the members changed (" + (lastRoster ?? String(lastMemberCount)) + " -> " + roster + ")" : checkpoint ? "a checkpoint (" + (chain === null ? "by sequence: " + seq + " every " + checkpointPolicy.fallbackModulo + ", policy " + JSON.stringify(checkpointPolicy) : "the chain has " + chain.count + " after the last whole tree, " + chain.chainBytes + " bytes against its " + chain.wholeBytes + ", at least " + checkpointPolicy.minSinceWhole + " and at most " + checkpointPolicy.maxSinceWhole) + ")" : "the head: " + headUnsealedWhy }
+      ? { fullBecause: noBase ? "no base" : asked ? "asked for" : membershipChanged ? "the members changed (" + (lastRoster ?? String(lastMemberCount)) + " -> " + roster + ")" : checkpoint ? "a checkpoint (" + (chain === null ? "by sequence: " + seq + " every " + checkpointPolicy.fallbackModulo + ", policy " + JSON.stringify(checkpointPolicy) : "the chain has " + chain.count + " after the last whole tree, " + chain.chainBytes + " bytes against its " + chain.wholeBytes + ", at least " + checkpointPolicy.minSinceWhole + " and at most " + checkpointPolicy.maxSinceWhole) + ")" : "the head: " + headUnsealedWhy }
       : {}),
     ...(wantFull
       ? { sinceWhole: { seq, wholeBytes: main.length, chainBytes: 0, count: 0 } }
@@ -1172,6 +1178,8 @@ async function planByWalking(creds: FleetCredentials, fleet: string, lastSeq: nu
   // Each snapshot names the one it was built against, so the chain is walked
   // backwards until it reaches what is already here.
   const walked: FleetManifest[] = [];
+  // Where the walk ended because a snapshot links to a manifest that is not the snapshot before it: its sequence, and the sequence of the manifest it links to.
+  let brokenLink: { seq: number; linkedTo: number } | undefined;
   let manifest: FleetManifest | null = await early.manifest;
   while (manifest !== null && manifest.seq > lastSeq) {
     walked.push(manifest);
@@ -1182,17 +1190,26 @@ async function planByWalking(creds: FleetCredentials, fleet: string, lastSeq: nu
     if (!openableBy(manifest, who)) break;
     // A whole tree with no change beside it ends the walk: no route goes back past it.
     if (manifest.full && !manifest.delta) break;
+    // The snapshot right after the one this member holds is the last that is needed: what it follows is the
+    // snapshot already held, and a link that cannot be walked (or is wrong) is of no consequence.
+    if (manifest.seq <= lastSeq + 1) break;
     if (manifest.parentManifest === undefined || walked.length >= WALK_LIMIT) break;
     const parent: FleetManifest | null = await fetchManifest(creds, fleet, manifestIdOf(manifest.parentManifest)).catch(() => null);
     if (parent === null) break; // let go by the gateway (or not readable): the walk ends here, as it always did
-    // A snapshot follows the head it was published on, whose sequence is one below its own: a chain
-    // that says otherwise was rearranged (a snapshot shown under a sequence that is not its own), and
-    // that is what is reported, not that no whole tree is left to start from.
+    // A snapshot follows the head it was published on, whose sequence is one below its own.
     if (parent.seq !== manifest.seq - 1 || (manifest.parentSeq !== undefined && manifest.parentSeq !== parent.seq)) {
-      throw new TamperedSnapshotError(
-        manifest.seq,
-        "the snapshot it says it follows is snapshot " + parent.seq + ", not " + (manifest.seq - 1) + ": the chain of snapshots was rearranged, as when an older snapshot is shown under a newer sequence",
-      );
+      // A sealed snapshot's link is bound by its seal: one that does not add up was rearranged (a snapshot shown
+      // under a sequence that is not its own), and that is what is reported, not that no whole tree is left.
+      if (manifest.seal !== undefined) {
+        throw new TamperedSnapshotError(
+          manifest.seq,
+          "the snapshot it says it follows is snapshot " + parent.seq + ", not " + (manifest.seq - 1) + ": the chain of snapshots was rearranged, as when an older snapshot is shown under a newer sequence",
+        );
+      }
+      // An unsealed one is from a prime that named the wrong snapshot (the last it had published itself, not the head it
+      // was published on). Nothing says what it was built on but its sequence, which is not enough to walk on: the walk ends here.
+      brokenLink = { seq: manifest.seq, linkedTo: parent.seq };
+      break;
     }
     manifest = parent;
   }
@@ -1201,6 +1218,12 @@ async function planByWalking(creds: FleetCredentials, fleet: string, lastSeq: nu
   const chain = chooseRoute(walked, lastSeq, who);
   if (chain === null) {
     const oldest = walked[walked.length - 1]!;
+    if (brokenLink !== undefined) {
+      throw new NoRouteError(
+        "this member is " + (head.seq - lastSeq) + " snapshots behind, and snapshot " + brokenLink.seq + " is built on snapshot " + (brokenLink.seq - 1) + " but links to the manifest of snapshot " + brokenLink.linkedTo +
+          " (a prime older than 26.11.49 named the wrong one when it published), so the snapshots between cannot be found from the head. It takes the next whole tree: the primary publishes one when something changes, or now with 'prime fleets sync <fleet> --space <name> --full' on the primary",
+      );
+    }
     throw new NoRouteError(
       "this member is " + (oldest.seq - lastSeq) + " snapshots behind and the fleet no longer has a whole tree to start from; it gets one at the next checkpoint (at most every " + (checkpointPolicy.maxSinceWhole + 1) + " snapshots) or when a member joins",
     );

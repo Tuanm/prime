@@ -216,6 +216,7 @@ prime fleets join --code -                    # a machine that only calls the fl
 prime fleets revoke acme                      # take back the codes that are still open
 prime fleets sync --space beta                # one round: publish, or fetch and apply what is missing
 prime fleets sync --space beta --watch        # keep the spaces in step
+prime fleets sync --space beta --full         # on the primary: publish the whole tree now, for a member that cannot catch up
 prime fleets leave acme
 ```
 

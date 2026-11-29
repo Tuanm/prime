@@ -35,6 +35,10 @@ export class FakeGateway {
   stripRoster = false;
   /** Publishers that predate the seal over the manifest. */
   unsealed = false;
+  /** A publisher that publishes the change alone whatever the head is (a build before the whole tree for an unsealed head): the manifest says so, and names no change pack beside. */
+  changeOnly = false;
+  /** A publisher before 26.11.49: the snapshot it follows is named by this manifest key (its own last publish), not the head's. */
+  staleParent: string | undefined = undefined;
   /** What /role says of the gate that keeps the head from going from a sealed snapshot to one that is not. */
   sealGate = false;
   /** Which fleet of the name this is (what /role says); undefined for a gateway that predates it. */
@@ -321,6 +325,11 @@ export class FakeGateway {
         delete manifest.packBytes;
         delete manifest.delta;
       }
+      if (this.changeOnly) {
+        manifest.full = false;
+        delete manifest.delta;
+      }
+      if (this.staleParent !== undefined && manifest.parentManifest !== undefined) manifest.parentManifest = this.staleParent;
       // An older publisher does not say who a snapshot was sealed for.
       if (this.stripRoster) delete manifest.roster;
       // An older publisher does not say which key a snapshot was wrapped for.

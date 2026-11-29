@@ -117,6 +117,7 @@ const FLEET_SYNC_FLAGS: FlagSpec[] = [
   flag("watch", "boolean", "Keep going: publish when primary, pull when replica"),
   flag("interval", "number", "Seconds between rounds when watching", { placeholder: "<s>" }),
   flag("force", "boolean", "Publish even when the workspace has not changed"),
+  flag("full", "boolean", "Publish the whole tree, not the change since the last snapshot, so members that cannot follow the chain of snapshots start from it (primary only; once)"),
 ];
 
 const FLEET_SET_FLAGS: FlagSpec[] = [

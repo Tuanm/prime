@@ -1037,8 +1037,8 @@ describe("planning from the gateway's index", () => {
       const got = await prefetch(credsFor("r1"), "x", r.paths, r.state, r.save);
       expect(got.fetched.seq).toBe(2);
       const walked = reads(walking, "GET manifests") - m;
-      // The walk fetches the head's manifest and then its parent to see where it stops.
-      expect(walked).toBe(2);
+      // The head is the snapshot after the one held: its manifest is all the walk needs, and its parent is not fetched.
+      expect(walked).toBe(1);
       expect(indexed).toBe(1);
     } finally {
       finish(walking);
