@@ -1,6 +1,9 @@
 # The witness: a second Worker, deliberately separate from the gateway ("prime")
 # so that it keeps no state of the gateway's and shares none of its code path.
-# It holds no secret.
+# It holds one secret, WITNESS_ADMIN_TOKEN, which is never in this file: put it with
+#   wrangler secret put WITNESS_ADMIN_TOKEN -c witness/wrangler.toml
+# It is the bearer token of POST /owners and DELETE /owners/<owner>; while it is unset those routes answer 401.
+# A deploy does not touch it, and neither does `--var`.
 #
 # Deploy (by the maintainer, never from CI):
 #   cd api && wrangler deploy -c witness/wrangler.toml
@@ -33,8 +36,13 @@ MAX_FLEETS = "1000"
 # Fleets one address (one /64 for IPv6) may create in an hour.
 FLEET_CREATES_PER_HOUR = "10"
 # The owners whose fleets this witness holds: comma-separated base64url of the raw 32-byte Ed25519 key
-# (the genesis entry's `extra`), or "*" for any owner. EMPTY MEANS NONE: the witness refuses every fleet
-# until this is set, so it cannot be left open by accident. Set it at the first deploy to the owner key(s)
-# of the fleets this witness serves (the key `prime fleets roster init` makes); it is public, not a secret.
-# A fleet whose owner is no longer listed is refused at once and deleted by the daily alarm.
+# (the genesis entry's `extra`). "*" is not special: it opens nothing. EMPTY MEANS NONE (apart from owners
+# registered at /owners, and the unlisted quota below): the witness refuses every other fleet. Set it at the
+# deploy, for example `wrangler deploy -c witness/wrangler.toml --var OWNER_KEYS:<owner key>`; it is public, not a secret.
+# A fleet whose owner is no longer listed (and is not registered) is refused at once and deleted by the daily alarm.
 OWNER_KEYS = ""
+# Fleets of owners that are neither listed nor registered. 0 (the default) turns this off: those owners get 403.
+# Set it to 50 to let up to 50 such fleets in, each address (one /64) creating UNLISTED_CREATES_PER_HOUR an hour.
+# These are counted apart from MAX_FLEETS and FLEET_CREATES_PER_HOUR, so they never crowd out a listed owner.
+UNLISTED_MAX_FLEETS = "0"
+UNLISTED_CREATES_PER_HOUR = "2"

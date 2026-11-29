@@ -9,10 +9,16 @@ export interface Env {
   LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   RATE_LIMIT_MAX?: string;
   MAX_FLEETS?: string;
-  /** Comma-separated base64url owner public keys whose fleets the witness holds; "*" means any owner, empty means none. */
+  /** Comma-separated base64url owner public keys whose fleets the witness holds. Empty means none; "*" means nothing special (it is not a key). */
   OWNER_KEYS?: string;
   /** Fleets one address (one /64) may create in an hour. */
   FLEET_CREATES_PER_HOUR?: string;
+  /** A secret (never in wrangler.toml): the bearer token that registers and removes owners at /owners. Unset means no owner can be registered. */
+  WITNESS_ADMIN_TOKEN?: string;
+  /** Fleets the witness holds for owners nobody listed or registered. 0 (the default) means none: the quota is off. */
+  UNLISTED_MAX_FLEETS?: string;
+  /** Fleets of unlisted owners one address (one /64) may create in an hour. */
+  UNLISTED_CREATES_PER_HOUR?: string;
 }
 
 export const MAX_BODY_BYTES = 4096;
@@ -37,6 +43,10 @@ export const DEFAULT_RATE_PER_MINUTE = 60;
 export const DEFAULT_MAX_FLEETS = 1000;
 export const MAX_LIMITER_ENTRIES = 5000;
 export const DEFAULT_CREATES_PER_HOUR = 10;
+export const DEFAULT_UNLISTED_CREATES_PER_HOUR = 2;
+/** Owners the admin may register (a bound on what the registry stores, not a policy). */
+export const MAX_OWNERS = 1000;
+export const MAX_OWNER_LABEL = 100;
 export const MAX_CREATE_TRACK = 5000;
 export const KNOWN_TTL_MS = 5 * 60_000;
 export const MAX_KNOWN = 1000;
@@ -58,6 +68,8 @@ export interface Proof {
   sig: string;
   /** Set when `entry` is a rotate-self signed by this (already proven) signer; otherwise `entry` is owner-signed. */
   by?: string;
+  /** Form 3: the owner-signed `invite` entry whose key signed `entry`, a `claim` (so `sig` is the invite key's signature). */
+  invite?: { entry: RosterEntry; sig: string };
 }
 
 export interface Checkpoint {
@@ -70,7 +82,8 @@ export interface Checkpoint {
 /** What a proof established, once its signatures verified. */
 export type ProofResult =
   | { kind: "owner"; owner: string; device: string; n: number }
-  | { kind: "rotate"; by: string; device: string; n: number };
+  | { kind: "rotate"; by: string; device: string; n: number }
+  | { kind: "claim"; owner: string; device: string; n: number; invite: string };
 
 const JSON_HEADERS = { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" };
 
@@ -128,7 +141,14 @@ export function parseCheckpoint(raw: unknown, now: number): { ok: true; value: C
     const genesis = p.genesis === undefined ? undefined : parseEntry(p.genesis);
     if (!entry || (p.genesis !== undefined && !genesis)) return { ok: false, error: "proof entries must be prime-roster-v1 arrays of 13 plain values" };
     if (typeof p.sig !== "string" || (p.by !== undefined && typeof p.by !== "string")) return { ok: false, error: "proof sig and by must be base64url strings" };
-    value.proof = { entry, sig: p.sig, ...(genesis && { genesis }), ...(p.by !== undefined && { by: p.by as string }) };
+    let invite: Proof["invite"];
+    if (p.invite !== undefined) {
+      const inv = typeof p.invite === "object" && p.invite !== null && !Array.isArray(p.invite) ? (p.invite as Record<string, unknown>) : null;
+      const invEntry = inv ? parseEntry(inv.entry) : null;
+      if (!inv || !invEntry || typeof inv.sig !== "string") return { ok: false, error: "proof.invite must be {entry, sig}: a prime-roster-v1 array of 13 plain values and a base64url signature" };
+      invite = { entry: invEntry, sig: inv.sig };
+    }
+    value.proof = { entry, sig: p.sig, ...(genesis && { genesis }), ...(p.by !== undefined && { by: p.by as string }), ...(invite && { invite }) };
   }
   return { ok: true, value };
 }
@@ -153,10 +173,57 @@ export async function fleetKeyOf(genesis: RosterEntry): Promise<string> {
   return toB64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(genesis))));
 }
 
+/** The genesis entry's problem, if it has one: it must be this fleet's, hash to the fleetKey and carry an owner key. */
+async function genesisProblem(g: RosterEntry, fleet: string, incarnation: string, fleetKey: string): Promise<string | null> {
+  if (g[6] !== "genesis" || g[3] !== 0 || g[1] !== fleet || g[2] !== incarnation || typeof g[12] !== "string" || !fromB64url(g[12], 32)) return "genesis entry is malformed or for another fleet";
+  if ((await fleetKeyOf(g)) !== fleetKey) return "genesis entry does not hash to the fleetKey";
+  return null;
+}
+
+const CLAIM_EXTRA_RE = /^c1:([A-Za-z0-9_-]{43}):([A-Za-z0-9_-]{86})$/;
+/** Roles a claim may have here: a caller is not a member and has no checkpoints. */
+const CLAIM_ROLES = new Set(["member", "viewer"]);
+
+/**
+ * Form 3: a member admitted by a claim, which an invite key signed. Checks the owner signed the invite,
+ * the invite key signed the claim, and the claimer's own key proves possession (pop). It says nothing of
+ * expiry, single use in the chain or order: members judge those, and the Durable Object lets a claim
+ * only create a slot (never take one) and use each invite once.
+ */
+async function checkClaim(c: Checkpoint, proof: Proof, fleetKey: string, device: string, n: number): Promise<{ ok: true; result: ProofResult } | { ok: false; error: string }> {
+  const [, , fleet, incarnation] = c.cp;
+  const e = proof.entry;
+  const inv = proof.invite!.entry;
+  const g = proof.genesis;
+  if (proof.by !== undefined) return { ok: false, error: "a claim proof cannot also carry `by`" };
+  if (!g) return { ok: false, error: "an owner proof must carry the genesis entry" };
+  const bad = await genesisProblem(g, fleet, incarnation, fleetKey);
+  if (bad) return { ok: false, error: bad };
+  const owner = g[12] as string;
+  if (inv[6] !== "invite" || inv[1] !== fleet || inv[2] !== incarnation) return { ok: false, error: "proof.invite is not an invite entry of this fleet and incarnation" };
+  const invitePub = inv[9];
+  if (typeof invitePub !== "string" || !fromB64url(invitePub, 32) || !isCount(inv[3])) return { ok: false, error: "the invite entry must carry its key (index 9) and position n (index 3)" };
+  if (typeof inv[10] !== "string" || !CLAIM_ROLES.has(inv[10])) return { ok: false, error: `an invite of role ${String(inv[10])} cannot be claimed here (member or viewer)` };
+  if (!(await verify(owner, proof.invite!.sig, inv))) return { ok: false, error: "invite signature does not verify" };
+  if (e[6] !== "claim") return { ok: false, error: "a proof with an invite must carry a claim entry" };
+  if (e[10] !== inv[10]) return { ok: false, error: "the claim's role is not the invite's role" };
+  if (c.spub === invitePub) return { ok: false, error: "the claim's signing key must differ from the invite key" };
+  if (n <= (inv[3] as number)) return { ok: false, error: "a claim must come after its invite" };
+  const x = typeof e[12] === "string" ? CLAIM_EXTRA_RE.exec(e[12]) : null;
+  if (!x) return { ok: false, error: "claim extra must be c1:<invite key>:<pop>" };
+  if (x[1] !== invitePub) return { ok: false, error: "the claim names another invite key than the invite entry" };
+  if (typeof e[8] !== "string" || e[8] === "") return { ok: false, error: "a member's claim must carry its key exchange key (index 8)" };
+  if (!(await verify(invitePub, proof.sig, e))) return { ok: false, error: "claim signature does not verify" };
+  const pop = ["prime-claim-pop-v1", fleet, incarnation, invitePub, device, e[8], c.spub, e[10], null];
+  if (!(await verify(c.spub, x[2]!, pop))) return { ok: false, error: "proof of possession does not verify" };
+  return { ok: true, result: { kind: "claim", owner, device, n, invite: invitePub } };
+}
+
 /**
  * Whether the proof shows the owner (or an already proven signer) put `c.spub` in the roster.
  * Stateless: the Durable Object decides whether `by` is proven. Only add/rotate entries count as
- * owner proof; a removal later in the chain is not visible here (the members judge that).
+ * owner proof; a removal later in the chain is not visible here (the members judge that). A claim
+ * (`proof.invite`) shows an owner-signed invite and the claimer holding its key.
  */
 export async function checkProof(c: Checkpoint, fleetKey: string): Promise<{ ok: true; result: ProofResult } | { ok: false; error: string }> {
   const proof = c.proof;
@@ -168,26 +235,51 @@ export async function checkProof(c: Checkpoint, fleetKey: string): Promise<{ ok:
   const device = e[7];
   const n = e[3];
   if (!isToken(device) || !isCount(n)) return { ok: false, error: "proof entry must name a device (index 7) and carry its position n (index 3)" };
+  if (proof.invite) return checkClaim(c, proof, fleetKey, device, n);
   if (proof.by !== undefined) {
     if (e[6] !== "rotate-self") return { ok: false, error: "a proof with `by` must be a rotate-self entry" };
     return (await verify(proof.by, proof.sig, e)) ? { ok: true, result: { kind: "rotate", by: proof.by, device, n } } : { ok: false, error: "proof signature does not verify" };
   }
   const g = proof.genesis;
   if (!g) return { ok: false, error: "an owner proof must carry the genesis entry" };
-  if (g[6] !== "genesis" || g[3] !== 0 || g[1] !== fleet || g[2] !== incarnation || typeof g[12] !== "string" || !fromB64url(g[12], 32)) return { ok: false, error: "genesis entry is malformed or for another fleet" };
-  if ((await fleetKeyOf(g)) !== fleetKey) return { ok: false, error: "genesis entry does not hash to the fleetKey" };
+  const bad = await genesisProblem(g, fleet, incarnation, fleetKey);
+  if (bad) return { ok: false, error: bad };
   if (e[6] !== "add" && e[6] !== "rotate") return { ok: false, error: "only add and rotate entries prove a signer" };
-  return (await verify(g[12], proof.sig, e)) ? { ok: true, result: { kind: "owner", owner: g[12], device, n } } : { ok: false, error: "proof signature does not verify" };
+  return (await verify(g[12] as string, proof.sig, e)) ? { ok: true, result: { kind: "owner", owner: g[12] as string, device, n } } : { ok: false, error: "proof signature does not verify" };
 }
 
-/**
- * Whether a fleet of this genesis owner may live here: the owner must be one of OWNER_KEYS. An empty
- * list allows nobody, so a witness deployed without one is closed, never open by accident; "*" allows any.
- */
-export function ownerAllowed(env: Env, owner: string): boolean {
-  const list = (env.OWNER_KEYS ?? "").split(",").map((k) => k.trim()).filter(Boolean);
-  return list.includes("*") || list.includes(owner);
+/** How a fleet's owner was let in: listed in OWNER_KEYS, registered through /owners, or admitted under the unlisted quota. */
+export type AdmittedVia = "static" | "registry" | "unlisted";
+export const isAdmittedVia = (v: unknown): v is AdmittedVia => v === "static" || v === "registry" || v === "unlisted";
+
+/** Whether OWNER_KEYS lists this owner. Empty lists nobody, and "*" is not a key: it opens nothing. */
+export function staticOwner(env: Env, owner: string): boolean {
+  return (env.OWNER_KEYS ?? "").split(",").some((k) => k.trim() === owner && k.trim() !== "*");
 }
+
+/** Fleets the witness holds for unlisted owners; 0 is off. */
+export const unlistedMax = (env: Env): number => Math.max(0, Math.floor(Number(env.UNLISTED_MAX_FLEETS) || 0));
+
+/** The way an owner may make a fleet here, or null when it may not. `registered` is the owners table's answer. */
+export function admissionVia(env: Env, owner: string, registered: boolean): AdmittedVia | null {
+  if (staticOwner(env, owner)) return "static";
+  if (registered) return "registry";
+  return unlistedMax(env) > 0 ? "unlisted" : null;
+}
+
+/** Constant-time string equality: both sides are hashed first, so neither length nor content decides how long it takes. */
+export async function secretEquals(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [x, y] = await Promise.all([crypto.subtle.digest("SHA-256", enc.encode(a)), crypto.subtle.digest("SHA-256", enc.encode(b))]);
+  const xa = new Uint8Array(x);
+  const ya = new Uint8Array(y);
+  let diff = 0;
+  for (let i = 0; i < xa.length; i++) diff |= xa[i]! ^ ya[i]!;
+  return diff === 0;
+}
+
+/** A base64url raw Ed25519 public key as the roster writes it (43 characters). */
+export const isOwnerKey = (v: unknown): v is string => typeof v === "string" && FLEET_KEY_RE.test(v) && fromB64url(v, 32) !== null;
 
 export interface Removal {
   device: string;

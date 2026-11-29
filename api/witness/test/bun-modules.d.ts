@@ -15,7 +15,7 @@ declare module "bun:test" {
 declare module "bun:sqlite" {
   export class Database {
     constructor(path: string);
-    query(sql: string): { all(...bindings: unknown[]): unknown[] };
+    query(sql: string): { all(...bindings: unknown[]): unknown[]; get(...bindings: unknown[]): unknown };
     run(sql: string, bindings?: unknown[]): void;
   }
 }
