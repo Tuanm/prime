@@ -10,7 +10,7 @@
 
 import { hostname } from "node:os";
 
-import { ownerKeyFromPem, parseInviteCode, RosterError, verifyChain, entryHash, type OwnerKey, type SignedEntry, type VerifiedRoster } from "./fleet-roster.ts";
+import { normalizeFingerprint, ownerKeyFromPem, parseInviteCode, RosterError, verifyChain, entryHash, type OwnerKey, type SignedEntry, type VerifiedRoster } from "./fleet-roster.ts";
 import {
   InviteError,
   confirmOwnClaim,
@@ -139,14 +139,10 @@ function refusedMessage(a: Answer, fleet: string): CliError {
   }
 }
 
-/** Whether the device that used an invite is this machine's (a member's claim: the keys it holds are the ones the claim named). */
+/** Whether the device that used an invite is the one this machine speaks as (a member's claim names it). */
 function ownDevice(opts: ClaimOptions, by: string): boolean {
-  try {
-    return opts.keysFor("member").device === by;
-  } catch {
-    // This machine has no place to join as (a caller's machine, or none named): the code was used by someone else.
-    return false;
-  }
+  // The device a member claims with is the one it speaks as: no key file is read or made to tell (a code that someone else used leaves nothing behind).
+  return opts.creds.deviceId === by;
 }
 
 /** A label the gateway takes (`[A-Za-z0-9._-]{0,60}`) made of whatever name a person gave. */
@@ -343,10 +339,33 @@ export function callerClaimKeys(): ClaimKeys {
  * incarnation is the genesis's, the witness is the one the invite named, and replies of the fleet are checked against the owner. A new membership
  * starts knowing nothing of the fleet (what an earlier one left beside the key is not this fleet's). Call it after the claim is in the roster.
  */
-export function recordJoin(keyFile: string | undefined, creds: FleetCredentials, code: InviteCode, out: Pick<ClaimOutcome, "incarnation" | "witness" | "again">): void {
+export function recordJoin(
+  keyFile: string | undefined,
+  creds: FleetCredentials,
+  code: InviteCode,
+  out: Pick<ClaimOutcome, "incarnation" | "witness" | "again">,
+  /** `space`: the name to give in a command; `say`: where a line goes. */
+  opts: { space?: string; say?: (text: string) => void } = {},
+): void {
   if (keyFile !== undefined) {
-    // A claim that was made before (the same command run again) is a membership that already knows things of the fleet: they stay.
-    if (out.again !== true) FleetTrust.forget(keyFile);
+    if (out.again !== true) {
+      FleetTrust.forget(keyFile);
+    } else {
+      // A claim that was made before (the same command run again) is a membership that already knows things of the fleet, and they stay: the owner key
+      // pinned, the roster head, what snapshots were taken in. What an earlier fleet of this name left is not that, and is never kept or replaced without a word.
+      const had = FleetTrust.beside(keyFile);
+      if (had.ownerFp !== undefined && had.ownerFp !== normalizeFingerprint(code.ownerFp)) {
+        throw new CliError(
+          "this machine pinned the owner key " + had.ownerFp + " for the fleet " + code.fleet + ", and this code names the owner key " + normalizeFingerprint(code.ownerFp) + ": nothing was changed",
+          "If " + normalizeFingerprint(code.ownerFp) + " is the operator's key (ask them), replace the pin and run the join again: prime fleets trust pin " + code.fleet + " --space " + (opts.space ?? "<name>") + " --owner " + normalizeFingerprint(code.ownerFp),
+        );
+      }
+      if (had.incarnation !== undefined && out.incarnation !== undefined && had.incarnation !== out.incarnation) {
+        // Same owner key, another fleet of this name: the head, the seals and the incarnation it kept are that fleet's. The roster read now is this one's.
+        FleetTrust.forget(keyFile);
+        opts.say?.("this machine had kept things of an earlier fleet named " + code.fleet + " (another incarnation of it, under the same owner key); they are dropped, and this fleet's are learnt from its roster");
+      }
+    }
     FleetTrust.pinOwner(keyFile, code.ownerFp);
     FleetTrust.pinAtJoin(keyFile, out.incarnation);
     // The first checkpoint, with the proof that this machine was invited, goes out with its first take-in (the agent does it), so only the address is kept here.
