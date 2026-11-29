@@ -120,6 +120,16 @@ async function admin(path: string, body: unknown = {}, method = "POST"): Promise
   return { status: r.status, json: await r.json().catch(() => ({})) };
 }
 
+/** A snapshot as a member sends it: the manifest's length, the manifest, then the pack. */
+function frameOf(manifest: Record<string, unknown>, pack: Uint8Array): Uint8Array {
+  const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+  const frame = new Uint8Array(4 + manifestBytes.length + pack.length);
+  new DataView(frame.buffer).setUint32(0, manifestBytes.length);
+  frame.set(manifestBytes, 4);
+  frame.set(pack, 4 + manifestBytes.length);
+  return frame;
+}
+
 async function member(path: string, device: string, token: string, body: unknown = {}): Promise<{ status: number; json: any; headers: Headers }> {
   const r = await fetch(BASE + path, { method: "POST", headers: asDevice(device, token), body: JSON.stringify(body) });
   return { status: r.status, json: await r.json().catch(() => ({})), headers: r.headers };
@@ -192,8 +202,12 @@ try {
 
   const boot = await member("/fleets/e2e/bootstrap", "dev-a", "token-a-1234", {});
   check("a member takes the lease", boot.status === 200 && boot.json.role === "primary", JSON.stringify(boot.json));
-  const advance = await member("/fleets/e2e/head/advance", "dev-a", "token-a-1234", { expectedSeq: 0, manifestKey: "m1", manifestHash: "h1" });
-  check("the holder advances the head", advance.status === 200, JSON.stringify(advance.json));
+  // The head moves only by a snapshot through the Worker, which checks it: the object's own advance is not reachable from outside.
+  const direct = await member("/fleets/e2e/head/advance", "dev-a", "token-a-1234", { expectedSeq: 0, manifestKey: "m1", manifestHash: "h1" });
+  check("the head is not moved by a request that skips the Worker's checks", direct.status === 404, direct.status + " " + JSON.stringify(direct.json));
+  const first = await fetch(BASE + "/fleets/e2e/snapshot", { method: "POST", headers: asDevice("dev-a", "token-a-1234"), body: frameOf({ seq: 1, full: true, seal: "tag" }, new TextEncoder().encode("the first sealed pack")) });
+  const firstJson = (await first.json().catch(() => ({}))) as { manifestKey?: string };
+  check("the holder advances the head", first.status === 200, JSON.stringify(firstJson));
   // The publisher has the state it just published; it says so, as the agent does,
   // or the fleet would not let it keep the lease once the lease changes hands.
   await member("/fleets/e2e/applied", "dev-a", "token-a-1234", { seq: 1 });
@@ -212,11 +226,7 @@ try {
   if (firstB.json.role === "primary") await member("/fleets/e2e/lease/release", "dev-b", "token-b-1234", {});
   await member("/fleets/e2e/bootstrap", "dev-a", "token-a-1234", {});
   const pack = new TextEncoder().encode("a small sealed pack");
-  const manifestBytes = new TextEncoder().encode(JSON.stringify({ seq: 2, full: false, seal: "tag", parentManifest: "m1", parentSeq: 1, packBytes: pack.length }));
-  const frame = new Uint8Array(4 + manifestBytes.length + pack.length);
-  new DataView(frame.buffer).setUint32(0, manifestBytes.length);
-  frame.set(manifestBytes, 4);
-  frame.set(pack, 4 + manifestBytes.length);
+  const frame = frameOf({ seq: 2, full: false, seal: "tag", parentManifest: firstJson.manifestKey, parentSeq: 1, packBytes: pack.length }, pack);
   const published = await fetch(BASE + "/fleets/e2e/snapshot", { method: "POST", headers: asDevice("dev-a", "token-a-1234"), body: frame });
   check("a small snapshot is published through the Worker", published.status === 200, await published.clone().text());
   check("the other member is told of it", await b.waitFor(() => b.of("head").length === 2));
