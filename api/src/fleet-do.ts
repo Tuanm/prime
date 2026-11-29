@@ -2907,6 +2907,8 @@ export class FleetDO implements DurableObject {
   // each entry to the member list the older members read.
 
   private signedMemo?: boolean;
+  /** The devices of callers changed (a claim, a key taken out): the registry is told after the lock (nothing in it touches the network). */
+  private callerKeepDirty = false;
   private fenceMemo?: Record<string, Fence>;
   /** Publishes that are running, by the device that makes them: a fence waits for them to land. */
   private readonly advancing = new Map<string, Set<Promise<void>>>();
@@ -3066,6 +3068,40 @@ export class FleetDO implements DurableObject {
     keys.push(spub);
     all[deviceId] = keys.slice(-CALLER_KEYS_PER_DEVICE);
     await this.storage.put("callerDevices", all);
+    this.callerKeepDirty = true;
+  }
+
+  /**
+   * Tell the registry which of the devices that presented a caller key still hold one that the chain lists, so that it does not collect those
+   * (their machines never connect, and may call once a month) and does collect the others as any anonymous device. A device none of whose
+   * keys is listed any more is forgotten here once the registry has been told. Best effort: what could not be told is told at the next claim
+   * or entry that touches the callers.
+   */
+  private async syncCallerKeeps(fleetId: string): Promise<void> {
+    if (!this.callerKeepDirty || !validFleetId(fleetId)) return;
+    this.callerKeepDirty = false;
+    try {
+      const all = await this.callerDevices();
+      const state = await this.chainState(fleetId);
+      const reg = this.env.REGISTRY.get(this.env.REGISTRY.idFromName("global"));
+      let pruned = false;
+      for (const [device, keys] of Object.entries(all)) {
+        const live = state !== null && keys.some((k) => state.callers.has(k));
+        try {
+          const res = await reg.fetch("https://registry/anon/keep?id=" + encodeURIComponent(device) + "&fleet=" + encodeURIComponent(fleetId) + "&on=" + (live ? "1" : "0"), { method: "POST" });
+          if (!res.ok) throw new Error("the registry answered " + res.status);
+          if (!live) {
+            delete all[device];
+            pruned = true;
+          }
+        } catch {
+          this.callerKeepDirty = true;
+        }
+      }
+      if (pruned) await this.storage.put("callerDevices", all);
+    } catch {
+      this.callerKeepDirty = true;
+    }
   }
 
   /** Whether this device presented the claim of a caller key that the chain still lists. */
@@ -3138,6 +3174,7 @@ export class FleetDO implements DurableObject {
       throw error;
     }
     if (announce !== undefined) this.broadcast({ type: "roster", n: announce });
+    await this.syncCallerKeeps(fleetId);
     return out;
   }
 
@@ -3444,6 +3481,7 @@ export class FleetDO implements DurableObject {
         else throw error;
       }
     });
+    await this.syncCallerKeeps(fleetId);
     if (result.freed) this.broadcast({ type: "lease-free" }, result.freed);
     if (result.left) this.hangUp("removed", result.left);
     // The members are told the roster has a new entry, so that one that listens reads it at once instead of at its next look.
@@ -3528,6 +3566,10 @@ export class FleetDO implements DurableObject {
         }
         break;
       }
+      case "caller-remove":
+        // The device that presented the key is no caller of this fleet any more: the registry is told once the lock is let go.
+        this.callerKeepDirty = true;
+        break;
       case "owner-rotate":
         // The invites the old owner key signed in the held form end with it (R7b): the claim of one is checked against the owner now.
         await this.storage.delete("heldInvites");

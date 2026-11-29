@@ -59,6 +59,12 @@ interface AnonRec {
   lastSeenAt: number | null; // null until it first connects
   /** Made with a 25-character code. Absent on a device made when codes were six (see LEGACY_PENDING_TTL_MS). */
   long?: true;
+  /**
+   * The fleets that list a key this device presented as a caller (see fleet-do.ts `callerDevices`). Such a device is how a machine that only
+   * calls a fleet reaches the gateway; it never opens a tunnel, so it would be collected as idle after a week, and that machine would lose its
+   * way in without a word. It is kept while any fleet says it is a caller, and collected as any other when none does.
+   */
+  keptBy?: string[];
 }
 
 /**
@@ -85,6 +91,8 @@ const STORAGE_MEASURE_RETRY_MS = 10 * 60_000;
 
 /** Persist an anonymous device's lastSeenAt at most this often (it re-registers every 30s). */
 const ANON_SEEN_PERSIST_MS = 5 * 60_000;
+/** How many fleets may keep one device. */
+const MAX_KEPT_BY = 16;
 
 function randomHex(bytes: number): string {
   const a = new Uint8Array(bytes);
@@ -377,6 +385,16 @@ export class RegistryDO extends DurableObject<Env> {
       if (path === "/fleet-add") this.fleets.add(id);
       else {
         this.fleets.delete(id);
+        // A fleet that is gone keeps no device.
+        let freed = false;
+        for (const rec of this.anon.values()) {
+          if (rec.keptBy?.includes(id)) {
+            rec.keptBy = rec.keptBy.filter((f) => f !== id);
+            if (rec.keptBy.length === 0) delete rec.keptBy;
+            freed = true;
+          }
+        }
+        if (freed) await this.persistAnon();
         // A fleet that no longer exists cannot be reached as a device.
         if (this.fleetBuddies.delete(id)) await this.persistFleetBuddies();
         // ...and a fleet that is gone is not paused: the name may be made again.
@@ -508,6 +526,25 @@ export class RegistryDO extends DurableObject<Env> {
       rec.lastSeenAt = Date.now();
       await this.persistAnon();
       return Response.json({ ok: true, seen: true });
+    }
+
+    // A fleet says whether an anonymous device is the device of one of its callers (set at the claim, taken back when the key leaves the roster).
+    if (request.method === "POST" && path === "/anon/keep") {
+      const id = url.searchParams.get("id") || "";
+      const fleet = url.searchParams.get("fleet") || "";
+      if (!validDeviceId(id)) return Response.json({ error: "invalid deviceId" }, { status: 400 });
+      if (!validFleetId(fleet)) return Response.json({ error: "invalid fleet id" }, { status: 400 });
+      const rec = this.anon.get(id);
+      if (!rec) return Response.json({ ok: true, kept: false });
+      const on = url.searchParams.get("on") === "1";
+      const had = rec.keptBy ?? [];
+      const next = on ? [...new Set([...had, fleet])].slice(-MAX_KEPT_BY) : had.filter((f) => f !== fleet);
+      if (next.length !== had.length || next.some((f, i) => f !== had[i])) {
+        if (next.length > 0) rec.keptBy = next;
+        else delete rec.keptBy;
+        await this.persistAnon();
+      }
+      return Response.json({ ok: true, kept: next.length > 0 });
     }
 
     if (request.method === "GET" && path === "/map") {
@@ -1003,6 +1040,8 @@ export class RegistryDO extends DurableObject<Env> {
     const doomed: string[] = [];
     for (const [id, rec] of this.anon) {
       if (this.online.has(id)) continue;
+      // The device of a fleet's caller never connects and is used when its machine calls, which may be once a month.
+      if (rec.keptBy !== undefined && rec.keptBy.length > 0) continue;
       const age = rec.lastSeenAt === null ? now - rec.createdAt : now - rec.lastSeenAt;
       const ttl = rec.lastSeenAt === null ? (rec.long ? policy.unusedTtlMs : Math.min(policy.unusedTtlMs, LEGACY_PENDING_TTL_MS)) : policy.idleTtlMs;
       if (age > ttl) doomed.push(id);
