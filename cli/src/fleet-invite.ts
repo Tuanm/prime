@@ -225,12 +225,18 @@ export function signChainClaim(inviteKey: OwnerKey, pos: Position, f: ClaimField
   );
 }
 
+/** How far from its own clock a joiner takes the gateway's. */
+export const CLOCK_SKEW_MS = 5 * 60_000;
+
 /**
  * The time a claim is dated: the gateway's clock when it said one (a machine whose clock is fast would be refused), but never before what
  * the chain already holds, and after the invite. Refused (with the window) when that is past the invite's end.
  */
 export function pickClaimAt(f: { now: number; gatewayNow?: number; maxAt: number; invite: Pick<InviteInfo, "at" | "exp"> }): number {
-  const at = Math.max(f.gatewayNow ?? f.now, f.maxAt, f.invite.at + 1);
+  // A gateway's clock that is far from this machine's is not taken: a claim dated ahead moves the time of the whole fleet's roster forward and ends
+  // the invites that end sooner.
+  const clock = f.gatewayNow === undefined ? f.now : Math.min(Math.max(f.gatewayNow, f.now - CLOCK_SKEW_MS), f.now + CLOCK_SKEW_MS);
+  const at = Math.max(clock, f.maxAt, f.invite.at + 1);
   if (at > f.invite.exp) throw new InviteError("this invite ended at " + f.invite.exp + " (it was " + at + " by the time this claim could be dated)", "claim-window-closed");
   return at;
 }
