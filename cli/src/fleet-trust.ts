@@ -33,8 +33,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { RosterError, isFingerprint, mayPublishAt, normalizeFingerprint, ownerFingerprint, verifyChain, type VerifiedRoster } from "./fleet-roster";
-import { keyFingerprintOf, knownSealKind, wrappedEntryFor, type MetaBinding, type OpenedPayload, type SealFields } from "./fleet-crypto";
+import { RosterError, isFingerprint, mayPublishAt, normalizeFingerprint, ownerFingerprint, readRosterCache, verifyChain, writeRosterCache, type VerifiedRoster } from "./fleet-roster";
+import { keyFingerprintOf, knownSealKind, wrappedEntryFor, type MemberKeyPair, type MetaBinding, type OpenedPayload, type SealFields } from "./fleet-crypto";
 import { keptFrom } from "./fleet-secrets";
 import { fetchRole, fetchRosterChain, fetchRoster, manifestCopy, manifestHashOf, payloadHash, type FleetCredentials, type FleetManifest } from "./fleet-transport";
 
@@ -83,9 +83,32 @@ function protectionOf(m: FleetManifest, memberId: string): 0 | 1 | 2 {
   return wrappedEntryFor(m.wrapped, memberId, m.incarnation)?.mac !== undefined ? 2 : 1;
 }
 
+/**
+ * How long after an invite ended a member that saw the roster's head still believes a claim of it is not late (M2): the member's own clock and
+ * the time the member's last look took are not exact. A member that last saw the head more than this after the end refuses a claim of the invite
+ * that was added after it.
+ */
+export const LATE_CLAIM_GRACE_MS = 10 * 60_000;
+/** How often the time the head was seen again is written (an idle member looks every ten minutes; the file is not rewritten each time). */
+export const HEAD_SEEN_WRITE_MS = 10 * 60_000;
+
+/** What a member knows of its own keys, to check that the roster names them for its device (M3): the X25519 keys (the current pair and the one before) and the signing keys. */
+export interface OwnKeys {
+  xpubs: readonly string[];
+  spubs: readonly string[];
+}
+
+/** The keys of a member's key pair that the roster may name for it: the pair it holds and the pair before it (a rotation is a window in which either is right). */
+export function ownKeysOf(pair: MemberKeyPair): OwnKeys {
+  const pairs = [pair, ...(pair.previous !== undefined ? [pair.previous] : [])];
+  return { xpubs: pairs.map((p) => p.publicKey), spubs: pairs.flatMap((p) => (p.sign !== undefined ? [p.sign.publicKey] : [])) };
+}
+
 interface TrustFile {
   ownerFp?: string;
   rosterHead?: { n: number; hash: string; fp: string };
+  /** The latest time (ms, this member's clock) it verified a chain whose head is `rosterHead`. */
+  rosterHeadSeenAt?: number;
   sealedFrom?: number;
   macFrom?: number;
   incarnation?: string;
@@ -117,6 +140,21 @@ export function forgetIncarnationAnswers(): void {
   saysNoIncarnation.clear();
 }
 
+/**
+ * M3. The roster must name this member's own keys for its device: a live place for it that holds other keys is a roster that gives the device's place
+ * to a key this member does not hold (it would be sealed for, and signed for, by someone else). A device with no place is not judged.
+ */
+export function checkOwnKeys(v: VerifiedRoster, device: string, own: OwnKeys): void {
+  const t = v.tenures.find((x) => x.device === device && x.until === null);
+  if (t === undefined) return;
+  if (t.xpub === null || !own.xpubs.includes(t.xpub)) {
+    throw new RosterError("the roster names another key (xpub) than this member's for its device " + device + ": snapshots would be sealed for someone else", "m3-other-xpub");
+  }
+  if (t.spub === null || !own.spubs.includes(t.spub)) {
+    throw new RosterError("the roster names another signing key (spub) than this member's for its device " + device + ": someone else would sign for it", "m3-other-spub");
+  }
+}
+
 /** What this member has learnt about who and what to trust in one fleet. */
 export class FleetTrust {
   /**
@@ -143,6 +181,13 @@ export class FleetTrust {
   ownerFp: string | undefined;
   /** The newest entry of the signed roster this member verified: a chain that does not contain it is a rollback or a fork. */
   rosterHead: { n: number; hash: string } | undefined;
+  /**
+   * The latest time this member verified a chain whose head is `rosterHead` (not the first: a quiet fleet's head stays the same for days, and
+   * what matters to a claim that is added late is that this member kept looking). Kept up to ten minutes behind (see `HEAD_SEEN_WRITE_MS`).
+   */
+  rosterHeadSeenAt: number | undefined;
+  /** What `rosterHeadSeenAt` was when it was last written, so that a look that changes nothing else is written once in ten minutes. */
+  private seenWritten: number | undefined;
   /** Whether this instance set the pin itself (see `setOwner`): then what is on disk does not replace it when it is saved. */
   private ownerSetHere = false;
   /** Whether the gateway says it refuses to move the head from a sealed snapshot to one that is not; undefined until asked (see `learnGate`). */
@@ -169,6 +214,7 @@ export class FleetTrust {
         incarnationFrom?: unknown;
         ownerFp?: unknown;
         rosterHead?: unknown;
+        rosterHeadSeenAt?: unknown;
         accepted?: unknown;
         boundSeq?: unknown;
         peers?: unknown;
@@ -187,6 +233,7 @@ export class FleetTrust {
       return {
         ...(typeof raw.ownerFp === "string" && isFingerprint(raw.ownerFp) ? { ownerFp: normalizeFingerprint(raw.ownerFp) } : {}),
         ...(head && typeof head.n === "number" && Number.isSafeInteger(head.n) && head.n >= 0 && typeof head.hash === "string" && head.hash.length <= 64 && typeof head.fp === "string" && head.fp === pinned ? { rosterHead: { n: head.n, hash: head.hash, fp: head.fp } } : {}),
+        ...(head && typeof head.n === "number" && Number.isSafeInteger(head.n) && head.n >= 0 && typeof head.hash === "string" && head.hash.length <= 64 && typeof head.fp === "string" && head.fp === pinned && typeof raw.rosterHeadSeenAt === "number" && Number.isFinite(raw.rosterHeadSeenAt) && raw.rosterHeadSeenAt >= 0 ? { rosterHeadSeenAt: raw.rosterHeadSeenAt } : {}),
         ...(typeof from === "number" && from >= 0 ? { sealedFrom: from } : {}),
         ...(typeof raw.macFrom === "number" && raw.macFrom >= 0 ? { macFrom: raw.macFrom } : {}),
         ...(typeof raw.incarnation === "string" && raw.incarnation ? { incarnation: raw.incarnation } : {}),
@@ -209,6 +256,12 @@ export class FleetTrust {
     // and an entry of another owner's chain says nothing about this one.
     if (other.rosterHead !== undefined && other.rosterHead.fp === this.ownerFp && (this.rosterHead === undefined || other.rosterHead.n > this.rosterHead.n)) {
       this.rosterHead = { n: other.rosterHead.n, hash: other.rosterHead.hash };
+      this.rosterHeadSeenAt = other.rosterHeadSeenAt;
+      this.seenWritten = other.rosterHeadSeenAt;
+    } else if (other.rosterHead !== undefined && other.rosterHead.fp === this.ownerFp && this.rosterHead !== undefined && other.rosterHead.n === this.rosterHead.n && other.rosterHead.hash === this.rosterHead.hash) {
+      // The same head, seen by another process (or by this one earlier): the later time of the two is when it was last seen.
+      if (other.rosterHeadSeenAt !== undefined && (this.rosterHeadSeenAt === undefined || other.rosterHeadSeenAt > this.rosterHeadSeenAt)) this.rosterHeadSeenAt = other.rosterHeadSeenAt;
+      this.seenWritten = other.rosterHeadSeenAt;
     }
     if (other.sealedFrom !== undefined && (this.sealedFrom === undefined || other.sealedFrom < this.sealedFrom)) this.sealedFrom = other.sealedFrom;
     if (other.macFrom !== undefined && (this.macFrom === undefined || other.macFrom < this.macFrom)) this.macFrom = other.macFrom;
@@ -352,6 +405,7 @@ export class FleetTrust {
       JSON.stringify({
         ...(this.ownerFp !== undefined ? { ownerFp: this.ownerFp } : {}),
         ...(this.rosterHead !== undefined && this.ownerFp !== undefined ? { rosterHead: { ...this.rosterHead, fp: this.ownerFp } } : {}),
+        ...(this.rosterHead !== undefined && this.ownerFp !== undefined && this.rosterHeadSeenAt !== undefined ? { rosterHeadSeenAt: this.rosterHeadSeenAt } : {}),
         ...(this.sealedFrom !== undefined ? { sealedFrom: this.sealedFrom } : {}),
         ...(this.macFrom !== undefined ? { macFrom: this.macFrom } : {}),
         ...(this.incarnation !== undefined ? { incarnation: this.incarnation } : {}),
@@ -362,6 +416,7 @@ export class FleetTrust {
       { mode: 0o600 },
     );
     renameSync(tmp, this.file);
+    this.seenWritten = this.rosterHeadSeenAt;
   }
 
   /**
@@ -393,6 +448,7 @@ export class FleetTrust {
     const before = trust.ownerFp;
     trust.ownerFp = undefined;
     trust.rosterHead = undefined;
+    trust.rosterHeadSeenAt = undefined;
     trust.ownerSetHere = true;
     trust.dirty = true;
     trust.save();
@@ -402,7 +458,10 @@ export class FleetTrust {
   /** Pin this owner key. A roster head that was seen under another owner key is of no use under this one, and is dropped. */
   setOwner(fingerprint: string): void {
     const fp = normalizeFingerprint(fingerprint);
-    if (this.ownerFp !== fp) this.rosterHead = undefined;
+    if (this.ownerFp !== fp) {
+      this.rosterHead = undefined;
+      this.rosterHeadSeenAt = undefined;
+    }
     this.ownerFp = fp;
     this.ownerSetHere = true;
     this.dirty = true;
@@ -508,7 +567,7 @@ export class FleetTrust {
    * fleet's incarnation. A gateway that says the roster is open to a member that pinned a key or saw a signed
    * chain is refused too: it would be the way back to a roster the gateway writes.
    */
-  async verifiedRoster(creds: FleetCredentials, fleet: string): Promise<VerifiedRoster | null> {
+  async verifiedRoster(creds: FleetCredentials, fleet: string, own?: OwnKeys): Promise<VerifiedRoster | null> {
     const cacheKey = creds.gateway + "\n" + creds.deviceId + "\n" + fleet;
     let cached = rosterAnswers.get(cacheKey);
     if (!cached || Date.now() - cached.at > (cached.open === true ? ROSTER_OPEN_TTL_MS : ROSTER_TTL_MS)) {
@@ -524,6 +583,49 @@ export class FleetTrust {
       );
     }
     const { mode, entries } = await cached.chain;
+    return this.acceptRoster(creds, fleet, mode, entries, own);
+  }
+
+  /**
+   * The same, read afresh: not from what was answered a few seconds ago, and asking the gateway only for the entries after the chain this member kept
+   * beside its key file (the kept chain is not trusted: it is verified again, whole, with what came). A kept chain the gateway's no longer continues
+   * (it was cut, or another history) is dropped and the whole chain read. This is what a member that has nothing to do (an idle replica) does every
+   * ten minutes, so that the time it last saw the head (see `rosterHeadSeenAt`) is the time it last looked.
+   */
+  async refreshRoster(creds: FleetCredentials, fleet: string, own?: OwnKeys): Promise<VerifiedRoster | null> {
+    const keyFile = this.file.endsWith(".trust.json") ? this.file.slice(0, -".trust.json".length) : undefined;
+    const kept = keyFile !== undefined ? readRosterCache(keyFile) : [];
+    const after = kept.length - 1;
+    let verified: VerifiedRoster | null | undefined;
+    if (kept.length > 0) {
+      const more = await fetchRosterChain(creds, fleet, after);
+      if (more.mode === "signed") {
+        const next = more.entries.filter((e) => typeof (e as { entry?: unknown[] } | null)?.entry?.[3] === "number" && ((e as { entry: unknown[] }).entry[3] as number) > after);
+        try {
+          verified = this.acceptRoster(creds, fleet, "signed", [...kept, ...next], own);
+        } catch (err) {
+          // What was kept does not continue into what the gateway has: ask for all of it (a refusal for another reason is raised again by that).
+          if (!(err instanceof RosterRefusedError)) throw err;
+          verified = undefined;
+        }
+      }
+    }
+    if (verified === undefined) {
+      const all = await fetchRosterChain(creds, fleet);
+      verified = this.acceptRoster(creds, fleet, all.mode, all.entries, own);
+    }
+    if (keyFile !== undefined && verified !== null && (kept.length === 0 || kept.length - 1 !== verified.head.n)) {
+      try {
+        writeRosterCache(keyFile, verified.entries);
+      } catch {
+        // A cache that cannot be written is asked again in full next time.
+      }
+    }
+    return verified;
+  }
+
+  /** What `verifiedRoster` does with the gateway's answer: the checks of the chain (see there), what this member's own history says of it, and what it learns from it. */
+  private acceptRoster(creds: FleetCredentials, fleet: string, mode: "open" | "signed", entries: unknown[], own: OwnKeys | undefined): VerifiedRoster | null {
     if (mode !== "signed" || entries.length === 0) {
       if (this.ownerFp !== undefined || this.rosterHead !== undefined) {
         throw new RosterRefusedError(
@@ -534,12 +636,15 @@ export class FleetTrust {
       return null;
     }
     let v: VerifiedRoster;
+    const now = Date.now();
     try {
       v = verifyChain(entries, {
         fleet,
         ...(this.ownerFp !== undefined ? { ownerFp: this.ownerFp } : {}),
         ...(this.rosterHead !== undefined ? { pinned: this.rosterHead } : {}),
       });
+      this.checkLateClaims(v);
+      if (own !== undefined) checkOwnKeys(v, creds.deviceId, own);
     } catch (err) {
       if (err instanceof RosterError) throw new RosterRefusedError(err.message);
       throw err;
@@ -554,13 +659,41 @@ export class FleetTrust {
     }
     if (this.rosterHead === undefined || v.head.n > this.rosterHead.n) {
       this.rosterHead = { n: v.head.n, hash: v.head.hash };
+      this.rosterHeadSeenAt = now;
       changed = true;
+    } else {
+      // The head is the one this member has: it was seen again now. Written once in a while, not each time.
+      this.rosterHeadSeenAt = now;
+      if (this.seenWritten === undefined || now - this.seenWritten >= HEAD_SEEN_WRITE_MS) changed = true;
     }
     if (changed) {
       this.dirty = true;
       this.save();
     }
     return v;
+  }
+
+  /**
+   * M2. A claim that is added to a roster after the invite it uses ended, in a fleet where nothing else was added meanwhile, is one that a gateway held
+   * back (an owner's uninvite, or any later entry, would have ended the invite for good): so a chain is refused that adds a claim of an invite this
+   * member saw as the last entry, when this member last saw that head later than the invite's end and a grace. A member that looks only after the claim
+   * is added cannot tell (it has not seen the head before): that is what the operator's `roster show` warns of.
+   */
+  private checkLateClaims(v: VerifiedRoster): void {
+    const head = this.rosterHead;
+    const seen = this.rosterHeadSeenAt;
+    if (head === undefined || seen === undefined) return;
+    for (const inv of v.invites.values()) {
+      const by = inv.claimedBy;
+      if (by === undefined || by.n <= head.n || inv.n > head.n) continue;
+      if (seen > inv.exp + LATE_CLAIM_GRACE_MS) {
+        throw new RosterError(
+          "entry " + by.n + " claims the invite of entry " + inv.n + ", which ended at " + new Date(inv.exp).toISOString() + ", but this member saw the roster end at entry " + head.n +
+            " at " + new Date(seen).toISOString() + ", after that: the claim was held back and added late",
+          "late-claim",
+        );
+      }
+    }
   }
 
   /**

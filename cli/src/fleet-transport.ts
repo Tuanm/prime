@@ -727,10 +727,12 @@ export async function fetchRoster(creds: FleetCredentials, fleet: string): Promi
 /**
  * The fleet's roster as a chain of entries signed with its owner key (see fleet-roster.ts), exactly as the gateway holds
  * it. A gateway that has none (it predates the signed roster, or this fleet's roster is still the gateway's own) says
- * `mode: "open"` and no entries. The entries are not checked here: whoever uses them verifies the chain.
+ * `mode: "open"` and no entries. The entries are not checked here: whoever uses them verifies the chain. With `after`, the gateway
+ * sends only the entries that come after that position (a member that kept the chain asks for what it has not seen).
  */
-export async function fetchRosterChain(creds: FleetCredentials, fleet: string): Promise<{ mode: "open" | "signed"; entries: unknown[] }> {
-  const res = await request(creds, "GET", "/fleets/" + encodeURIComponent(fleet) + "/roster");
+export async function fetchRosterChain(creds: FleetCredentials, fleet: string, after?: number): Promise<{ mode: "open" | "signed"; entries: unknown[] }> {
+  const query = after !== undefined && Number.isSafeInteger(after) && after >= 0 ? "?after=" + after : "";
+  const res = await request(creds, "GET", "/fleets/" + encodeURIComponent(fleet) + "/roster" + query);
   if (res.status === 404 || res.status === 405) return { mode: "open", entries: [] };
   if (!res.ok) throw new FleetTransportError("could not read the signed roster: " + res.status);
   const body = (await res.json().catch(() => undefined)) as { mode?: unknown; entries?: unknown } | undefined;
