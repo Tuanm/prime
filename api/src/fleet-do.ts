@@ -1528,7 +1528,9 @@ export class FleetDO implements DurableObject {
   private async revokeHeld(caller: Caller, url: URL): Promise<Response> {
     const pub = url.searchParams.get("pub") ?? "";
     if (!/^[A-Za-z0-9_-]{43}$/.test(pub)) return Response.json({ error: "pub is the invite key (base64url of 32 bytes)" }, { status: 400 });
-    if (!(await this.mayPostOwnerSigned(caller))) return this.deny();
+    // The held invite carries no signature of its own to take it back: the one who may is the one who runs the fleet.
+    const denied = await this.requireOperatorOrOwner(caller);
+    if (denied) return denied;
     let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
     await this.state.blockConcurrencyWhile(async () => {
       const records = await this.heldInvites();
@@ -1850,6 +1852,14 @@ export class FleetDO implements DurableObject {
    * member that is removed. What it published before is still taken from it by a replica that is behind, or by a member that joins and
    * catches up through it. A viewer made a member again is one of the keys once more, and is no longer in that list.
    */
+  /**
+   * In a fleet under an owner key the gateway's owner is the device the operator named, and no member that a removal or a role makes
+   * (a device that claimed an invite would be one). An open fleet keeps handing the fleet to the member that has been in it longest.
+   */
+  private async ownerIsNamed(): Promise<boolean> {
+    return this.rosterSigned();
+  }
+
   private async changeRole(caller: Caller, deviceId: string, asked: unknown, fleetId?: string): Promise<{ out: Response; freedLease: boolean }> {
     if (asked !== "member" && asked !== "viewer") return { out: Response.json({ error: "role is member or viewer" }, { status: 400 }), freedLease: false };
     const members = await this.members();
@@ -1859,7 +1869,8 @@ export class FleetDO implements DurableObject {
     }
     if (member.role === asked) return { out: Response.json({ ok: true, member, unchanged: true }), freedLease: false };
     // A fleet that has no owner (the one it had was removed, and only viewers were left) is owned by the member a viewer is made.
-    const owns = asked === "member" && !Object.values(members).some((m) => m.role === "owner");
+    // (Not in a fleet under an owner key: there the gateway's owner is never made by a role.)
+    const owns = asked === "member" && !Object.values(members).some((m) => m.role === "owner") && !(await this.ownerIsNamed());
     members[deviceId] = { ...member, role: owns ? "owner" : asked };
     await this.storage.put("members", members);
     if (fleetId !== undefined && member.pubkey) {
@@ -2027,7 +2038,7 @@ export class FleetDO implements DurableObject {
     // the longest. A fleet whose owner is gone and that nobody can take
     // over is a fleet nobody can run.
     let ownerTo: string | undefined;
-    if (member.role === "owner") {
+    if (member.role === "owner" && !(await this.ownerIsNamed())) {
       // A viewer never runs a fleet: if only viewers are left, the fleet has no owner and the operator runs it.
       const rest = Object.values(members).filter((m) => m.role !== "viewer").sort((a, b) => a.addedAt - b.addedAt);
       if (rest.length > 0) {
@@ -3078,6 +3089,8 @@ export class FleetDO implements DurableObject {
     if (role === "caller") return null;
     // The claim of a member or a viewer is the device's own: a credential that proves one device does not claim in the name of another.
     if (device !== caller.deviceId) return this.claimRefusal(403, "device-mismatch", "a claim names the device that presents it");
+    // The fleet's own token is presented as the fleet: it may carry a caller key and no member, since every holder of the token is it.
+    if (device === (await this.storage.get<string>("fleetName"))) return this.claimRefusal(403, "fleet-token-claim", "the fleet's own token claims a caller key only");
     const members = await this.members();
     if (members[device] || state.live.has(device)) return this.claimRefusal(409, "device-is-member", device + " is a member of this fleet already");
     const pending = await this.joinRequests();
@@ -3239,7 +3252,8 @@ export class FleetDO implements DurableObject {
 
   /** `GET /claims?invite=<pub>`: the claim that used a held invite, for the owner's machine that waits for it (the held key is the capability). */
   private async claims(caller: Caller, url: URL): Promise<Response> {
-    if (caller.kind !== "admin" && caller.kind !== "device") return this.deny();
+    const denied = await this.requireOperatorOrOwner(caller);
+    if (denied) return denied;
     const pub = url.searchParams.get("invite") ?? "";
     if (!/^[A-Za-z0-9_-]{43}$/.test(pub)) return Response.json({ error: "invite is the invite key (base64url of 32 bytes)" }, { status: 400 });
     const row = Object.values(await this.joinRequests()).find((p) => p.invitePub === pub && p.held);
@@ -3308,6 +3322,9 @@ export class FleetDO implements DurableObject {
       return Response.json({ error: "this invite was used", code: "invite-used", by: inv.claimedBy.device, n: inv.claimedBy.n }, { status: 409 });
     }
     if (inv?.closedBy !== undefined) return Response.json({ error: "this invite was withdrawn", code: "invite-withdrawn", n: inv.closedBy }, { status: 409 });
+    // Only an invite that is open is read: the chain is public to whoever has seen it, but the claim is not made on an ended one.
+    const exp = inv ? inv.exp : (held!.form[5] as number);
+    if (Date.now() > exp) return Response.json({ error: "this invite ended", code: "invite-expired", exp, gatewayNow: Date.now() }, { status: 409 });
     const head = await this.readHeadOrNull(fleetId);
     return Response.json({
       ok: true,

@@ -977,7 +977,12 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
   headers.set("x-prime-caller", caller.admin ? "admin" : "device");
   // On an operator call the owner of record is whoever the operator names; the
   // DO stores it so invites can be attributed. A device caller is itself.
-  const owner = request.headers.get("x-prime-device") ?? url.searchParams.get("device") ?? "";
+  let owner = request.headers.get("x-prime-device") ?? url.searchParams.get("device") ?? "";
+  // The device that is named when the fleet is made or put under an owner key becomes the one that runs it: the gateway must know it.
+  if (caller.admin && owner !== "" && request.method === "POST" && (!action || action === "roster")) {
+    const known = await knownDevices(env);
+    if (known === null || !known.has(owner)) owner = "";
+  }
   headers.set("x-prime-device", caller.admin ? owner : (caller.deviceId ?? ""));
   // Who the operator is, when an Access identity says so. Set here, from the verified assertion: a client's own
   // x-prime-actor is not passed on, since these headers are built fresh.
