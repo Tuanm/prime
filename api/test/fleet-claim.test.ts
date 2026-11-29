@@ -996,3 +996,104 @@ describe("a member that does not say it reads invites (an earlier build)", () =>
     expect((await post(w, add)).status).toBe(200);
   });
 });
+
+// ---- the device of a caller ---------------------------------------------------------------------------------------------------
+
+/** What a device is to the fleet: its own answer to who it is, who answers its calls, and whether it reads the roster. */
+async function standing(w: World, device: string) {
+  const me = await call(w, "/me", device, "device", {}, "GET");
+  const primary = await call(w, "/primary", device, "device", {}, "GET");
+  const roster = await call(w, "/roster", device, "device", {}, "GET");
+  return { me: me.json.status as string, member: primary.json.member as boolean, role: primary.json.role as string | undefined, roster: roster.status };
+}
+
+describe("the device that claimed a caller key", () => {
+  test("★ is a caller of the fleet as long as the chain lists its key: the gateway relays its calls and shows it the roster, and it is no member", async () => {
+    const { w, chain } = await signedFleet();
+    await postInvite(w, chain, "inv-c", { role: "caller" });
+    expect(await standing(w, "mac")).toEqual({ me: "none", member: false, role: undefined, roster: 403 });
+    expect((await postClaim(w, chain, "inv-c", "mac", { role: "caller", label: "mac" })).status).toBe(200);
+    expect(await standing(w, "mac")).toEqual({ me: "caller", member: true, role: "caller", roster: 200 });
+    expect(members(w).mac).toBeUndefined();
+    // Another device is still nothing to the fleet, and the caller is let into no more than that: no members list, no bootstrap, no write.
+    expect(await standing(w, "stranger")).toEqual({ me: "none", member: false, role: undefined, roster: 403 });
+    expect((await call(w, "/members", "mac", "device", {}, "GET")).status).toBe(403);
+    expect((await call(w, "/bootstrap", "mac", "device", {})).status).toBe(403);
+    // The key goes out of the roster, and the device's way in goes with it.
+    const out = chain.make("caller-remove", { spub: keyOf("spub:caller").pub });
+    expect((await post(w, out)).status).toBe(200);
+    expect(await standing(w, "mac")).toEqual({ me: "none", member: false, role: undefined, roster: 403 });
+  });
+
+  test("★ of a held caller invite is a caller once the owner has signed the caller entry, and not while the claim waits", async () => {
+    const { w, chain } = await signedFleet();
+    await call(w, "/invite", "opdev", "admin", { held: heldInvite(w, chain, "held-c", { role: "caller", label: "mac" }) });
+    expect((await claimHeld(w, heldClaim(chain, "held-c", { role: "caller", label: "mac" }), "mac")).status).toBe(202);
+    expect(await standing(w, "mac")).toEqual({ me: "none", member: false, role: undefined, roster: 403 });
+    const entry = chain.make("caller", { spub: keyOf("spub:caller").pub, extra: "mac" });
+    expect((await post(w, entry)).status).toBe(200);
+    expect(await standing(w, "mac")).toEqual({ me: "caller", member: true, role: "caller", roster: 200 });
+  });
+
+  test("a caller key that the owner signed in without a claim has no device, and the fleet's own token is no device", async () => {
+    const { w, chain } = await signedFleet();
+    const entry = chain.make("caller", { spub: keyOf("a-caller").pub, extra: "ci" });
+    expect((await post(w, entry)).status).toBe(200);
+    chain.accept(entry);
+    expect(w.data.get("callerDevices")).toBeUndefined();
+    await postInvite(w, chain, "inv-c", { role: "caller" });
+    expect((await postClaim(w, chain, "inv-c", "acme", { role: "caller" })).status).toBe(200);
+    expect(w.data.get("callerDevices")).toBeUndefined();
+  });
+
+  test("two machines behind one device are both its callers, and one leaving keeps the other", async () => {
+    const { w, chain } = await signedFleet();
+    await postInvite(w, chain, "inv-1", { role: "caller" });
+    expect((await postClaim(w, chain, "inv-1", "shared", { role: "caller", spub: "spub:one" })).status).toBe(200);
+    await postInvite(w, chain, "inv-2", { role: "caller", at: Date.now() + 2000 });
+    expect((await postClaim(w, chain, "inv-2", "shared", { role: "caller", spub: "spub:two", at: Date.now() + 3000 })).status).toBe(200);
+    expect((await standing(w, "shared")).me).toBe("caller");
+    expect((await post(w, chain.make("caller-remove", { spub: keyOf("spub:one").pub }))).status).toBe(200);
+    expect((await standing(w, "shared")).me).toBe("caller");
+  });
+});
+
+describe("a held invite that was claimed", () => {
+  const readFor = (w: World, name: string, device = "stranger") => call(w, "/roster?invite=" + keyOf(name).pub, device, "device", {}, "GET");
+
+  test("★ is said to be used, and by whom, to whoever reads the roster behind the code, before and after the owner admits the claim; one never made is not", async () => {
+    const { w, chain } = await signedFleet({ head: 2 });
+    await call(w, "/invite", "opdev", "admin", { held: heldInvite(w, chain, "held-1") });
+    expect((await readFor(w, "held-1")).status).toBe(200);
+    expect((await claimHeld(w, heldClaim(chain, "held-1", { device: "joiner" }), "joiner")).status).toBe(202);
+    const waiting = await readFor(w, "held-1", "latecomer");
+    expect([waiting.status, waiting.json.code, waiting.json.by]).toEqual([409, "invite-used", "joiner"]);
+    const add = chain.make("add", { device: "joiner", xpub: xpubOf("joiner"), spub: keyOf("spub:joiner").pub, role: "member", seqAt: 2 });
+    expect((await post(w, add)).status).toBe(200);
+    const admitted = await readFor(w, "held-1", "latecomer");
+    expect([admitted.status, admitted.json.code, admitted.json.by]).toEqual([409, "invite-used", "joiner"]);
+    const never = await readFor(w, "never-made", "latecomer");
+    expect([never.status, never.json.code]).toEqual([404, "no-such-invite"]);
+    // A claim of it says so too.
+    const second = await claimHeld(w, heldClaim(chain, "held-1", { device: "other", spub: "spub:other" }), "other");
+    expect([second.status, second.json.code]).toEqual([409, "invite-used"]);
+  });
+
+  test("★ of a caller invite is used by a caller key (no device is named), and is forgotten when it would have ended", async () => {
+    const { w, chain } = await signedFleet();
+    await call(w, "/invite", "opdev", "admin", { held: heldInvite(w, chain, "held-c", { role: "caller", ttlMs: 600_000 }) });
+    expect((await claimHeld(w, heldClaim(chain, "held-c", { role: "caller" }), "mac")).status).toBe(202);
+    const used = await readFor(w, "held-c");
+    expect([used.status, used.json.code, used.json.by, used.json.held]).toEqual([409, "invite-used", undefined, true]);
+    setSystemTime(new Date(NOW.getTime() + 11 * 60_000));
+    const later = await readFor(w, "held-c");
+    expect([later.status, later.json.code]).toEqual([404, "no-such-invite"]);
+  });
+
+  test("a withdrawn held invite is not a used one", async () => {
+    const { w, chain } = await signedFleet();
+    await call(w, "/invite", "opdev", "admin", { held: heldInvite(w, chain, "held-w") });
+    expect((await call(w, "/invite?pub=" + keyOf("held-w").pub, "opdev", "admin", {}, "DELETE")).json.removed).toBe(true);
+    expect((await readFor(w, "held-w")).json.code).toBe("no-such-invite");
+  });
+});

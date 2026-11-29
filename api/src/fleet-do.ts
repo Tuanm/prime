@@ -17,6 +17,7 @@ import {
   type HeldInviteRecord,
   type Invite,
   type KeyProof,
+  type HeldUsedRecord,
   type Member,
   type PendingCaller,
   type PendingRequest,
@@ -188,6 +189,10 @@ const STORING_GRACE_MS = 60_000;
 const STORING_MAX_ENTRIES = 64;
 // How many keys the gateway's sweep may ask about at once (a member asks about 8).
 const SWEEP_ASK_MAX = 1000;
+/** How many claimed held invites are remembered as used. */
+const HELD_USED_MAX = 200;
+/** How many caller keys one device is remembered to have presented. */
+const CALLER_KEYS_PER_DEVICE = 8;
 const LEFT_KEYS_KEPT = 256;
 const EMPTY_HEAD: Head = { seq: 0, manifestKey: "", manifestHash: "", epoch: 0 };
 
@@ -557,7 +562,9 @@ export class FleetDO implements DurableObject {
     await this.storage.delete("roster");
     await this.storage.delete("rosterMode");
     await this.storage.delete("heldInvites");
+    await this.storage.delete("heldUsed");
     await this.storage.delete("pendingCallers");
+    await this.storage.delete("callerDevices");
     await this.storage.delete("inviteRegs");
     await this.storage.delete("fence");
     this.signedMemo = false;
@@ -643,13 +650,16 @@ export class FleetDO implements DurableObject {
     }
     if (caller.kind !== "device") return this.deny();
     const members = await this.members();
-    if (!members[caller.deviceId]) return Response.json({ member: false, primary: null });
+    // A caller (a machine that joined with a caller invite) is no member, and the gateway may relay its calls: the primary decides, from
+    // its roster, whether the key that signed one is let in. It reads and writes nothing else of the fleet.
+    const asCaller = !members[caller.deviceId] && (await this.callerDeviceLive(caller.deviceId, request.headers.get("x-prime-fleet") ?? ""));
+    if (!members[caller.deviceId] && !asCaller) return Response.json({ member: false, primary: null });
     // A viewer cannot make the fleet's tools be called: the gateway refuses it before it asks the primary.
-    const viewer = members[caller.deviceId]!.role === "viewer";
+    const viewer = members[caller.deviceId]?.role === "viewer";
     if (!viewer) await this.auditRelay(caller, request, held ? held.holder : null);
     return Response.json({
       member: true,
-      ...(viewer ? { role: "viewer" } : {}),
+      ...(viewer ? { role: "viewer" } : asCaller ? { role: "caller" } : {}),
       primary: held ? held.holder : null,
       epoch: held ? held.epoch : 0,
       ...(held?.since !== undefined ? { since: held.since } : {}),
@@ -1237,7 +1247,7 @@ export class FleetDO implements DurableObject {
     if (path === "/revoke" && request.method === "POST") return this.revoke(caller, body);
     if (path === "/members" && request.method === "GET") return this.listMembers(caller);
     if (path === "/pending" && request.method === "GET") return this.listPending(caller);
-    if (path === "/me" && request.method === "GET") return this.me(caller);
+    if (path === "/me" && request.method === "GET") return this.me(caller, named);
     if (path === "/role") return this.role(caller);
     if (path === "/primary" && request.method === "GET") return this.primary(caller, request);
     if (path === "/reap" && request.method === "POST") return this.reap(caller);
@@ -1548,6 +1558,24 @@ export class FleetDO implements DurableObject {
   /** The held invites that wait to be claimed: by invite key. */
   private async heldInvites(): Promise<Record<string, HeldInviteRecord>> {
     return (await this.storage.get<Record<string, HeldInviteRecord>>("heldInvites")) ?? {};
+  }
+
+  /**
+   * The held invites that were claimed, until they would have ended: a claim takes its invite out of `heldInvites`, and without this a second
+   * machine that read the roster behind the same code could not be told that the code was used (it looked like one never made).
+   */
+  private async heldUsed(): Promise<Record<string, HeldUsedRecord>> {
+    return (await this.storage.get<Record<string, HeldUsedRecord>>("heldUsed")) ?? {};
+  }
+
+  private async noteHeldUsed(pub: string, used: HeldUsedRecord): Promise<void> {
+    const all = await this.heldUsed();
+    const now = Date.now();
+    for (const [k, r] of Object.entries(all)) if (r.exp <= now) delete all[k];
+    all[pub] = used;
+    // Bounded: the invites that may be open at once are few, and the oldest to end goes first if there are more.
+    const kept = Object.entries(all).sort((a, b) => b[1].exp - a[1].exp).slice(0, HELD_USED_MAX);
+    await this.storage.put("heldUsed", Object.fromEntries(kept));
   }
 
   /** How many invites are open now: unused, not withdrawn and not ended, in the chain and held. */
@@ -3019,6 +3047,36 @@ export class FleetDO implements DurableObject {
     else await this.storage.put("pendingCallers", waiting);
   }
 
+  /**
+   * The devices that presented the claim of a caller key, by the keys they presented. A caller is not a member, but the machine that calls
+   * the fleet reaches the gateway as some device, and the gateway must let that device ask the fleet who answers and relay the call. This is
+   * a transport credential and no more: whether the call runs is the primary's, which checks the caller's signature against the roster.
+   * A device is a caller's only while one of its keys is still a caller key of the chain (`callerDeviceLive`), so taking the key out of
+   * the roster takes the device's way in with it.
+   */
+  private async callerDevices(): Promise<Record<string, string[]>> {
+    return (await this.storage.get<Record<string, string[]>>("callerDevices")) ?? {};
+  }
+
+  private async noteCallerDevice(deviceId: string, spub: string, fleetId: string): Promise<void> {
+    // The fleet's own token is presented as the fleet: it is no device, and a holder of it has a way in of its own.
+    if (deviceId === "" || deviceId === fleetId) return;
+    const all = await this.callerDevices();
+    const keys = (all[deviceId] ?? []).filter((k) => k !== spub);
+    keys.push(spub);
+    all[deviceId] = keys.slice(-CALLER_KEYS_PER_DEVICE);
+    await this.storage.put("callerDevices", all);
+  }
+
+  /** Whether this device presented the claim of a caller key that the chain still lists. */
+  private async callerDeviceLive(deviceId: string, fleetId: string): Promise<boolean> {
+    if (deviceId === "") return false;
+    const keys = (await this.callerDevices())[deviceId];
+    if (!keys || keys.length === 0) return false;
+    const state = await this.chainState(fleetId);
+    return state !== null && keys.some((k) => state.callers.has(k));
+  }
+
   /** A refusal of a claim, with the code a joiner reads and what goes with it. */
   private claimRefusal(status: number, code: string, error: string, extra: Record<string, unknown> = {}): Response {
     return Response.json({ error, code, ...extra }, { status });
@@ -3153,6 +3211,7 @@ export class FleetDO implements DurableObject {
     if (role === "caller") {
       entries.push(signed);
       await this.storage.put("roster", entries);
+      await this.noteCallerDevice(caller.deviceId, e[9] as string, fleetId);
       await this.audit(caller, "caller-claimed", undefined, { n, via: "invite", ...(label !== undefined ? { label } : {}) });
       return { out: Response.json({ ok: true, status: "member", n, hash: next.head.hash, role }), announce: n };
     }
@@ -3194,8 +3253,9 @@ export class FleetDO implements DurableObject {
     const records = await this.heldInvites();
     const rec = records[invitePub];
     if (!rec) {
-      const taken = Object.values(pending).some((p) => p.invitePub === invitePub) || Object.values(waiting).some((p) => p.invitePub === invitePub);
-      return { out: taken ? this.claimRefusal(409, "invite-used", "this invite was used") : this.claimRefusal(404, "no-such-invite", "no such invite") };
+      const used = (await this.heldUsed())[invitePub];
+      const taken = used !== undefined || Object.values(pending).some((p) => p.invitePub === invitePub) || Object.values(waiting).some((p) => p.invitePub === invitePub);
+      return { out: taken ? this.claimRefusal(409, "invite-used", "this invite was used", { held: true, ...(used?.by ? { by: used.by } : {}) }) : this.claimRefusal(404, "no-such-invite", "no such invite") };
     }
     const form = rec.form as unknown[];
     const invite = { form: form as HeldInvite["form"], sig: rec.sig };
@@ -3223,6 +3283,7 @@ export class FleetDO implements DurableObject {
     if (Object.keys(pending).length + Object.keys(waiting).length >= MAX_PENDING) return { out: this.claimRefusal(429, "too-many-pending", "too many pending requests") };
     delete records[invitePub];
     await this.storage.put("heldInvites", records);
+    await this.noteHeldUsed(invitePub, { by: role === "caller" ? null : device, role, exp });
     const heldRow = { form: held.form as unknown[], sig: held.sig, pop: held.pop };
     if (role === "caller") {
       waiting[spub] = { spub, invitePub, ...(label ?? formLabel ? { label: (label ?? formLabel)! } : {}), claimedAt: now, by: caller.deviceId, held: heldRow };
@@ -3283,7 +3344,8 @@ export class FleetDO implements DurableObject {
     const asked = url.searchParams.get("invite");
     if (asked !== null) return this.rosterOfInvite(caller, asked, fleetId);
     // The operator, a member, or the device that runs the fleet (it has the owner's powers whether or not it is a member).
-    if (caller.kind !== "admin" && !(await this.members())[caller.deviceId] && !(await this.isOwnerDevice(caller.deviceId))) return this.deny();
+    // A caller reads it too: the chain is public material, and a machine that calls the fleet checks the replies it gets against it.
+    if (caller.kind !== "admin" && !(await this.members())[caller.deviceId] && !(await this.isOwnerDevice(caller.deviceId)) && !(await this.callerDeviceLive(caller.deviceId, fleetId))) return this.deny();
     const entries = (await this.storage.get<SignedEntry[]>("roster")) ?? [];
     const afterAsked = url.searchParams.get("after");
     const after = afterAsked !== null && Number.isSafeInteger(Number(afterAsked)) ? Number(afterAsked) : -1;
@@ -3321,7 +3383,15 @@ export class FleetDO implements DurableObject {
     const state = await foldTrusted(entries, fleetId, await this.incarnation());
     const inv = state?.invites.get(pub);
     const held = (await this.heldInvites())[pub];
-    if (!state || (!inv && !held)) return none();
+    if (!state) return none();
+    if (!inv && !held) {
+      // A held invite that was claimed is not open, and is not one that was never made: whoever holds the code is told which.
+      const used = (await this.heldUsed())[pub];
+      if (used !== undefined && used.exp > Date.now()) {
+        return Response.json({ error: "this invite was used", code: "invite-used", held: true, ...(used.by ? { by: used.by } : {}) }, { status: 409 });
+      }
+      return none();
+    }
     if (inv?.claimedBy) {
       return Response.json({ error: "this invite was used", code: "invite-used", by: inv.claimedBy.device, n: inv.claimedBy.n }, { status: 409 });
     }
@@ -3451,6 +3521,8 @@ export class FleetDO implements DurableObject {
         // A caller whose held claim waited for this entry is no longer waiting.
         const waiting = await this.pendingCallers();
         if (typeof e[9] === "string" && waiting[e[9]]) {
+          // The device that presented the claim is the caller's way to the fleet from now on.
+          await this.noteCallerDevice(waiting[e[9]]!.by, e[9], fleetId);
           delete waiting[e[9]];
           await this.putPendingCallers(waiting);
         }
@@ -3882,12 +3954,13 @@ export class FleetDO implements DurableObject {
     });
   }
 
-  private async me(caller: Caller): Promise<Response> {
+  private async me(caller: Caller, fleetId: string): Promise<Response> {
     if (caller.kind !== "device") return this.deny();
     const members = await this.members();
     const member = members[caller.deviceId];
     const pending = await this.joinRequests();
     if (member) return Response.json({ ok: true, status: "member", member, ...(pending[caller.deviceId]?.keyChange ? { keyChange: "pending" } : {}) });
+    if (await this.callerDeviceLive(caller.deviceId, fleetId)) return Response.json({ ok: true, status: "caller" });
     if (pending[caller.deviceId]) return Response.json({ ok: true, status: "pending" });
     return Response.json({ ok: true, status: "none" });
   }

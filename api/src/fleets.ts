@@ -335,6 +335,13 @@ export interface PendingCaller {
   held: { form: unknown[]; sig: string; pop: string };
 }
 
+/** What is remembered of a held invite that was claimed: the device that claimed it (null for a caller key), and when the invite would have ended. */
+export interface HeldUsedRecord {
+  by: string | null;
+  role: string;
+  exp: number;
+}
+
 /** An invite the owner signed in a form of its own that is not an entry of the roster (see fleet-invite.ts), waiting to be claimed. */
 export interface HeldInviteRecord {
   form: unknown[];
