@@ -2096,7 +2096,7 @@ describe("the lease the fleet reports", () => {
       s.loop.lastBootstrap = 1;
       s.loop.primary = true;
       await heartbeat(s.loop as never, () => undefined, 10_000_000);
-      expect(w.gateway.bootstrapBodies.at(-1)!.caps).toEqual(["meta2", "inline", "chunks", "epoch"]); // what this build reads
+      expect(w.gateway.bootstrapBodies.at(-1)!.caps).toEqual(["meta2", "inline", "chunks", "epoch", "invite1"]); // what this build reads
       const caps = MEMBER_CAPS as string[];
       caps.push("test1");
       try {
@@ -2105,7 +2105,7 @@ describe("the lease the fleet reports", () => {
       } finally {
         caps.pop();
       }
-      expect(w.gateway.bootstrapBodies.at(-1)!.caps).toEqual(["meta2", "inline", "chunks", "epoch", "test1"]);
+      expect(w.gateway.bootstrapBodies.at(-1)!.caps).toEqual(["meta2", "inline", "chunks", "epoch", "invite1", "test1"]);
     } finally {
       finish(w);
     }

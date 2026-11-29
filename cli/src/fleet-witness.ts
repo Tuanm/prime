@@ -11,7 +11,7 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 import type { MemberSignKey } from "./fleet-crypto.ts";
-import { entryBytes, mayCheckpointAt, type SignedEntry, type VerifiedRoster } from "./fleet-roster.ts";
+import { entryBytes, mayCheckpointAt, parseClaimExtra, type SignedEntry, type VerifiedRoster } from "./fleet-roster.ts";
 import { FleetTrust } from "./fleet-trust.ts";
 import { fetchHead, type FleetCredentials } from "./fleet-transport.ts";
 
@@ -48,6 +48,8 @@ export interface WitnessCheckpoint {
 
 export interface Proof {
   genesis?: SignedEntry["entry"];
+  /** Form 3: the owner's invite the claim in `entry` used. */
+  invite?: SignedEntry;
   entry: SignedEntry["entry"];
   sig: string;
   by?: string;
@@ -94,20 +96,28 @@ export function parseCheckpoint(raw: unknown): WitnessCheckpoint | null {
 }
 
 /**
- * What shows the witness that a key is a member's: the owner-signed `add` or `rotate` entry that names it (with the genesis, whose hash
- * is the fleet's name there), or a `rotate-self` entry with the key that held the device's place before. Undefined when the roster has none
- * (the key is then posted without, and is kept in the witness's small tier of signers it cannot vouch for).
+ * What shows the witness that a key is a member's, in the three forms it takes (api/witness/README.md):
+ *  1. the owner-signed `add` or `rotate` entry that names it (with the genesis, whose hash is the fleet's name there);
+ *  2. a `rotate-self` entry, with the key that held the device's place before;
+ *  3. for a member that joined with a code, its `claim` entry (signed by the invite key) with the owner's `invite` it used, and the genesis. The
+ *     witness only gives such a key a place a device has none of, and an owner's proof replaces it (a claim is no more than the code's secret).
+ * Undefined when the roster has none (the key is then posted without, and is kept in the witness's small tier of signers it cannot vouch for).
  */
 export function proofFor(v: VerifiedRoster, spub: string): Proof | undefined {
   for (let i = v.entries.length - 1; i >= 1; i--) {
     const { entry, sig } = v.entries[i]!;
     if (entry[9] !== spub) continue;
     if (entry[6] === "add" || entry[6] === "rotate") return { genesis: v.entries[0]!.entry, entry, sig };
+    if (entry[6] === "claim" && entry[10] !== "caller") {
+      const invitePub = parseClaimExtra(entry[12] as string | null)?.invitePub;
+      const invite = invitePub === undefined ? undefined : v.entries.find((s) => s.entry[6] === "invite" && s.entry[9] === invitePub);
+      if (invite !== undefined) return { genesis: v.entries[0]!.entry, invite, entry, sig };
+    }
     if (entry[6] === "rotate-self") {
       // The key that held the place of this device just before it.
       for (let j = i - 1; j >= 1; j--) {
         const before = v.entries[j]!.entry;
-        if (before[7] === entry[7] && before[9] !== null && before[9] !== spub && ["add", "rotate", "rotate-self"].includes(before[6] as string)) return { entry, sig, by: before[9] as string };
+        if (before[7] === entry[7] && before[9] !== null && before[9] !== spub && ["add", "rotate", "rotate-self", "claim"].includes(before[6] as string)) return { entry, sig, by: before[9] as string };
       }
     }
   }
