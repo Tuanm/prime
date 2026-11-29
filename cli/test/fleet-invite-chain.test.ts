@@ -232,6 +232,30 @@ describe("what each rule refuses, in its own words", () => {
     expect(err.message).toBe("entry 4 (uninvite) names an invite that entry 3 already used (dev-b)");
   });
 
+  test("★ an owner-rotate closes the open invites of the old owner; a used one stays used", () => {
+    const c = new Chain().add("dev-a");
+    const open = c.invite("o");
+    c.invite("u");
+    c.claim("u", { device: "dev-b" });
+    const next = generateOwnerKey();
+    c.push({ op: "owner-rotate", extra: next.publicKey });
+    expect(c.v.invites.get(open.pub)!.closedBy).toBe(5);
+    expect(c.v.invites.get(inviteKeyOf("u").publicKey)!.closedBy).toBeUndefined();
+    const ok = c.entries.slice();
+    c.claim("o", { device: "dev-c" });
+    const err = refused(c.entries);
+    expect(err.code).toBe("invite-withdrawn");
+    expect(err.message).toBe("entry 6 (claim) uses an invite that entry 5 withdrew");
+    // The new owner's own invite is claimable; the one the rotate closed is withdrawn for good.
+    const d = verifyChain(ok);
+    expect(d.owner).toBe(next.publicKey);
+    const e = new Chain().add("dev-a");
+    const inv = e.invite("o");
+    e.push({ op: "owner-rotate", extra: next.publicKey });
+    e.entries.push(signUninvite(next, positionAfter(e.v), { at: (e.at += 10), invitePub: inv.pub }));
+    expect(refused(e.entries).code).toBe("uninvite-twice");
+  });
+
   test("a claim is bound to its place: the same claim does not stand in another chain, another incarnation, or after another entry", () => {
     const c = new Chain().add("dev-a");
     c.invite("m");

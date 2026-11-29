@@ -574,6 +574,8 @@ export function verifyChain(chain: unknown[], options: VerifyOptions = {}): Veri
         if (!B64URL_32_RE.test(next)) throw new RosterError("entry " + i + " names a new owner key that is not a key");
         owner = next;
         usedKeys.add(next);
+        // The invites the old owner signed that nobody used end here: a new owner key is a decision about who may let machines in.
+        for (const inv of invites.values()) if (inv.claimedBy === undefined && inv.closedBy === undefined) inv.closedBy = i;
         break;
       }
       case "invite": {
