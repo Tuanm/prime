@@ -118,8 +118,13 @@ function fleetWorld(fleetId: string, env: Record<string, unknown>, keeps: Keeps)
   const sent: Array<Record<string, any>> = [];
   const state = {
     storage,
+    // As the platform does it: a callback that throws resets the object, and the caller gets the reset, not what was thrown.
     blockConcurrencyWhile: <T>(fn: () => Promise<T>): Promise<T> => {
-      const run = tail.then(fn, fn);
+      const guarded = (): Promise<T> =>
+        fn().catch(() => {
+          throw new Error("Durable Object reset because its code threw");
+        });
+      const run = tail.then(guarded, guarded);
       tail = run.catch(() => undefined);
       return run;
     },

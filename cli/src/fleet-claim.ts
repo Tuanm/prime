@@ -98,6 +98,8 @@ async function ask(creds: FleetCredentials, method: string, path: string, body?:
   try {
     json = JSON.parse(text);
   } catch {
+    // A page that is not JSON (the platform's error page, a proxy's) is the gateway failing, and none of it is worth showing.
+    if (/^\s*</.test(text)) throw new CliError("the gateway failed (HTTP " + res.status + ")", "Nothing was changed here. Run the command again; if it fails again, tell the operator of the gateway.");
     json = { error: text.slice(0, 200) };
   }
   return { status: res.status, json };

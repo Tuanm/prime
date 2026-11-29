@@ -346,6 +346,48 @@ describe("prime fleets invite and a machine that joins with the code", () => {
   });
 });
 
+describe("a claim the gateway cannot take", () => {
+  test("a caller key the roster lists already is refused in words (the machine that made the fleet claims its own invite)", async () => {
+    const { op, fleet } = await createdFleet();
+    await fleetsInvite(ctxOf(op, "invite", [fleet], { caller: true }));
+    const code = codeOf();
+    const m = machine([]);
+    m.config = { ...m.config, defaults: { gateway: gw.url } } as never;
+    usePrompts({ interactive: () => false, secret: async () => code });
+    // this machine's caller key is the one the roster lists from the start
+    const err = await fleetsJoin(ctxOf(m, "join", [], { code: "-", label: "acme-ai" })).then(
+      () => undefined,
+      (e: unknown) => e as Error,
+    );
+    expect(err?.message).toMatch(/already a key of this fleet/);
+    expect(err?.message).not.toContain("<");
+    expect((await chainOf(fleet)).ops).toEqual(["genesis", "caller", "invite"]);
+  });
+
+  test("an error page that is not JSON is said as the gateway failing, with its status, and none of the page", async () => {
+    const { op, fleet } = await createdFleet();
+    await fleetsInvite(ctxOf(op, "invite", [fleet], { caller: true }));
+    const code = codeOf();
+    const parsed = parseInviteCodeV1(code);
+    const dev = gw.device();
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/claim")) return new Response("<!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\"> <![endif]-->", { status: 500, headers: { "content-type": "text/html" } });
+      return real(input, init);
+    }) as typeof fetch;
+    try {
+      const err = await claimInvite({ creds: { gateway: gw.url, deviceId: dev.deviceId, deviceToken: dev.token }, code: parsed, keysFor: () => callerClaimKeys() }).then(
+        () => undefined,
+        (e: unknown) => e as Error,
+      );
+      expect(err?.message).toBe("the gateway failed (HTTP 500)");
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+});
+
 describe("a gateway that cannot take invites as entries: the invite is held", () => {
   test("flag off: one line is printed, the code is held, and the claim is admitted by the waiting command with an `add` (old ops only)", async () => {
     gw.env.FLEET_SIGNED_INVITES = "";
