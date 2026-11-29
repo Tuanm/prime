@@ -20,6 +20,11 @@
  * What is decided here is only whether an entry may follow the chain (shape, position, hash, signer, and that it does
  * something that can be done). Whether the fleet's own state agrees with it (a request that is waiting, a fence) is the
  * object's to decide.
+ *
+ * A chain can also hold an owner-signed `invite` (the public half of a key only the invite code's secret can make), the
+ * `claim` of it, signed by that key, and an `uninvite`. The rules (R1-R8 of the design) are the CLI's `verifyChain`'s, and
+ * the shared vectors (witness/test/vectors/invite-claim.json) hold both to the same answers, with the same code for each
+ * refusal. The held forms of an invite and of a claim are other forms, never entries (see fleet-invite.ts).
  */
 
 export const ROSTER_TAG = "prime-roster-v1";
@@ -35,8 +40,10 @@ export interface SignedEntry {
   sig: string;
 }
 
-export type RosterOp = "genesis" | "add" | "remove" | "rotate" | "rotate-self" | "role" | "caller" | "caller-remove" | "owner-rotate";
+export type RosterOp = "genesis" | "add" | "remove" | "rotate" | "rotate-self" | "role" | "caller" | "caller-remove" | "owner-rotate" | "invite" | "claim" | "uninvite";
 export type RosterRole = "owner" | "member" | "viewer";
+/** What an invite is for, and the claim of it: `caller` is no place in the fleet but a key that may call it. */
+export type InviteRole = "member" | "viewer" | "caller";
 
 /** An entry the chain cannot take: what is wrong with it, and the status to answer. */
 export class RosterRefusal extends Error {
@@ -50,8 +57,19 @@ export class RosterRefusal extends Error {
   }
 }
 
-const OPS: ReadonlySet<string> = new Set(["genesis", "add", "remove", "rotate", "rotate-self", "role", "caller", "caller-remove", "owner-rotate"]);
-const ROLES: ReadonlySet<string> = new Set(["owner", "member", "viewer"]);
+const OPS: ReadonlySet<string> = new Set(["genesis", "add", "remove", "rotate", "rotate-self", "role", "caller", "caller-remove", "owner-rotate", "invite", "claim", "uninvite"]);
+const ROLES: ReadonlySet<string> = new Set(["owner", "member", "viewer", "caller"]);
+const INVITE_ROLES: ReadonlySet<string> = new Set(["member", "viewer", "caller"]);
+/** The tags of the held invite and the held claim: forms that are signed like an entry and are never one. */
+const HELD_TAGS: ReadonlySet<string> = new Set(["prime-invite-held-v1", "prime-claim-held-v1"]);
+/** `inv1:<expMs>`, and after a ";" the https origin of the witness the joiner posts to. */
+const INVITE_EXTRA_RE = /^inv1:(\d{1,15})(?:;(https:\/\/[A-Za-z0-9.-]{1,200}(?::\d{1,5})?))?$/;
+/** `c1:<invitePub>:<pop>`, and for a caller `:<label>` (the label, when there is one, is part of what the pop signs). */
+const CLAIM_EXTRA_RE = /^c1:([A-Za-z0-9_-]{43}):([A-Za-z0-9_-]{86})(?::([A-Za-z0-9._-]{0,60}))?$/;
+/** How long an invite may be valid, at most. */
+export const INVITE_MAX_MS = 3_600_000;
+/** The domain of the proof of possession of a claim (see `popBytes`). */
+export const POP_TAG = "prime-claim-pop-v1";
 const TOKEN_RE = /^[A-Za-z0-9._~:+=/-]{1,128}$/;
 const B64URL_32_RE = /^[A-Za-z0-9_-]{43}$/;
 const B64URL_64_RE = /^[A-Za-z0-9_-]{86}$/;
@@ -73,7 +91,7 @@ const text = new TextEncoder();
 /** What is hashed and signed of an entry. */
 export const entryBytes = (entry: readonly unknown[]): Uint8Array => text.encode(JSON.stringify(entry));
 
-function fromB64url(s: string, bytes: number): Uint8Array | null {
+export function fromB64url(s: string, bytes: number): Uint8Array | null {
   if (!/^[A-Za-z0-9_-]+$/.test(s)) return null;
   try {
     const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
@@ -84,17 +102,23 @@ function fromB64url(s: string, bytes: number): Uint8Array | null {
   }
 }
 
-const toB64url = (bytes: ArrayBuffer | Uint8Array): string => {
+export const toB64url = (bytes: ArrayBuffer | Uint8Array): string => {
   let s = "";
   for (const b of bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 };
+
+/** A refusal of a form, with the short name of the rule (the shared vectors list one for every refusal). */
+const refuse = (message: string, code: string, status = 400): RosterRefusal => new RosterRefusal(message, status, { code });
 
 /** The entry and signature of a body, or why it is not one. Only the form is checked here. */
 export function parseSigned(value: unknown): SignedEntry {
   const v = value as { entry?: unknown; sig?: unknown } | null;
   if (typeof v !== "object" || v === null || Array.isArray(v)) throw new RosterRefusal("a signed entry is {entry, sig}");
   const e = v.entry;
+  if (Array.isArray(e) && typeof e[0] === "string" && HELD_TAGS.has(e[0])) {
+    throw refuse("this is a held " + (e[0] === "prime-invite-held-v1" ? "invite" : "claim") + ", a form of its own that the owner signs for its own records: it is never an entry of a roster", "held-form");
+  }
   if (!Array.isArray(e) || e.length !== 13) throw new RosterRefusal("a roster entry has 13 elements");
   for (const x of e) {
     const ok = x === null || (typeof x === "string" && x.length <= 256) || (typeof x === "number" && Number.isSafeInteger(x));
@@ -108,26 +132,97 @@ export function parseSigned(value: unknown): SignedEntry {
   if (typeof e[5] !== "number" || e[5] < 0) throw new RosterRefusal("at is a time in milliseconds");
   if (typeof e[OP] !== "string" || !OPS.has(e[OP])) throw new RosterRefusal("unknown operation " + JSON.stringify(e[OP]));
   if (e[DEVICE] !== null && (typeof e[DEVICE] !== "string" || !TOKEN_RE.test(e[DEVICE]))) throw new RosterRefusal("device is not a name");
-  if (e[XPUB] !== null && (typeof e[XPUB] !== "string" || !XPUB_RE.test(e[XPUB]))) throw new RosterRefusal("xpub is not a member's key");
   if (e[SPUB] !== null && (typeof e[SPUB] !== "string" || !B64URL_32_RE.test(e[SPUB]))) throw new RosterRefusal("spub is not a base64url Ed25519 key of 32 bytes");
   if (e[ROLE] !== null && (typeof e[ROLE] !== "string" || !ROLES.has(e[ROLE]))) throw new RosterRefusal("role is owner, member or viewer");
   if (e[SEQ_AT] !== null && (typeof e[SEQ_AT] !== "number" || e[SEQ_AT] < 0)) throw new RosterRefusal("seqAt is a sequence");
+  if (e[ROLE] === "caller" && e[OP] !== "invite" && e[OP] !== "claim") {
+    throw refuse("the role caller is only for an invite and the claim of one: a caller key is not a place in the fleet", "caller-role-misplaced");
+  }
+  checkInviteForms(e as RosterEntry);
+  if (e[XPUB] !== null && (typeof e[XPUB] !== "string" || !XPUB_RE.test(e[XPUB]))) throw new RosterRefusal("xpub is not a member's key");
   if (typeof v.sig !== "string" || !B64URL_64_RE.test(v.sig)) throw new RosterRefusal("a signature is base64url of 64 bytes");
   return { entry: e as RosterEntry, sig: v.sig };
 }
 
-/** Whether `sig` is the Ed25519 signature of the key `pub` (base64url of 32 raw bytes) over the entry. */
-export async function verifyEntry(entry: RosterEntry, sig: string, pub: string): Promise<boolean> {
+/** The parts of an invite, a claim and an uninvite that are fixed by their form (what the chain does with them is `extend`'s). */
+function checkInviteForms(e: RosterEntry): void {
+  const op = e[OP];
+  if (op !== "invite" && op !== "claim" && op !== "uninvite") return;
+  const role = e[ROLE];
+  if (op === "invite") {
+    if (e[DEVICE] !== null || e[XPUB] !== null) throw refuse("an invite names no device and no key (xpub): the joiner brings them", "invite-fields");
+    if (e[SPUB] === null) throw refuse("an invite has no invite key (spub)", "invite-fields");
+    if (role === null || !INVITE_ROLES.has(role as string)) throw refuse("an invite is for the role member, viewer or caller", "invite-role");
+    if (e[EXTRA] === null || !INVITE_EXTRA_RE.test(e[EXTRA] as string)) throw refuse("the extra of an invite is inv1:<expiry in ms> and, optionally, ;<https origin of the witness>", "invite-extra");
+    if (role === "caller" ? e[SEQ_AT] !== null : e[SEQ_AT] === null) throw refuse("the seqAt of an invite is a sequence for a member or viewer and nothing for a caller", "invite-seqat");
+    return;
+  }
+  if (op === "uninvite") {
+    if (e[DEVICE] !== null || e[XPUB] !== null || role !== null || e[SEQ_AT] !== null || e[EXTRA] !== null) throw refuse("an uninvite names only the invite key (spub)", "uninvite-fields");
+    if (e[SPUB] === null) throw refuse("an uninvite names the invite key (spub)", "uninvite-fields");
+    return;
+  }
+  const extra = e[EXTRA] === null ? null : CLAIM_EXTRA_RE.exec(e[EXTRA] as string);
+  if (extra === null) throw refuse("the extra of a claim is c1:<invite key>:<proof of possession>, and for a caller :<label>", "claim-extra");
+  if (role === null || !INVITE_ROLES.has(role as string)) throw refuse("a claim is for the role member, viewer or caller", "claim-role");
+  if (e[SPUB] === null) throw refuse("a claim has no key (spub)", "claim-fields");
+  if (role === "caller") {
+    if (e[DEVICE] !== null || e[XPUB] !== null || e[SEQ_AT] !== null) throw refuse("the claim of a caller invite names no device, key (xpub) or seqAt: it adds a key that may call the fleet", "claim-fields");
+  } else {
+    if (e[DEVICE] === null || e[XPUB] === null || e[SEQ_AT] === null) throw refuse("the claim of a member or viewer invite names a device, a key (xpub) and a seqAt", "claim-fields");
+    if (!XPUB_RE.test(e[XPUB] as string)) throw refuse("the key (xpub) of a claim is not a member's key (base64 of 32 bytes)", "claim-xpub");
+    if (extra[3] !== undefined) throw refuse("only the claim of a caller invite has a label", "claim-fields");
+  }
+}
+
+/** The pieces of a claim's extra, or null: the invite key, the proof of possession and the label of a caller (null when there is none). */
+export function parseClaimExtra(extra: string | null): { invitePub: string; pop: string; label: string | null } | null {
+  const m = extra === null ? null : CLAIM_EXTRA_RE.exec(extra);
+  return m === null ? null : { invitePub: m[1]!, pop: m[2]!, label: m[3] ?? null };
+}
+
+/** The pieces of an invite's extra, or null: when it ends, and the witness it names. */
+export function parseInviteExtra(extra: string | null): { exp: number; witness?: string } | null {
+  const m = extra === null ? null : INVITE_EXTRA_RE.exec(extra);
+  if (m === null) return null;
+  const exp = Number(m[1]);
+  return Number.isSafeInteger(exp) ? { exp, ...(m[2] !== undefined ? { witness: m[2] } : {}) } : null;
+}
+
+/** What a claim's key signs to show it holds the private half (it is of no other form, so no signature of another kind can stand for it). */
+export interface PopFields {
+  fleet: string;
+  incarnation: string;
+  invitePub: string;
+  device: string | null;
+  xpub: string | null;
+  spub: string;
+  role: string;
+  label: string | null;
+}
+
+export function popBytes(f: PopFields): Uint8Array {
+  return text.encode(JSON.stringify([POP_TAG, f.fleet, f.incarnation, f.invitePub, f.device, f.xpub, f.spub, f.role, f.label]));
+}
+
+/** Whether `sig` (base64url of 64 bytes) is the Ed25519 signature of the key `pub` (base64url of 32) over these bytes. */
+export async function verifyBytes(message: Uint8Array, sig: string, pub: string): Promise<boolean> {
   const key = fromB64url(pub, 32);
   const signature = fromB64url(sig, 64);
   if (!key || !signature) return false;
   try {
     const imported = await crypto.subtle.importKey("raw", key as BufferSource, "Ed25519", false, ["verify"]);
-    return await crypto.subtle.verify("Ed25519", imported, signature as BufferSource, entryBytes(entry) as BufferSource);
+    return await crypto.subtle.verify("Ed25519", imported, signature as BufferSource, message as BufferSource);
   } catch {
     return false;
   }
 }
+
+/** Whether `pop` is the signature of the key `spub` over these fields. */
+export const verifyPop = (f: PopFields, pop: string, spub: string): Promise<boolean> => verifyBytes(popBytes(f), pop, spub);
+
+/** Whether `sig` is the Ed25519 signature of the key `pub` (base64url of 32 raw bytes) over the entry. */
+export const verifyEntry = (entry: RosterEntry, sig: string, pub: string): Promise<boolean> => verifyBytes(entryBytes(entry), sig, pub);
 
 /** What the entry after this one carries as its prevHash: sha256 of the entry's bytes and the 64 raw bytes of its signature. */
 export async function entryHash(signed: SignedEntry): Promise<string> {
@@ -154,6 +249,26 @@ export interface Tenure {
   n: number;
 }
 
+/** An invite the chain holds, and what became of it. */
+export interface InviteInfo {
+  /** The entry that made it. */
+  n: number;
+  /** The invite key (base64url of the raw 32 bytes): what the code's secret derives. */
+  pub: string;
+  role: InviteRole;
+  at: number;
+  /** When it ends, as the owner signed it (ms). */
+  exp: number;
+  /** For a member or viewer: the head sequence the owner read; a claim is at or above it. null for a caller. */
+  seqAt: number | null;
+  /** The origin of the witness the owner named for the joiner, if it did. */
+  witness?: string;
+  /** The claim that used it: the entry, and the device (null for a caller key). */
+  claimedBy?: { n: number; device: string | null };
+  /** The entry that withdrew it: an uninvite, or an owner-rotate. */
+  closedBy?: number;
+}
+
 /** What a chain says now. */
 export interface ChainState {
   fleet: string;
@@ -166,6 +281,18 @@ export interface ChainState {
   live: Map<string, Tenure>;
   /** Caller keys (spub), by label. */
   callers: Map<string, string>;
+  /** The invites the chain holds, by invite key, with what became of each. */
+  invites: Map<string, InviteInfo>;
+  /**
+   * Every key that has stood for something in the chain: an owner key, a member's or a caller's, an invite's. An invite and a claim
+   * bring keys that none of those may be: a key that everybody who saw a code can make must never be a member's.
+   */
+  usedKeys: Set<string>;
+  /**
+   * The latest `at` of any entry but a member's own key change (rotate-self), which is signed with the member's clock, and is no
+   * one's to push the others' with. An invite or a claim is not earlier than it, so an entry after an invite's end ends it for good.
+   */
+  maxAt: number;
 }
 
 /** The state a genesis entry starts: it must name an owner key and be signed by it. */
@@ -178,7 +305,18 @@ export async function begin(signed: SignedEntry, fleet: string, incarnation: str
   // Bound to this fleet object, so that the chain of an earlier fleet of the name cannot be put under this one.
   if (g[2] !== incarnation) throw new RosterRefusal("the genesis entry is of another incarnation of this fleet than this one (" + incarnation + ")");
   if (!(await verifyEntry(g, signed.sig, owner))) throw new RosterRefusal("the genesis entry is not signed by the owner key it names", 401);
-  return { fleet, incarnation, owner, genesisOwner: owner, head: { n: 0, hash: await entryHash(signed) }, live: new Map(), callers: new Map() };
+  return {
+    fleet,
+    incarnation,
+    owner,
+    genesisOwner: owner,
+    head: { n: 0, hash: await entryHash(signed) },
+    live: new Map(),
+    callers: new Map(),
+    invites: new Map(),
+    usedKeys: new Set([owner]),
+    maxAt: g[5] as number,
+  };
 }
 
 const needStr = (value: Scalar, what: string, op: string): string => {
@@ -190,11 +328,14 @@ const needNum = (value: Scalar, what: string, op: string): number => {
   return value;
 };
 
+/** Who an invite was claimed by, as the words of a refusal say it. */
+const byWords = (c: { n: number; device: string | null }): string => "entry " + c.n + (c.device !== null ? " (" + c.device + ")" : "");
+
 /**
  * The state after one more entry, or a refusal: it has the next position, names the hash of the head, is of this fleet and
- * incarnation, is signed by the owner key (or, for a rotate-self, by the key the device holds its place with), and does
- * something that can be done (adds a device that is not there, removes one that is). `trusted` skips the signature, for an
- * entry that was checked when it was stored.
+ * incarnation, is signed by the owner key (or, for a rotate-self, by the key the device holds its place with; for a claim, by the
+ * invite key it names), and does something that can be done (adds a device that is not there, removes one that is; uses an invite
+ * once, inside the time the owner signed). `trusted` skips the signatures, for an entry that was checked when it was stored.
  */
 export async function extend(state: ChainState, signed: SignedEntry, trusted = false): Promise<ChainState> {
   const e = signed.entry;
@@ -206,13 +347,30 @@ export async function extend(state: ChainState, signed: SignedEntry, trusted = f
 
   const device = e[DEVICE] as string | null;
   const current = device !== null ? state.live.get(device) : undefined;
-  const signer = op === "rotate-self" ? (current?.spub ?? null) : state.owner;
+  const at = e[5] as number;
+  let signer: string | null;
+  if (op === "rotate-self") signer = current?.spub ?? null;
+  else if (op === "claim") {
+    // R2, R3: a claim is signed by the key of an invite that came before it.
+    const named = parseClaimExtra(e[EXTRA] as string | null)?.invitePub ?? "";
+    if (!state.invites.has(named)) throw refuse("the claim names an invite key that no earlier entry made an invite of", "claim-no-invite", 409);
+    signer = named;
+  } else signer = state.owner;
   if (!trusted && (signer === null || !(await verifyEntry(e, signed.sig, signer)))) {
-    throw new RosterRefusal("the entry (" + op + ") is not signed by " + (op === "rotate-self" ? "the key the device holds its place with" : "the owner key"), 401);
+    throw refuse(
+      "the entry (" + op + ") is not signed by " + (op === "rotate-self" ? "the key the device holds its place with" : op === "claim" ? "the invite key it names" : "the owner key"),
+      op === "claim" ? "claim-bad-sig" : "bad-signature",
+      401,
+    );
   }
 
   const live = new Map(state.live);
   const callers = new Map(state.callers);
+  let invites = state.invites;
+  let usedKeys = state.usedKeys;
+  // Copied when first changed: a chain is folded often, and most entries touch neither.
+  const ownInvites = (): Map<string, InviteInfo> => (invites === state.invites ? (invites = new Map([...invites].map(([k, v]) => [k, { ...v }]))) : invites);
+  const ownUsed = (): Set<string> => (usedKeys === state.usedKeys ? (usedKeys = new Set(usedKeys)) : usedKeys);
   let owner = state.owner;
   switch (op) {
     case "add": {
@@ -220,9 +378,10 @@ export async function extend(state: ChainState, signed: SignedEntry, trusted = f
       const role = needStr(e[ROLE], "role", op);
       const xpub = needStr(e[XPUB], "key (xpub)", op);
       const from = needNum(e[SEQ_AT], "seqAt", op);
-      needStr(e[SPUB], "signing key (spub)", op);
+      const spub = needStr(e[SPUB], "signing key (spub)", op);
       if (live.has(d)) throw new RosterRefusal("the entry adds " + d + ", which is a member already", 409);
-      live.set(d, { device: d, xpub, spub: e[SPUB] as string, role: role as RosterRole, from, n: e[N] as number });
+      live.set(d, { device: d, xpub, spub, role: role as RosterRole, from, n: e[N] as number });
+      ownUsed().add(spub);
       break;
     }
     case "remove": {
@@ -248,6 +407,7 @@ export async function extend(state: ChainState, signed: SignedEntry, trusted = f
         xpub = needStr(e[XPUB], "key (xpub)", op);
       }
       live.set(d, { device: d, xpub, spub, role: current.role, from, n: e[N] as number });
+      ownUsed().add(spub);
       break;
     }
     case "role": {
@@ -262,6 +422,7 @@ export async function extend(state: ChainState, signed: SignedEntry, trusted = f
     case "caller": {
       const key = needStr(e[SPUB], "key (spub)", op);
       callers.set(key, typeof e[EXTRA] === "string" ? e[EXTRA] : "");
+      ownUsed().add(key);
       break;
     }
     case "caller-remove": {
@@ -273,10 +434,84 @@ export async function extend(state: ChainState, signed: SignedEntry, trusted = f
       const next = needStr(e[EXTRA], "new owner key (extra)", op);
       if (typeof next !== "string" || !B64URL_32_RE.test(next)) throw new RosterRefusal("the entry names a new owner key that is not a key");
       owner = next;
+      ownUsed().add(next);
+      // R7b: the invites the old owner signed that nobody used end here: a new owner key is a decision about who may let machines in.
+      for (const inv of ownInvites().values()) if (inv.claimedBy === undefined && inv.closedBy === undefined) inv.closedBy = e[N] as number;
+      break;
+    }
+    case "invite": {
+      // R1 (the form is parseSigned's)
+      const pub = needStr(e[SPUB], "invite key (spub)", op);
+      const role = e[ROLE] as InviteRole;
+      const x = parseInviteExtra(e[EXTRA] as string | null)!;
+      if (!(at < x.exp && x.exp <= at + INVITE_MAX_MS)) {
+        throw refuse("the invite ends at " + x.exp + ", and an invite lasts more than 0 and at most " + INVITE_MAX_MS / 60_000 + " minutes from the time it was signed (" + at + ")", "invite-expiry");
+      }
+      if (at < state.maxAt) throw refuse("the invite is dated " + at + ", before an earlier entry (" + state.maxAt + "): an invite is not earlier than what came before it", "invite-before-maxat");
+      if (state.usedKeys.has(pub)) throw refuse("the invite key is already a key of this fleet (an owner's, a member's, a caller's or another invite's)", "invite-key-reused");
+      ownInvites().set(pub, { n: e[N] as number, pub, role, at, exp: x.exp, seqAt: e[SEQ_AT] as number | null, ...(x.witness !== undefined ? { witness: x.witness } : {}) });
+      ownUsed().add(pub);
+      break;
+    }
+    case "claim": {
+      const { invitePub, pop, label } = parseClaimExtra(e[EXTRA] as string | null)!;
+      const inv = state.invites.get(invitePub)!;
+      const spub = needStr(e[SPUB], "key (spub)", op);
+      const role = e[ROLE] as InviteRole;
+      // R3 the proof that the claim's key is held by the one who made the claim.
+      if (!trusted && !(await verifyPop({ fleet: state.fleet, incarnation: state.incarnation, invitePub, device, xpub: e[XPUB] as string | null, spub, role, label }, pop, spub))) {
+        throw refuse("the claim does not carry the proof that its key (spub) is held by the one who claims", "claim-bad-pop", 401);
+      }
+      // R4 once, and not after the owner withdrew it.
+      if (inv.claimedBy !== undefined) throw refuse("the claim uses an invite that " + byWords(inv.claimedBy) + " already used", "invite-used", 409);
+      if (inv.closedBy !== undefined) throw refuse("the claim uses an invite that entry " + inv.closedBy + " withdrew", "invite-withdrawn", 409);
+      // R5 within the time the owner signed, and not after an entry that is later than it.
+      if (at <= inv.at) throw refuse("the claim is dated " + at + ", not after its invite (" + inv.at + ")", "claim-before-invite");
+      if (at > inv.exp) throw refuse("the claim is dated " + at + ", after its invite ended (" + inv.exp + ")", "claim-expired");
+      if (at < state.maxAt) {
+        throw state.maxAt > inv.exp
+          ? refuse("the claim uses an invite that ended at " + inv.exp + ": an entry dated " + state.maxAt + " came after that", "invite-dead", 409)
+          : refuse("the claim is dated " + at + ", before an earlier entry (" + state.maxAt + ")", "claim-before-maxat");
+      }
+      // R6 the role, and what it brings.
+      if (role !== inv.role) throw refuse("the claim is for the role " + role + ", and its invite is for " + inv.role, "claim-role-mismatch");
+      if (spub === invitePub) throw refuse("the claim has the invite key as its own key (spub): the key a code makes is known to whoever saw the code", "claim-spub-is-invite-key");
+      if (state.usedKeys.has(spub)) throw refuse("the claim has a key (spub) that is already a key of this fleet (an owner's, a member's, a caller's or an invite's)", "claim-key-reused");
+      if (role === "caller") {
+        callers.set(spub, label ?? "");
+        ownInvites().get(invitePub)!.claimedBy = { n: e[N] as number, device: null };
+      } else {
+        const d = needStr(device, "device", op);
+        const from = needNum(e[SEQ_AT], "seqAt", op);
+        if (live.has(d)) throw refuse("the claim adds " + d + ", which is a member already", "claim-device-live", 409);
+        if (from < (inv.seqAt ?? 0)) throw refuse("the claim is from the snapshot " + from + ", before the one its invite was made at (" + inv.seqAt + ")", "claim-seqat-low");
+        live.set(d, { device: d, xpub: needStr(e[XPUB], "key (xpub)", op), spub, role: role as RosterRole, from, n: e[N] as number });
+        ownInvites().get(invitePub)!.claimedBy = { n: e[N] as number, device: d };
+      }
+      ownUsed().add(spub);
+      break;
+    }
+    case "uninvite": {
+      // R7
+      const pub = needStr(e[SPUB], "invite key (spub)", op);
+      const inv = state.invites.get(pub);
+      if (inv === undefined) throw refuse("the uninvite names an invite key that no earlier entry made an invite of", "uninvite-no-invite", 409);
+      if (inv.claimedBy !== undefined) throw refuse("the uninvite names an invite that " + byWords(inv.claimedBy) + " already used", "uninvite-claimed", 409);
+      if (inv.closedBy !== undefined) throw refuse("the uninvite names an invite that entry " + inv.closedBy + " already withdrew", "uninvite-twice", 409);
+      ownInvites().get(pub)!.closedBy = e[N] as number;
       break;
     }
   }
-  return { ...state, owner, live, callers, head: { n: e[N] as number, hash: await entryHash(signed) } };
+  return {
+    ...state,
+    owner,
+    live,
+    callers,
+    invites,
+    usedKeys,
+    maxAt: op !== "rotate-self" && at > state.maxAt ? at : state.maxAt,
+    head: { n: e[N] as number, hash: await entryHash(signed) },
+  };
 }
 
 /** The state a whole stored chain says. The signatures were checked when the entries were stored. */
