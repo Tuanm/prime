@@ -951,6 +951,121 @@ export async function installFleetAgent(
   return deps.install();
 }
 
+/** What `readyFleetAgent` did about the login service. */
+export type AgentServiceOutcome =
+  /** The service is installed and started now. */
+  | { service: "installed"; where: string }
+  /** The service was installed for this configuration already: it was left as it is. */
+  | { service: "present" }
+  /** Not installed, and not meant to be (asked not to, or the machine has no user service manager): the agent is started as it always was. */
+  | { service: "skipped"; reason: string; asked: boolean }
+  /** Not installed, because something is in the way or it failed. */
+  | { service: "failed"; reason: string };
+
+/** What decides whether a machine gets the login service by itself, and how it is reached (replaced in tests). */
+export interface ReadyAgentDeps {
+  /** `--no-service`. */
+  noService?: boolean;
+  /** The saved default (`defaults.fleet_agent_service`): false turns it off. */
+  configDefault?: boolean;
+  env?: Record<string, string | undefined>;
+  platform?: string;
+  /** The user id this runs as (a login service of root is a service of the machine, not of a person). */
+  uid?: () => number | undefined;
+  /** Whether a user service manager can be reached here (systemd's `--user`); only asked on Linux. */
+  userManager?: () => boolean;
+  /** The configuration the installed service runs, if one is. */
+  boundTo?: () => string | undefined;
+  /** Whether the service is installed for this configuration. */
+  installed?: () => boolean;
+  /** Install and start the service (`installFleetAgent`). */
+  install?: () => Promise<string>;
+  /** Start the agent (and wait for it) when the service did not; `ensureFleetAgent`. */
+  ensure?: () => Promise<unknown>;
+  /** Take away what an install that failed left behind. */
+  cleanup?: () => void;
+  /** Whether the agent the service started is running (waited for a few seconds after an install). */
+  running?: () => Promise<boolean>;
+}
+
+/** Why this machine should not get the login service by itself, or undefined when it should. */
+export function serviceSkipReason(deps: ReadyAgentDeps = {}): { reason: string; asked: boolean } | undefined {
+  const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
+  if (deps.noService === true) return { reason: "--no-service was given", asked: true };
+  const off = env.PRIME_FLEET_AGENT_SERVICE?.trim().toLowerCase();
+  if (off === "0" || off === "false" || off === "off" || off === "no") return { reason: "PRIME_FLEET_AGENT_SERVICE=0", asked: true };
+  if (deps.configDefault === false) return { reason: "defaults.fleet_agent_service is false in the configuration", asked: true };
+  if (platform !== "darwin" && platform !== "linux" && platform !== "win32") return { reason: "login services are not supported on " + platform, asked: false };
+  if (platform !== "win32") {
+    const uid = (deps.uid ?? (() => (typeof process.getuid === "function" ? process.getuid() : undefined)))();
+    if (uid === 0) return { reason: "this runs as root, and a login service is a person's", asked: false };
+  }
+  if (platform === "linux") {
+    const reachable = (deps.userManager ?? (() => Bun.which("systemctl") !== null && (env.XDG_RUNTIME_DIR ?? "").trim() !== ""))();
+    if (!reachable) return { reason: "there is no systemd user manager here (a container, or a shell with no login session)", asked: false };
+  }
+  return undefined;
+}
+
+/**
+ * Make the fleet agent run as a login service, once a machine has a space in a fleet, and start it. The service is installed only when
+ * there is none for this configuration and nothing says it is not wanted; one that is there is not touched. Never throws for the service:
+ * a machine that cannot have one (root, no user manager, a service bound to another configuration, an install that failed) gets the
+ * agent started the way it always was, and the outcome says why, so the caller can print the one command that is left to run.
+ * The agent itself failing to start is the caller's to report (it throws).
+ */
+export async function readyFleetAgent(configPath: string, deps: ReadyAgentDeps = {}): Promise<AgentServiceOutcome> {
+  const ensure = deps.ensure ?? (() => ensureFleetAgent(configPath));
+  const skip = serviceSkipReason(deps);
+  if (skip !== undefined) {
+    await ensure();
+    return { service: "skipped", ...skip };
+  }
+  let bound: string | undefined;
+  try {
+    bound = (deps.boundTo ?? fleetAgentServiceConfig)();
+  } catch (err) {
+    await ensure();
+    return { service: "failed", reason: "the service's definition cannot be read: " + (err instanceof Error ? err.message : String(err)) };
+  }
+  if (bound !== undefined && !sameConfig(bound, configPath)) {
+    await ensure();
+    return { service: "failed", reason: "the fleet agent service of this machine runs " + bound + ", not this configuration (there is one per machine)" };
+  }
+  let there = false;
+  try {
+    there = (deps.installed ?? (() => fleetAgentServiceStatus(configPath).installed))();
+  } catch {
+    there = false;
+  }
+  if (there) {
+    await ensure();
+    return { service: "present" };
+  }
+  let where: string;
+  try {
+    where = await (deps.install ?? (() => installFleetAgent(configPath)))();
+  } catch (err) {
+    // What a failed install left (a definition the manager would not load) is taken away, so that the next join tries again instead of finding it "installed".
+    try {
+      (deps.cleanup ?? (() => void uninstallFleetAgent(configPath)))();
+    } catch {
+      // Nothing was left, or it cannot be removed either: the install's own reason is what is said.
+    }
+    // A service that did not install leaves an agent that is started by hand: the space still has its agent.
+    await ensure();
+    return { service: "failed", reason: err instanceof CliError ? err.message : "the service could not be installed: " + (err instanceof Error ? err.message : String(err)) };
+  }
+  // The manager started it: it is given a few seconds to say so, and only if it does not is the agent started here.
+  const up = await (deps.running ?? (async () => {
+    for (const until = Date.now() + 8_000; Date.now() < until; await Bun.sleep(100)) if (runningAgent(configPath)) return true;
+    return false;
+  }))();
+  if (!up) await ensure();
+  return { service: "installed", where };
+}
+
 /**
  * Remove the login service. There is one per machine and it runs one configuration: removing it
  * from another is refused unless asked for (`force`), so that a command for one configuration

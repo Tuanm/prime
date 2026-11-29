@@ -34,7 +34,8 @@ COMMANDS
   vaults <cmd>                            Encrypted values, secrets and TOTP codes
   spaces create [--name <n>] [--persistent] A rootless Linux codespace running the device buddy
                [--setup <file>]             ...and run this script inside it once it is up
-  spaces create --fleet <id> [--code <c>|--code -]   Put the space in a fleet; it joins and catches up (a code names its fleet)
+  spaces create --fleet <id> [--code <c>|--code -]   Put the space in a fleet; it joins and catches up (a code names its fleet), and the fleet agent runs as a login service
+                 [--no-service] [--no-enrol]     ...unless told not to; --no-enrol leaves this machine's caller key out of the space
   spaces list|start|stop|delete|logs|enter|top  Manage the codespaces (local devices)
   vaults <cmd>                            Encrypted values, secrets and TOTP
   service install [options]               Run the device buddy as a user service (starts at
@@ -540,7 +541,7 @@ USAGE
   prime fleets create <fleet-id>                 Create a fleet that is signed from the start: the owner key, this machine's caller key, the owner device
   prime fleets secure <fleet-id> [--yes --expect <n>] [--wait <time>] [--without <id,...>] [--compare] [--no-caller]  Put a fleet that exists (paused too) under an owner key: a roll-call for the members' keys, the table, then signs
   prime fleets invite <fleet-id> [--caller|--viewer] [--label <text>] [--ttl <time>] [--approve] [--no-wait] [--list]  Mint a single-use code; it is all a machine needs to join
-  prime fleets join --code -                     A machine that only calls the fleet joins with the code (read at a prompt); for a member: prime spaces create --code -
+  prime fleets join --code - [--space <name>]    A machine that only calls the fleet joins with the code (read at a prompt); with a space of this fleet it joins as that space, and is ready to serve (agent service, caller key; --no-service, --no-enrol); for a new member: prime spaces create --code -
   prime fleets join <fleet-id> --code <code>     Join with an invite code of the old kind
   prime fleets pending <fleet-id>                List the requests waiting for approval
   prime fleets approve <fleet-id> [--member <id> [--viewer|--role <member|viewer>] [--key <fp> --signing-key <fp>]]   Admit a waiting device (as a viewer that only reads, or not), change a member's role, or take a new key; with no --member, answer the claims of the held invites this machine made
@@ -793,7 +794,7 @@ export function usageLine(topic: string, sub?: string): string {
     if (sub === "create") return "Usage: prime fleets create <fleet-id> [--no-caller] [--witness <url>] [--sso | --no-sso]";
     if (sub === "secure") return "Usage: prime fleets secure <fleet-id> [--yes --expect <n>] [--wait <time>] [--without <id,...>] [--accept <device>=<fp>] [--compare] [--no-caller] [--witness <url>]";
     if (sub === "invite") return "Usage: prime fleets invite <fleet-id> [--caller | --viewer | --role <member|viewer>] [--label <text>] [--ttl <time>] [--approve] [--wait | --no-wait] [--list]";
-    if (sub === "join") return "Usage: prime fleets join --code - [--space <name>] [--label <label>]      (the old kind of code: prime fleets join <fleet-id> --code <code>)";
+    if (sub === "join") return "Usage: prime fleets join --code - [--space <name>] [--label <label>] [--no-service] [--no-enrol]      (the old kind of code: prime fleets join <fleet-id> --code <code>)";
     if (sub === "approve") return "Usage: prime fleets approve <fleet-id> --member <id> [--viewer | --role <member|viewer>] [--key <fingerprint>] [--signing-key <fingerprint>]";
     if (sub === "remove") return "Usage: prime fleets remove <fleet-id> --member <id> [--key-change]";
     if (sub === "rotate-key") return "Usage: prime fleets rotate-key <fleet-id> --space <name>";

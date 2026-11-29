@@ -74,6 +74,7 @@ import { writeFileAtomic } from "./atomic-write.ts";
 import { keyIdOf, loadOrCreateCallerKey, parsePublicKey } from "./caller-key.ts";
 import { withDirLockSync, type HeldLock } from "./dir-lock.ts";
 import { fleetAgentServiceStatus } from "./fleet-service.ts";
+import { enrolFleetSpace, readyFleetMachine } from "./spaces.ts";
 import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, resetAgentSettings, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
 import { DEFAULT_GATEWAY, ENV, normalizeGateway } from "./target.ts";
 import { pinFleetOwner, unpinFleetOwner } from "./fleet-reply-trust.ts";
@@ -1066,6 +1067,13 @@ async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
       if (err instanceof CliError) throw err;
       ctx.note(yellow("could not read the roster as a member yet: " + (err instanceof Error ? err.message : String(err))));
     });
+  }
+  // A member's machine is ready to serve at once: its space lets this machine's own key call it, and its agent runs as a login service.
+  // What fails here does not undo the join (the code is spent): it is said, with the command that is left.
+  const joined = space !== undefined ? ctx.config.spaces[space] : undefined;
+  if (outcome.role !== "caller" && space !== undefined && joined?.fleet === fleetId && joined.secret_dir !== undefined) {
+    enrolFleetSpace(ctx, { fleet: fleetId, name: space, secretDir: joined.secret_dir, noEnrol: bool(ctx.parsed, "no-enrol") });
+    await readyFleetMachine(ctx, { noService: bool(ctx.parsed, "no-service") });
   }
   if (ctx.json) {
     printJson({ fleet: fleetId, status: outcome.status, role: outcome.role, mode: outcome.mode, ...(outcome.n !== undefined ? { entry: outcome.n } : {}), ownerFingerprint: code.ownerFp });
