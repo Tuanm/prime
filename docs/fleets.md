@@ -573,9 +573,9 @@ prime fleets create acme                        # the operator makes it, signed 
 prime spaces create --name work --fleet acme    # this machine's own space joins it
 ```
 
-`create` needs the operator's credential: `--sso` at a terminal (the default), or `PRIME_FLEET_OPERATOR_TOKEN` in a script (see [How an operator signs in](#how-an-operator-signs-in)). It makes the owner key on this machine, signs the genesis (the first entry), puts this machine's caller key in the roster, and registers the owner at the witness when a witness is named and this machine holds its admin token. The device that `create` names (this machine's own, unless `--device` says otherwise) becomes the fleet's **owner device**.
+`create` needs the operator's credential: `--sso` at a terminal (the default), or `PRIME_FLEET_OPERATOR_TOKEN` in a script (see [How an operator signs in](#how-an-operator-signs-in)). It makes the owner key on this machine, signs the genesis (the first entry), puts this machine's caller key in the roster, and registers the owner at the witness when a witness is named and this machine holds its admin token. The device that `create` names (this machine's own, unless `--device` says otherwise) becomes the fleet's **owner device**, when the gateway already knows that device. If it does not, `create` says so, and the owner device is set later with the owner-device route.
 
-The `spaces create` after it needs no code: the space joins as the fleet's owner, with one entry in the roster. Nothing else is typed.
+The `spaces create` after it needs no code: the space joins as a member, admitted by this machine's owner key, with one entry in the roster. Nothing else is typed.
 
 ### A new member
 
@@ -615,7 +615,7 @@ With `--approve`, each claim is shown with its device, label, key fingerprints, 
 ### Expiry, revoking, and a used code
 
 - `--ttl` takes `90s`, `10m`, `600000ms`, or a number of seconds. The default is 10 minutes and the most is 1 hour.
-- A chain claim that reaches the gateway after the invite's expiry is refused. A held claim that arrives more than a minute after expiry is admitted only after a yes at a terminal.
+- A chain claim that reaches the gateway after the invite's expiry is refused. A held claim cannot arrive after expiry: the gateway refuses it. The owner's machine has its own one-minute grace when it signs. A claim it sees more than a minute after expiry is left for `prime fleets approve`, which asks y/N, and `invite --wait` leaves it pending.
 - A code works once. A second join with it is refused, and the refusal names the device that used it. When the same machine runs its own join again, the command checks the claim and signs nothing new.
 - `prime fleets invite acme --list` shows the invites this machine made.
 - `prime fleets revoke acme` takes back every open invite. A chain invite is taken back by an `uninvite` entry, and a held one is deleted at the gateway. An invite that was already claimed is not taken back: the command says which device has it, and `prime fleets remove acme --member <device>` drops that device.
@@ -735,7 +735,7 @@ What it does, in order:
 
 1. **Reads the roster.** A fleet already signed by an owner key this machine holds is carried on, and only the missing members are added. A fleet signed by another key is refused.
 2. **Gets the members' keys.** A member's signing key reaches the gateway with its bootstrap. On a paused fleet, a member that has not sent its keys is waited for: `secure` opens a **roll-call**, a 10-minute window in which the gateway notes each member's signing key and capabilities, and it hangs up the members' event connections so that their agents ask again. It waits up to three minutes (`--wait`). A member still missing at the end is named, and nothing is signed. `--without <id,...>` leaves members out; they join again later with an invite.
-3. **Compares.** It prints one row per member: device, label, role, key fingerprint, signing key fingerprint, first seen, when the signing key was noted, and capabilities. A member that offered two signing keys is refused, even with `--yes`. `--compare` shows both keys and the command to run on that machine. `--accept <device>=<fingerprint>` picks the key that is the member's own, once you have compared it there.
+3. **Compares.** It prints one row per member: device, label, role, key fingerprint, signing key fingerprint, first seen, when the signing key was noted, and capabilities. A member that offered two signing keys is refused, even with `--yes`. Its conflict line is printed on every run, not only with `--compare`. `--compare` shows both keys and the command to run on that machine. `--accept <device>=<fingerprint>` picks the key that is the member's own, once you have compared it there.
 4. **Asks for a check on each machine.** For each member below 26.11.54, which does not check its own keys, it prints `prime fleets members <fleet> --space <space>` to run on that machine. The fingerprints it prints must equal the row. Compare on the machine itself, not through the gateway.
 5. **Signs.** `--yes` needs `--expect <n>` and signs only when exactly `n` members are listed. On a terminal it asks first. It signs the genesis, one `add` for each member, and a `caller` for this machine (unless `--no-caller`). Then it pins the owner for this machine and registers the owner at the witness.
 6. **Prints the owner fingerprint**, and the pin to run on every member.
@@ -1100,7 +1100,7 @@ person who runs them, and set it to a value that is not the gateway token (the s
 
 ### How an operator signs in
 
-The operator's commands (`create`, `secure`, `delete`, `set`, `roll-call` and the operator's own calls) take one of these:
+The operator's commands (`create` and `secure`, and the operator's calls to `delete` and `set`) take one of these. `create` and `secure` ask for SSO by default at a terminal; `delete` and `set` take the token or the owner device:
 
 | Way | When |
 |---|---|
@@ -1109,7 +1109,7 @@ The operator's commands (`create`, `secure`, `delete`, `set`, `roll-call` and th
 | `--operator-token -` | reads the token from stdin: `echo "$TOKEN" \| prime fleets secure acme --operator-token -` |
 | `--operator-token <value>` | deprecated. The value stays in the shell history and in `ps`. It prints a warning and will be removed |
 
-`invite`, `approve`, `revoke` and `join` do not need the operator's credential: the owner device runs them, and a joining machine uses its code.
+The owner device runs `invite`, `approve`, `revoke` and `--reprove`, whether or not it is a member, so they do not need the operator's credential. `join` does not either: a joining machine uses its code.
 
 The fleet's token belongs to the fleet, not to any space. No member ever uses it.
 It is what a client that is not a member presents, and it carries exactly one
@@ -1485,9 +1485,9 @@ One-step joining adds three entry kinds in chain mode, and two separate forms in
 
 | Entry | Signed by | Posted to | The fleet must have |
 |---|---|---|---|
-| `invite` | the owner key | `POST /fleets/{fleet}/roster` (the operator, the owner device, or a live member) | `FLEET_SIGNED_INVITES` on; every member lists the `invite1` capability; fewer than 16 open invites; `seqAt` at or below the head; an invite key that is new to the chain |
+| `invite` | the owner key | `POST /fleets/{fleet}/roster` (the operator, the owner device, a live member, or a device whose join request waits) | `FLEET_SIGNED_INVITES` on; every member lists the `invite1` capability; fewer than 16 open invites; `seqAt` at or below the head; an invite key that is new to the chain |
 | `claim` | the invite key (derived from the code's secret), plus a proof of possession by the new device's key | `POST /fleets/{fleet}/claim` (a proven device naming itself; a caller may use the fleet's own token) | the invite open, not expired and not withdrawn; the role the invite gives; `seqAt` the head the claimant read |
-| `uninvite` | the owner key | `POST /fleets/{fleet}/roster` | an open invite. The flag does not gate it |
+| `uninvite` | the owner key | `POST /fleets/{fleet}/roster` | an invite that is not used and not already withdrawn. The flag does not gate it |
 
 **Held forms.** A held invite and a held claim are not roster entries. They are separate signed forms (tags `prime-invite-held-v1` and `prime-claim-held-v1`), and the chain refuses them by shape. The gateway refuses a chain `invite` whose key is held (`409 invite-is-held`), and a held `POST /fleets/{fleet}/invite` whose key is in the chain (`409 invite-in-chain`). A held claim is answered `202 {status: "pending"}` until the owner admits it. `GET /fleets/{fleet}/claims?invite=<pub>` returns a held claim, and `DELETE /fleets/{fleet}/invite?pub=<pub>` takes a held invite back.
 
@@ -1499,14 +1499,16 @@ One-step joining adds three entry kinds in chain mode, and two separate forms in
 | `invite-expired` | the gateway's clock is past the expiry (it reports both times) |
 | `claim-ahead` | the claim is dated past the gateway's clock; the claimant re-signs once with the gateway's time |
 | `head-moved` | the head moved since the claimant read it; it signs again |
-| `invite-withdrawn` | an owner key rotation has closed open invites |
+| `invite-withdrawn` | an owner key rotation or an `uninvite` has closed the invite |
 | `device-is-member`, `needs-cap` | the device is already a member, or its build does not list `invite1` |
+
+The other 409 codes are `chain-moved`, `ahead-of-head`, `device-is-pending`, `label-taken`, `fleet-full`, `roster-full` and `claim-no-invite`. Other refusals: `403` with `device-mismatch` or `fleet-token-claim` when the claimed device is not the caller, `400` with the rule's code for a malformed entry, and `429 rate-limited`.
 
 A chain claim is refused with `503 invites-off` while the flag is off. Held claims and `uninvite` never are.
 
-**Roll-call.** `POST /fleets/{fleet}/roll-call` is the operator's, and only for a paused fleet. It opens a 10-minute window, answers `409` when the fleet is not paused, and `429 roll-call-too-soon` within a minute of the last one. `POST /fleets/{fleet}/paused-note` is internal and answers `404` from outside.
+**Roll-call.** `POST /fleets/{fleet}/roll-call` is the operator's, and only for a paused fleet. It opens a 10-minute window, answers `409` when the fleet is not paused, and `429 roll-call-too-soon` within a minute of the last one. When the registry cannot be told, it answers `503 roll-call-registry-unavailable` with a `reason`, and the window is cancelled. `POST /fleets/{fleet}/paused-note` is internal and answers `404` from outside.
 
-**Reading.** `GET /fleets/{fleet}/roster` also returns `invites` (`chain`, and a `reason` of `flag-off` or `members-lack-cap` when it is false), `chainBudget` (`used` and `max`), and `headSeq`. With `?invite=<pub>`, a device that holds an open invite key gets the chain. An unknown invite is `404 no-such-invite`, and one that is used is `409 invite-used`.
+**Reading.** `GET /fleets/{fleet}/roster` also returns `invites` (`chain`, and a `reason` of `flag-off` or `members-lack-cap` when it is false), `chainBudget` (`used` and `max`), and `headSeq`. With `?invite=<pub>`, any proven device that names an open invite's key gets the chain. Refusals are `404 no-such-invite`, and `409` with `invite-used`, `invite-expired` or `invite-withdrawn`.
 
 **Limits.** A fleet has at most 16 open invites. A chain holds 1,000 entries. The CLI warns at 80%, and a full chain needs a new genesis.
 
@@ -1514,7 +1516,7 @@ A chain claim is refused with `503 invites-off` while the flag is off. Held clai
 
 - `meta.ownerDevice` is set by `create`, by `secure`, or by `POST /fleets/{fleet}/owner-device` with `{deviceId}`. That route is the operator's only, and it is audited.
 - The operator and the owner device may delete a fleet. A legacy open-roster fleet's member with role `owner` keeps that role. A device that joined with a claim never may.
-- A claim never gives the gateway's `owner` role. In a signed fleet, `add` with `role: "owner"` for a new device answers `409`, and an admission made by `add` or `rosterAdd` takes the role the entry names.
+- A claim never gives the gateway's `owner` role. In a signed fleet, `add` with `role: "owner"` for a new device answers `409`, and an admission made by `add` or `rosterAdd` takes the role the entry names. A signed fleet never promotes anyone to owner on `add`, on `remove`, or on a role change.
 
 ## A member's epoch key
 
