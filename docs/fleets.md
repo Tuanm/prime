@@ -564,80 +564,83 @@ what its epochs open.
 
 ## Joining
 
-The operator makes the fleet - from `/admin`, or with `prime fleets create` where
-the gateway's fleet operator token is at hand (`--operator-token`, or `PRIME_FLEET_OPERATOR_TOKEN`).
-Nowhere else: a space cannot bring a fleet into
-being. The spaces join, and the operator admits them.
+A fleet is signed from the day it is made, and a machine joins it with one code. Nobody copies a fingerprint: the code carries the owner's fingerprint, and a machine pins it before it reads anything else.
+
+### A new fleet
 
 ```bash
-prime fleets create acme              # the operator makes it
-prime fleets invite acme              # a code that works once, for ten minutes
-prime fleets join acme --code p1_...  # a space asks to join
-prime fleets pending acme             # who is waiting
-prime fleets approve acme --member <id>   # let it in
-prime fleets members acme             # the roster
+prime fleets create acme                        # the operator makes it, signed from the start
+prime spaces create --name work --fleet acme    # this machine's own space joins it
 ```
 
-The invite makes the admission deliberate:
+`create` needs the operator's credential: `--sso` at a terminal (the default), or `PRIME_FLEET_OPERATOR_TOKEN` in a script (see [How an operator signs in](#how-an-operator-signs-in)). It makes the owner key on this machine, signs the genesis (the first entry), puts this machine's caller key in the roster, and registers the owner at the witness when a witness is named and this machine holds its admin token. The device that `create` names (this machine's own, unless `--device` says otherwise) becomes the fleet's **owner device**.
 
-- **one code, one device**, whether or not approval follows;
-- **ten minutes** by default, an hour at most;
-- **stored as a hash**, so a dump of the store yields no usable code;
-- **an invitation, not an identity** - it says somebody was asked, not who is
-  holding it. That is why the operator sees the request and approves it.
+The `spaces create` after it needs no code: the space joins as the fleet's owner, with one entry in the roster. Nothing else is typed.
 
-A space that asks to join waits. Its agent keeps asking until it is let in.
+### A new member
+
+```bash
+prime fleets invite acme                        # on the operator's machine: prints a code
+prime spaces create --name s --code -           # on the new machine: paste the code at the prompt
+```
+
+- The code works once and lasts 10 minutes by default (see [Expiry and revoking](#expiry-revoking-and-a-used-code)).
+- `--code -` reads the code without an echo, so it stays out of the shell history and `ps`. The fleet is named by the code, so `--fleet` is not needed.
+- In chain mode the operator can go offline once the code is printed. See [Chain mode and held mode](#chain-mode-and-held-mode).
+- The join leaves the machine ready to call and serve. Its caller key goes into the space's callers file, and the agent is installed as a login service. `--no-enrol` and `--no-service` leave those out. Their environment and config equivalents are listed under [The agent belongs in a service](#the-agent-belongs-in-a-service).
+
+### A machine that only calls the fleet
+
+```bash
+prime fleets invite acme --caller --label mac   # on the operator's machine
+prime fleets join --code -                      # on the calling machine: no space, nothing installed
+```
+
+The calling machine's caller key goes into the roster, and the machine pins the owner from the code. The label is shown by `prime fleets invite acme --list` and to the owner's machine.
+
+### Chain mode and held mode
+
+`invite` picks one of two kinds before it signs anything. The command is the same in both.
+
+| | Chain mode | Held mode |
+|---|---|---|
+| Used when | the gateway takes chain invites (`FLEET_SIGNED_INVITES` is on) and every member's build reads them | the gateway has them off, a member is on 26.11.53 or earlier, or `--approve` is given |
+| Who admits the machine | nobody: the claim is itself an entry, so the operator may be offline | the operator's command: `invite` waits at a terminal and admits the claim |
+| What `invite` prints | the code, and that nobody has to be online | the code, and one line saying why the invite is held |
+
+In held mode without `--approve`, `invite` signs the admission itself when the claim comes in. It does not ask. Ctrl-C leaves the claim pending, and `prime fleets approve acme` admits it later.
+
+With `--approve`, each claim is shown with its device, label, key fingerprints, and the claim time next to this machine's clock. Nothing is signed until you answer y/N. `--approve` cannot be combined with `--yes` or with `--no-wait`. Without a terminal, a claim is left pending.
+
+### Expiry, revoking, and a used code
+
+- `--ttl` takes `90s`, `10m`, `600000ms`, or a number of seconds. The default is 10 minutes and the most is 1 hour.
+- A chain claim that reaches the gateway after the invite's expiry is refused. A held claim that arrives more than a minute after expiry is admitted only after a yes at a terminal.
+- A code works once. A second join with it is refused, and the refusal names the device that used it. When the same machine runs its own join again, the command checks the claim and signs nothing new.
+- `prime fleets invite acme --list` shows the invites this machine made.
+- `prime fleets revoke acme` takes back every open invite. A chain invite is taken back by an `uninvite` entry, and a held one is deleted at the gateway. An invite that was already claimed is not taken back: the command says which device has it, and `prime fleets remove acme --member <device>` drops that device.
+
+### Existing fleets
+
+A fleet made before one-step joining is signed with `prime fleets secure <fleet>`. See [Migrating an existing fleet](#migrating-an-existing-fleet-prime-fleets-secure).
 
 ### The signed roster
 
-By default the gateway keeps the roster, so a gateway that is taken over can add a member of its own and have every
-snapshot sealed for it. A fleet can take that from the gateway: its roster becomes a chain of entries signed with an
-**owner key** that only the operator's machine holds. The gateway stores and serves the chain; it cannot add to it.
+Who is in a fleet, with which key and as what, is kept by the gateway. The gateway is the one party a member cannot trust with it: left to itself it could add a key of its own, so that the primary seals the next snapshot for that key, or swap a member's key. So a fleet's roster is a **chain of entries signed with an owner key** that only the operator's machine holds. The members check the chain themselves. The gateway stores and serves the chain and checks it too, so it keeps only what members will accept.
 
-```bash
-prime fleets roster init acme                 # shows the members, their keys in full, and a digest; signs nothing
-prime fleets roster init acme --yes --expect <digest>   # makes the owner key, signs the genesis and an add for each member shown
-prime fleets invite acme                      # prints the code; once the roster is signed, also the code with the owner key's fingerprint after "~"
-prime fleets join acme --code p1_...~ABCDE-...   # the member pins that fingerprint; the gateway is sent the code alone
-prime fleets approve acme --member <id> --key <fp> --signing-key <fp>   # in a signed fleet: an `add` entry for the two keys you compared (--rotate: a member's new key)
-prime fleets remove acme --member <id> [--witness <url>]   # fences the member, checks the sequence it names, signs a `remove`, tells the witness
-prime fleets roster witness acme --witness <url>   # tell the witness of every removal in the chain (again, if it was down)
-prime fleets roster show acme --space work    # checks the chain; says whether the owner key is the one this member pinned
-prime fleets trust pin acme --space work --owner <fingerprint>   # pin (or replace the pin) by hand, once the roster is signed
-prime fleets trust pin acme --space work --clear                # take a pin back (one made before the roster was signed)
-```
+A new fleet is signed from its genesis (`prime fleets create`). An older fleet is signed once with `prime fleets secure` ([Migrating an existing fleet](#migrating-an-existing-fleet-prime-fleets-secure)).
 
-**The order.** A member that pinned an owner key refuses a roster that is not signed (it would be the way back to a roster the gateway writes). So:
-upgrade every member and the gateway; then `roster init`; then `invite` (only now does the code carry the owner key) or `trust pin` on each machine.
-After `roster init`, give the members five minutes, or restart their agents: a member that was told the roster is open keeps that answer for five minutes. `invite` leaves the key off the code, and `trust pin` refuses, while the gateway says the roster is not signed. A pin made too early (the code was handed out before `init`,
-or by an older build) makes the member refuse every pull and publish, and says so, with the way out: `trust pin ... --clear`, then pin again after `init`.
-A member that pinned nothing takes the first signed chain it sees on trust (the one printed on its stderr): a gateway that shows a chain of its own before `init`
-would be believed, which is why every machine should be pinned by hand, with the fingerprint the operator prints, as the last step.
+The owner key is written to `~/.prime/fleet-owner/<gateway host>/<fleet>.ed25519.pem` (mode 600), or where `--owner-key` or `PRIME_FLEET_OWNER_KEY` says. It is never printed, and never replaced (two runs at once make one key). On Windows the mode is not enforced: the file has the permissions of the profile it is in. A copy kept elsewhere is the operator's decision: without the file, nobody can add or remove a member of a signed fleet.
 
-What is signed is what the operator compared, not what the gateway says at the moment of signing: the gateway is the thing the signature is
-there to defeat.
+An entry is a thirteen-place array (`prime-roster-v1`, fleet, incarnation, n, prevHash, at, op, device, xpub, spub, role, seqAt, extra) signed as its JSON text; `prevHash` is the hash of the entry before it together with its signature. The fingerprint is 26 letters and digits of the genesis owner key's hash. A machine that joins with a code pins the fingerprint the code carries before it reads the chain, and never accepts a chain whose genesis names another key.
 
-- `roster init` is the operator's: the gateway takes the genesis only from the operator's credential (`--operator-token` or `PRIME_FLEET_OPERATOR_TOKEN`), never from a device, the owner device included. The entries after it can come from either. A new member's `add` is signed at the head (the gateway refuses a lower place for a new member, and the command signs again when the head moved meanwhile).
-- `roster init` prints each member's key and signing key in full and a digest of those rows; `--yes` is accepted only with that digest
-  (`--expect`), and refuses if the gateway lists other keys by then. Compare each key with what that member's own machine prints
-  (`prime fleets members`), not through the gateway. The members are put in the roster from the start (snapshot 0): they were members before
-  the chain, and what they published then stays theirs.
-- `approve` in a signed fleet needs `--key <fingerprint>` and `--signing-key <fingerprint>`, both in full as the member's own machine prints them (a prefix is refused: the signing key is that member's identity for everything it signs, so a gateway that slipped in its own would hold it); without it nothing is signed and the key the gateway offers is
-  shown. A device that is a member already and asks for another key is a key change: it needs `--rotate` as well, so a plain approve never becomes one.
-- `remove` asks the gateway to fence the member (it takes nothing more from it) and signs the sequence it answers. That sequence is the last the
-  removed key is a member for; it is checked against the head read before the fence and after it, and a sequence the head never had is refused
-  with nothing signed. The witness keeps a removed key's place until it is told: `--witness <url>` (or `PRIME_FLEET_WITNESS`) posts the removal
-  `{genesis, entry, sig}` to it, and `roster witness` posts every removal in the chain again.
+### What the gateway can and cannot do
 
-The owner key is written to `~/.prime/fleet-owner/<gateway host>/<fleet>.ed25519.pem` (mode 600), or where `--owner-key`
-or `PRIME_FLEET_OWNER_KEY` says. It is never printed, and never replaced (two runs at once make one key). On Windows the mode is not enforced:
-the file has the permissions of the profile it is in. A copy kept elsewhere is the operator's decision: without the
-file, nobody can add or remove a member of a signed fleet.
-
-An entry is a thirteen-place array (`prime-roster-v1`, fleet, incarnation, n, prevHash, at, op, device, xpub, spub, role,
-seqAt, extra) signed as its JSON text; `prevHash` is the hash of the entry before it together with its signature. The
-fingerprint is 26 letters and digits of the owner key's hash. A member pins it at join (from the invite) and never
-accepts a chain whose genesis names another key.
+- **It cannot add a member, change a member's key or role, or write an entry.** Every entry after the genesis needs the owner key's signature. A claim also needs a signature by the invite key, which only someone with the code's secret can derive. The gateway never sees that secret.
+- **It cannot use a code twice.** The first claim of an invite is the one the chain keeps. A second claim is refused, and each member refuses the whole chain (fail closed).
+- **It can hold back or delay entries.** It can refuse to store an entry, or serve an older chain. Members pin the newest entry they have seen, so a chain that goes back is refused as a rollback, and a missing entry is noticed. Members can detect this; they cannot stop it.
+- **It can try to admit a claim late.** A member that had already seen the roster's head more than 10 minutes after an invite expired refuses a claim that was appended after the expiry (the late-claim rule). A member that first sees the roster after that accepts it. The agent re-reads the roster every ten minutes, so an idle member's view stays current, but a claim can still get through a member that has not looked recently.
+- **A leaked code that nobody has used** lets its holder join once, within the expiry, with the role the invite names. The owner sees the entry in the chain and can remove the device with `prime fleets remove`. Use `--approve` if each claim should be a human's yes.
 
 #### What a member does with it
 
@@ -646,8 +649,7 @@ accepts a chain whose genesis names another key.
   every time it asks for its place; the operator signs it into the roster.
 - **Every pull and every publish reads the chain** (`GET /fleets/<id>/roster`, a signed answer kept for 5 seconds, and an answer that there is none for 5 minutes) and checks it from the
   genesis: the owner key named is the one this member pinned, every signature and `prevHash` holds, and it contains the
-  newest entry this member has seen (`rosterHead` in the trust file). A member that has pinned nothing pins the owner key of the
-  first signed chain it sees and prints its fingerprint; compare it with `prime fleets roster show` where the key is.
+  newest entry this member has seen (`rosterHead` in the trust file). A member that joined with a code pinned the owner key the code carries. A member with nothing pinned (an older build) pins the owner key of the first signed chain it sees and prints its fingerprint; compare it with `prime fleets roster show`.
 - **A snapshot is taken in only if the chain says its key was a member's (not a viewer's) at that sequence**: from the
   `add` to the `remove`, with the `seqAt` the owner signed. What the gateway lists no longer decides.
 - **A viewer never writes.** With a signed roster the chain's role decides; with the gateway's own roster, a key of a member whose role is
@@ -660,6 +662,8 @@ accepts a chain whose genesis names another key.
   publisher itself must be a member in the chain.
 - **The fleet is the one the chain names**: its incarnation is the genesis's, so a snapshot of an earlier fleet of the same
   name is refused without having to have been learnt first.
+- **Its own keys (M3).** From 26.11.54 a member refuses a chain that names other keys for its own device. The live place of this device must carry its own sealing key and its own signing key, either the current pair or the one before a rotation. Builds before 26.11.54 do not check this.
+- **Late claims (M2).** A member records the last time it saw the roster's head. It refuses a claim appended after an invite expired when it saw the head more than 10 minutes after that expiry. The agent re-reads the roster every ten minutes, so this record stays current on an idle replica too.
 - **No way back.** A member that pinned an owner key or saw a signed chain refuses a gateway that says the roster is not
   signed, a chain that does not contain the newest entry it saw, and a chain of another owner.
 
@@ -670,7 +674,7 @@ operator compares with what the gateway lists before signing them into the roste
 checked by the space that runs it against what the signed roster says, not against what the gateway lists:
 
 - The fleet's agent verifies the roster as above and writes `fleet-callers.json` next to the space's callers file (the space reads
-  it and cannot write it): the signing keys of the live members that are not viewers, the keys the owner signed in with
+  it and cannot write it): the signing keys of the live members that are not viewers, the keys the owner signed in with `prime fleets invite <fleet> --caller` and `prime fleets join --code -`, or with
   `prime fleets roster add-caller <fleet> --key <public-key> [--label <text>]` (a machine's own key: `--self`; taken out again with
   `remove-caller`), and whether this space is the primary, from the lease the agent holds.
 - **A call names the one member that is to run it**: it is signed for `fleet:<id>@<device>`. The client first asks which member answers (a signed
@@ -683,7 +687,7 @@ checked by the space that runs it against what the signed roster says, not again
 - **Whose reply it is.** A fleet's members have no key of the owner's that a space could sign with, and a gateway has keys of its own, so a reply's signature alone says only that
   someone who holds a key signed it. The member's agent therefore signs a certificate ("in fleet F, the space of device D signs its replies with R, until T"; 24 hours, made again
   when half gone or when the key changes) with the member's signing key, the `spub` the owner's roster names for it, and the space adds it to the signature of the replies it gives a fleet.
-  A machine that calls a fleet pins the owner's fingerprint (`prime fleets roster pin-caller <fleet> --owner <fingerprint>`, from `roster init` or the invite's `~fingerprint`), reads the
+  A machine that calls a fleet pins the owner's fingerprint (`join --code -` pins it from the code; by hand, `prime fleets roster pin-caller <fleet> --owner <fingerprint>`), reads the
   signed roster from the gateway (a buddy token may read that, and nothing else of the fleet), and takes a reply as a member's only when the certificate is signed by the key the roster
   names for the member the call was made for. **Without the pin the replies of a fleet are not authenticated** and the client says so once: a gateway can answer a call that ran
   with "did not run, send it again", so look at the work tree before you send a refused call again.
@@ -706,18 +710,78 @@ checked by the space that runs it against what the signed roster says, not again
 1. Every member runs a prime that has this, and its spaces are on it: `prime update` installs the new build, and *that build* recreates the fleet's spaces (a space made with an older
    entrypoint is recreated even when its image did not change; `prime spaces refresh-fleet` does the same by hand). A space of a fleet that is not recreated has no way to check anything and runs as before. After updating from a build that is older than the one that has `prime spaces refresh-fleet`, run it once by hand: that update was driven by the old build's code.
    This release is not to be installed on a device that has not been through the previous one: the order is the release that carries the roster's callers (B4) on every device, then the roster, then this.
-2. `prime fleets roster init <fleet>` (on the operator's machine) signs the roster. A member that pins the owner (at join, or `prime fleets trust pin`) or sees a signed roster then **enforces
+2. `prime fleets create` signs a new fleet's roster, and `prime fleets secure <fleet>` signs an older one (both on the operator's machine). A member that pins the owner (at join, or `prime fleets trust pin`) or sees a signed roster then **enforces
    for good**: its agent writes `enforce` into the file the space reads, from the member's own trust file, which the gateway cannot write. A gateway that later says the roster is open, serves an
-   older one or another owner's chain, or cannot be reached, makes the list empty - nobody may call - and never lets an unsigned call run. A replica enforces too. Pinning the owner early (an invite that names the owner, before `roster init`) makes the member enforce against a roster that is still open: nobody may call it until the roster is signed and the callers are added, so do those two steps straight after the invite, or pin after `roster init`. Only the operator undoes it:
+   older one or another owner's chain, or cannot be reached, makes the list empty - nobody may call - and never lets an unsigned call run. A replica enforces too. Pinning the owner early (before the roster is signed) makes the member enforce against a roster that is still open: nobody may call it until the roster is signed and the callers are added, so do those two steps straight after the invite, or pin after the roster is signed. Only the operator undoes it:
    `prime fleets trust pin <fleet> --space <name> --clear`.
-3. In the same sitting, for each machine that calls the fleet with `prime tools call --fleet` or through `prime serve`: `prime fleets roster add-caller <fleet> --key <public-key> --label <name>` (the machine's
-   key is printed by `prime devices callers`, and by a refused call). Until then that machine's calls are refused with that command.
+3. In the same sitting, each machine that calls the fleet with `prime tools call --fleet` or through `prime serve` joins as a caller: `prime fleets invite <fleet> --caller --label <name>` on the operator's machine, then `prime fleets join --code -` on that machine. (The manual `roster add-caller` is in [Advanced](#advanced-the-manual-steps).) Until then that machine's calls are refused.
 4. This machine's own calls straight to a fleet's space (`prime tools call --device <the space's id>`, not `--fleet`) are `device:` calls, checked against the space's own callers file, which a fleet space
    does not have until it is given one: `prime devices allow-caller --space <name> --self`. The fleet's agent talks to its space by the local token and is not affected.
 5. A space that was made before it can be put back for a while with `--caller-auth warn` on its device. A fleet space on an image whose `fleet-callers.json` is of an older version than the one the agent writes
    (or the other way round) reads it as unreadable, and refuses every call until both are the same build: update every member.
 
 A space that is not in a fleet gets this machine's key when it is made (`prime spaces create`) and enforces from the start; another machine is let in with `prime devices allow-caller <key> --space <name>`.
+
+### Migrating an existing fleet: `prime fleets secure`
+
+A fleet made before one-step joining has an open roster, which the gateway keeps. `secure` puts it under an owner key in one command. It works on a paused fleet, which is the usual state of a fleet under repair: the members' keys are asked for during a roll-call, and nothing has to be resumed first.
+
+```bash
+prime fleets secure credio                      # shows the table and what it would sign; signs nothing
+prime fleets secure credio --yes --expect 4     # signs, once the table is the one you expect
+```
+
+What it does, in order:
+
+1. **Reads the roster.** A fleet already signed by an owner key this machine holds is carried on, and only the missing members are added. A fleet signed by another key is refused.
+2. **Gets the members' keys.** A member's signing key reaches the gateway with its bootstrap. On a paused fleet, a member that has not sent its keys is waited for: `secure` opens a **roll-call**, a 10-minute window in which the gateway notes each member's signing key and capabilities, and it hangs up the members' event connections so that their agents ask again. It waits up to three minutes (`--wait`). A member still missing at the end is named, and nothing is signed. `--without <id,...>` leaves members out; they join again later with an invite.
+3. **Compares.** It prints one row per member: device, label, role, key fingerprint, signing key fingerprint, first seen, when the signing key was noted, and capabilities. A member that offered two signing keys is refused, even with `--yes`. `--compare` shows both keys and the command to run on that machine. `--accept <device>=<fingerprint>` picks the key that is the member's own, once you have compared it there.
+4. **Asks for a check on each machine.** For each member below 26.11.54, which does not check its own keys, it prints `prime fleets members <fleet> --space <space>` to run on that machine. The fingerprints it prints must equal the row. Compare on the machine itself, not through the gateway.
+5. **Signs.** `--yes` needs `--expect <n>` and signs only when exactly `n` members are listed. On a terminal it asks first. It signs the genesis, one `add` for each member, and a `caller` for this machine (unless `--no-caller`). Then it pins the owner for this machine and registers the owner at the witness.
+6. **Prints the owner fingerprint**, and the pin to run on every member.
+
+| Option | Use |
+|---|---|
+| `--compare` | show the table and the checks, sign nothing |
+| `--yes --expect <n>` | sign without asking, for exactly `n` members |
+| `--wait <time>` | how long to wait for the members' keys (default `3m`; `0` does not wait) |
+| `--without <id,...>` | leave named members out |
+| `--accept <device>=<fingerprint>` | choose the signing key a member offered twice |
+| `--no-caller` | do not put this machine's caller key in the roster |
+| `--witness <url>` | register the owner at this witness (or `PRIME_FLEET_WITNESS`) |
+
+Then, before the fleet is resumed, on each member's machine:
+
+```bash
+prime fleets members credio --space <space>               # the fingerprints must equal that member's row from secure
+prime fleets trust pin credio --space <space> --owner <FP> # the owner fingerprint secure printed
+```
+
+Resume the fleet from `/admin`, as it was paused. Then `prime fleets status credio --space <space>` on each machine should show the pinned fingerprint and no refusal.
+
+Why this order: a paused member does not read the roster, so a pin made before the fleet resumes means the member never takes the gateway's word for who the owner is. `trust pin` refuses until the roster is signed, so pin only after `secure` has signed it.
+
+- A signed fleet does not go back to an open one.
+- A run that stops part way can be run again. The owner key is never replaced, and the members already in the roster are left alone.
+- `secure` on a fleet this owner key already signs adds only the members that are missing.
+
+### Advanced: the manual steps
+
+Everything above does these steps for you, so most fleets need none of them. They still work, for scripts and for the cases the one-step commands do not cover.
+
+| Step | Command | What it does | Use it when |
+|---|---|---|---|
+| Sign an open roster by hand | `prime fleets roster init <fleet> [--yes --expect <digest>]` | shows the members and a digest; with `--yes --expect <digest>` signs the genesis and an `add` for each member shown | a script that predates `secure`; `secure --compare` shows the same rows |
+| Approve a member by its two keys | `prime fleets approve <fleet> --member <id> --key <fp> --signing-key <fp>` | in a signed fleet, signs an `add` for the two keys you compared, given in full (`--rotate` for a new key) | a member that is waiting in `prime fleets pending` and has no invite |
+| Pin the owner fingerprint | `prime fleets trust pin <fleet> --space <name> --owner <fp>` (or `--clear`) | pins the owner key this member accepts a roster from | a member that joined without a code, or that needs its pin replaced |
+| Let a caller in by key | `prime fleets roster add-caller <fleet> --key <public-key> [--label <text>]` (or `--self`); `remove-caller` takes it out | signs a `caller` entry for a key | a key that did not come from an invite. Prefer `invite --caller` |
+| Pin the owner on a calling machine | `prime fleets roster pin-caller <fleet> --owner <fp>` (or `--clear`) | the owner that this machine checks replies against | a machine that calls a fleet without `join --code -` |
+| Run the agent by hand | `prime fleets agent install` | runs the agent as a login service | an existing member, or a join made with `--no-service` |
+| Join with an old code | `prime fleets join <fleet> --code <code>` | the old kind of code: the owner admits the request (`prime fleets pending`, `prime fleets approve`) | a fleet whose roster is still open |
+| Invite on an open roster | `prime fleets invite <fleet>` | the old kind of code, held until approved | the same |
+| Remove a member | `prime fleets remove <fleet> --member <id> [--key-change]` | fences the member and signs its `remove`; `--key-change` declines a waiting new key and keeps the member | any signed fleet |
+| Tell the witness of removals | `prime fleets roster witness <fleet> --witness <url>` | posts every removal in the chain again | the witness was down when a member was removed |
+| Check the chain | `prime fleets roster show <fleet> [--space <name>]` | verifies the chain, and says whether the owner is the one this member pinned | after changes, or to compare fingerprints |
 
 ### The witness: a rollback or a fork the gateway cannot hide
 
@@ -753,9 +817,24 @@ status and one line in the log, and nothing else):
   checkpoints, as signed, so anyone can check them), and **a primary does not publish on top of it** until the operator has looked
   and run `witness clear`; the same two checkpoints are not raised again afterwards.
 - **A refusal that needs a person** is not "unwitnessed": a witness that is full (507: a tier of signers, or the whole witness), that
-  limits this address (429), that does not serve the fleet's owner (403: its `OWNER_KEYS`), or that holds the member's key as replaced
+  limits this address (429), that does not serve the fleet's owner (403: the owner is neither in its `OWNER_KEYS` nor registered), or that holds the member's key as replaced
   or removed (409) is reported once in the log and the status line, and `status` shows it (`REFUSED`, with what it means) until a post
   goes through. Posting is tried again at the next snapshot.
+
+### Owners, and a new member's first checkpoint
+
+- **A new member's first checkpoint.** A member that joined with a code has its witness set at the join. It posts its first checkpoint after its first take-in, which is the first snapshot it has taken in, and never before. The post carries the proof the witness needs: the owner's invite and the member's claim. A member therefore gets no slot the owner did not give it.
+- **A claim only creates a slot.** If the witness already has a record for the device, it refuses with "this device has a slot". Anyone who had the joiner's code can win that race. A joiner that sees the refusal runs `prime fleets roster witness <fleet> --reprove <device>`: the owner signs the member's place again with the same keys, which gives the witness an owner's proof. It is refused while a key change is waiting for that device.
+- **Owners.** The witness keeps a fleet only for an owner it knows. An owner is known when it is listed in `OWNER_KEYS` (a comma-separated list of owner keys, set at deploy), when it is registered with `POST /owners`, or when it is admitted under the unlisted quota. `*` opens nothing.
+
+| Witness route | Who | What it does |
+|---|---|---|
+| `POST /owners` with `{owner, label}` | the witness admin (`Authorization: Bearer <WITNESS_ADMIN_TOKEN>`) | registers an owner |
+| `DELETE /owners/<owner>?confirm=1` | the same | unregisters it: its fleets are deleted at their next daily alarm. Without `confirm=1` the answer is 400, with the number of fleets that would go |
+
+- **The admin secret** is set once on the witness, never in its config file: `wrangler secret put WITNESS_ADMIN_TOKEN -c witness/wrangler.toml`. While it is unset, `/owners` answers 401 to everyone. The witness operator keeps the token on their own machine, in `~/.config/prime/witness-admin-token` (mode 600), or in `PRIME_WITNESS_ADMIN_TOKEN`. `PRIME_FLEET_WITNESS_ADMIN_FILE` names another file. The CLI reads it from there and never from the command line. The gateway never holds it.
+- **`create` and `secure` register the owner** when a witness is named (`--witness` or `PRIME_FLEET_WITNESS`) and this machine holds the admin token. Without the token they say so and print the command to run later: `prime fleets roster witness <fleet> --witness <url> --register-owner`.
+- **Unlisted owners are off by default.** `UNLISTED_MAX_FLEETS` (default 0) is how many fleets owners that are neither listed nor registered may hold. The documented setting is 50. `UNLISTED_CREATES_PER_HOUR` (default 2) limits creates per /64 address. Listed and registered owners are never crowded out by that quota.
 
 `status` shows each checkpoint's signed time next to the time this member saw it.
 
@@ -1019,6 +1098,19 @@ page (behind Access) is the operator, and so is a fleet's owner device for its o
 token can create, invite, admit, remove, delete and list across every fleet of the gateway: keep it to the
 person who runs them, and set it to a value that is not the gateway token (the same value is refused).
 
+### How an operator signs in
+
+The operator's commands (`create`, `secure`, `delete`, `set`, `roll-call` and the operator's own calls) take one of these:
+
+| Way | When |
+|---|---|
+| `--sso` (Cloudflare Access, through `cloudflared`) | the default at a terminal. `PRIME_FLEET_SSO=1` always uses it, and `--no-sso` turns it off |
+| `PRIME_FLEET_OPERATOR_TOKEN` | a script or a service, with no terminal. `defaults.fleet_operator_token` in the config is the same |
+| `--operator-token -` | reads the token from stdin: `echo "$TOKEN" \| prime fleets secure acme --operator-token -` |
+| `--operator-token <value>` | deprecated. The value stays in the shell history and in `ps`. It prints a warning and will be removed |
+
+`invite`, `approve`, `revoke` and `join` do not need the operator's credential: the owner device runs them, and a joining machine uses its code.
+
 The fleet's token belongs to the fleet, not to any space. No member ever uses it.
 It is what a client that is not a member presents, and it carries exactly one
 right: talking to the fleet.
@@ -1064,6 +1156,8 @@ So it has to outlive the terminal that started it, and the reboot:
 prime fleets agent install      # a login service: starts at login, restarts if it stops
 prime fleets agent status       # rounds, the last thing it did, and whether it is a service
 ```
+
+A member that joins with a code gets the agent installed as a login service for it, in the same command, unless it is told not to. The join says so in one line. `--no-service`, `PRIME_FLEET_AGENT_SERVICE=0` and `defaults.fleet_agent_service: false` leave it out. It is also skipped when the join runs as root, or on Linux without a systemd user manager. When a service for another configuration is installed, the join says so and starts this configuration's agent by hand. `--no-enrol` and `PRIME_FLEET_ENROL_HOST=0` decide whether the machine's caller key is put in the space's callers file.
 
 The lease and the heartbeat are two numbers that have to agree. The heartbeat is
 a third of the lease the fleet reports, a renewal that is lost is tried again after two
@@ -1332,7 +1426,7 @@ left), each with the `seqAt` its removal is to be signed with (see "Removing").
 **Writing it.** `POST /fleets/{fleet}/roster {entry, sig}` from the operator or the owner device (a member sends its own
 `rotate-self`). **The genesis is the operator's alone**: a device, the owner included, is refused with 403. It roots the chain
 in a key for good, and the owner is only the member the gateway chose, so a compromised one must not be able to make itself the
-root of trust; every entry after it is the owner key's. (The operator posts it with its credential, with `prime fleets roster init`.) The object checks the shape, the position and previous hash, the fleet and incarnation, and the signer
+root of trust; every entry after it is the owner key's. (The operator posts it with its credential: `prime fleets create` or `prime fleets secure` does it.) The object checks the shape, the position and previous hash, the fleet and incarnation, and the signer
 (the owner key, or for `rotate-self` the device's current signing key), and that the entry does something that can be
 done; then it checks the fleet agrees and applies it:
 
@@ -1384,6 +1478,43 @@ the chain, which the members notice as a rollback (they pin the head they have s
 member ignores the chain, and is exposed as it was until it is upgraded; a 26.11.50 owner device cannot admit in signed
 mode (it is told so). Losing the owner key means a new genesis (a new incarnation), and every member pins the new key
 again.
+
+## Invites and claims
+
+One-step joining adds three entry kinds in chain mode, and two separate forms in held mode. They are kept beside the chain and do not change the 13-place roster entry.
+
+| Entry | Signed by | Posted to | The fleet must have |
+|---|---|---|---|
+| `invite` | the owner key | `POST /fleets/{fleet}/roster` (the operator, the owner device, or a live member) | `FLEET_SIGNED_INVITES` on; every member lists the `invite1` capability; fewer than 16 open invites; `seqAt` at or below the head; an invite key that is new to the chain |
+| `claim` | the invite key (derived from the code's secret), plus a proof of possession by the new device's key | `POST /fleets/{fleet}/claim` (a proven device naming itself; a caller may use the fleet's own token) | the invite open, not expired and not withdrawn; the role the invite gives; `seqAt` the head the claimant read |
+| `uninvite` | the owner key | `POST /fleets/{fleet}/roster` | an open invite. The flag does not gate it |
+
+**Held forms.** A held invite and a held claim are not roster entries. They are separate signed forms (tags `prime-invite-held-v1` and `prime-claim-held-v1`), and the chain refuses them by shape. The gateway refuses a chain `invite` whose key is held (`409 invite-is-held`), and a held `POST /fleets/{fleet}/invite` whose key is in the chain (`409 invite-in-chain`). A held claim is answered `202 {status: "pending"}` until the owner admits it. `GET /fleets/{fleet}/claims?invite=<pub>` returns a held claim, and `DELETE /fleets/{fleet}/invite?pub=<pub>` takes a held invite back.
+
+**Refusals of a chain claim.** A claim is answered `200 {status: "member"}`. Otherwise it is `401` for a bad signature or proof, or `409` with a `code`:
+
+| Code | Meaning |
+|---|---|
+| `invite-used` | the code was used already |
+| `invite-expired` | the gateway's clock is past the expiry (it reports both times) |
+| `claim-ahead` | the claim is dated past the gateway's clock; the claimant re-signs once with the gateway's time |
+| `head-moved` | the head moved since the claimant read it; it signs again |
+| `invite-withdrawn` | an owner key rotation has closed open invites |
+| `device-is-member`, `needs-cap` | the device is already a member, or its build does not list `invite1` |
+
+A chain claim is refused with `503 invites-off` while the flag is off. Held claims and `uninvite` never are.
+
+**Roll-call.** `POST /fleets/{fleet}/roll-call` is the operator's, and only for a paused fleet. It opens a 10-minute window, answers `409` when the fleet is not paused, and `429 roll-call-too-soon` within a minute of the last one. `POST /fleets/{fleet}/paused-note` is internal and answers `404` from outside.
+
+**Reading.** `GET /fleets/{fleet}/roster` also returns `invites` (`chain`, and a `reason` of `flag-off` or `members-lack-cap` when it is false), `chainBudget` (`used` and `max`), and `headSeq`. With `?invite=<pub>`, a device that holds an open invite key gets the chain. An unknown invite is `404 no-such-invite`, and one that is used is `409 invite-used`.
+
+**Limits.** A fleet has at most 16 open invites. A chain holds 1,000 entries. The CLI warns at 80%, and a full chain needs a new genesis.
+
+**Owner device and deleting.**
+
+- `meta.ownerDevice` is set by `create`, by `secure`, or by `POST /fleets/{fleet}/owner-device` with `{deviceId}`. That route is the operator's only, and it is audited.
+- The operator and the owner device may delete a fleet. A legacy open-roster fleet's member with role `owner` keeps that role. A device that joined with a claim never may.
+- A claim never gives the gateway's `owner` role. In a signed fleet, `add` with `role: "owner"` for a new device answers `409`, and an admission made by `add` or `rosterAdd` takes the role the entry names.
 
 ## A member's epoch key
 
@@ -1498,12 +1629,7 @@ still hold six-character codes are the ones to run it for.
 
 What is deliberately not done, so that nobody has to find it out:
 
-- **The roster is the trust anchor, and every read of it is taken on trust.** A gateway that lies about who
-  the members are (adds a key of its own, or swaps a member's) can author snapshots **and read them**: the
-  primary seals every later snapshot for the keys it is served. A member that reads the roster has nothing of
-  its own to compare it with, the first time or any later one. Only a fingerprint checked
-  outside the gateway (`prime fleets members` on each machine prints it; the admin page shows the same
-  one) would close it, and nothing in the product can check it for the operator.
+- **In an open roster the gateway is the trust anchor.** In a signed fleet it cannot add a member or write an entry (see [What the gateway can and cannot do](#what-the-gateway-can-and-cannot-do)), but it can still refuse, delay or withhold entries. In an open roster a gateway that lies about who the members are can author snapshots and read them, and a member has nothing of its own to compare with. Only a fingerprint checked outside the gateway closes that. `prime fleets secure` checks the rows against what each member's own machine prints.
 - **A tool call to a device that does not check is the gateway's to make.** See "Run commands on any
   connected space" above. A device checks once a key is allowed on it (and only for the keys of its own
   callers file: the gateway writes none of it). The key of a caller is as good as the machine that holds it,
@@ -1516,7 +1642,7 @@ What is deliberately not done, so that nobody has to find it out:
   <fingerprint>` approves exactly the key that was read (the whole fingerprint, or the short one an earlier build prints), and the gateway requires it: an approval of a new key without it, or with another, is refused, and the device that asked cannot approve its own request, the owner's included, so a request made with a stolen owner token still waits for the operator. What a stolen owner token can do is what the owner can: invite and admit devices of its own, remove members, delete the fleet, and read what the fleet's members are sent from then on (a device it admits gets the next snapshots). It cannot replace the owner's own key without the operator, and it cannot read what was sealed before.
 - **A member that lost its key needs the operator.** Its new key waits, and until it is approved the member
   takes no place in the fleet.
-- **Rollback and split views are not detected.** A member cannot know about a newer head it was never
+- **Rollback and split views are detected only with a witness** (see [The witness](#the-witness-a-rollback-or-a-fork-the-gateway-cannot-hide)). Without one, a member cannot know about a newer head it was never
   shown, and two members shown two different (each real) histories find out only when one of them
   publishes on a head the other does not have. Telling them apart would take a record that the members
   share outside the gateway (a witness, or a counter the members sign and keep), and the gateway is
@@ -1593,6 +1719,9 @@ What changes for a fleet and a machine that already run an earlier build.
 
 **Order: deploy the gateway first, then upgrade the members.** The gateway is compatible with the members
 you already run (the released 26.11.49 included); none of the changes below needs a member upgraded first.
+
+- **One-step joining (invites).** Deploy in this order. First the witness, with its `WITNESS_ADMIN_TOKEN` secret, so that it can hold a new member's first checkpoint. Then the gateway, with `FLEET_SIGNED_INVITES` off. Then update every member, the caller machines and the operator's machine. Then set `FLEET_SIGNED_INVITES` to `on`. Until every member's build lists `invite1`, `invite` says that it is held and signs the admission itself. A member on 26.11.53 or earlier is one of those. Once a fleet holds chain invites, a member on a build older than the one that reads them fails closed on the chain, so do not downgrade a member below that build, and do not roll the gateway back below the build that folds the invites. Turning the flag off stops new chain invites. Held invites keep working.
+- **Existing fleets are signed with `prime fleets secure`.** A fleet that is still open is not changed by an update. Run `secure` on it when you are ready, and pin each member after it, as [Migrating an existing fleet](#migrating-an-existing-fleet-prime-fleets-secure) says.
 
 - **Only the operator or the fleet's owner may delete a fleet.** A fleet nobody had touched for a day used to
   be deletable by any proven device, and a paused fleet never records activity. `prime fleets reap` still

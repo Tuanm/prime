@@ -95,10 +95,10 @@ single call and the value never appears in the command line.
 ### Put them in a fleet
 
 ```bash
-prime fleets create acme             # the operator makes the fleet
-prime fleets invite acme             # a code that works once, for ten minutes
-prime fleets join acme --code p1_... # a space asks to join
-prime fleets approve acme --member <id>
+prime fleets create acme                       # the operator makes the fleet, signed from the start
+prime spaces create --name work --fleet acme   # this machine's space joins it
+prime fleets invite acme                       # on the operator's machine: a code that works once, for ten minutes
+prime spaces create --name s --code -          # on another machine: paste the code at the prompt
 prime fleets members acme
 ```
 

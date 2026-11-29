@@ -199,21 +199,21 @@ A space with a vault also gets a `run` tool: JavaScript that can reach `tools.<n
 A fleet is a named group of spaces that hold the same work. Exactly one space is in charge and writes; the others keep a copy and wait. The first space admitted takes charge, and when it goes quiet its lease runs out and another steps up with the work already in hand.
 
 ```bash
-prime fleets create acme                      # you own it
-prime fleets invite acme                      # a single-use code
-prime fleets join acme --code <code>          # from the joining machine
-prime fleets pending acme                     # who is waiting
-prime fleets approve acme --member <id>       # the operator's door
+prime fleets create acme                      # you own it: signed from the start
+prime spaces create --name alpha --fleet acme # this machine's space joins it
+prime fleets invite acme                      # a single-use code, ten minutes
+prime fleets invite acme --caller --label mac # a code for a machine that only calls the fleet
 prime fleets rotate-key acme --space <name>   # a new key for a space; the agent proves it is the space's own
 prime fleets members acme
 prime fleets status acme
 ```
 
-A space can join as it is made:
+A machine joins with the code, and the code names its fleet:
 
 ```bash
-prime spaces create --name alpha --fleet acme
-prime spaces create --name beta --fleet acme --code <code>
+prime spaces create --name beta --code -      # paste the code at the prompt
+prime fleets join --code -                    # a machine that only calls the fleet
+prime fleets revoke acme                      # take back the codes that are still open
 prime fleets sync --space beta                # one round: publish, or fetch and apply what is missing
 prime fleets sync --space beta --watch        # keep the spaces in step
 prime fleets leave acme
@@ -248,7 +248,7 @@ sequenceDiagram
   Gateway->>Space: in step
 ```
 
-Knowing the fleet's name is never enough to join. An invite is the invitation; the operator is the door. A fleet also answers as a device with its own token, so a client sends a job to the fleet and does not need to know which space ran it.
+Knowing the fleet's name is never enough to join. A code is the invitation: it works once, and it is the operator who makes it. With `invite --approve` the operator says yes to each claim. Where a member is on an older build, the invite is held and the command that made it admits the claim while it waits (or later, with `prime fleets approve`). A fleet also answers as a device with its own token, so a client sends a job to the fleet and does not need to know which space ran it.
 
 A space in a fleet is not exposed, because the fleet is how it is reached. Only the space in charge takes edits; an edit made in a copy is thrown away when it mirrors.
 
