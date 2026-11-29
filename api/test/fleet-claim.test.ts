@@ -1058,6 +1058,21 @@ describe("the device that claimed a caller key", () => {
   });
 });
 
+describe("the device of a caller, asked wrongly", () => {
+  test("a request that names no fleet, or another, is answered as a stranger's and does not fail", async () => {
+    const { w, chain } = await signedFleet();
+    await postInvite(w, chain, "inv-c", { role: "caller" });
+    await postClaim(w, chain, "inv-c", "mac", { role: "caller" });
+    for (const fleet of ["", "elsewhere"]) {
+      const h = new Headers({ "content-type": "application/json", "x-prime-caller": "device", "x-prime-device": "stranger" });
+      if (fleet) h.set("x-prime-fleet", fleet);
+      const res = await w.fleet.fetch(new Request("https://fleet/primary", { method: "GET", headers: h }));
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { member: boolean }).member).toBe(false);
+    }
+  });
+});
+
 describe("a held invite that was claimed", () => {
   const readFor = (w: World, name: string, device = "stranger") => call(w, "/roster?invite=" + keyOf(name).pub, device, "device", {}, "GET");
 
@@ -1088,6 +1103,27 @@ describe("a held invite that was claimed", () => {
     setSystemTime(new Date(NOW.getTime() + 11 * 60_000));
     const later = await readFor(w, "held-c");
     expect([later.status, later.json.code]).toEqual([404, "no-such-invite"]);
+  });
+
+  test("what is remembered of a used code is let go when the invite would have ended: a claim then is not told it was used", async () => {
+    const { w, chain } = await signedFleet({ head: 2 });
+    await call(w, "/invite", "opdev", "admin", { held: heldInvite(w, chain, "held-1") });
+    expect((await claimHeld(w, heldClaim(chain, "held-1", { device: "joiner" }), "joiner")).status).toBe(202);
+    const add = chain.make("add", { device: "joiner", xpub: xpubOf("joiner"), spub: keyOf("spub:joiner").pub, role: "member", seqAt: 2 });
+    expect((await post(w, add)).status).toBe(200);
+    setSystemTime(new Date(NOW.getTime() + 11 * 60_000));
+    const second = await claimHeld(w, heldClaim(chain, "held-1", { device: "other", spub: "spub:other", at: Date.now() + 1000 }), "other");
+    expect([second.status, second.json.code]).toEqual([404, "no-such-invite"]);
+  });
+
+  test("the device that used it is given the chain again, to check against its code; no other is", async () => {
+    const { w, chain } = await signedFleet({ head: 2 });
+    await call(w, "/invite", "opdev", "admin", { held: heldInvite(w, chain, "held-1") });
+    await claimHeld(w, heldClaim(chain, "held-1", { device: "joiner" }), "joiner");
+    const own = await readFor(w, "held-1", "joiner");
+    expect([own.status, own.json.code, own.json.incarnation, own.json.entries.length]).toEqual([409, "invite-used", chain.incarnation, chain.entries.length]);
+    const other = await readFor(w, "held-1", "latecomer");
+    expect(other.json.entries).toBeUndefined();
   });
 
   test("a withdrawn held invite is not a used one", async () => {
@@ -1139,6 +1175,75 @@ describe("the registry is told which devices are callers", () => {
     expect((await claimHeld(w, heldClaim(chain, "held-c", { role: "caller" }), "mac")).status).toBe(202);
     expect(rec.asked).toEqual([]);
     expect((await post(w, chain.make("caller", { spub: keyOf("spub:caller").pub, extra: "mac" }))).status).toBe(200);
+    expect(rec.asked).toEqual(["mac kept"]);
+  });
+
+  test("★ a caller noted while the registry is being told about another is not lost", async () => {
+    // the registry is slow to answer the first question, and holds the sync of a removed key
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let reached!: () => void;
+    const waiting = new Promise<void>((r) => (reached = r));
+    const asked: string[] = [];
+    const registry = {
+      idFromName: () => "global",
+      get: () => ({
+        fetch: async (input: string | Request) => {
+          const url = typeof input === "string" ? input : input.url;
+          if (url.includes("/anon/keep")) {
+            const q = new URL(url).searchParams;
+            const line = q.get("id") + (q.get("on") === "1" ? " kept" : " freed");
+            if (line === "mac-a freed") {
+              reached();
+              await gate;
+            }
+            asked.push(line);
+          }
+          return Response.json({ ok: true });
+        },
+      }),
+    };
+    const { w, chain } = await signedFleet({ env: { FLEET_SIGNED_INVITES: "on", REGISTRY: registry } });
+    await postInvite(w, chain, "inv-a", { role: "caller" });
+    expect((await postClaim(w, chain, "inv-a", "mac-a", { role: "caller", spub: "spub:a" })).status).toBe(200);
+    await postInvite(w, chain, "inv-b", { role: "caller", at: Date.now() + 2000 });
+    const removal = chain.make("caller-remove", { spub: keyOf("spub:a").pub, at: Date.now() + 2500 });
+    const removing = post(w, removal);
+    chain.accept(removal);
+    await waiting;
+    // the claim of the other machine is taken while the registry has not answered yet
+    const claimed = postClaim(w, chain, "inv-b", "mac-b", { role: "caller", spub: "spub:b", at: Date.now() + 3000 });
+    expect((await claimed.then((r) => r.status))).toBe(200);
+    release();
+    expect((await removing).status).toBe(200);
+    // mac-b is a caller still, in the fleet and at the registry; mac-a is neither
+    expect(await standing(w, "mac-b")).toEqual({ me: "caller", member: true, role: "caller", roster: 200 });
+    expect((await standing(w, "mac-a")).me).toBe("none");
+    expect(Object.keys(w.data.get("callerDevices") as object)).toEqual(["mac-b"]);
+    expect(asked).toEqual(["mac-a kept", "mac-a freed", "mac-b kept"]);
+  });
+
+  test("only what changed is told: a second caller does not tell the first again", async () => {
+    const rec = recording();
+    const { w, chain } = await signedFleet({ env: { FLEET_SIGNED_INVITES: "on", REGISTRY: rec.registry } });
+    await postInvite(w, chain, "inv-1", { role: "caller" });
+    await postClaim(w, chain, "inv-1", "mac-1", { role: "caller", spub: "spub:one" });
+    await postInvite(w, chain, "inv-2", { role: "caller", at: Date.now() + 2000 });
+    await postClaim(w, chain, "inv-2", "mac-2", { role: "caller", spub: "spub:two", at: Date.now() + 3000 });
+    expect(rec.asked).toEqual(["mac-1 kept", "mac-2 kept"]);
+  });
+
+  test("a registry that could not be told is told at the next call of the caller as well", async () => {
+    const rec = recording();
+    const { w, chain } = await signedFleet({ env: { FLEET_SIGNED_INVITES: "on", REGISTRY: rec.registry } });
+    rec.fail(true);
+    await postInvite(w, chain, "inv-c", { role: "caller" });
+    await postClaim(w, chain, "inv-c", "mac", { role: "caller" });
+    rec.fail(false);
+    expect((await call(w, "/me", "mac", "device", {}, "GET")).json.status).toBe("caller");
+    expect(rec.asked).toEqual(["mac kept"]);
+    // and then it is not told again
+    await call(w, "/primary", "mac", "device", {}, "GET");
     expect(rec.asked).toEqual(["mac kept"]);
   });
 
