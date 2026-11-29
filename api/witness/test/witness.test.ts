@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import vectors from "./vectors/invite-claim.json";
 import worker, { WitnessDO, WitnessRegistry } from "../src/witness";
 import {
   FUTURE_SKEW_MS,
@@ -16,6 +17,7 @@ import {
   UNPROVEN_IDLE_MS,
   FLEET_IDLE_MS,
   limiterKey,
+  checkProof,
   limiterSize,
   secretEquals,
   parseCheckpoint,
@@ -1487,4 +1489,76 @@ describe("objects made before these columns existed", () => {
     expect(await (await reg.fetch(new Request("https://registry/status"))).json()).toMatchObject({ fleets: 1, unlisted: 0, owners: 0 });
     expect(db.query("SELECT kind FROM fleets").get()).toEqual({ kind: "static" });
   });
+});
+
+// ---- the shared vectors (made by the CLI lane; every verifier of invites and claims must agree with them) ----
+
+// Keys in the vectors come from fixed seeds: the private key of a name is sha256("prime-vectors/key/" + name).
+const PKCS8_ED25519 = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+function vectorKey(name: string): Signer {
+  const seed = createHash("sha256").update("prime-vectors/key/" + name).digest();
+  const privateKey = createPrivateKey({ key: Buffer.from(new Uint8Array([...PKCS8_ED25519, ...seed])), format: "der", type: "pkcs8" });
+  return { spub: b64url(createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32)), privateKey };
+}
+type VectorProof = {
+  name: string;
+  fleetKey: string;
+  fleet: string;
+  incarnation: string;
+  spub: string;
+  proof: { genesis: (string | number | null)[] };
+  expect: { ok: true; kind: string; owner: string; device: string; n: number; invite: string } | { ok: false; status: number; code: string };
+};
+const vectorProofs = (vectors as unknown as { witnessProofs: VectorProof[] }).witnessProofs;
+const vectorOwner = vectorKey("owner");
+// What each refusal must say (the witness's own words; the status and the rule are the shared part).
+const REFUSAL_SAYS: Record<string, string> = {
+  "proof-role": "role",
+  "claim-spub-is-invite-key": "must differ from the invite key",
+  "claim-bad-pop": "proof of possession",
+  "claim-bad-sig": "claim signature",
+  "invite-bad-sig": "invite signature",
+  "proof-invite-mismatch": "another invite key",
+  "proof-order": "after its invite",
+  "held-form": "prime-roster-v1 array",
+  "proof-fleet": "another fleet",
+};
+
+describe("shared vectors: form 3", () => {
+  test("the vectors hold the cases the witness must answer, and the owner key is the one they name", () => {
+    expect(vectorProofs.length).toBeGreaterThanOrEqual(13);
+    expect(vectorOwner.spub).toBe((vectors as unknown as { keys: { owner: string } }).keys.owner);
+  });
+
+  for (const v of vectorProofs) {
+    test(`${v.name}: ${v.expect.ok ? "proven" : `${v.expect.status} ${v.expect.code}`}`, async () => {
+      const member = ["dev-b", "invite/w", "host-caller", "stranger"].map(vectorKey).find((k) => k.spub === v.spub);
+      expect(member).toBeDefined();
+      const f: Fleet = { owner: vectorOwner, genesis: v.proof.genesis, key: v.fleetKey, fleet: v.fleet, inc: v.incarnation };
+      const { env, fleetDb } = fakeEnv({ OWNER_KEYS: vectorOwner.spub });
+      // The fleet is held (its owner's own device has posted), as it is when a member joins.
+      if (v.name !== "form3-other-fleet") expect((await post(env, f.key, proven(f, makeSigner(), { device: "dev-owner", n: 1 }))).status).toBe(200);
+      const c = checkpoint(f, member!, { proof: v.proof });
+      const res = await post(env, f.key, c);
+      const parsed = parseCheckpoint(c, Date.now());
+      if (v.expect.ok) {
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ ok: true, stored: true, tier: "proven" });
+        // what the stateless check established is what the vector says
+        const checked = await checkProof((parsed as { value: Parameters<typeof checkProof>[0] }).value, f.key);
+        expect(checked).toEqual({ ok: true, result: { kind: v.expect.kind, owner: v.expect.owner, device: v.expect.device, n: v.expect.n, invite: v.expect.invite } });
+        expect(deviceRow(fleetDb(f.key)!, v.expect.device)).toMatchObject({ spub: v.spub, kind: "claim", removed: 0, owner_n: null, n: v.expect.n });
+        expect(fleetDb(f.key)!.query("SELECT pub FROM invites").get()).toEqual({ pub: v.expect.invite });
+      } else {
+        expect(res.status).toBe(v.expect.status);
+        expect(await errorOf(res)).toContain(REFUSAL_SAYS[v.expect.code]!);
+        // a refused proof makes nothing: no slot, no spent invite
+        const db = fleetDb(f.key);
+        if (db) {
+          expect(db.query("SELECT COUNT(*) AS n FROM invites").get()).toEqual({ n: 0 });
+          expect(deviceRow(db, "dev-b")).toBeNull();
+        }
+      }
+    });
+  }
 });
