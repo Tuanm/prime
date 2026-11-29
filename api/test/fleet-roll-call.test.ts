@@ -169,6 +169,7 @@ async function world(
     },
   };
   const windows = new Map<string, number>();
+  const toldOf: string[] = [];
   const registryState = { down: false };
   const registryStorage = fakeState();
   const realRegistry = opts.realRegistry ? new RegistryDO({ storage: registryStorage.storage, blockConcurrencyWhile: registryStorage.blockConcurrencyWhile } as unknown as DurableObjectState, {} as never) : null;
@@ -179,6 +180,7 @@ async function world(
         const u = new URL(typeof input === "string" ? input : input.url);
         if (realRegistry) return as("registry", () => realRegistry.fetch(typeof input === "string" ? new Request(input, init) : input));
         if (u.pathname === "/fleet-roll-call" && registryState.down) throw new Error("the registry is down");
+        if (u.pathname === "/fleet-roll-call") toldOf.push(u.search);
         if (u.pathname === "/fleet-roll-call") windows.set(u.searchParams.get("id")!, Date.now() + Number(u.searchParams.get("ms")));
         return Response.json({ ok: true });
       },
@@ -218,7 +220,7 @@ async function world(
   };
   const members = async () => (await call(doInstance, "/members", { caller: "admin", device: "operator" })).json.members as Array<Record<string, any>>;
   const two = async () => (await members()).find((m) => m.deviceId === "dev-two")!;
-  return { doInstance, state, bucket, reached, windows, registryState, route, pause, members, two, invalidated: () => invalidated };
+  return { doInstance, state, bucket, reached, windows, toldOf, registryState, route, pause, members, two, invalidated: () => invalidated };
 }
 
 const say = (extra: Record<string, unknown> = {}) => ({ pubkey: KEY, spub: SPUB_1, caps: ["chunks", "invite1"], ...extra });
@@ -528,6 +530,18 @@ describe("with the real registry object, as a deployed gateway has it", () => {
     expect((await w.two()).spub).toBe(SPUB_1);
   });
 
+  test("★ the registry is told both the length and the end, so that a registry of either build hears it", async () => {
+    const w = await world();
+    await w.pause();
+    const opened = await w.route("roll-call", { operator: true, device: "operator" });
+    const until = ((await opened.json()) as { until: number }).until;
+    expect(w.toldOf.length).toBe(1);
+    const params = new URLSearchParams(w.toldOf[0]);
+    expect(params.get("id")).toBe("acme");
+    expect(params.get("ms")).toBe(String(ROLL_CALL_MS));
+    expect(params.get("until")).toBe(String(until));
+  });
+
   test("★ with clocks that agree, the same: opened, and noted", async () => {
     const w = await world({ realRegistry: true });
     await w.pause();
@@ -624,6 +638,18 @@ describe("the registry's copy of a window", () => {
     expect(await r.map()).toEqual({ acme: until });
     await r.post("/fleet-paused?id=acme&paused=0");
     expect(await r.map()).toEqual({});
+  });
+
+  test("an earlier build's call, which gives only the end, is still heard, and held to the earlier rule", async () => {
+    const r = registry();
+    await r.post("/fleet-paused?id=acme&paused=1");
+    const until = Date.now() + ROLL_CALL_MS;
+    expect((await r.post("/fleet-roll-call?id=acme&until=" + until)).status).toBe(200);
+    expect(await r.map()).toEqual({ acme: until });
+    expect((await r.post("/fleet-roll-call?id=acme&until=" + (Date.now() - 1))).status).toBe(400);
+    expect((await r.post("/fleet-roll-call?id=acme&until=" + (Date.now() + 3 * ROLL_CALL_MS))).status).toBe(400);
+    // Given both, the length is what counts: the end is not looked at.
+    expect((await r.post("/fleet-roll-call?id=acme&ms=1000&until=1")).status).toBe(200);
   });
 
   test("a window that is over, one that is too long and a bad id are not served", async () => {

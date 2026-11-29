@@ -115,17 +115,22 @@ async function noteWhilePaused(deps: FleetDeps, fleetId: string, deviceId: strin
 }
 
 /**
- * Tell the registry that a roll-call window of `ms` has been opened. `null` when it was told; otherwise why not, which is also
+ * Tell the registry that a roll-call window of `ms` has been opened, which ends at `until` by the fleet object's clock.
+ *
+ * Both are sent. The registry counts the window from `ms`, and from its own clock after this round trip, and ignores `until`.
+ * An earlier registry reads `until` and does not know `ms`: while the gateway's objects can be of different builds (a rollout
+ * that is not yet complete), each build must be able to hear the other. `until` can be dropped once none of those is left.
+ * `null` when it was told; otherwise why not, which is also
  * logged: without the registry's copy the Worker never forwards a note, and the operator must be able to see why.
  */
-async function noteRollCall(deps: FleetDeps, fleetId: string, ms: number): Promise<string | null> {
+async function noteRollCall(deps: FleetDeps, fleetId: string, ms: number, until: number): Promise<string | null> {
   let reason: string;
   try {
     if (!deps.env.REGISTRY) {
       reason = "the gateway has no registry binding";
     } else {
       const reg = deps.env.REGISTRY.get(deps.env.REGISTRY.idFromName("global"));
-      const told = await reg.fetch("https://registry/fleet-roll-call?id=" + encodeURIComponent(fleetId) + "&ms=" + ms, { method: "POST" });
+      const told = await reg.fetch("https://registry/fleet-roll-call?id=" + encodeURIComponent(fleetId) + "&ms=" + ms + "&until=" + until, { method: "POST" });
       if (told.ok) {
         deps.registryChanged?.();
         return null;
@@ -1030,10 +1035,11 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
 
   // The operator opened a roll-call: the registry is told, so the Worker lets a paused fleet's members' keys through to the object.
   if (action === "roll-call" && response.ok) {
-    const opened = (await response.clone().json().catch(() => ({}))) as { ms?: unknown };
+    const opened = (await response.clone().json().catch(() => ({}))) as { ms?: unknown; until?: unknown };
     // The length the object gave the window, so that the registry counts it from its own clock.
     const ms = typeof opened.ms === "number" && Number.isSafeInteger(opened.ms) && opened.ms > 0 ? opened.ms : 0;
-    const reason = ms > 0 ? await noteRollCall(deps, fleetId, ms) : "the fleet's object did not say how long the window is";
+    const until = typeof opened.until === "number" && Number.isSafeInteger(opened.until) ? opened.until : Date.now() + ms;
+    const reason = ms > 0 ? await noteRollCall(deps, fleetId, ms, until) : "the fleet's object did not say how long the window is";
     if (reason !== null) {
       // A window the Worker does not know of would be open in the object and never used: take it back, and say so.
       await stub.fetch("https://fleet/roll-call", { method: "POST", headers, body: JSON.stringify({ cancel: true }) }).catch(() => null);
