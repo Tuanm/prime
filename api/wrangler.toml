@@ -158,6 +158,10 @@ R2_BUDGET_USD_MONTH = "5"
 # A longer lease costs less and fails over more slowly; see docs/fleets.md.
 # FLEET_LEASE_MS = "45000"
 
+# Invites that are entries of a signed roster, and their claims (a joiner is a member in one step, the owner offline).
+# Off until every device runs a build that reads them. A held invite, its claim and an uninvite are never behind it.
+# FLEET_SIGNED_INVITES = "on"
+
 # Fleet routes: what one client address may ask in a minute (src/fleet-limits.ts), and the largest body a
 # fleet route forwards. 0 turns a limit off.
 FLEET_INVITE_RATE_MAX = "30"
