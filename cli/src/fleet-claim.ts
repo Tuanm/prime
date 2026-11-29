@@ -27,6 +27,7 @@ import {
   type InviteCode,
 } from "./fleet-invite.ts";
 import { CliError, UsageError } from "./errors.ts";
+import { fleetCallExample } from "./target.ts";
 import { str, type ParsedArgs } from "./args.ts";
 import { prompts } from "./prompt.ts";
 import type { FleetRegistration } from "./connect.ts";
@@ -115,7 +116,7 @@ function refusedMessage(a: Answer, fleet: string): CliError {
         "this code was used by " + (typeof j.by === "string" ? "device " + j.by : "a caller key") + (typeof j.n === "number" ? " at entry " + j.n : "") + ": someone else had it",
         typeof j.by === "string"
           ? "Tell the operator: prime fleets remove " + fleet + " --member " + j.by + "   (then ask for a new code)"
-          : "If this machine joined with this code before, it is in the fleet already (try: prime tools call --fleet " + fleet + " ...). If not, tell the operator, and ask for a new code.",
+          : "If this machine joined with this code before, it is in the fleet already (try: " + fleetCallExample(fleet) + "). If not, tell the operator, and ask for a new code.",
       );
     case "invite-expired":
       return new CliError("this invite ended at " + when(j.exp) + ", and it is " + when(j.gatewayNow) + " by the gateway's clock", "Ask the operator for a new code: prime fleets invite " + fleet);
@@ -179,6 +180,10 @@ export async function claimInvite(opts: ClaimOptions): Promise<ClaimOutcome> {
       // The gateway shows no chain by an invite that was used, and says which device used it: when that is this one, this is the same command run again
       // (the answer was lost, or what came after the claim failed), and the claim that is in the roster is checked as it was the first time.
       const own = read.status === 409 && read.json?.code === "invite-used" && typeof read.json.by === "string" ? ownDevice(opts, read.json.by) : false;
+      // A held invite leaves no entry in the chain to check the claim against: what the gateway keeps of it is that it was used, and by whom.
+      if (own && read.json?.held === true) {
+        throw new CliError("this machine used this code already: its claim is recorded", "The operator's machine admits it ('prime fleets approve " + fleet + "'); 'prime fleets status " + fleet + " --space <name>' says when it is in.");
+      }
       if (own) return finishChain(opts, { fleet, role: "member", invitePub: pub, inviteKey, again: true });
       throw refusedMessage(read, fleet);
     }
@@ -227,7 +232,8 @@ export async function claimInvite(opts: ClaimOptions): Promise<ClaimOutcome> {
       throw err;
     }
     const keys = opts.keysFor(role);
-    const label = role === "caller" ? cleanClaimLabel(opts.label) || hostLabel() : cleanClaimLabel(opts.label);
+    // A caller is named by what it says, then by the owner's label on the invite (a held invite carries it, signed), then by its host.
+    const label = role === "caller" ? cleanClaimLabel(opts.label) || cleanClaimLabel(heldInvite?.form[6] ?? "") || hostLabel() : cleanClaimLabel(opts.label);
 
     let signed: SignedEntry | undefined;
     let held: HeldClaim | undefined;

@@ -17,7 +17,7 @@
 
 import { createHash } from "node:crypto";
 import { bool, num, str, strList } from "./args.ts";
-import type { Config, SpaceEntry } from "./config.ts";
+import { updateConfig, type Config, type SpaceEntry } from "./config.ts";
 import type { Ctx } from "./context.ts";
 import { CliError, UsageError } from "./errors.ts";
 import { bold, dim, green, printJson, red, table, yellow } from "./output.ts";
@@ -77,12 +77,12 @@ import { fleetAgentServiceStatus } from "./fleet-service.ts";
 import { enrolFleetSpace, readyFleetMachine } from "./spaces.ts";
 import { readRosterRefusal, refusalLines } from "./fleet-refusal.ts";
 import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, resetAgentSettings, rosterRefusals, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
-import { DEFAULT_GATEWAY, ENV, normalizeGateway } from "./target.ts";
-import { pinFleetOwner, unpinFleetOwner } from "./fleet-reply-trust.ts";
+import { DEFAULT_GATEWAY, ENV, fleetCallExample, normalizeGateway } from "./target.ts";
+import { pinFleetOwner, pinnedFleetOwner, unpinFleetOwner } from "./fleet-reply-trust.ts";
 import { accessToken, defaultAccessRunner, type AccessRunner } from "./access-login.ts";
 import { prompts } from "./prompt.ts";
 import { callerClaimKeys, claimInvite, memberClaimKeys, noteRosterHead, readCodeArg, recordJoin, registrationFor } from "./fleet-claim.ts";
-import { registerAnonymous } from "./connect.ts";
+import { registerAnonymous, rememberAnonymous } from "./connect.ts";
 import { WITNESS_ADMIN_TOKEN_ENV, ownerLabel, registerWitnessOwner, witnessAdminTokenFile } from "./fleet-witness-admin.ts";
 
 /** How the Access token is fetched; tests replace it. */
@@ -401,7 +401,7 @@ function hostCallerLabel(): string {
 }
 
 /**
- * Put this machine's caller key into the roster, so that it may call the fleet (`prime tools call --fleet`), unless it is there. The owner key signs it;
+ * Put this machine's caller key into the roster, so that it may call the fleet (`prime tools call fleet:<fleet>.<tool>`), unless it is there. The owner key signs it;
  * returns where the chain ends now.
  */
 async function ensureHostCaller(t: FleetTarget, fleetId: string, owner: OwnerKey, v: { head: { n: number; hash: string }; incarnation: string; callers: Array<{ spub: string }> }): Promise<{ head: { n: number; hash: string }; added: boolean }> {
@@ -1026,6 +1026,19 @@ export async function fleetsJoin(ctx: Ctx): Promise<void> {
   }
 }
 
+/** The device a join made, in this machine's config, so that the machine can call the fleet as it and a second join does not make another. */
+function keepJoinDevice(ctx: Ctx, gateway: string, made: { deviceId: string; token: string }, gatewayToken: string | undefined): void {
+  const now = new Date().toISOString();
+  const note = "anonymous device made by 'prime fleets join'";
+  try {
+    updateConfig(ctx.configPath, (on) => rememberAnonymous(on, gateway, made, gatewayToken, now, note));
+  } catch (err) {
+    // The join goes on with the device it has: the machine can say so, and 'prime connect' makes one that is kept.
+    ctx.note(yellow("this machine's device " + made.deviceId + " could not be kept: " + (err instanceof Error ? err.message : String(err))));
+  }
+  rememberAnonymous(ctx.config, gateway, made, gatewayToken, now, note);
+}
+
 /** A machine joins with a code of the new form: a member or viewer for the space it names, or a caller (a machine that only calls the fleet). */
 async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
   const fleetId = requireFleetId(code.fleet);
@@ -1046,6 +1059,9 @@ async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
     const made = await registerAnonymous(base.gateway, gatewayToken, registrationFor(code));
     device = made.deviceId;
     deviceToken = made.token;
+    // Kept at once, whatever becomes of the claim: it is the device this machine reaches the fleet as (a call to the fleet is made as it), and a
+    // join that is run again finds it and makes no other. One that was not kept would be left on the gateway, unused, for each run.
+    keepJoinDevice(ctx, base.gateway, { deviceId: device, token: deviceToken }, gatewayToken);
   }
   const creds: FleetCredentials = { gateway: base.gateway, deviceId: device, deviceToken, timeoutMs: base.timeoutMs };
   const space = spaceName ?? spaceOfDevice(ctx.config, device);
@@ -1082,7 +1098,7 @@ async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
   }
   if (outcome.role === "caller") {
     ctx.out(green(outcome.status === "member" ? "this machine may call the fleet " : "the claim is recorded; the operator's machine lets this machine call the fleet ") + bold(fleetId));
-    ctx.out(dim("replies of the fleet are now checked against the owner key " + code.ownerFp + "; try: prime tools call --fleet " + fleetId + " ..."));
+    ctx.out(dim("replies of the fleet are now checked against the owner key " + code.ownerFp + "; try: " + fleetCallExample(fleetId)));
     return;
   }
   if (outcome.status === "member") {
@@ -2812,6 +2828,15 @@ function rowsDigest(rows: MemberRow[]): string {
 }
 
 /** Print the roster as the gateway keeps it, after checking it: the owner key, the head, who is in it. */
+/** The owner this machine pinned to check a fleet's replies (what `create` and `join` pin), or undefined when there is none or the pins file is damaged. */
+function pinnedCallerOwner(gateway: string, fleetId: string): string | undefined {
+  try {
+    return pinnedFleetOwner(gateway, fleetId)?.ownerFp;
+  } catch {
+    return undefined;
+  }
+}
+
 async function rosterShow(ctx: Ctx, fleetId: string): Promise<void> {
   const spaceName = spaceArg(ctx);
   const t = target(ctx, spaceName);
@@ -2823,7 +2848,10 @@ async function rosterShow(ctx: Ctx, fleetId: string): Promise<void> {
   }
   // A member shows it against what it pinned and what it has seen.
   const keyFile = spaceName ? fleetKeyFile(ctx.configPath, fleetId, spaceName) : undefined;
-  const pinned = keyFile ? FleetTrust.ownerPinned(keyFile) : undefined;
+  // The owner this machine believes: a member's pin (kept beside its key), or the pin of a machine that calls the fleet (`create`, `join` and
+  // `roster pin-caller` make it). Both are this machine's own, and either is what the chain is checked against.
+  const memberPin = keyFile ? FleetTrust.ownerPinned(keyFile) : undefined;
+  const pinned = memberPin ?? pinnedCallerOwner(t.gateway, fleetId);
   let v: VerifiedRoster;
   try {
     v = verifyChain(state.entries, { fleet: fleetId, ...(pinned ? { ownerFp: pinned } : {}) });
@@ -2846,14 +2874,14 @@ async function rosterShow(ctx: Ctx, fleetId: string): Promise<void> {
     return;
   }
   ctx.out(bold(fleetId) + dim("  signed roster, " + v.entries.length + " entries, head " + v.head.hash.slice(0, 12)));
-  ctx.out("owner key " + bold(ownerFingerprint(v.owner)) + (pinned ? green("  (the one this member pinned)") : dim("  (not pinned on this machine: compare it with the operator's)")));
+  ctx.out("owner key " + bold(ownerFingerprint(v.owner)) + (pinned ? green(memberPin ? "  (the one this member pinned)" : "  (the one this machine pinned)") : dim("  (not pinned on this machine: compare it with the operator's)")));
   ctx.out(table(["DEVICE", "ROLE", "KEY", "SINCE SNAPSHOT"], live.map((m) => [m.device, m.role, m.xpub ? keyFingerprintOf(m.xpub) : "-", String(m.from)])));
   if (v.callers.length > 0) ctx.out(dim("caller keys: " + v.callers.map((c) => c.label || shortKey(c.spub)).join(", ")));
 }
 
 /**
  * `prime fleets roster add-caller|remove-caller <fleet> --key <public key>`: the owner key signs a caller key into the roster, so that the
- * fleet's primary accepts tool calls signed by it for the fleet (`prime tools call --fleet`). A key id is not enough: the roster holds the
+ * fleet's primary accepts tool calls signed by it for the fleet (`prime tools call fleet:<fleet>.<tool>`). A key id is not enough: the roster holds the
  * key, and 'prime devices callers' (or a refused call) prints it in full.
  */
 async function rosterCaller(ctx: Ctx, fleetId: string, op: "caller" | "caller-remove"): Promise<void> {
@@ -3207,7 +3235,7 @@ export async function fleetsLog(ctx: Ctx): Promise<void> {
     if (unrecorded) ctx.out(yellow(unrecorded + " action(s) could not be written to the log"));
     if (!problem) ctx.out(green("chain intact") + dim(entries.length > 0 ? " over the " + entries.length + " entries shown" : ""));
     if (notChecked) ctx.out(yellow("not checked against the last read here (entry " + pinned!.n + "): the gateway did not give that entry. Run with --all"));
-    else ctx.out(yellow("BROKEN: " + problem));
+    else if (problem) ctx.out(yellow("BROKEN: " + problem));
   }
   if (problem) throw new CliError("the audit log does not verify: " + problem, "The gateway (or whoever holds it) changed the log. Do not rely on it.");
 }

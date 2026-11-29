@@ -27,6 +27,23 @@ const { deleteRows, listRows } = (await import(FAKE_LIST)) as {
   listRows(data: Map<string, unknown>, o: { prefix?: string; start?: string; limit?: number; reverse?: boolean }): Map<string, unknown>;
 };
 
+const WORKER = "../../../api/src/index";
+const TOKEN_HASH = "../../../api/src/token-hash";
+/** The Worker (api/src/index.ts) is large: it is loaded when a test first calls a fleet through it. */
+let worker: Promise<{
+  worker: { fetch(request: Request, env: never): Promise<Response> };
+  resetRegistryCache(): void;
+  verifierFor(env: never, kind: string, token: string): Promise<string>;
+}> | undefined;
+function loadWorker() {
+  worker ??= (async () => {
+    const index = (await import(WORKER)) as { default: { fetch(request: Request, env: never): Promise<Response> }; resetRegistryCache(): void };
+    const hash = (await import(TOKEN_HASH)) as { verifierFor(env: never, kind: string, token: string): Promise<string> };
+    return { worker: index.default, resetRegistryCache: index.resetRegistryCache, verifierFor: hash.verifierFor };
+  })();
+  return worker;
+}
+
 export const GATEWAY = "https://gw.test";
 export const OPERATOR_TOKEN = "op-secret-for-tests";
 
@@ -115,10 +132,17 @@ export interface InProcessGateway {
   calls: string[];
   /** Whether the next chain claim or invite is refused as a gateway with the flag off would. */
   env: Record<string, unknown>;
+  /**
+   * Make `deviceId` the primary of the fleet (it holds the lease and is online), so that a call for the fleet (`POST /device/<caller>?fleet=<id>`)
+   * goes through the Worker's own relay (api/src/index.ts) to it. What the primary answers is `answer`; the calls it ran are in `ran`.
+   */
+  setPrimary(fleet: string, deviceId: string): void;
+  ran: Array<{ fleet: string; caller: string; primary: string; method: string; tool?: string; signed: boolean }>;
 }
 
 export function inProcessGateway(env: Record<string, unknown> = { FLEET_SIGNED_INVITES: "on" }): InProcessGateway {
   const worlds = new Map<string, FleetWorld>();
+  const primaries = new Map<string, string>();
   const devices = new Map<string, string>();
   const calls: string[] = [];
   let counter = 0;
@@ -142,6 +166,12 @@ export function inProcessGateway(env: Record<string, unknown> = { FLEET_SIGNED_I
     calls,
     env: full,
     onRollCall: undefined,
+    ran: [],
+    setPrimary(fleet, deviceId) {
+      primaries.set(fleet, deviceId);
+      if (!devices.has(deviceId)) device(deviceId);
+      world(fleet).data.set("lease", { holder: deviceId, epoch: 1, expiresAt: Date.now() + 24 * 3_600_000, since: Date.now() });
+    },
     device,
     world,
     install() {
@@ -166,9 +196,57 @@ export function inProcessGateway(env: Record<string, unknown> = { FLEET_SIGNED_I
     },
   };
 
+  // The Worker's own relay of a call for a fleet, in front of the fleet's real object: who may call is decided by the code that decides it in production.
+  // The primary behind it is a stand-in that answers what a space answers to the questions a client asks (which member it is, a tool's result).
+  let ips = 0;
+  async function relayToFleet(request: Request, fleetId: string, callerId: string): Promise<Response> {
+    const { worker, resetRegistryCache, verifierFor } = await loadWorker();
+    const pepper = "test-pepper-0123456789abcdef0123456789";
+    const env: Record<string, unknown> = { TOKEN_PEPPER: pepper, ADMIN_ACCESS: "off" };
+    const map: Record<string, string> = {};
+    for (const [id, token] of devices) map[id] = await verifierFor(env as never, "device", token);
+    env.FLEET = {
+      idFromName: (n: string) => n,
+      get: (n: string) => ({ fetch: (input: Request | string, init?: RequestInit) => world(n).fleet.fetch(typeof input === "string" ? new Request(input, init) : input) }),
+    };
+    env.DEVICES = {
+      idFromName: (n: string) => n,
+      get: (primary: string) => ({
+        fetch: async (req: Request) => {
+          const text = await req.text();
+          const rpc = JSON.parse(text) as { id?: unknown; method?: string; params?: { name?: string } };
+          const tool = rpc.params?.name;
+          gw.ran.push({ fleet: fleetId, caller: callerId, primary, method: String(rpc.method), ...(tool !== undefined ? { tool } : {}), signed: req.headers.has("x-prime-call-sig") });
+          if (rpc.id === undefined || rpc.id === null) return new Response(null, { status: 204 });
+          // The question a client asks first, to know which member to sign for.
+          if (tool === "prime.fleet-member") return Response.json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32001, message: "no such tool", data: { reason: "fleet-member", member: primary } } });
+          if (rpc.method === "tools/call") return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "ran " + tool + " on " + primary }] } });
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: {} });
+        },
+      }),
+    };
+    env.REGISTRY = {
+      idFromName: () => "global",
+      get: () => ({
+        fetch: async (input: string | Request) => {
+          const path = new URL(typeof input === "string" ? input : input.url).pathname;
+          if (path === "/map") return Response.json({ map, anonymous: [], online: [...primaries.values()], locked: {}, previous: {}, buddies: {}, paused: [], blocked: [], disabled: [], rollCall: {} });
+          if (path === "/usage") return Response.json({ spentUsd: 0, budgetUsd: 20, overBudget: false });
+          return Response.json({ ok: true, fleets: [], buddies: [] });
+        },
+      }),
+    };
+    resetRegistryCache();
+    const headers = new Headers(request.headers);
+    headers.set("cf-connecting-ip", "10.0." + (++ips >> 8) + "." + (ips & 255));
+    return worker.fetch(new Request(request.url, { method: "POST", headers, body: await request.text() }), env as never);
+  }
+
   async function handle(request: Request): Promise<Response> {
     const url = new URL(request.url);
     calls.push(request.method + " " + url.pathname + url.search);
+    const relayed = /^\/device\/([^/]+)$/.exec(url.pathname);
+    if (relayed && request.method === "POST" && url.searchParams.get("fleet")) return relayToFleet(request, url.searchParams.get("fleet")!, decodeURIComponent(relayed[1]!));
     if (url.pathname === "/api/devices/anonymous" && request.method === "POST") {
       const made = device();
       return Response.json({ deviceId: made.deviceId, token: made.token, connect_url: GATEWAY + "/device/" + made.deviceId + "?token=" + made.token, anonymous: true }, { status: 201 });

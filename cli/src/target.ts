@@ -175,6 +175,11 @@ export function resolveTarget(config: Config, deviceId: string, overrides: Targe
   };
 }
 
+/** What to type to call a tool of a fleet: the fleet is named the way a device is (`fleet:<id>`), then `.<tool>` and the arguments. */
+export function fleetCallExample(fleet: string, tool = "<tool>", json = "'<json>'"): string {
+  return "prime tools call " + FLEET_PREFIX + fleet + "." + tool + " " + json;
+}
+
 /** The first configured device that has a token. */
 function firstDeviceWithToken(config: Config, overrides: TargetOverrides): { deviceId: string; token: string } {
   if (overrides.deviceToken) {
@@ -191,11 +196,11 @@ function firstDeviceWithToken(config: Config, overrides: TargetOverrides): { dev
 }
 
 /**
- * The device that makes the call: one of the fleet's members.
+ * The device that makes the call: one of the fleet's members, or the device of a machine that joined it as a caller.
  *
- * A call to a fleet is made as a member of it, so the credential has to be
- * one the fleet knows. The configured devices are tried until one of them
- * answers as a member; the one named on the command line is tried first.
+ * A call to a fleet is made as a device the fleet knows: a member, or the device that presented the claim of this machine's caller key
+ * (`prime fleets join`). Whether the call runs is the primary's, from the caller key that signs it. The configured devices are tried
+ * until one of them answers as either; the one named on the command line is tried first, and a member is preferred to a caller.
  */
 export async function fleetCaller(
   config: Config,
@@ -214,24 +219,31 @@ export async function fleetCaller(
   if (candidates.length === 0) {
     throw new UsageError(
       "no device credential to call the fleet with",
-      "A call to a fleet is made as one of its members. Add one with 'prime devices connect <device-id> --token <token>'.",
+      "A call to a fleet is made as a member of it, or as a machine that joined it as a caller: 'prime fleets join --code -' with a caller invite (prime fleets invite " + fleet + " --caller), or 'prime devices connect <device-id> --token <token>' for a member.",
     );
   }
 
+  let asCaller: { deviceId: string; token: string } | undefined;
+  let rejected = 0;
   for (const candidate of candidates) {
     try {
       const res = await fetch(gateway + "/fleets/" + encodeURIComponent(fleet) + "/me", {
         headers: { "x-prime-device": candidate.deviceId, "x-device-token": candidate.token },
         signal: AbortSignal.timeout(10_000),
       });
+      if (res.status === 401) rejected++;
       if (!res.ok) continue;
       const body = (await res.json()) as { status?: string };
       if (body.status === "member") return candidate;
+      if (body.status === "caller" && asCaller === undefined) asCaller = candidate;
     } catch {}
   }
+  if (asCaller) return asCaller;
   throw new UsageError(
-    "no configured device is a member of the fleet " + fleet,
-    "A call to a fleet is made as one of its members. Pass --device <id> for the member that should make the call.",
+    "no configured device is a member or a caller of the fleet " + fleet,
+    rejected === candidates.length
+      ? "The gateway does not accept this machine's device any more (a device nobody has used for a week is taken off it). Ask the operator for a new caller invite: prime fleets invite " + fleet + " --caller"
+      : "A call to a fleet is made as a member of it, or as a machine that joined it as a caller. Pass --device <id> for the member that should make the call, or join with a caller invite: prime fleets join --code -",
   );
 }
 
