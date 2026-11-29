@@ -3084,13 +3084,13 @@ export class FleetDO implements DurableObject {
   }
 
   /** The checks of a claim that do not depend on its form: the device is the caller's own, and is not in the fleet or waiting to be (G5, G6). */
-  private async claimerRefusal(caller: Caller, role: string, device: string | null, state: ChainState, label: string | undefined, caps: string[], retry: boolean): Promise<Response | null> {
+  private async claimerRefusal(caller: Caller, fleetId: string, role: string, device: string | null, state: ChainState, label: string | undefined, caps: string[], retry: boolean): Promise<Response | null> {
     if (!caps.includes(INVITE_CAP)) return this.claimRefusal(409, "needs-cap", "a claim says that its member reads invites (caps), and this one does not", { need: INVITE_CAP });
     if (role === "caller") return null;
     // The claim of a member or a viewer is the device's own: a credential that proves one device does not claim in the name of another.
     if (device !== caller.deviceId) return this.claimRefusal(403, "device-mismatch", "a claim names the device that presents it");
     // The fleet's own token is presented as the fleet: it may carry a caller key and no member, since every holder of the token is it.
-    if (device === (await this.storage.get<string>("fleetName"))) return this.claimRefusal(403, "fleet-token-claim", "the fleet's own token claims a caller key only");
+    if (device === fleetId) return this.claimRefusal(403, "fleet-token-claim", "the fleet's own token claims a caller key only");
     const members = await this.members();
     if (members[device] || state.live.has(device)) return this.claimRefusal(409, "device-is-member", device + " is a member of this fleet already");
     const pending = await this.joinRequests();
@@ -3139,7 +3139,7 @@ export class FleetDO implements DurableObject {
       return { out: this.claimRefusal(409, "claim-ahead", "the claim is dated " + at + ", which is ahead of the gateway's clock (" + now + "): date it from there", { gatewayNow: now, at }) };
     }
     const device = e[7] as string | null;
-    const refused = await this.claimerRefusal(caller, role, device, state, label, caps, false);
+    const refused = await this.claimerRefusal(caller, fleetId, role, device, state, label, caps, false);
     if (refused) return { out: refused };
     // G4: a member or viewer is sealed for from the head it claims at, which is the head now.
     if (role !== "caller") {
@@ -3218,7 +3218,7 @@ export class FleetDO implements DurableObject {
     // R6: the key a code makes is known to whoever saw the code, and no key of the fleet is a claim's.
     if (spub === invitePub) return { out: this.claimRefusal(400, "claim-spub-is-invite-key", "the claim has the invite key as its own key") };
     if (state.usedKeys.has(spub)) return { out: this.claimRefusal(400, "claim-key-reused", "the claim has a key that is already a key of this fleet") };
-    const refused = await this.claimerRefusal(caller, role, device, state, label ?? formLabel ?? undefined, caps, false);
+    const refused = await this.claimerRefusal(caller, fleetId, role, device, state, label ?? formLabel ?? undefined, caps, false);
     if (refused) return { out: refused };
     if (Object.keys(pending).length + Object.keys(waiting).length >= MAX_PENDING) return { out: this.claimRefusal(429, "too-many-pending", "too many pending requests") };
     delete records[invitePub];
