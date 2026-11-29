@@ -23,7 +23,8 @@ describe("what the owner's machine remembers of its invites", () => {
     recordInvite(f, rec(1), 1);
     recordInvite(f, rec(1, { label: "ci" }), 1);
     expect(readInvites(f)).toEqual([rec(1, { label: "ci" })]);
-    expect(statSync(invitesFileOf(f)).mode & 0o777).toBe(0o600);
+    // Windows has no POSIX modes (its files are protected by the profile directory's ACL).
+    if (process.platform !== "win32") expect(statSync(invitesFileOf(f)).mode & 0o777).toBe(0o600);
   });
 
   test("at most 64 are kept (the oldest go), and an ended one goes a week after it ended", () => {
