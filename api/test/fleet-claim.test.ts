@@ -666,6 +666,17 @@ describe("the roster, for the mode an invite is made in and for a device that ho
     expect((await call(old.w, "/roster", "owner-m", "device", {}, "GET")).json.invites.members).toEqual(["dev-a"]);
   });
 
+  test("tells the snapshot the fleet is at to the operator and to a member, so that what the operator signs is not dated before it", async () => {
+    const { w } = await signedFleet({ head: 7 });
+    expect((await call(w, "/roster", "opdev", "admin", {}, "GET")).json.headSeq).toBe(7);
+    expect((await call(w, "/roster", "dev-a", "device", {}, "GET")).json.headSeq).toBe(7);
+    w.setHead(9);
+    expect((await call(w, "/roster", "opdev", "admin", {}, "GET")).json.headSeq).toBe(9);
+    // A fleet that has published nothing is at snapshot 0.
+    const none = await signedFleet();
+    expect((await call(none.w, "/roster", "opdev", "admin", {}, "GET")).json.headSeq).toBe(0);
+  });
+
   test("a device that is no member reads the chain, the head and the gateway's clock behind an invite key, and nothing without one", async () => {
     const { w, chain } = await signedFleet({ head: 7 });
     await postInvite(w, chain, "inv-1", { seqAt: 7 });
