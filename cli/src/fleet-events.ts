@@ -34,6 +34,8 @@ export type FleetEvent =
   | { type: "lease-free" }
   /** The operator or the owner changed how long a place lasts. */
   | { type: "lease"; leaseMs: number }
+  /** The roster of the fleet grew (the entry `n` is its newest): what was read of it a moment ago is old. */
+  | { type: "roster"; n?: number }
   | { type: "bye"; reason: string };
 
 /** The small part of a WebSocket that is used, so a test can stand in for it. */
@@ -128,7 +130,7 @@ export function roundSleepMs(input: {
   return Math.max(base, Math.min(FAILING_MAX_MS, input.pollMs * 2 ** failures));
 }
 
-const KNOWN = new Set(["hello", "paused", "resumed", "head", "lease-free", "lease", "bye"]);
+const KNOWN = new Set(["hello", "paused", "resumed", "head", "lease-free", "lease", "roster", "bye"]);
 
 // An inline snapshot, when both parts are text and neither is bigger than a small snapshot can be.
 function inlineOf(raw: unknown): { inline: InlineSnapshot } | Record<string, never> {
@@ -160,6 +162,9 @@ export function parseFleetEvent(text: string): FleetEvent | undefined {
       };
     case "lease":
       return typeof o.leaseMs === "number" && Number.isFinite(o.leaseMs) && o.leaseMs > 0 ? { type: "lease", leaseMs: o.leaseMs } : undefined;
+    case "roster":
+      // Only that it grew is believed: the number is a hint, and the roster is read and verified on its own.
+      return { type: "roster", ...(typeof o.n === "number" && Number.isSafeInteger(o.n) && o.n >= 0 ? { n: o.n } : {}) };
     case "head":
       return typeof o.seq === "number"
         ? {

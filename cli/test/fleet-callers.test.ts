@@ -34,10 +34,15 @@ function scratch(): string {
   dirs.push(d);
   return d;
 }
+const savedCallerKey = process.env.PRIME_CALLER_KEY;
 beforeAll(() => {
   dir = scratch();
+  // The agent lets this machine's own key into the space of a member that enforces: that key is a file of the test's own, never the real one.
+  process.env.PRIME_CALLER_KEY = join(dir, "host-caller.pem");
 });
 afterAll(() => {
+  if (savedCallerKey === undefined) delete process.env.PRIME_CALLER_KEY;
+  else process.env.PRIME_CALLER_KEY = savedCallerKey;
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
 

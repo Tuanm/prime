@@ -34,7 +34,7 @@ import { acquireStarting, claimSuccessor, clearSuccessor, isSuccessorProcess, ma
 import { FAILING_MAX_MS, FleetEvents, roundSleepMs, type FleetEvent } from "./fleet-events.ts";
 import { NotSealedError, NotSealedYetError, dropPreviousKey, loadOrCreateKeyPair, loadOrCreateSignKey, manifestIdOf, previousKeyPair, publish, PublishPostponed, rosterOf, withChain, type MemberPaths } from "./fleet-agent.ts";
 import { keyFingerprintOf, proveKeyChange, type KeyProof } from "./fleet-crypto.ts";
-import { TamperedSnapshotError } from "./fleet-trust.ts";
+import { TamperedSnapshotError, forgetRosterAnswers } from "./fleet-trust.ts";
 import { forkBlocking, lookAtWitness, postHeld, witnessUrlOf, WITNESS_CHECK_MS, WITNESS_POST_MIN_MS, WITNESS_READ_MIN_MS, type Held } from "./fleet-witness.ts";
 import {
   FETCHED_REPORT_MS,
@@ -1376,6 +1376,15 @@ export function holdAfterPublish(
 }
 
 /** What a head event carries of the snapshot itself is kept, so the manifest and pack asked for next are answered from it. */
+/**
+ * The gateway says the roster grew: what was read of it a moment ago (kept for seconds, or for minutes for a fleet that had none) is old, and the
+ * space's list of callers is read again at its next look, so a member that was removed, or a caller that was added, is out or in at once.
+ */
+export function applyRosterEvent(loop: Pick<SpaceLoop, "callersWriter">): void {
+  forgetRosterAnswers();
+  loop.callersWriter?.markStale();
+}
+
 export function noteHeadInline(fleet: string, event: FleetEvent): void {
   if (event.type === "head" && event.inline) noteInline(fleet, event.inline);
 }
@@ -2528,6 +2537,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
       beatTick();
     };
     loop.events.start();
+    // This also reads the roster again every ten minutes, so that a member with nothing to do still looks (the late-claim rule goes by the last time it did), with its own keys checked.
     const stopCallers = startFleetCallers(loop, (text) => process.stderr.write("prime: fleet " + fleet + ": " + name + ": " + text + "\n"));
     const watcher = watchTree(
       work,
@@ -2632,6 +2642,9 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
         // The operator or the owner changed how long a place lasts: the pace of the heartbeat follows at once, and a
         // timer that was set for the old one is set again.
         adoptLease(loop, event.leaseMs);
+        break;
+      case "roster":
+        applyRosterEvent(loop);
         break;
       case "lease-free":
         // Whoever held the place has let go: ask for it - after a wait that
