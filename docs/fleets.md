@@ -730,8 +730,8 @@ A space that is not in a fleet gets this machine's key when it is made (`prime s
 A fleet made before one-step joining has an open roster, which the gateway keeps. `secure` puts it under an owner key in one command. It works on a paused fleet, which is the usual state of a fleet under repair: the members' keys are asked for during a roll-call, and nothing has to be resumed first.
 
 ```bash
-prime fleets secure credio                      # shows the table and what it would sign; signs nothing
-prime fleets secure credio --yes --expect 4     # signs, once the table is the one you expect
+prime fleets secure acme                      # shows the table and what it would sign; signs nothing
+prime fleets secure acme --yes --expect 4     # signs, once the table is the one you expect
 ```
 
 What it does, in order:
@@ -756,11 +756,11 @@ What it does, in order:
 Then, before the fleet is resumed, on each member's machine:
 
 ```bash
-prime fleets members credio --space <space>               # the fingerprints must equal that member's row from secure
-prime fleets trust pin credio --space <space> --owner <FP> # the owner fingerprint secure printed
+prime fleets members acme --space <space>               # the fingerprints must equal that member's row from secure
+prime fleets trust pin acme --space <space> --owner <FP> # the owner fingerprint secure printed
 ```
 
-Resume the fleet from `/admin`, as it was paused. Then `prime fleets status credio --space <space>` on each machine should show the pinned fingerprint and no refusal.
+Resume the fleet from `/admin`, as it was paused. Then `prime fleets status acme --space <space>` on each machine should show the pinned fingerprint and no refusal.
 
 Why this order: a paused member does not read the roster, so a pin made before the fleet resumes means the member never takes the gateway's word for who the owner is. `trust pin` refuses until the roster is signed, so pin only after `secure` has signed it.
 
