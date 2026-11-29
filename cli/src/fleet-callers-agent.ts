@@ -9,6 +9,7 @@ import type { CallerEntry } from "./caller-key.ts";
 import { loadOrCreateSignKey } from "./fleet-agent.ts";
 import { agentMayEnrolHost, enrolHostCaller } from "./fleet-enrol.ts";
 import { readKeyPair } from "./fleet-keyfile.ts";
+import { clearRosterRefusal, noteRosterRefusal } from "./fleet-refusal.ts";
 import { readControlledFile } from "./safe-file.ts";
 import { REPLY_CERT_RENEW_MS, REPLY_CERT_TTL_MS, parseReplyCert, publicKeyOfPem, signReplyCert } from "./fleet-reply-cert.ts";
 import { type FleetCallersFile, FLEET_CALLERS_FILE, FLEET_CALLERS_RENEW_MS, FLEET_ROSTER_KEEP_MS, FLEET_ROSTER_REFRESH_MS, FLEET_CALLERS_VERSION, callersOfRoster, replyKeyFileOf } from "./fleet-callers.ts";
@@ -168,6 +169,11 @@ export function ownKeysOfFile(keyFile: string): OwnKeys | undefined {
   }
 }
 
+/** What is kept of a roster that was refused: for `prime fleets status` and `prime fleets agent`. */
+function refusalOf(loop: CallersLoop, err: RosterRefusedError): { fleet: string; device: string; message: string; code?: string } {
+  return { fleet: loop.fleet, device: loop.creds.deviceId, message: err.message, ...(err.code !== undefined ? { code: err.code } : {}) };
+}
+
 /** The file of a space (it is in the space's secret directory, which the space can read and not write). */
 export function fleetCallersFileOf(secretDir: string): string {
   return join(secretDir, FLEET_CALLERS_FILE);
@@ -185,10 +191,14 @@ export async function refreshFleetCallers(loop: CallersLoop, log: (text: string)
   const writer = (loop.callersWriter ??= new FleetCallersWriter(fleetCallersFileOf(dir), loop.fleet, log));
   if (writer.wantsRoster(loop.primary)) {
     try {
-      const v = await FleetTrust.beside(loop.paths.keyFile).verifiedRoster(loop.creds, loop.fleet, ownKeysOfFile(loop.paths.keyFile));
+      const v = await FleetTrust.forMember(loop.paths.keyFile).verifiedRoster(loop.creds, loop.fleet, ownKeysOfFile(loop.paths.keyFile));
       writer.setRoster(v ?? { open: true });
+      clearRosterRefusal(loop.paths.keyFile);
     } catch (err) {
-      if (err instanceof RosterRefusedError) writer.setRoster({ refused: err.message });
+      if (err instanceof RosterRefusedError) {
+        writer.setRoster({ refused: err.message });
+        noteRosterRefusal(loop.paths.keyFile, refusalOf(loop, err));
+      }
       // Anything else is the network: what was verified last stays.
     }
   }
@@ -299,11 +309,13 @@ export async function recheckRoster(loop: CallersLoop, log: (text: string) => vo
   if (!dir) return;
   const writer = (loop.callersWriter ??= new FleetCallersWriter(fleetCallersFileOf(dir), loop.fleet, log));
   try {
-    const v = await FleetTrust.beside(loop.paths.keyFile).refreshRoster(loop.creds, loop.fleet, ownKeysOfFile(loop.paths.keyFile));
+    const v = await FleetTrust.forMember(loop.paths.keyFile).refreshRoster(loop.creds, loop.fleet, ownKeysOfFile(loop.paths.keyFile));
     writer.setRoster(v ?? { open: true });
+    clearRosterRefusal(loop.paths.keyFile);
   } catch (err) {
     if (err instanceof RosterRefusedError) {
       writer.setRoster({ refused: err.message });
+      noteRosterRefusal(loop.paths.keyFile, refusalOf(loop, err));
       log(err.message);
     }
     // Anything else is the network: what was verified last stays.

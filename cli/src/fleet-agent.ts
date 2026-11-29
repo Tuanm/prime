@@ -269,7 +269,7 @@ export async function rosterMembers<M extends { deviceId: string; pubkey?: strin
 ): Promise<{ sealFor: M[]; skipped: string[]; signing: Map<string, string> | null }> {
   let v;
   try {
-    v = await FleetTrust.beside(keyFile).verifiedRoster(creds, fleet);
+    v = await FleetTrust.forMember(keyFile).verifiedRoster(creds, fleet);
   } catch (err) {
     if (err instanceof RosterRefusedError) throw new Error(err.message);
     throw err;
@@ -1419,7 +1419,7 @@ async function ingestRoute(
   onFetched?: (fetched: Position) => void | Promise<void>,
 ): Promise<Position> {
   const downloads: Array<Promise<{ plain: Buffer; manifest: FleetManifest }> | undefined> = [];
-  const trust = FleetTrust.beside(paths.keyFile);
+  const trust = FleetTrust.forMember(paths.keyFile);
   const start = (i: number): void => {
     if (i < plan.chain.length && downloads[i] === undefined) {
       const step = plan.chain[i]!;

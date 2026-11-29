@@ -35,6 +35,7 @@ import { dirname } from "node:path";
 
 import { RosterError, isFingerprint, mayPublishAt, normalizeFingerprint, ownerFingerprint, readRosterCache, verifyChain, writeRosterCache, type VerifiedRoster } from "./fleet-roster";
 import { keyFingerprintOf, knownSealKind, wrappedEntryFor, type MemberKeyPair, type MetaBinding, type OpenedPayload, type SealFields } from "./fleet-crypto";
+import { readKeyPair } from "./fleet-keyfile";
 import { keptFrom } from "./fleet-secrets";
 import { fetchRole, fetchRosterChain, fetchRoster, manifestCopy, manifestHashOf, payloadHash, type FleetCredentials, type FleetManifest } from "./fleet-transport";
 
@@ -57,7 +58,11 @@ export class TamperedSnapshotError extends Error {
 
 /** The fleet's signed roster is not one this member accepts: it is not from its owner, or goes back, or was given up. */
 export class RosterRefusedError extends Error {
-  constructor(reason: string) {
+  constructor(
+    reason: string,
+    /** The rule that refused it (`RosterError.code`), when there is one. */
+    readonly code?: string,
+  ) {
     super("the fleet's roster was refused: " + reason);
   }
 }
@@ -147,11 +152,19 @@ export function forgetIncarnationAnswers(): void {
 export function checkOwnKeys(v: VerifiedRoster, device: string, own: OwnKeys): void {
   const t = v.tenures.find((x) => x.device === device && x.until === null);
   if (t === undefined) return;
+  // What each side holds, as fingerprints (a key is not printed whole): the roster's, and the ones this member would accept.
+  const held = (keys: readonly string[], fp: (k: string) => string): string => (keys.length > 0 ? keys.map(fp).join(", ") : "none");
   if (t.xpub === null || !own.xpubs.includes(t.xpub)) {
-    throw new RosterError("the roster names another key (xpub) than this member's for its device " + device + ": snapshots would be sealed for someone else", "m3-other-xpub");
+    throw new RosterError(
+      "the roster names another key (xpub) than this member's for its device " + device + ": snapshots would be sealed for someone else (the roster has key " + (t.xpub === null ? "none" : keyFingerprintOf(t.xpub)) + "; this member holds " + held(own.xpubs, keyFingerprintOf) + ")",
+      "m3-other-xpub",
+    );
   }
   if (t.spub === null || !own.spubs.includes(t.spub)) {
-    throw new RosterError("the roster names another signing key (spub) than this member's for its device " + device + ": someone else would sign for it", "m3-other-spub");
+    throw new RosterError(
+      "the roster names another signing key (spub) than this member's for its device " + device + ": someone else would sign for it (the roster has signing key " + (t.spub === null ? "none" : ownerFingerprint(t.spub)) + "; this member holds " + held(own.spubs, ownerFingerprint) + ")",
+      "m3-other-spub",
+    );
   }
 }
 
@@ -549,6 +562,31 @@ export class FleetTrust {
     return new FleetTrust(keyFile + ".trust.json");
   }
 
+  /** Whether a roster read through this is judged against the keys of the key file it sits beside (see `forMember`). */
+  private judgesOwnKeys = false;
+
+  /**
+   * The trust of a member that pulls, publishes and keeps a space in step: every roster it reads must name this member's own keys for its
+   * device (M3), as those of the key file beside it, which is read and never made. `beside` is for the commands that only look.
+   */
+  static forMember(keyFile: string): FleetTrust {
+    const trust = FleetTrust.beside(keyFile);
+    trust.judgesOwnKeys = true;
+    return trust;
+  }
+
+  /** The keys to judge a roster by when none were given: the key file's (once `forMember`), when it holds a pair. */
+  private ownKeysFromFile(): OwnKeys | undefined {
+    if (!this.judgesOwnKeys || !this.file.endsWith(".trust.json")) return undefined;
+    try {
+      const pair = readKeyPair(this.file.slice(0, -".trust.json".length));
+      return pair === undefined ? undefined : ownKeysOf(pair);
+    } catch {
+      // A key file that cannot be read says nothing about the member's keys.
+      return undefined;
+    }
+  }
+
   /** Whether a snapshot at `seq` may be from `key`: a roster that listed the key was read for a sequence that is not below it. */
   trusts(key: string, seq: number): boolean {
     const known = this.peers.get(key);
@@ -583,7 +621,7 @@ export class FleetTrust {
       );
     }
     const { mode, entries } = await cached.chain;
-    return this.acceptRoster(creds, fleet, mode, entries, own);
+    return this.acceptRoster(creds, fleet, mode, entries, own ?? this.ownKeysFromFile());
   }
 
   /**
@@ -597,6 +635,7 @@ export class FleetTrust {
     const kept = keyFile !== undefined ? readRosterCache(keyFile) : [];
     const after = kept.length - 1;
     let verified: VerifiedRoster | null | undefined;
+    own ??= this.ownKeysFromFile();
     if (kept.length > 0) {
       const more = await fetchRosterChain(creds, fleet, after);
       if (more.mode === "signed") {
@@ -646,7 +685,7 @@ export class FleetTrust {
       this.checkLateClaims(v);
       if (own !== undefined) checkOwnKeys(v, creds.deviceId, own);
     } catch (err) {
-      if (err instanceof RosterError) throw new RosterRefusedError(err.message);
+      if (err instanceof RosterError) throw new RosterRefusedError(err.message, err.code);
       throw err;
     }
     let changed = false;

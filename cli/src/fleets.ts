@@ -75,7 +75,8 @@ import { keyIdOf, loadOrCreateCallerKey, parsePublicKey } from "./caller-key.ts"
 import { withDirLockSync, type HeldLock } from "./dir-lock.ts";
 import { fleetAgentServiceStatus } from "./fleet-service.ts";
 import { enrolFleetSpace, readyFleetMachine } from "./spaces.ts";
-import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, resetAgentSettings, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
+import { readRosterRefusal, refusalLines } from "./fleet-refusal.ts";
+import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, resetAgentSettings, rosterRefusals, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
 import { DEFAULT_GATEWAY, ENV, normalizeGateway } from "./target.ts";
 import { pinFleetOwner, unpinFleetOwner } from "./fleet-reply-trust.ts";
 import { accessToken, defaultAccessRunner, type AccessRunner } from "./access-login.ts";
@@ -1061,7 +1062,7 @@ async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
     },
     ...(str(ctx.parsed, "label") !== undefined ? { label: str(ctx.parsed, "label")! } : space !== undefined ? { label: space } : {}),
   });
-  recordJoin(outcome.role === "caller" ? undefined : keyFile, creds, code, outcome);
+  recordJoin(outcome.role === "caller" ? undefined : keyFile, creds, code, outcome, { ...(space !== undefined ? { space } : {}), say: (text) => ctx.note(dim("  " + text)) });
   if (outcome.status === "member" && outcome.role !== "caller" && keyFile !== undefined) {
     await noteRosterHead(keyFile, creds, fleetId).catch((err: unknown) => {
       if (err instanceof CliError) throw err;
@@ -1326,9 +1327,17 @@ export async function fleetsAgent(ctx: Ctx): Promise<void> {
   }
   const status = fleetAgentStatus(ctx.configPath);
   const service = fleetAgentServiceStatus(ctx.configPath);
+  const refusals = rosterRefusals(ctx.configPath);
+  // A space whose roster the agent did not accept lists nobody: it is said whether or not the agent runs.
+  const sayRefusals = (): void => {
+    for (const { space, refusal } of refusals) {
+      for (const [i, line] of refusalLines(refusal, space, ownKeysOfSpace(ctx, refusal.fleet, space)).entries()) ctx.out(i === 0 ? red("  " + line) : "  " + line);
+    }
+  };
   if (ctx.json) {
     printJson({
       ...status,
+      ...(refusals.length > 0 ? { roster_refused: refusals.map((r) => ({ space: r.space, ...r.refusal })) } : {}),
       service: { installed: service.installed, where: service.where, ...(service.config ? { config: service.config } : {}), ...(service.detail ? { detail: service.detail } : {}) },
     });
     return;
@@ -1342,6 +1351,7 @@ export async function fleetsAgent(ctx: Ctx): Promise<void> {
     ctx.out(dim("the fleet agent is not running"));
     if (status.successor) ctx.out(dim("  a new build (pid " + status.successor + ") is waiting to take over: 'prime fleets agent stop' stops it"));
     if (!service.installed) ctx.out(dim("  " + notInstalled));
+    sayRefusals();
     return;
   }
   ctx.out(green("the fleet agent is running") + " (pid " + status.pid + ")");
@@ -1367,6 +1377,7 @@ export async function fleetsAgent(ctx: Ctx): Promise<void> {
     if (t.pull !== undefined) parts.push("pull " + t.pull + "ms");
     if (parts.length > 0) ctx.out(dim("  timing    " + parts.join(", ")));
   }
+  sayRefusals();
 }
 
 export async function fleetsDelete(ctx: Ctx): Promise<void> {
@@ -1476,12 +1487,41 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
   const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/me");
   failOn(res.status, res.json, "could not read the fleet status");
   if (ctx.json) {
-    printJson({ fleet: fleetId, ...res.json });
+    const refused = refusedRoster(ctx, fleetId, t);
+    printJson({ fleet: fleetId, ...res.json, ...(refused ? { rosterRefused: { ...refused.refusal, space: refused.space } } : {}) });
     return;
   }
   ctx.out(bold(fleetId) + ": " + res.json.status);
   if (res.json.member) ctx.out(dim("role: " + res.json.member.role));
   for (const line of ownKeyLines(ctx, fleetId, t)) ctx.out(line);
+  // A roster this machine's agent did not accept: said plainly, with what to do.
+  const refused = refusedRoster(ctx, fleetId, t);
+  if (refused !== undefined) {
+    ctx.out("");
+    for (const [i, line] of refusalLines(refused.refusal, refused.space, refused.own).entries()) ctx.out(i === 0 ? red(line) : line);
+  }
+}
+
+/** This machine's keys for a space of a fleet, as the fingerprints the operator compares; undefined when it has none (the key file is not made here). */
+function ownKeysOfSpace(ctx: Ctx, fleetId: string, space: string): { key: string; signingKey: string } | undefined {
+  const keyFile = fleetKeyFile(ctx.configPath, fleetId, space);
+  try {
+    if (!existsSync(keyFile)) return undefined;
+    return { key: keyFingerprintOf(loadOrCreateKeyPair(keyFile).publicKey), signingKey: ownerFingerprint(loadOrCreateSignKey(keyFile).publicKey) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The refusal the agent kept for this machine's space of the fleet, with the keys it holds. */
+function refusedRoster(ctx: Ctx, fleetId: string, t: FleetTarget): { space: string; refusal: NonNullable<ReturnType<typeof readRosterRefusal>>; own?: { key: string; signingKey: string } } | undefined {
+  const space = spaceArg(ctx) ?? (t.device ? spaceOfDevice(ctx.config, t.device) : undefined);
+  if (!space) return undefined;
+  const keyFile = fleetKeyFile(ctx.configPath, fleetId, space);
+  const refusal = readRosterRefusal(keyFile);
+  if (refusal === undefined) return undefined;
+  const own = ownKeysOfSpace(ctx, fleetId, space);
+  return { space, refusal, ...(own ? { own } : {}) };
 }
 /**
  * `prime fleets witness set|status|clear <fleet> --space <name>`: the witness a member posts its checkpoints to and reads the others'
