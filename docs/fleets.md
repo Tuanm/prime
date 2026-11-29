@@ -596,7 +596,17 @@ prime fleets invite acme --caller --label mac   # on the operator's machine
 prime fleets join --code -                      # on the calling machine: no space, nothing installed
 ```
 
-The calling machine's caller key goes into the roster, and the machine pins the owner from the code. The label is shown by `prime fleets invite acme --list` and to the owner's machine.
+The calling machine's caller key goes into the roster, and the machine pins the owner from the code. Then it calls the fleet like this:
+
+```bash
+prime tools call fleet:acme.<tool> '<json>'
+```
+
+A call reaches the gateway as a device, so the join keeps one for the machine: the anonymous device it registered to make the claim (named `anonymous device made by 'prime fleets join'` in the config). A join that is run again, or with another code, uses that device and registers no other. The gateway lets that device ask the fleet who answers, have its calls relayed to the primary, and read the roster, for as long as the roster lists the caller key that it presented; it is no member, and it can read or change nothing else. Whether a call runs is the primary's: it checks the caller key that signed it against the roster. `prime fleets status acme` on such a machine says `caller`.
+
+A device that nobody has used for 7 days is taken off the gateway. A caller machine that has been idle that long asks the operator for a new caller invite (and `prime fleets roster remove-caller` for its old key first, since a key joins once).
+
+The label: with a held invite, `invite --label` is the caller's name in the roster unless the machine gives its own with `join --label`. In chain mode the invite entry carries no label, so the machine names itself (`join --label`, or its host name); `invite --list` shows the label the operator gave the invite.
 
 ### Chain mode and held mode
 
@@ -616,7 +626,7 @@ With `--approve`, each claim is shown with its device, label, key fingerprints, 
 
 - `--ttl` takes `90s`, `10m`, `600000ms`, or a number of seconds. The default is 10 minutes and the most is 1 hour.
 - A chain claim that reaches the gateway after the invite's expiry is refused. A held claim cannot arrive after expiry: the gateway refuses it. The owner's machine has its own one-minute grace when it signs. A claim it sees more than a minute after expiry is left for `prime fleets approve`, which asks y/N, and `invite --wait` leaves it pending.
-- A code works once. A second join with it is refused, and the refusal names the device that used it.
+- A code works once. A second join with it is refused, and the refusal says it was used and names the device that used it (a caller's claim names no device: it says a caller key used it). This holds for a held invite too: the gateway remembers a held invite that was claimed until the time it would have ended.
 - **Running the same join again on the same machine** (the answer was lost, or something after the claim failed) signs nothing new. The command checks the claim that is in the roster and finishes the set-up. The pin and the roster head that this machine already has are kept.
 - **Pins on a re-run.** On a re-run, a machine that pinned another owner key for the fleet refuses the code and changes nothing; if only the fleet's incarnation differs, the old trust is dropped with a line. A machine that is already a member and pinned another owner key also refuses a new invite that names a different one. To accept a new owner key on purpose, run `prime fleets trust pin <fleet> --space <name> --owner <fingerprint>` first, then join again.
 - `prime fleets invite acme --list` shows the invites this machine made.
@@ -673,7 +683,7 @@ An entry is a thirteen-place array (`prime-roster-v1`, fleet, incarnation, n, pr
 `prime fleets members --space <name>` and `status` print this machine's own key and signing key fingerprints from its key file, which an
 operator compares with what the gateway lists before signing them into the roster.
 
-**Who may call the primary's tools.** A tool call made for a fleet (`prime tools call --fleet`, signed for `fleet:<id>`) is
+**Who may call the primary's tools.** A tool call made for a fleet (`prime tools call fleet:<id>.<tool> '<json>'`, signed for `fleet:<id>`) is
 checked by the space that runs it against what the signed roster says, not against what the gateway lists:
 
 - The fleet's agent verifies the roster as above and writes `fleet-callers.json` next to the space's callers file (the space reads
@@ -717,7 +727,7 @@ checked by the space that runs it against what the signed roster says, not again
    for good**: its agent writes `enforce` into the file the space reads, from the member's own trust file, which the gateway cannot write. A gateway that later says the roster is open, serves an
    older one or another owner's chain, or cannot be reached, makes the list empty - nobody may call - and never lets an unsigned call run. A replica enforces too. Pinning the owner early (before the roster is signed) makes the member enforce against a roster that is still open: nobody may call it until the roster is signed and the callers are added, so do those two steps straight after the invite, or pin after the roster is signed. Only the operator undoes it:
    `prime fleets trust pin <fleet> --space <name> --clear`.
-3. In the same sitting, each machine that calls the fleet with `prime tools call --fleet` or through `prime serve` joins as a caller: `prime fleets invite <fleet> --caller --label <name>` on the operator's machine, then `prime fleets join --code -` on that machine. (The manual `roster add-caller` is in [Advanced](#advanced-the-manual-steps).) Until then that machine's calls are refused.
+3. In the same sitting, each machine that calls the fleet with `prime tools call fleet:<id>.<tool>` or through `prime serve` joins as a caller: `prime fleets invite <fleet> --caller --label <name>` on the operator's machine, then `prime fleets join --code -` on that machine. (The manual `roster add-caller` is in [Advanced](#advanced-the-manual-steps).) Until then that machine's calls are refused.
 4. This machine's own calls straight to a fleet's space (`prime tools call --device <the space's id>`, not `--fleet`) are `device:` calls, checked against the space's own callers file, which a fleet space
    does not have until it is given one: `prime devices allow-caller --space <name> --self`. The fleet's agent talks to its space by the local token and is not affected.
 5. A space that was made before it can be put back for a while with `--caller-auth warn` on its device. A fleet space on an image whose `fleet-callers.json` is of an older version than the one the agent writes
@@ -1498,7 +1508,7 @@ One-step joining adds three entry kinds in chain mode, and two separate forms in
 
 | Code | Meaning |
 |---|---|
-| `invite-used` | the code was used already |
+| `invite-used` | the code was used already (for a held invite also when it is asked for with `GET /fleets/{fleet}/roster?invite=<pub>`, with `held: true`) |
 | `invite-expired` | the gateway's clock is past the expiry (it reports both times) |
 | `claim-ahead` | the claim is dated past the gateway's clock; the claimant re-signs once with the gateway's time |
 | `head-moved` | the head moved since the claimant read it; it signs again |
@@ -1511,7 +1521,7 @@ A chain claim is refused with `503 invites-off` while the flag is off. Held clai
 
 **Roll-call.** `POST /fleets/{fleet}/roll-call` is the operator's, and only for a paused fleet. It opens a 10-minute window, answers `409` when the fleet is not paused, and `429 roll-call-too-soon` within a minute of the last one. When the registry cannot be told, it answers `503 roll-call-registry-unavailable` with a `reason`, and the window is cancelled. `POST /fleets/{fleet}/paused-note` is internal and answers `404` from outside.
 
-**Reading.** `GET /fleets/{fleet}/roster` also returns `invites` (`chain`, and a `reason` of `flag-off` or `members-lack-cap` when it is false), `chainBudget` (`used` and `max`), and `headSeq`. With `?invite=<pub>`, any proven device that names an open invite's key gets the chain. Refusals are `404 no-such-invite`, and `409` with `invite-used`, `invite-expired` or `invite-withdrawn`.
+**Reading.** `GET /fleets/{fleet}/roster` also returns `invites` (`chain`, and a `reason` of `flag-off` or `members-lack-cap` when it is false), `chainBudget` (`used` and `max`), and `headSeq`. With `?invite=<pub>`, any proven device that names an open invite's key gets the chain. Refusals are `404 no-such-invite`, and `409` with `invite-used`, `invite-expired` or `invite-withdrawn`. The roster is read by the operator, a member, the owner device, and a caller's device (see [A machine that only calls the fleet](#a-machine-that-only-calls-the-fleet)); `GET /fleets/{fleet}/me` answers `caller` for the last. `POST /device/{device}?fleet={fleet}` relays a call for a member or a caller's device.
 
 **Limits.** A fleet has at most 16 open invites. A chain holds 1,000 entries. The CLI warns at 80%, and a full chain needs a new genesis.
 
