@@ -173,6 +173,7 @@ const SPACE_ENTER_FLAGS: FlagSpec[] = [
 ];
 
 const SPACE_LIST_FLAGS: FlagSpec[] = [
+  flag("show-secrets", "boolean", "With --json, include the space's tokens (redacted as *** by default)"),
   flag("allow-rootful", "boolean", "Permit rootful docker (not recommended)"),
 ];
 

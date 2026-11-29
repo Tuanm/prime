@@ -1,0 +1,115 @@
+// `prime spaces list`: the fleet label says who holds the lease only when the local agent says so, and --json
+// never prints a credential unless it is asked to.
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { parseArgs } from "../src/args.ts";
+import type { Config, SpaceEntry } from "../src/config.ts";
+import type { Ctx } from "../src/context.ts";
+import { PRIMARY_STATE_MAX_AGE_MS, fleetAgentDir, livePrimarySpaces, writeAgentState } from "../src/fleet-daemon.ts";
+import { REDACTED, fleetCell, redactSpace, spacesList } from "../src/spaces.ts";
+import { applyTestTimeout } from "./setup";
+
+applyTestTimeout();
+
+let dir: string;
+let configPath: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "prime-spaces-list-"));
+  configPath = join(dir, "config.yaml");
+  mkdirSync(fleetAgentDir(configPath), { recursive: true });
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+function space(over: Partial<SpaceEntry> = {}): SpaceEntry {
+  return {
+    id: "space-1",
+    runtime: "docker",
+    image: "img",
+    mode: "ephemeral",
+    container: "c1",
+    token: "SPACE-TOKEN",
+    ...over,
+  };
+}
+
+function agent(over: Partial<{ pid: number; primary_spaces: string[]; updated_at: string }> = {}): void {
+  writeAgentState(configPath, {
+    pid: process.pid,
+    started_at: new Date().toISOString(),
+    config_path: configPath,
+    primary_spaces: [],
+    updated_at: new Date().toISOString(),
+    ...over,
+  });
+}
+
+async function listJson(config: Config, extra: string[] = []): Promise<{ spaces: Record<string, unknown>[] }> {
+  const parsed = parseArgs(["spaces", "list", "--json", ...extra], [{ name: "show-secrets", type: "boolean", description: "" }]);
+  const ctx = { parsed, config, configPath, json: true, quiet: true, verbose: false, color: false, out: () => {}, note: () => {} } as unknown as Ctx;
+  const chunks: string[] = [];
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = ((text: string) => (chunks.push(String(text)), true)) as typeof process.stdout.write;
+  try {
+    await spacesList(ctx);
+  } finally {
+    process.stdout.write = write;
+  }
+  return JSON.parse(chunks.join(""));
+}
+
+describe("the fleet label", () => {
+  test("is the live lease holder, not the role recorded when the space joined", () => {
+    // "a" was created as the primary, but "b" holds the lease now.
+    agent({ primary_spaces: ["b"] });
+    const live = livePrimarySpaces(configPath);
+    expect(fleetCell(space({ fleet: "f", fleet_role: "primary" }), "a", live)).toBe("f");
+    expect(fleetCell(space({ fleet: "f", fleet_role: "replica" }), "b", live)).toBe("f (primary)");
+  });
+
+  test("is dropped when the agent is not there, gone, or silent for too long", () => {
+    expect(livePrimarySpaces(configPath)).toBeUndefined();
+    agent({ primary_spaces: ["a"], pid: 2 ** 22 + 12345 });
+    expect(livePrimarySpaces(configPath)).toBeUndefined();
+    agent({ primary_spaces: ["a"], updated_at: new Date(Date.now() - PRIMARY_STATE_MAX_AGE_MS - 5_000).toISOString() });
+    expect(livePrimarySpaces(configPath)).toBeUndefined();
+    expect(fleetCell(space({ fleet: "f", fleet_role: "primary" }), "a", undefined)).toBe("f");
+    agent({ primary_spaces: ["a"] });
+    expect(livePrimarySpaces(configPath)?.has("a")).toBe(true);
+  });
+
+  test("a space outside a fleet has none", () => {
+    expect(fleetCell(space(), "a", new Set(["a"]))).toBe("-");
+  });
+});
+
+describe("credentials in --json", () => {
+  const secret = space({ token: "T1", remote_token: "RT1", gateway_token: "GT1", broker_token: "BT1", fleet: "f", fleet_role: "primary" });
+
+  test("redactSpace hides every credential, leaves the rest, and reveals only when told", () => {
+    const hidden = redactSpace(secret, false);
+    expect(hidden.token).toBe(REDACTED);
+    expect(hidden.remote_token).toBe(REDACTED);
+    expect(hidden.gateway_token).toBe(REDACTED);
+    expect(hidden.broker_token).toBe(REDACTED);
+    expect(hidden.id).toBe("space-1");
+    expect(redactSpace(space(), false).remote_token).toBeUndefined();
+    expect(redactSpace(secret, true).remote_token).toBe("RT1");
+    expect(secret.token).toBe("T1");
+  });
+
+  test("the default list output carries no credential, and --show-secrets asks for them", async () => {
+    const config: Config = { defaults: {}, devices: {}, spaces: { a: secret }, codeMcp: {} };
+    const out = await listJson(config);
+    const text = JSON.stringify(out);
+    for (const value of ["T1", "RT1", "GT1", "BT1"]) expect(text).not.toContain(value);
+    expect(out.spaces[0]!.remote_token).toBe(REDACTED);
+    expect(out.spaces[0]!.token).toBe(REDACTED);
+    const shown = await listJson(config, ["--show-secrets"]);
+    expect(shown.spaces[0]!.remote_token).toBe("RT1");
+    expect(shown.spaces[0]!.token).toBe("T1");
+  });
+});

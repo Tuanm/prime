@@ -639,7 +639,7 @@ const SPACES = `prime spaces - disposable or persistent Linux codespaces
 
 USAGE
   prime spaces create [--name <name>] [--persistent] [--expose] [options]
-  prime spaces list [--json]
+  prime spaces list [--json [--show-secrets]]
   prime spaces start <name>
   prime spaces stop <name>
   prime spaces delete <name>
@@ -818,7 +818,7 @@ export function usageLine(topic: string, sub?: string): string {
   }
   if (topic === "spaces") {
     if (sub === "create") return "Usage: prime spaces create [--name <name>] [--persistent] [--cpus <n>] [--memory <4g>]";
-    if (sub === "list") return "Usage: prime spaces list [--json]";
+    if (sub === "list") return "Usage: prime spaces list [--json [--show-secrets]]";
     if (sub === "logs") return "Usage: prime spaces logs <name>";
     if (sub === "top") return "Usage: prime spaces top <name> [--once] [--json] [--interval <s>] [--limit <n>]";
     if (sub === "doctor") return "Usage: prime spaces doctor [--json]";

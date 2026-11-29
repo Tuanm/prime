@@ -124,7 +124,7 @@ export interface SpaceEntry {
   created_at?: string;
   /** The fleet this space belongs to, if any. */
   fleet?: string;
-  /** The fleet's role for this space: primary or replica. */
+  /** What the space was when it joined: "primary" for the one that created the fleet, "replica" for a joiner, "pending" until admitted. Written once and never updated, so it is NOT who holds the lease now (see livePrimarySpaces). */
   fleet_role?: string;
   /** The host directory holding the space's work tree. */
   work_dir?: string;
