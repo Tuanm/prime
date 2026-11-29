@@ -36,11 +36,11 @@ const FLEET_CREATE_FLAGS: FlagSpec[] = [
 
 const FLEET_SECURE_FLAGS: FlagSpec[] = [
   ...FLEET_CREATE_FLAGS,
-  flag("yes", "boolean", "Sign without asking (the table is still shown)"),
+  flag("yes", "boolean", "Sign without asking (the table is still shown); needs --expect"),
   flag("compare", "boolean", "Show the table and the checks to make on each machine, and sign nothing"),
   flag("wait", "string", "How long to wait for the members' keys (a roll-call of a paused fleet): 3m by default; 0 does not wait", { placeholder: "<time>" }),
   flag("without", "string", "Leave these members out (comma separated); they join again later with an invite", { placeholder: "<id,...>", repeatable: true }),
-  flag("expect", "string", "Refuse unless the fleet has exactly this many members", { placeholder: "<n>" }),
+  flag("expect", "string", "Refuse unless the fleet has exactly this many members (needed with --yes)", { placeholder: "<n>" }),
   flag("accept", "string", "For a member that offered two signing keys: sign the one the gateway kept, which you compared on its machine", { placeholder: "<device>=<fingerprint>", repeatable: true }),
 ];
 
@@ -60,7 +60,7 @@ const FLEET_INVITE_FLAGS: FlagSpec[] = [
   ...FLEET_FLAGS,
   OWNER_KEY_FLAG,
   WITNESS_FLAG,
-  flag("ttl", "number", "How long the invite stays valid, in seconds (default 600, at most 3600)", { placeholder: "<s>" }),
+  flag("ttl", "string", "How long the invite stays valid: 90s, 10m, 600000ms or seconds (default 10m, at most 1h)", { placeholder: "<time>" }),
   flag("role", "string", "What the machine becomes: member or viewer (default member)", { placeholder: "<member|viewer>" }),
   flag("viewer", "boolean", "The machine becomes a viewer: it reads the fleet and never writes it"),
   flag("caller", "boolean", "For a machine that only calls the fleet's tools (it holds no work): it joins with `prime fleets join --code -`"),

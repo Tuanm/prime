@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bool, num, parseArgs, str } from "../src/args";
+import { bool, parseArgs, str } from "../src/args";
 import { fleetFlagsFor } from "../src/fleet-flags";
 import { applyTestTimeout } from "./setup";
 
@@ -53,7 +53,7 @@ describe("the flags of `prime fleets`", () => {
     expect(bool(parse("secure", "acme", "--compare"), "compare")).toBe(true);
     const invite = parse("invite", "acme", "--approve", "--ttl", "120", "--caller", "--label", "ci", "--no-wait");
     expect(bool(invite, "approve")).toBe(true);
-    expect(num(invite, "ttl")).toBe(120);
+    expect(str(invite, "ttl")).toBe("120");
     expect(bool(invite, "caller")).toBe(true);
     expect(bool(parse("invite", "acme", "--list"), "list")).toBe(true);
     // a code of `-` is the prompt, not a flag

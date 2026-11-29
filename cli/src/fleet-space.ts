@@ -205,7 +205,10 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
   FleetTrust.pinAtJoin(paths.keyFile, role.incarnation);
   // A member that joined with a code reads the roster it joined in as a member does, so that the head it saw is the one it joined at.
   if (code) {
-    await noteRosterHead(paths.keyFile, creds, opts.fleet).catch((err: unknown) => ctx.note(yellow("  could not read the roster as a member yet: " + (err instanceof Error ? err.message : String(err)))));
+    await noteRosterHead(paths.keyFile, creds, opts.fleet).catch((err: unknown) => {
+      if (err instanceof CliError) throw err;
+      ctx.note(yellow("  could not read the roster as a member yet: " + (err instanceof Error ? err.message : String(err))));
+    });
   }
 
   // Take a place in the fleet. The fleet decides: the first member with no

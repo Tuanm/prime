@@ -424,6 +424,8 @@ export interface VerifiedRoster {
   invites: Map<string, InviteInfo>;
   /** The latest `at` of any entry but a member's own key change (see `verifyChain`): an invite or a claim is not earlier. */
   maxAt: number;
+  /** Every key the chain has used: the owners', the members' and callers' signing keys, the invite keys. A claim's signing key is none of these. */
+  usedKeys: ReadonlySet<string>;
 }
 
 export interface VerifyOptions {
@@ -676,6 +678,7 @@ export function verifyChain(chain: unknown[], options: VerifyOptions = {}): Veri
     callers: [...callers.values()],
     invites,
     maxAt,
+    usedKeys,
   };
 }
 
