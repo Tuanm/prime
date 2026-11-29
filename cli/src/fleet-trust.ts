@@ -675,9 +675,11 @@ export class FleetTrust {
 
   /**
    * M2. A claim that is added to a roster after the invite it uses ended, in a fleet where nothing else was added meanwhile, is one that a gateway held
-   * back (an owner's uninvite, or any later entry, would have ended the invite for good): so a chain is refused that adds a claim of an invite this
-   * member saw as the last entry, when this member last saw that head later than the invite's end and a grace. A member that looks only after the claim
-   * is added cannot tell (it has not seen the head before): that is what the operator's `roster show` warns of.
+   * back (an owner's uninvite, or any later entry, would have ended the invite for good): so a chain is refused that adds a claim, after the head this
+   * member holds, of an invite that ended before this member last saw that head (less a grace). The invite may be as new as the claim: an invite lands
+   * about when it is signed, so a member that saw the older head after the invite's end was shown a chain that left the invite out. A member that looks
+   * only after the claim is added cannot tell (it has not seen the head before): that is what the operator's `roster show` warns of. The member's
+   * look is up to ten minutes old when written, and its next look up to ten minutes later, so the rule engages up to about thirty minutes after the end.
    */
   private checkLateClaims(v: VerifiedRoster): void {
     const head = this.rosterHead;
@@ -685,7 +687,7 @@ export class FleetTrust {
     if (head === undefined || seen === undefined) return;
     for (const inv of v.invites.values()) {
       const by = inv.claimedBy;
-      if (by === undefined || by.n <= head.n || inv.n > head.n) continue;
+      if (by === undefined || by.n <= head.n) continue;
       if (seen > inv.exp + LATE_CLAIM_GRACE_MS) {
         throw new RosterError(
           "entry " + by.n + " claims the invite of entry " + inv.n + ", which ended at " + new Date(inv.exp).toISOString() + ", but this member saw the roster end at entry " + head.n +
