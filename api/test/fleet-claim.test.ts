@@ -615,6 +615,10 @@ describe("the gateway's owner device", () => {
     const asFleet = await claim(w, chain.claim("inv-1", { device: "acme", spub: "spub:acme" }), "acme");
     expect([asFleet.status, asFleet.json.code]).toEqual([403, "fleet-token-claim"]);
     expect(members(w).acme).toBeUndefined();
+    // A fleet made before the name was kept is held to it as well.
+    w.data.delete("fleetName");
+    const older = await claim(w, chain.claim("inv-1", { device: "acme", spub: "spub:acme" }), "acme");
+    expect([older.status, older.json.code]).toEqual([403, "fleet-token-claim"]);
     expect((await postClaim(w, chain, "inv-c", "acme", { role: "caller" })).status).toBe(200);
     expect((await postClaim(w, chain, "inv-1", "joiner")).status).toBe(200);
   });
