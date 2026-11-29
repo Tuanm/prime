@@ -22,6 +22,8 @@ declare module "bun:sqlite" {
 declare module "node:crypto" {
   export function createHash(alg: string): { update(data: string): { digest(): Uint8Array } };
   export function generateKeyPairSync(alg: string): { publicKey: { export(o: object): Uint8Array }; privateKey: unknown };
+  export function createPrivateKey(o: object): unknown;
+  export function createPublicKey(k: unknown): { export(o: object): Uint8Array };
   export function sign(alg: null, data: Uint8Array, key: unknown): Uint8Array;
 }
 declare const Buffer: {

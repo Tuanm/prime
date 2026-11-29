@@ -158,7 +158,7 @@ export default {
     let proof: ProofResult | null = null;
     if (c.proof) {
       const checked = await checkProof(c, fleetKey);
-      if (!checked.ok) return json({ error: checked.error }, 401);
+      if (!checked.ok) return json({ error: checked.error }, checked.status ?? 401);
       proof = checked.result;
     }
 

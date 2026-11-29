@@ -190,7 +190,7 @@ const CLAIM_ROLES = new Set(["member", "viewer"]);
  * expiry, single use in the chain or order: members judge those, and the Durable Object lets a claim
  * only create a slot (never take one) and use each invite once.
  */
-async function checkClaim(c: Checkpoint, proof: Proof, fleetKey: string, device: string, n: number): Promise<{ ok: true; result: ProofResult } | { ok: false; error: string }> {
+async function checkClaim(c: Checkpoint, proof: Proof, fleetKey: string): Promise<{ ok: true; result: ProofResult } | { ok: false; error: string }> {
   const [, , fleet, incarnation] = c.cp;
   const e = proof.entry;
   const inv = proof.invite!.entry;
@@ -207,6 +207,10 @@ async function checkClaim(c: Checkpoint, proof: Proof, fleetKey: string, device:
   if (!(await verify(owner, proof.invite!.sig, inv))) return { ok: false, error: "invite signature does not verify" };
   if (e[6] !== "claim") return { ok: false, error: "a proof with an invite must carry a claim entry" };
   if (e[10] !== inv[10]) return { ok: false, error: "the claim's role is not the invite's role" };
+  // After the role, so that a caller's claim (which names no device) is refused for its role.
+  const device = e[7];
+  const n = e[3];
+  if (!isToken(device) || !isCount(n)) return { ok: false, error: "proof entry must name a device (index 7) and carry its position n (index 3)" };
   if (c.spub === invitePub) return { ok: false, error: "the claim's signing key must differ from the invite key" };
   if (n <= (inv[3] as number)) return { ok: false, error: "a claim must come after its invite" };
   const x = typeof e[12] === "string" ? CLAIM_EXTRA_RE.exec(e[12]) : null;
@@ -225,17 +229,18 @@ async function checkClaim(c: Checkpoint, proof: Proof, fleetKey: string, device:
  * owner proof; a removal later in the chain is not visible here (the members judge that). A claim
  * (`proof.invite`) shows an owner-signed invite and the claimer holding its key.
  */
-export async function checkProof(c: Checkpoint, fleetKey: string): Promise<{ ok: true; result: ProofResult } | { ok: false; error: string }> {
+export async function checkProof(c: Checkpoint, fleetKey: string): Promise<{ ok: true; result: ProofResult } | { ok: false; error: string; status?: 400 }> {
   const proof = c.proof;
   if (!proof) return { ok: false, error: "no proof" };
   const [, , fleet, incarnation] = c.cp;
   const e = proof.entry;
-  if (e[1] !== fleet || e[2] !== incarnation) return { ok: false, error: "proof entry is for another fleet or incarnation" };
+  // A claim proof of another fleet is not for this one at all (400); form 1 and 2 have always answered 401 here.
+  if (e[1] !== fleet || e[2] !== incarnation) return { ok: false, error: "proof entry is for another fleet or incarnation", ...(proof.invite && { status: 400 as const }) };
   if (e[9] !== c.spub) return { ok: false, error: "proof entry does not name the signer" };
+  if (proof.invite) return checkClaim(c, proof, fleetKey);
   const device = e[7];
   const n = e[3];
   if (!isToken(device) || !isCount(n)) return { ok: false, error: "proof entry must name a device (index 7) and carry its position n (index 3)" };
-  if (proof.invite) return checkClaim(c, proof, fleetKey, device, n);
   if (proof.by !== undefined) {
     if (e[6] !== "rotate-self") return { ok: false, error: "a proof with `by` must be a rotate-self entry" };
     return (await verify(proof.by, proof.sig, e)) ? { ok: true, result: { kind: "rotate", by: proof.by, device, n } } : { ok: false, error: "proof signature does not verify" };
