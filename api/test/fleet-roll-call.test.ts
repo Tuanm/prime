@@ -116,7 +116,30 @@ async function call(doInstance: FleetDO, path: string, opts: { caller?: "admin" 
  * An owner and a member, then the fleet paused; and the Worker's routes in front of it, with a registry that keeps the
  * roll-call windows it is told of, and a count of what reached the object.
  */
-async function world(opts: { bucket?: ReturnType<typeof fakeBucket>; sockets?: ReturnType<typeof fakeSocket>[]; stubFails?: "throw" | "hang" } = {}) {
+async function world(
+  opts: {
+    bucket?: ReturnType<typeof fakeBucket>;
+    sockets?: ReturnType<typeof fakeSocket>[];
+    stubFails?: "throw" | "hang";
+    /** the registry is the real object, and not a stand-in that keeps what it is told. */
+    realRegistry?: boolean;
+    /** how far each object's clock runs ahead of the Worker's, in ms: the objects of a gateway do not agree to the second. */
+    skew?: { fleet?: number; registry?: number };
+  } = {},
+) {
+  // Whose code is running, so that each object reads its own clock.
+  let running: "worker" | "fleet" | "registry" = "worker";
+  const offset = { worker: 0, fleet: opts.skew?.fleet ?? 0, registry: opts.skew?.registry ?? 0 };
+  Date.now = () => realNow() + offset[running];
+  const as = async <T>(who: "fleet" | "registry", work: () => Promise<T>): Promise<T> => {
+    const before = running;
+    running = who;
+    try {
+      return await work();
+    } finally {
+      running = before;
+    }
+  };
   const bucket = opts.bucket ?? fakeBucket();
   const state = fakeState();
   const sockets = opts.sockets ?? [];
@@ -142,18 +165,21 @@ async function world(opts: { bucket?: ReturnType<typeof fakeBucket>; sockets?: R
       reached.push(new URL(req.url).pathname);
       if (opts.stubFails === "throw") throw new Error("the object is down");
       if (opts.stubFails === "hang") return await new Promise<Response>(() => {});
-      return doInstance.fetch(req);
+      return as("fleet", () => doInstance.fetch(req));
     },
   };
   const windows = new Map<string, number>();
   const registryState = { down: false };
+  const registryStorage = fakeState();
+  const realRegistry = opts.realRegistry ? new RegistryDO({ storage: registryStorage.storage, blockConcurrencyWhile: registryStorage.blockConcurrencyWhile } as unknown as DurableObjectState, {} as never) : null;
   const registry = {
     idFromName: () => "global",
     get: () => ({
-      fetch: async (input: Request | string) => {
+      fetch: async (input: Request | string, init?: RequestInit) => {
         const u = new URL(typeof input === "string" ? input : input.url);
+        if (realRegistry) return as("registry", () => realRegistry.fetch(typeof input === "string" ? new Request(input, init) : input));
         if (u.pathname === "/fleet-roll-call" && registryState.down) throw new Error("the registry is down");
-        if (u.pathname === "/fleet-roll-call") windows.set(u.searchParams.get("id")!, Number(u.searchParams.get("until")));
+        if (u.pathname === "/fleet-roll-call") windows.set(u.searchParams.get("id")!, Date.now() + Number(u.searchParams.get("ms")));
         return Response.json({ ok: true });
       },
     }),
@@ -173,14 +199,23 @@ async function world(opts: { bucket?: ReturnType<typeof fakeBucket>; sockets?: R
       cfg: { fleetOperatorToken: "op-secret", gatewayToken: "gw" } as never,
       authorizeDevice: async () => ({ ok: true as const }),
       fleetPaused: async () => (state.data.get("meta") as { disabled?: boolean } | undefined)?.disabled === true,
-      fleetRollCall: async (id: string) => windows.get(id) ?? 0,
+      fleetRollCall: async (id: string) => {
+        if (!realRegistry) return windows.get(id) ?? 0;
+        const snapshot = (await (await registry.get().fetch("https://registry/map")).json()) as { rollCall?: Record<string, number> };
+        return snapshot.rollCall?.[id] ?? 0;
+      },
       registryChanged: () => {
         invalidated++;
       },
       unauthorized: () => new Response(null, { status: 401 }),
     }))!;
   };
-  const pause = () => call(doInstance, "/meta", { caller: "admin", device: "operator", body: { disabled: true } });
+  const pause = async () => {
+    const paused = await call(doInstance, "/meta", { caller: "admin", device: "operator", body: { disabled: true } });
+    // The operator's route tells the registry too.
+    if (realRegistry) await realRegistry.fetch(new Request("https://registry/fleet-paused?id=acme&paused=1", { method: "POST" }));
+    return paused;
+  };
   const members = async () => (await call(doInstance, "/members", { caller: "admin", device: "operator" })).json.members as Array<Record<string, any>>;
   const two = async () => (await members()).find((m) => m.deviceId === "dev-two")!;
   return { doInstance, state, bucket, reached, windows, registryState, route, pause, members, two, invalidated: () => invalidated };
@@ -318,7 +353,7 @@ describe("a roll-call on a paused fleet", () => {
     const until = ((await opened.json()) as { until: number }).until;
     expect(until).toBeGreaterThanOrEqual(before + ROLL_CALL_MS);
     expect(until).toBeLessThanOrEqual(Date.now() + ROLL_CALL_MS);
-    expect(w.windows.get("acme")).toBe(until);
+    expect(Math.abs(w.windows.get("acme")! - until)).toBeLessThan(1_000);
     expect(w.invalidated()).toBe(1);
     expect((w.state.data.get("meta") as { rollCallUntil?: number }).rollCallUntil).toBe(until);
     for (const s of sockets) {
@@ -352,7 +387,7 @@ describe("a roll-call on a paused fleet", () => {
       expect(s.closed).toBeNull();
     }
     // The window that is open is the first one, as it was.
-    expect(w.windows.get("acme")).toBe(until);
+    expect(Math.abs(w.windows.get("acme")! - until)).toBeLessThan(1_000);
     expect((w.state.data.get("meta") as { rollCallUntil: number }).rollCallUntil).toBe(until);
 
     // A minute on it may be opened again, and then it hangs up and runs ten minutes from now.
@@ -472,6 +507,76 @@ describe("a roll-call on a paused fleet", () => {
   });
 });
 
+describe("with the real registry object, as a deployed gateway has it", () => {
+  const warned: string[] = [];
+  const realWarn = console.warn;
+  afterEach(() => {
+    console.warn = realWarn;
+    warned.length = 0;
+  });
+
+  test("★ a roll-call is opened and its keys are noted when the fleet's clock and the registry's do not agree", async () => {
+    // The fleet object's clock is two minutes ahead of the registry's. The window was given to the registry as a time, which
+    // it refused as too far away; it is now given as a length, and counted from the registry's own clock.
+    const w = await world({ realRegistry: true, skew: { fleet: 120_000 } });
+    await w.pause();
+    const opened = await w.route("roll-call", { operator: true, device: "operator" });
+    expect(opened.status).toBe(200);
+    const res = await w.route("bootstrap", { body: say() });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual(PAUSED_BODY);
+    expect((await w.two()).spub).toBe(SPUB_1);
+  });
+
+  test("★ with clocks that agree, the same: opened, and noted", async () => {
+    const w = await world({ realRegistry: true });
+    await w.pause();
+    expect((await w.route("roll-call", { operator: true, device: "operator" })).status).toBe(200);
+    expect((await w.route("bootstrap", { body: say() })).status).toBe(409);
+    expect((await w.two()).spub).toBe(SPUB_1);
+  });
+
+  test("★ when the registry refuses, the reason is logged and is in the answer, and the window is taken back", async () => {
+    console.warn = (...args: unknown[]) => void warned.push(args.join(" "));
+    const w = await world();
+    await w.pause();
+    w.registryState.down = true;
+    const failed = await w.route("roll-call", { operator: true, device: "operator" });
+    expect(failed.status).toBe(503);
+    const body = (await failed.json()) as { code: string; reason: string };
+    expect(body.code).toBe("roll-call-registry-unavailable");
+    expect(body.reason).toContain("the registry is down");
+    expect(warned.some((line) => line.includes("roll-call") && line.includes("acme") && line.includes("the registry is down"))).toBe(true);
+    expect((w.state.data.get("meta") as { rollCallUntil?: number }).rollCallUntil).toBeUndefined();
+  });
+
+  test("★ a registry that answers with an error says what it answered", async () => {
+    console.warn = (...args: unknown[]) => void warned.push(args.join(" "));
+    const w = await world({ realRegistry: true });
+    await w.pause();
+    // A gateway whose registry is of another version answers a route it does not know with a 404.
+    const url = new URL("https://gateway/fleets/acme/roll-call");
+    const reg = {
+      idFromName: () => "global",
+      get: () => ({ fetch: async () => new Response("no such route", { status: 404 }) }),
+    };
+    const stub = { fetch: (i: Request | string, init?: RequestInit) => w.doInstance.fetch(typeof i === "string" ? new Request(i, init) : i) };
+    const res = await handleFleetRoutes({
+      request: new Request(url, { method: "POST", headers: { authorization: "Bearer op-secret", "x-prime-device": "operator" }, body: "{}" }),
+      env: { FLEET: { idFromName: (n: string) => n, get: () => stub }, REGISTRY: reg } as never,
+      url,
+      cfg: { fleetOperatorToken: "op-secret", gatewayToken: "gw" } as never,
+      authorizeDevice: async () => ({ ok: true as const }),
+      unauthorized: () => new Response(null, { status: 401 }),
+    }).then((r) => r!);
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { reason: string };
+    expect(body.reason).toContain("404");
+    expect(body.reason).toContain("no such route");
+    expect(warned.some((line) => line.includes("404"))).toBe(true);
+  });
+});
+
 describe("a key noted outside a pause", () => {
   test("★ an open roster that takes a member's key says when, and says it again when the key changes", async () => {
     const w = await world();
@@ -509,8 +614,13 @@ describe("the registry's copy of a window", () => {
   test("a window is served in the snapshot while it is open, and ends with the pause", async () => {
     const r = registry();
     await r.post("/fleet-paused?id=acme&paused=1");
-    const until = Date.now() + ROLL_CALL_MS;
-    expect((await r.post("/fleet-roll-call?id=acme&until=" + until)).status).toBe(200);
+    const before = Date.now();
+    const told = await r.post("/fleet-roll-call?id=acme&ms=" + ROLL_CALL_MS);
+    expect(told.status).toBe(200);
+    // Counted from the registry's own clock.
+    const until = ((await told.json()) as { until: number }).until;
+    expect(until).toBeGreaterThanOrEqual(before + ROLL_CALL_MS);
+    expect(until).toBeLessThanOrEqual(Date.now() + ROLL_CALL_MS);
     expect(await r.map()).toEqual({ acme: until });
     await r.post("/fleet-paused?id=acme&paused=0");
     expect(await r.map()).toEqual({});
@@ -519,11 +629,14 @@ describe("the registry's copy of a window", () => {
   test("a window that is over, one that is too long and a bad id are not served", async () => {
     const r = registry();
     await r.post("/fleet-paused?id=acme&paused=1");
-    expect((await r.post("/fleet-roll-call?id=acme&until=" + (Date.now() - 1))).status).toBe(400);
-    expect((await r.post("/fleet-roll-call?id=acme&until=" + (Date.now() + 2 * ROLL_CALL_MS))).status).toBe(400);
-    expect((await r.post("/fleet-roll-call?id=ACME!&until=" + (Date.now() + 1000))).status).toBe(400);
+    expect((await r.post("/fleet-roll-call?id=acme&ms=0")).status).toBe(400);
+    expect((await r.post("/fleet-roll-call?id=acme&ms=-5")).status).toBe(400);
+    expect((await r.post("/fleet-roll-call?id=acme&ms=" + (ROLL_CALL_MS + 1))).status).toBe(400);
+    expect((await r.post("/fleet-roll-call?id=acme&ms=1.5")).status).toBe(400);
+    expect((await r.post("/fleet-roll-call?id=acme")).status).toBe(400);
+    expect((await r.post("/fleet-roll-call?id=ACME!&ms=1000")).status).toBe(400);
     expect(await r.map()).toEqual({});
-    await r.post("/fleet-roll-call?id=acme&until=" + (Date.now() + 1_000));
+    await r.post("/fleet-roll-call?id=acme&ms=1000");
     Date.now = () => realNow() + 5_000;
     expect(await r.map()).toEqual({});
   });

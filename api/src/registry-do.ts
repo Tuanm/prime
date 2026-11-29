@@ -32,8 +32,6 @@ import {
 import { bucketBytes, costOf, HitMeter, meterStorage, monthlyBudget, projectMonth, ZERO_USAGE, type UsageCounts } from "./usage";
 import { fingerprint, isVerifier, pepperFrom, pepperMissingResponse, verifierFor, type TokenKind } from "./token-hash";
 
-/** The longest a roll-call window may be opened for through the registry: the object's own length, and a minute of slack for clocks. */
-const ROLL_CALL_MAX_MS = ROLL_CALL_MS + 60_000;
 const ONLINE_TTL_DEFAULT_MS = 150_000; // longer than keepalive timeout; swept on read
 const TOKEN_MAX = 256; // token length cap (sanity bound)
 const UNMIGRATED = "unmigrated"; // served in place of a value that is not a verifier yet
@@ -404,16 +402,18 @@ export class RegistryDO extends DurableObject<Env> {
       return Response.json({ ok: true, paused: want });
     }
 
-    // The operator has opened a roll-call on a paused fleet: its members' keys are noted until `until`. The window is
-    // short and bounded here too, so that a caller of this route cannot open one for longer than the fleet's object would.
+    // The operator has opened a roll-call on a paused fleet: its members' keys are noted for `ms` from now. The window is
+    // short and bounded here too, so that a caller of this route cannot open one longer than the fleet's object would. It is
+    // given as a length and not as a time: the object that opened it and this one keep their own clocks, and the window must
+    // not be refused because the two do not agree to the second.
     if (request.method === "POST" && path === "/fleet-roll-call") {
       const id = url.searchParams.get("id") || "";
       if (!validFleetId(id)) return Response.json({ error: "invalid fleet id" }, { status: 400 });
-      const until = Number(url.searchParams.get("until"));
-      const now = Date.now();
-      if (!Number.isSafeInteger(until) || until <= now || until > now + ROLL_CALL_MAX_MS) {
-        return Response.json({ error: "until must be a time within the next " + ROLL_CALL_MAX_MS + " ms" }, { status: 400 });
+      const ms = Number(url.searchParams.get("ms"));
+      if (!Number.isSafeInteger(ms) || ms <= 0 || ms > ROLL_CALL_MS) {
+        return Response.json({ error: "ms must be a whole number of milliseconds, at most " + ROLL_CALL_MS }, { status: 400 });
       }
+      const until = Date.now() + ms;
       this.rollCalls.set(id, until);
       await this.persistRollCalls();
       return Response.json({ ok: true, until });
