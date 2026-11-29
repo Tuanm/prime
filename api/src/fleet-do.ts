@@ -49,6 +49,7 @@ import {
   UPLOADS_KEPT,
   RECENT_SNAPSHOTS,
   ROLL_CALL_MS,
+  ROLL_CALL_MIN_GAP_MS,
   MAX_PENDING,
   newInviteCode,
   validFleetId,
@@ -968,9 +969,20 @@ export class FleetDO implements DurableObject {
    * `pausedNote`), and are answered "paused" all the same. The members' sockets are hung up, which wakes a member to
    * ask at once instead of at its next turn; it is not told the pause is over, so it stays paused.
    */
-  private async rollCall(caller: Caller): Promise<Response> {
+  private async rollCall(caller: Caller, body: Record<string, unknown>): Promise<Response> {
     const denied = await this.requireAdmin(caller);
     if (denied) return denied;
+    // The Worker takes back a window it could not tell the registry of: it would be open here and never used.
+    if (body.cancel === true) {
+      await this.state.blockConcurrencyWhile(async () => {
+        const meta = await this.meta();
+        if (meta.rollCallUntil === undefined) return;
+        delete meta.rollCallUntil;
+        await this.storage.put("meta", meta);
+        this.metaKept = { ...meta };
+      });
+      return Response.json({ ok: true, cancelled: true });
+    }
     let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
     let until = 0;
     await this.state.blockConcurrencyWhile(async () => {
@@ -983,7 +995,18 @@ export class FleetDO implements DurableObject {
         out = Response.json({ error: "the fleet is not paused: a roll-call is for a paused fleet", paused: false }, { status: 409 });
         return;
       }
-      until = Date.now() + ROLL_CALL_MS;
+      // Each call hangs up every member's socket, and a member that is hung up on backs off the longer: one a minute.
+      const now = Date.now();
+      const openedAt = typeof meta.rollCallUntil === "number" ? meta.rollCallUntil - ROLL_CALL_MS : 0;
+      if (openedAt > 0 && now < openedAt + ROLL_CALL_MIN_GAP_MS) {
+        const retryAfterMs = openedAt + ROLL_CALL_MIN_GAP_MS - now;
+        out = Response.json(
+          { error: "a roll-call was opened a moment ago: wait before opening another", code: "roll-call-too-soon", retryAfterMs, until: meta.rollCallUntil },
+          { status: 429, headers: { "retry-after": String(Math.ceil(retryAfterMs / 1000)) } },
+        );
+        return;
+      }
+      until = now + ROLL_CALL_MS;
       meta.rollCallUntil = until;
       await this.storage.put("meta", meta);
       this.metaKept = { ...meta };
@@ -1189,7 +1212,7 @@ export class FleetDO implements DurableObject {
     if (path === "/primary" && request.method === "GET") return this.primary(caller, request);
     if (path === "/reap" && request.method === "POST") return this.reap(caller);
     if (path === "/meta" && request.method === "POST") return this.setMeta(caller, body);
-    if (path === "/roll-call" && request.method === "POST") return this.rollCall(caller);
+    if (path === "/roll-call" && request.method === "POST") return this.rollCall(caller, body);
     if (path === "/paused-note" && request.method === "POST") return this.pausedNote(caller, body);
     if (path === "/bootstrap" && request.method === "POST") {
       await this.touch();

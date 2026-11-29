@@ -114,14 +114,18 @@ async function noteWhilePaused(deps: FleetDeps, fleetId: string, deviceId: strin
   }
 }
 
-/** Tell the registry that a roll-call window is open until `until`. Best effort: the object keeps the window too. */
-async function noteRollCall(deps: FleetDeps, fleetId: string, until: number): Promise<void> {
+/** Tell the registry that a roll-call window is open until `until`. Whether it was told: without it the Worker never forwards a note. */
+async function noteRollCall(deps: FleetDeps, fleetId: string, until: number): Promise<boolean> {
   try {
-    if (!deps.env.REGISTRY) return;
+    if (!deps.env.REGISTRY) return false;
     const reg = deps.env.REGISTRY.get(deps.env.REGISTRY.idFromName("global"));
-    await reg.fetch("https://registry/fleet-roll-call?id=" + encodeURIComponent(fleetId) + "&until=" + until, { method: "POST" });
+    const told = await reg.fetch("https://registry/fleet-roll-call?id=" + encodeURIComponent(fleetId) + "&until=" + until, { method: "POST" });
+    if (!told.ok) return false;
     deps.registryChanged?.();
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ---- payloads ----------------------------------------------------------
@@ -1015,7 +1019,14 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
   // The operator opened a roll-call: the registry is told, so the Worker lets a paused fleet's members' keys through to the object.
   if (action === "roll-call" && response.ok) {
     const opened = (await response.clone().json().catch(() => ({}))) as { until?: unknown };
-    if (typeof opened.until === "number") await noteRollCall(deps, fleetId, opened.until);
+    if (typeof opened.until === "number" && !(await noteRollCall(deps, fleetId, opened.until))) {
+      // A window the Worker does not know of would be open in the object and never used: take it back, and say so.
+      await stub.fetch("https://fleet/roll-call", { method: "POST", headers, body: JSON.stringify({ cancel: true }) }).catch(() => null);
+      return Response.json(
+        { error: "the roll-call could not be opened: the registry was not told, so the gateway would not take the keys. Try again", code: "roll-call-registry-unavailable" },
+        { status: 503, headers: { "retry-after": "5" } },
+      );
+    }
   }
 
   // Count the fleet only once it exists: a retry against a fleet that is
