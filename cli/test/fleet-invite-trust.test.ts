@@ -153,11 +153,32 @@ describe("M2: a claim that is added after its invite ended, in a quiet fleet", (
     expect((await look(w.keyFile, w.withClaim))!.head.n).toBe(3);
   });
 
-  test("a claim that arrives together with its invite is not M2's to judge (the chain's own rules hold)", async () => {
+  test("★ the invite may be as new as the claim: a gateway that kept showing the chain without it, after it ended, is caught when both come together", async () => {
     const w = world();
+    const before = w.chain.entries.slice(0, 2); // genesis and the member: the chain as it was shown while the invite was held back
     FleetTrust.pinOwner(w.keyFile, ownerFp);
+    setSystemTime(w.exp - 5 * MIN);
+    expect((await look(w.keyFile, before))!.head.n).toBe(1);
+    setSystemTime(w.exp + LATE_CLAIM_GRACE_MS + MIN);
+    expect((await look(w.keyFile, before))!.head.n).toBe(1);
+    setSystemTime(w.exp + LATE_CLAIM_GRACE_MS + 2 * MIN);
+    const err = await look(w.keyFile, w.withClaim).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RosterRefusedError);
+    expect((err as Error).message).toContain("entry 3 claims the invite of entry 2");
+    expect(FleetTrust.beside(w.keyFile).rosterHead!.n).toBe(1);
+  });
+
+  test("and the same two entries are taken by a member that looked at the older head only while the invite could still be open, or that has never looked", async () => {
+    const w = world();
+    const before = w.chain.entries.slice(0, 2);
+    FleetTrust.pinOwner(w.keyFile, ownerFp);
+    setSystemTime(w.exp - 5 * MIN);
+    await look(w.keyFile, before);
     setSystemTime(w.exp + 3 * LATE_CLAIM_GRACE_MS);
     expect((await look(w.keyFile, w.withClaim))!.head.n).toBe(3);
+    const fresh = keyFileOf();
+    FleetTrust.pinOwner(fresh, ownerFp);
+    expect((await look(fresh, w.withClaim))!.head.n).toBe(3);
   });
 
   test("the time the head was seen again is written once in ten minutes, and again when the head moves", async () => {
