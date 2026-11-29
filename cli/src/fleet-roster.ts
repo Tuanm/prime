@@ -16,6 +16,10 @@
 // over utf8(JSON.stringify(entry)), as base64url of the raw 64 bytes; public keys that are Ed25519
 // (`spub`, the genesis `extra`) are base64url of the raw 32 bytes. An entry is always re-serialised from
 // the parsed array, never hashed or signed as stored text.
+//
+// A chain can also hold an owner-signed `invite` (the public half of a key that only the invite code's secret can make), a `claim` signed
+// with that key by the joiner, and an `uninvite`: see fleet-invite.ts for the code and the keys, and `verifyChain` for the rules (R1-R8).
+// Held invites and held claims are other forms, with other tags and another number of places: they are never entries of a chain.
 
 import { createHash, randomBytes, createPrivateKey, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -26,8 +30,10 @@ import { publicKeyFromRaw, rawPublicKey } from "./caller-key.ts";
 
 export const ROSTER_TAG = "prime-roster-v1";
 
-export type RosterOp = "genesis" | "add" | "remove" | "rotate" | "rotate-self" | "role" | "caller" | "caller-remove" | "owner-rotate";
+export type RosterOp = "genesis" | "add" | "remove" | "rotate" | "rotate-self" | "role" | "caller" | "caller-remove" | "owner-rotate" | "invite" | "claim" | "uninvite";
 export type RosterRole = "owner" | "member" | "viewer";
+/** The roles an entry may name: `caller` only on an invite and on a claim of one, where it is no place in the fleet but a key that may call it. */
+export type EntryRole = RosterRole | "caller";
 
 /** One entry, in the order of the contract: see the header. */
 export type RosterEntry = [
@@ -52,11 +58,33 @@ export interface SignedEntry {
   sig: string;
 }
 
-/** A chain, entry or key that is not what it must be: the message says which and why. */
-export class RosterError extends Error {}
+/**
+ * A chain, entry or key that is not what it must be: the message says which and why. `code` is the short name of the rule that
+ * refused it (the shared vectors of the invite forms list one for every refusal); it is not set for the older rules.
+ */
+export class RosterError extends Error {
+  constructor(
+    message: string,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
 
-const OPS: ReadonlySet<string> = new Set(["genesis", "add", "remove", "rotate", "rotate-self", "role", "caller", "caller-remove", "owner-rotate"]);
+const OPS: ReadonlySet<string> = new Set(["genesis", "add", "remove", "rotate", "rotate-self", "role", "caller", "caller-remove", "owner-rotate", "invite", "claim", "uninvite"]);
 const ROLES: ReadonlySet<string> = new Set(["owner", "member", "viewer"]);
+const INVITE_ROLES: ReadonlySet<string> = new Set(["member", "viewer", "caller"]);
+/** The tags of the held invite and the held claim (fleet-invite.ts): forms that are signed like an entry and are never one. */
+const HELD_TAGS: ReadonlySet<string> = new Set(["prime-invite-held-v1", "prime-claim-held-v1"]);
+const XPUB_RE = /^[A-Za-z0-9+/]{43}=$/;
+/** `inv1:<expMs>`, and after a ";" the origin of the witness the joiner posts to. */
+const INVITE_EXTRA_RE = /^inv1:(\d{1,15})(?:;(https:\/\/[A-Za-z0-9.-]{1,200}(?::\d{1,5})?))?$/;
+/** `c1:<invitePub>:<pop>`, and for a caller `:<label>` (the label, when there is one, is part of what the pop signs). */
+const CLAIM_EXTRA_RE = /^c1:([A-Za-z0-9_-]{43}):([A-Za-z0-9_-]{86})(?::([A-Za-z0-9._-]{0,60}))?$/;
+/** How long an invite may be valid, at most. */
+export const INVITE_MAX_MS = 3_600_000;
+/** The domain of the proof of possession of a claim (see `popBytes`). */
+export const POP_TAG = "prime-claim-pop-v1";
 const TOKEN_RE = /^[A-Za-z0-9._~:+=/-]{1,128}$/;
 const B64URL_32_RE = /^[A-Za-z0-9_-]{43}$/;
 const B64URL_64_RE = /^[A-Za-z0-9_-]{86}$/;
@@ -84,6 +112,9 @@ export function entryBytes(entry: readonly unknown[]): Buffer {
 
 /** Check that `value` is an entry of the form the contract fixes (not that it is right: see `verifyChain`). */
 export function checkEntryShape(value: unknown): RosterEntry {
+  if (Array.isArray(value) && typeof value[0] === "string" && HELD_TAGS.has(value[0])) {
+    throw new RosterError("this is a held " + (value[0] === "prime-invite-held-v1" ? "invite" : "claim") + ", a form of its own that the owner signs for its own records: it is never an entry of a roster", "held-form");
+  }
   if (!Array.isArray(value) || value.length !== 13) throw new RosterError("a roster entry has 13 elements");
   for (const v of value) {
     const ok = v === null || (typeof v === "string" && v.length <= FIELD_MAX) || (typeof v === "number" && Number.isSafeInteger(v));
@@ -99,9 +130,85 @@ export function checkEntryShape(value: unknown): RosterEntry {
   if (typeof e[OP] !== "string" || !OPS.has(e[OP])) throw new RosterError("unknown operation " + JSON.stringify(e[OP]));
   if (e[DEVICE] !== null && (typeof e[DEVICE] !== "string" || !TOKEN_RE.test(e[DEVICE]))) throw new RosterError("device is not a name");
   if (e[SPUB] !== null && (typeof e[SPUB] !== "string" || !B64URL_32_RE.test(e[SPUB]))) throw new RosterError("spub is not a base64url Ed25519 key of 32 bytes");
-  if (e[ROLE] !== null && (typeof e[ROLE] !== "string" || !ROLES.has(e[ROLE]))) throw new RosterError("role is owner, member or viewer");
+  if (e[ROLE] !== null && (typeof e[ROLE] !== "string" || !(ROLES.has(e[ROLE]) || e[ROLE] === "caller"))) throw new RosterError("role is owner, member or viewer");
   if (e[SEQ_AT] !== null && (typeof e[SEQ_AT] !== "number" || e[SEQ_AT] < 0)) throw new RosterError("seqAt is a sequence");
+  if (e[ROLE] === "caller" && e[OP] !== "invite" && e[OP] !== "claim") {
+    throw new RosterError("the role caller is only for an invite and the claim of one: a caller key is not a place in the fleet", "caller-role-misplaced");
+  }
+  checkInviteForms(e as unknown as RosterEntry);
   return value as RosterEntry;
+}
+
+/** The parts of an invite, a claim and an uninvite that are fixed by their form (what the chain does with them is `verifyChain`'s). */
+function checkInviteForms(e: RosterEntry): void {
+  const op = e[OP];
+  if (op !== "invite" && op !== "claim" && op !== "uninvite") return;
+  const role = e[ROLE];
+  if (op === "invite") {
+    if (e[DEVICE] !== null || e[XPUB] !== null) throw new RosterError("an invite names no device and no key (xpub): the joiner brings them", "invite-fields");
+    if (e[SPUB] === null) throw new RosterError("an invite has no invite key (spub)", "invite-fields");
+    if (role === null || !INVITE_ROLES.has(role as string)) throw new RosterError("an invite is for the role member, viewer or caller", "invite-role");
+    if (e[EXTRA] === null || !INVITE_EXTRA_RE.test(e[EXTRA])) throw new RosterError("the extra of an invite is inv1:<expiry in ms> and, optionally, ;<https origin of the witness>", "invite-extra");
+    if (role === "caller" ? e[SEQ_AT] !== null : e[SEQ_AT] === null) throw new RosterError("the seqAt of an invite is a sequence for a member or viewer and nothing for a caller", "invite-seqat");
+    return;
+  }
+  if (op === "uninvite") {
+    if (e[DEVICE] !== null || e[XPUB] !== null || role !== null || e[SEQ_AT] !== null || e[EXTRA] !== null) throw new RosterError("an uninvite names only the invite key (spub)", "uninvite-fields");
+    if (e[SPUB] === null) throw new RosterError("an uninvite names the invite key (spub)", "uninvite-fields");
+    return;
+  }
+  // claim
+  const extra = e[EXTRA] === null ? null : CLAIM_EXTRA_RE.exec(e[EXTRA]);
+  if (extra === null) throw new RosterError("the extra of a claim is c1:<invite key>:<proof of possession>, and for a caller :<label>", "claim-extra");
+  if (role === null || !INVITE_ROLES.has(role as string)) throw new RosterError("a claim is for the role member, viewer or caller", "claim-role");
+  if (e[SPUB] === null) throw new RosterError("a claim has no key (spub)", "claim-fields");
+  if (role === "caller") {
+    if (e[DEVICE] !== null || e[XPUB] !== null || e[SEQ_AT] !== null) throw new RosterError("the claim of a caller invite names no device, key (xpub) or seqAt: it adds a key that may call the fleet", "claim-fields");
+  } else {
+    if (e[DEVICE] === null || e[XPUB] === null || e[SEQ_AT] === null) throw new RosterError("the claim of a member or viewer invite names a device, a key (xpub) and a seqAt", "claim-fields");
+    if (!XPUB_RE.test(e[XPUB] as string)) throw new RosterError("the key (xpub) of a claim is not a member's key (base64 of 32 bytes)", "claim-xpub");
+    if (extra[3] !== undefined) throw new RosterError("only the claim of a caller invite has a label", "claim-fields");
+  }
+}
+
+/** The pieces of a claim's extra, or null: the invite key, the proof of possession and the label of a caller (null when there is none). */
+export function parseClaimExtra(extra: string | null): { invitePub: string; pop: string; label: string | null } | null {
+  const m = extra === null ? null : CLAIM_EXTRA_RE.exec(extra);
+  return m === null ? null : { invitePub: m[1]!, pop: m[2]!, label: m[3] ?? null };
+}
+
+/** The pieces of an invite's extra, or null: when it expires, and the witness it names. */
+export function parseInviteExtra(extra: string | null): { exp: number; witness?: string } | null {
+  const m = extra === null ? null : INVITE_EXTRA_RE.exec(extra);
+  if (m === null) return null;
+  const exp = Number(m[1]);
+  return Number.isSafeInteger(exp) ? { exp, ...(m[2] !== undefined ? { witness: m[2] } : {}) } : null;
+}
+
+/** What a claim's key signs to show it holds the private half (it is of no other form, so no signature of another kind can stand for it). */
+export interface PopFields {
+  fleet: string;
+  incarnation: string;
+  invitePub: string;
+  device: string | null;
+  xpub: string | null;
+  spub: string;
+  role: string;
+  label: string | null;
+}
+
+export function popBytes(f: PopFields): Buffer {
+  return Buffer.from(JSON.stringify([POP_TAG, f.fleet, f.incarnation, f.invitePub, f.device, f.xpub, f.spub, f.role, f.label]), "utf8");
+}
+
+/** Whether `pop` (base64url) is the signature of the key `spub` over these fields. */
+export function verifyPop(f: PopFields, pop: string, spub: string): boolean {
+  if (!B64URL_32_RE.test(spub) || !B64URL_64_RE.test(pop)) return false;
+  try {
+    return cryptoVerify(null, popBytes(f), publicKeyFromRaw(Buffer.from(spub, "base64url")), Buffer.from(pop, "base64url"));
+  } catch {
+    return false;
+  }
 }
 
 /** The entry for a signed one read from the gateway or a file: both parts of a form that can be checked, or an error. */
@@ -280,6 +387,26 @@ export interface CallerKey {
   n: number;
 }
 
+/** An invite the chain holds, and what became of it. */
+export interface InviteInfo {
+  /** The entry that made it. */
+  n: number;
+  /** The invite key (base64url of the raw 32 bytes): what the code's secret derives. */
+  pub: string;
+  role: "member" | "viewer" | "caller";
+  at: number;
+  /** When it ends, as the owner signed it (ms). */
+  exp: number;
+  /** For a member or viewer: the head sequence the owner read; a claim is at or above it. null for a caller. */
+  seqAt: number | null;
+  /** The origin of the witness the owner named for the joiner, if it did. */
+  witness?: string;
+  /** The claim that used it: the entry, and the device (null for a caller key). */
+  claimedBy?: { n: number; device: string | null };
+  /** The entry that withdrew it (an uninvite). */
+  closedBy?: number;
+}
+
 export interface VerifiedRoster {
   fleet: string;
   incarnation: string;
@@ -293,6 +420,10 @@ export interface VerifiedRoster {
   entries: SignedEntry[];
   tenures: Tenure[];
   callers: CallerKey[];
+  /** The invites the chain holds, by invite key, with what became of each. */
+  invites: Map<string, InviteInfo>;
+  /** The latest `at` of any entry but a member's own key change (see `verifyChain`): an invite or a claim is not earlier. */
+  maxAt: number;
 }
 
 export interface VerifyOptions {
@@ -341,6 +472,13 @@ export function verifyChain(chain: unknown[], options: VerifyOptions = {}): Veri
   const tenures: Tenure[] = [];
   const live = new Map<string, Tenure>();
   const callers = new Map<string, CallerKey>();
+  const invites = new Map<string, InviteInfo>();
+  // Every key that has stood for something in the chain: an owner key, a member's or a caller's, an invite's. An invite and a claim
+  // bring keys that none of those may be: a key that everybody who saw a code can make must never be a member's.
+  const usedKeys = new Set<string>([genesisOwner]);
+  // The latest `at` so far. An invite and a claim are not earlier than it, so an entry that comes after an invite's expiry ends it for good.
+  // A member's own key change (rotate-self) is signed with the member's clock, which is no one's to push the others' with: it is left out.
+  let maxAt = g[5] as number;
   const hashes: string[] = [entryHash(genesis)];
 
   for (let i = 1; i < entries.length; i++) {
@@ -354,10 +492,21 @@ export function verifyChain(chain: unknown[], options: VerifyOptions = {}): Veri
     const device = e[DEVICE];
     const current = device !== null ? live.get(device) : undefined;
     // Who signs: the owner, but a member may change its own signing key.
-    const signer = op === "rotate-self" ? current?.spub ?? null : owner;
+    let signer: string | null;
+    if (op === "rotate-self") signer = current?.spub ?? null;
+    else if (op === "claim") {
+      // R2, R3: a claim is signed by the key of an invite that came before it.
+      const named = parseClaimExtra(e[EXTRA])!.invitePub;
+      if (!invites.has(named)) throw new RosterError("entry " + i + " (claim) names an invite key that no earlier entry made an invite of", "claim-no-invite");
+      signer = named;
+    } else signer = owner;
     if (signer === null || !verifyEntry(e, sig, signer)) {
-      throw new RosterError("entry " + i + " (" + op + ") is not signed by " + (op === "rotate-self" ? "the key the device holds its place with" : "the owner key"));
+      throw new RosterError(
+        "entry " + i + " (" + op + ") is not signed by " + (op === "rotate-self" ? "the key the device holds its place with" : op === "claim" ? "the invite key it names" : "the owner key"),
+        op === "claim" ? "claim-bad-sig" : "bad-signature",
+      );
     }
+    const at = e[5] as number;
 
     switch (op) {
       case "add": {
@@ -369,6 +518,7 @@ export function verifyChain(chain: unknown[], options: VerifyOptions = {}): Veri
         const t: Tenure = { device: d, xpub, spub: e[SPUB], role: role as RosterRole, from, until: null, n: i };
         live.set(d, t);
         tenures.push(t);
+        if (e[SPUB] !== null) usedKeys.add(e[SPUB]);
         break;
       }
       case "remove": {
@@ -393,6 +543,7 @@ export function verifyChain(chain: unknown[], options: VerifyOptions = {}): Veri
         const t: Tenure = { device: d, xpub, spub, role: current.role, from, until: null, n: i };
         live.set(d, t);
         tenures.push(t);
+        if (spub !== null) usedKeys.add(spub);
         break;
       }
       case "role": {
@@ -410,6 +561,7 @@ export function verifyChain(chain: unknown[], options: VerifyOptions = {}): Veri
       case "caller": {
         const key = need(e[SPUB], "key (spub)", op, i);
         callers.set(key, { spub: key, label: e[EXTRA] ?? "", n: i });
+        usedKeys.add(key);
         break;
       }
       case "caller-remove": {
@@ -421,9 +573,82 @@ export function verifyChain(chain: unknown[], options: VerifyOptions = {}): Veri
         const next = need(e[EXTRA], "new owner key (extra)", op, i);
         if (!B64URL_32_RE.test(next)) throw new RosterError("entry " + i + " names a new owner key that is not a key");
         owner = next;
+        usedKeys.add(next);
+        break;
+      }
+      case "invite": {
+        // R1
+        const pub = need(e[SPUB], "invite key (spub)", op, i);
+        const role = e[ROLE] as InviteInfo["role"];
+        const x = parseInviteExtra(e[EXTRA])!;
+        if (!(at < x.exp && x.exp <= at + INVITE_MAX_MS)) {
+          throw new RosterError("entry " + i + " (invite) ends at " + x.exp + ", and an invite lasts more than 0 and at most " + INVITE_MAX_MS / 60_000 + " minutes from the time it was signed (" + at + ")", "invite-expiry");
+        }
+        if (at < maxAt) throw new RosterError("entry " + i + " (invite) is dated " + at + ", before an earlier entry (" + maxAt + "): an invite is not earlier than what came before it", "invite-before-maxat");
+        if (usedKeys.has(pub)) throw new RosterError("entry " + i + " (invite) has an invite key that is already a key of this fleet (an owner's, a member's, a caller's or another invite's)", "invite-key-reused");
+        invites.set(pub, { n: i, pub, role, at, exp: x.exp, seqAt: e[SEQ_AT] as number | null, ...(x.witness !== undefined ? { witness: x.witness } : {}) });
+        usedKeys.add(pub);
+        break;
+      }
+      case "claim": {
+        const { invitePub, pop, label } = parseClaimExtra(e[EXTRA])!;
+        const inv = invites.get(invitePub)!;
+        const spub = need(e[SPUB], "key (spub)", op, i);
+        const role = e[ROLE] as InviteInfo["role"];
+        // R3 the proof that the claim's key is held by the one who made the claim.
+        if (!verifyPop({ fleet, incarnation, invitePub, device, xpub: e[XPUB], spub, role, label }, pop, spub)) {
+          throw new RosterError("entry " + i + " (claim) does not carry the proof that its key (spub) is held by the one who claims", "claim-bad-pop");
+        }
+        // R4 once, and not after the owner withdrew it.
+        if (inv.claimedBy !== undefined) {
+          throw new RosterError("entry " + i + " (claim) uses an invite that entry " + inv.claimedBy.n + " already used" + (inv.claimedBy.device !== null ? " (" + inv.claimedBy.device + ")" : ""), "invite-used");
+        }
+        if (inv.closedBy !== undefined) throw new RosterError("entry " + i + " (claim) uses an invite that entry " + inv.closedBy + " withdrew", "invite-withdrawn");
+        // R5 within the time the owner signed, and not after an entry that is later than it.
+        if (at <= inv.at) throw new RosterError("entry " + i + " (claim) is dated " + at + ", not after its invite (" + inv.at + ")", "claim-before-invite");
+        if (at > inv.exp) throw new RosterError("entry " + i + " (claim) is dated " + at + ", after its invite ended (" + inv.exp + ")", "claim-expired");
+        if (at < maxAt) {
+          throw new RosterError(
+            maxAt > inv.exp
+              ? "entry " + i + " (claim) uses an invite that ended at " + inv.exp + ": an entry dated " + maxAt + " came after that"
+              : "entry " + i + " (claim) is dated " + at + ", before an earlier entry (" + maxAt + ")",
+            maxAt > inv.exp ? "invite-dead" : "claim-before-maxat",
+          );
+        }
+        // R6 the role, and what it brings.
+        if (role !== inv.role) throw new RosterError("entry " + i + " (claim) is for the role " + role + ", and its invite is for " + inv.role, "claim-role-mismatch");
+        if (spub === invitePub) throw new RosterError("entry " + i + " (claim) has the invite key as its own key (spub): the key a code makes is known to whoever saw the code", "claim-spub-is-invite-key");
+        if (usedKeys.has(spub)) throw new RosterError("entry " + i + " (claim) has a key (spub) that is already a key of this fleet (an owner's, a member's, a caller's or an invite's)", "claim-key-reused");
+        if (role === "caller") {
+          callers.set(spub, { spub, label: label ?? "", n: i });
+          inv.claimedBy = { n: i, device: null };
+        } else {
+          const d = need(device, "device", op, i);
+          const from = need(e[SEQ_AT], "seqAt", op, i);
+          if (live.has(d)) throw new RosterError("entry " + i + " (claim) adds " + d + ", which is already a member", "claim-device-live");
+          if (from < (inv.seqAt ?? 0)) throw new RosterError("entry " + i + " (claim) is from the snapshot " + from + ", before the one its invite was made at (" + inv.seqAt + ")", "claim-seqat-low");
+          const t: Tenure = { device: d, xpub: need(e[XPUB], "key (xpub)", op, i), spub, role: role as RosterRole, from, until: null, n: i };
+          live.set(d, t);
+          tenures.push(t);
+          inv.claimedBy = { n: i, device: d };
+        }
+        usedKeys.add(spub);
+        break;
+      }
+      case "uninvite": {
+        // R7
+        const pub = need(e[SPUB], "invite key (spub)", op, i);
+        const inv = invites.get(pub);
+        if (inv === undefined) throw new RosterError("entry " + i + " (uninvite) names an invite key that no earlier entry made an invite of", "uninvite-no-invite");
+        if (inv.claimedBy !== undefined) {
+          throw new RosterError("entry " + i + " (uninvite) names an invite that entry " + inv.claimedBy.n + " already used" + (inv.claimedBy.device !== null ? " (" + inv.claimedBy.device + ")" : ""), "uninvite-claimed");
+        }
+        if (inv.closedBy !== undefined) throw new RosterError("entry " + i + " (uninvite) names an invite that entry " + inv.closedBy + " already withdrew", "uninvite-twice");
+        inv.closedBy = i;
         break;
       }
     }
+    if (op !== "rotate-self" && at > maxAt) maxAt = at;
     hashes.push(entryHash(entries[i]!));
   }
 
@@ -447,6 +672,8 @@ export function verifyChain(chain: unknown[], options: VerifyOptions = {}): Veri
     entries,
     tenures,
     callers: [...callers.values()],
+    invites,
+    maxAt,
   };
 }
 
@@ -513,6 +740,8 @@ export function writeRosterCache(keyFile: string, entries: SignedEntry[]): void 
  */
 export function parseInviteCode(text: string): { code: string; ownerFp?: string } {
   const at = text.lastIndexOf("~");
+  // A code of the new form (fleet-invite.ts) is nothing without the fingerprint: it is what the invite key is made from.
+  if (at < 0 && text.trim().startsWith("pf1.")) throw new RosterError("this invite code has no owner key fingerprint: a code that starts with pf1. ends with ~ and the 26 letters and digits of the operator's key", "pf1-needs-fp");
   if (at < 0) return { code: text.trim() };
   const fp = text.slice(at + 1);
   if (!isFingerprint(fp)) throw new RosterError("the part of the invite after \"~\" is not an owner key fingerprint (26 letters and digits)");
