@@ -678,7 +678,7 @@ describe("through the gateway's entry, with the registry's snapshot", () => {
       get: () => ({
         fetch: async (input: string | Request) => {
           const path = new URL(typeof input === "string" ? input : input.url).pathname;
-          if (path === "/map") return Response.json({ map: { "dev-1": verifier }, anonymous: [], online: [], locked: [], buddies: {}, paused: ["acme"], rollCall, blocked: [], disabled: [] });
+          if (path === "/map") return Response.json({ map: { "roll-call-dev": verifier }, anonymous: [], online: [], locked: [], buddies: {}, paused: ["acme"], rollCall, blocked: [], disabled: [] });
           if (path === "/usage") return Response.json({ spentUsd: 0, budgetUsd: 20, overBudget: false });
           return Response.json({});
         },
@@ -696,7 +696,7 @@ describe("through the gateway's entry, with the registry's snapshot", () => {
     const bootstrap = () =>
       new Request("https://gw.example/fleets/acme/bootstrap", {
         method: "POST",
-        headers: { "x-prime-device": "dev-1", "x-device-token": "member-token", "content-type": "application/json" },
+        headers: { "x-prime-device": "roll-call-dev", "x-device-token": "member-token", "content-type": "application/json" },
         body: JSON.stringify(say()),
       });
     return { env, reached, bootstrap };
