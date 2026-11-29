@@ -2802,6 +2802,18 @@ export async function fleetsSecure(ctx: Ctx): Promise<void> {
   }
   if (incarnation === undefined) throw new CliError("the gateway does not say which fleet of this name this is (it has no signed roster yet): deploy a gateway that has one first");
 
+  // What the gateway holds now, just before signing: a key offered after the table was read (while the operator was deciding) is not signed over.
+  {
+    const fresh = await listMembers();
+    const moved = todo.filter((m) => {
+      const f = fresh.find((x) => x.deviceId === m.deviceId);
+      if (!f) return true;
+      return f.spub !== m.spub || f.pubkey !== m.pubkey || (f.spubConflict !== undefined && accepted.get(f.deviceId) !== normalizeFingerprint(ownerFingerprint(f.spub!)));
+    });
+    if (moved.length > 0) {
+      throw new CliError("the keys of " + moved.map((m) => m.deviceId).join(", ") + " changed after the table was shown, and nothing was signed", "Run it again and compare the new table.");
+    }
+  }
   if (!owner) owner = createOwnerKeyFile(file);
   const signed = await signMembersIn(t, fleetId, owner, incarnation, head, todo);
   head = signed.head;

@@ -790,6 +790,11 @@ async function openFleet(fleet: string, devices: string[], opts: { paused?: bool
   if (opts.paused) await gw.pause(fleet);
   return { op, keys, w };
 }
+// A roll-call opened by hand, so that keys can be told before secure first reads the table.
+const openRollCall = async (fleet: string) => {
+  const res = await fetch(gw.url + "/fleets/" + fleet + "/roll-call", { method: "POST", headers: { authorization: "Bearer " + OPERATOR_TOKEN, "content-type": "application/json" }, body: "{}" });
+  if (!res.ok) throw new Error("roll-call refused: " + res.status);
+};
 const tellKeys = async (fleet: string, device: string, spub: string) => {
   const res = await gw.noteKeys(fleet, device, { spub, caps: ["invite1"] });
   if (!res.ok) throw new Error("note refused: " + res.status);
@@ -857,17 +862,26 @@ describe("prime fleets secure", () => {
   test("a member that offered two signing keys is not signed, whatever --yes says, until the one that is its own is named", async () => {
     const { op, keys } = await openFleet("old", ["d1"], { paused: true });
     const planted = loadOrCreateSignKey(join(dir, "planted")).publicKey;
-    gw.onRollCall = (f) =>
-      void (async () => {
-        await tellKeys(f, "d1", keys.d1!.spub);
-        await tellKeys(f, "d1", planted);
-      })();
+    // Both keys are told before secure reads the table, so it cannot see the first without the second.
+    await openRollCall("old");
+    await tellKeys("old", "d1", keys.d1!.spub);
+    await tellKeys("old", "d1", planted);
     await expect(fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true, expect: "1" }))).rejects.toThrow(/offered two signing keys, and nothing was signed/);
     expect(said()).toContain("TWO SIGNING KEYS");
     expect(said()).toContain("--accept d1=" + ownerFingerprint(keys.d1!.spub));
     expect((await chainOf("old")).ops).toEqual([]);
     await fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true, expect: "1", accept: ["d1=" + ownerFingerprint(keys.d1!.spub)] }));
     expect((await chainOf("old")).v.tenures[0]!.spub).toBe(keys.d1!.spub);
+  });
+
+  test("a second signing key offered while the operator is deciding is not signed over", async () => {
+    const { op, keys } = await openFleet("old", ["d1"], { paused: true });
+    await openRollCall("old");
+    await tellKeys("old", "d1", keys.d1!.spub);
+    const planted = loadOrCreateSignKey(join(dir, "planted2")).publicKey;
+    usePrompts({ interactive: () => true, yesNo: async () => (await tellKeys("old", "d1", planted), true) });
+    await expect(fleetsSecure(ctxOf(op, "secure", ["old"], { "no-sso": true }))).rejects.toThrow(/changed after the table was shown, and nothing was signed/);
+    expect((await chainOf("old")).ops).toEqual([]);
   });
 
   test("registers the owner at the witness at the end", async () => {
