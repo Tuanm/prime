@@ -4,11 +4,34 @@ A small second Worker that holds the newest signed checkpoint of each fleet memb
 member can notice when the gateway shows it an older history than another member saw. It keeps no secret and has
 no login. Deploy it apart from the gateway: `cd api && wrangler deploy -c witness/wrangler.toml`. Tests: `bun test witness/test`.
 
-**Deploying:** set `OWNER_KEYS` in `witness/wrangler.toml` to the owner public key(s) of the fleets it serves (the key
-`prime fleets roster init` generates; it is public) **before the first deploy**. Empty means none: the witness holds no
-fleet until it is set, so it is never open by accident; `"*"` allows any owner, which lets anyone fill the witness with
-fleets of their own making. A fleet whose owner is no longer listed is refused at once and deleted by the daily alarm.
-`MAX_FLEETS` (1000) and `FLEET_CREATES_PER_HOUR` (10 per address) bound what is left.
+**Deploying:** pass `OWNER_KEYS` at the deploy (`wrangler deploy -c witness/wrangler.toml --var OWNER_KEYS:<owner key>`; the
+key `prime fleets roster init` generates, which is public), and put the one secret, `WITNESS_ADMIN_TOKEN`
+(`wrangler secret put WITNESS_ADMIN_TOKEN -c witness/wrangler.toml`; 32 random bytes, base64url, kept off the gateway).
+A deploy without `--var` resets `OWNER_KEYS` to empty; it never touches the secret.
+
+**Who may have a fleet here.** An owner (the genesis entry's `extra`) is allowed when it is in one of three places:
+1. **`OWNER_KEYS`**, a static list. Empty means none, and `"*"` is not special: it opens nothing.
+2. **The owners table**, which the admin fills at run time (below). A fleet of a registered owner needs no redeploy.
+3. **The unlisted quota**, off by default: `UNLISTED_MAX_FLEETS` (0 = off; 50 is the documented setting) fleets for owners
+   nobody listed, each address (one /64) creating `UNLISTED_CREATES_PER_HOUR` (2) an hour. It has its own counters, so
+   it never crowds out a listed owner: `MAX_FLEETS` (1000) and `FLEET_CREATES_PER_HOUR` (10 per address) count the
+   other two only.
+
+Each fleet's object records how its owner was let in (`static`, `registry` or `unlisted`) and every check, the first
+post, reads, later posts and the daily alarm, uses the same three places:
+- reads and posts of a `registry` or `unlisted` fleet do not ask again; of a `static` fleet whose owner has left `OWNER_KEYS`
+  they ask the owners table, and refuse (404 or 403) only on a plain "not registered";
+- the daily alarm asks the owners table about `static` and `registry` fleets and deletes a fleet only on an explicit "not
+  registered". **A registry that errors, times out or answers oddly never deletes anything**; the check repeats next day.
+  A registry that does not answer a read or a post that needs it gives 503 (`retry-after: 30`), never 404 or 403;
+- `unlisted` fleets follow only the yearly idle rule.
+
+**`POST /owners`** `{"owner": <base64url key>, "label": <text, at most 100>}` and **`DELETE /owners/<owner>?confirm=1`**
+take `authorization: Bearer <WITNESS_ADMIN_TOKEN>` (compared in constant time; 401 for a missing or wrong token, and for
+every token while no secret is set). `POST` is idempotent: `{ok, owner, created}`. `DELETE` **means that owner's `registry`
+fleets are deleted at their next daily alarm** (as removing a key from `OWNER_KEYS` does). Without `?confirm=1` it changes
+nothing and answers 400 with `fleets`, how many would go; with it, `{ok, removed, fleets}`. An owner that is also in
+`OWNER_KEYS` keeps its fleets. At most 1000 owners.
 
 ## Exact forms (the contract for the roster and the client)
 
@@ -41,28 +64,52 @@ party must re-serialise the array itself, never hash stored or pretty-printed te
 ahead of the witness. `fleetKey` inside `cp` must equal the one in the URL, so a checkpoint cannot be replayed into another
 fleet; `fleet` and `incarnation` must equal the genesis entry's.
 
-**Proof** of membership, `{genesis, entry, sig}`: `entry` is a roster entry (`op` `add` or `rotate`) that names the signer as
-its `spub` and a `device`, signed by the genesis owner; `genesis` is the genesis entry (the witness checks its hash against
-the fleetKey, so the poster cannot choose the owner). Or `{entry, sig, by}`: a `rotate-self` entry signed by `by`, the key
-that holds the device's slot here. A proven member sends the proof once (and again when its key changes) and omits it after.
-The first checkpoint of a fleet must carry an owner proof, and the genesis owner must be in `OWNER_KEYS`.
+**Proof** of membership, one of three forms:
+1. `{genesis, entry, sig}`: `entry` is a roster entry (`op` `add` or `rotate`) that names the signer as its `spub` and a
+   `device`, signed by the genesis owner; `genesis` is the genesis entry (the witness checks its hash against the
+   fleetKey, so the poster cannot choose the owner).
+2. `{entry, sig, by}`: a `rotate-self` entry signed by `by`, the key that holds the device's slot here.
+3. `{genesis, invite: {entry, sig}, entry, sig}`: a member admitted by a claim. `invite.entry` is a roster `invite` entry of
+   this fleet signed by the genesis owner (`invite.sig`), with `role` `member` or `viewer` and the invite key as its `spub`.
+   `entry` is a roster `claim` of this fleet with the same `role`, a later `n`, a `device` and a key exchange key, the
+   signer's key as `spub` (which must differ from the invite key), and `extra` = `c1:<invite key>:<pop>`; `sig` is the invite
+   key's signature over `entry`, and `pop` is the signer's own signature over
+   `["prime-claim-pop-v1", fleet, incarnation, <invite key>, device, xpub, spub, role, null]`. Held forms
+   (`prime-invite-held-v1`, `prime-claim-held-v1`) are not roster entries and are refused with 400. Expiry, single use in the
+   chain and the monotonic rule are not judged here (members judge them).
+
+A proven member sends its proof once (and again when its key changes) and omits it after. The first checkpoint of a fleet must
+carry an owner proof (form 1), and the genesis owner must be let in as above; a claim cannot make a fleet.
 
 **`POST /w/<fleetKey>/remove`**, `{genesis, entry, sig}` with a `remove` entry the owner signed (it is public in the
 roster chain, so anyone may post it): frees the device's slot and retires its key.
 
+**`POST /owners`, `DELETE /owners/<owner>?confirm=1`**: see "Who may have a fleet here".
+
 **`GET /w/<fleetKey>`** → `{v: 2, now, checkpoints: [{cp, sig, spub, tier, at}]}`, newest post first; 404 for a fleet the witness
-does not hold. `tier` is `proven`, `unproven` or `retired`. **`GET /status`** → `{fleets, max, refused, lastRefusedAt}`;
+does not hold. `tier` is `proven`, `unproven` or `retired`. **`GET /status`** → `{fleets, max, unlisted, unlistedMax, owners, refused, lastRefusedAt}` (`fleets` counts listed and registered
+owners' fleets against `max`; `unlisted` the quota's);
 `refused` > 0 means the witness is turning fleets away (alert on it).
 
 Answers: 400 malformed or not for this fleet (with `"reason": "proof-required"` when the fleet is not held and the post carried no
 owner proof: **resend the checkpoint with the proof**, which happens when the fleet was deleted after a year idle, and is what
-a client must do on that 400), 401 a signature does not verify, 403 owner not in `OWNER_KEYS` (also for a held fleet whose owner no longer is), 409 the key was
+a client must do on that 400), 401 a signature does not verify, 403 owner not allowed (not in `OWNER_KEYS`, not registered, no unlisted quota; also for a held fleet whose owner no longer is), 401 also for `/owners` without the token, 409 the key was
 replaced or removed, or a later roster entry for its device was seen, or a rotation vouched for by a key without the slot,
-413 body too big, 429 rate limit or creation quota (`retry-after`), 503 the limiter is down and a new fleet cannot be made now,
-507 a tier or the witness is full.
+413 body too big, 429 rate limit or creation quota (`retry-after`), 503 the limiter is down and a new fleet cannot be made now
+or the owner registry did not answer (`retry-after`), 507 a tier or the witness is full (or the device limit, for a claim).
 
 ## What it keeps
 
+- **A claim only creates a slot.** A form-3 proof for a device that has **any** record (live, replaced or removed) is 409
+  `this device has a slot; a claim only makes one`: it never displaces, retires or supersedes a key, whatever `n` it claims.
+  Each invite key makes one slot here, ever (a second use is 409), and a key the owner replaced or removed makes none.
+  The device record remembers `kind` (`owner`, `claim` or `rotate`) and `ownerN`, the highest `n` of an **owner-signed**
+  entry (add, rotate, remove) seen for it, which is null for a record only a claim made. An owner-signed proof takes a claim
+  record's slot (retiring the claimer's key) when `n > ownerN` or `ownerN` is null, so it beats a squatter whatever `n`
+  the claim chose; a claim's own `n` orders nothing, and a member's rotate-self leaves a claim record a claim. An old public
+  `add` cannot take a slot back from a newer owner entry. The same holds for `/remove`.
+- **A squatted slot** (someone with this joiner's code posts its claim first, so the joiner gets the 409) is repaired by the
+  owner signing a `rotate` with unchanged keys, which is a form-1 proof.
 - **Slots are per device.** The roster's owner-signed entries name a `device` and a key. Up to 64 live devices per fleet
   hold a **proven** slot for their current key; a later `add`/`rotate`/`rotate-self` for the same device takes that device's slot
   (the older key keeps its newest checkpoint as `retired` history for 30 days, and never posts again, not even as unproven, unless the owner adds it back with a later entry; up to 1024 such keys are remembered), so key changes never use up
