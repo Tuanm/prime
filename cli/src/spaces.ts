@@ -13,7 +13,6 @@ import { addCaller, loadOrCreateCallerKey } from "./caller-key.ts";
 import { saveConfig, type Config, type SpaceEntry } from "./config.ts";
 import type { Ctx } from "./context.ts";
 import { CliError, UsageError } from "./errors.ts";
-import { parseInviteCode } from "./fleet-roster.ts";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,7 +20,8 @@ import { dirname, join } from "node:path";
 import { bold, cyan, dim, green, printJson, red, table, yellow } from "./output.ts";
 import { formatBytes } from "./files.ts";
 import { connectUrlFor, probeCredential, registerAnonymous, type AnonymousDevice } from "./connect.ts";
-import { fleetWorkDir, setupFleetSpace } from "./fleet-space.ts";
+import { fleetWorkDir, planFleetJoin, setupFleetSpace } from "./fleet-space.ts";
+import { readCodeArg } from "./fleet-claim.ts";
 import { SettingsPendingError, ensureFleetAgent } from "./fleet-daemon.ts";
 import { ENV, resolveGateway } from "./target.ts";
 import { allVaultCompanies, brokerScopeFor } from "./vaults.ts";
@@ -1093,7 +1093,13 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
   const persistent = bool(ctx.parsed, "persistent");
   if (persistent && bool(ctx.parsed, "ephemeral")) throw new UsageError("--persistent and --ephemeral contradict each other");
   const offline = bool(ctx.parsed, "offline");
-  const fleet = str(ctx.parsed, "fleet");
+  // A code of the new form names its fleet, so `--code -` is all a machine needs (the code is read at a prompt that does not echo).
+  const givenCode = await readCodeArg(ctx.parsed);
+  let fleet = str(ctx.parsed, "fleet");
+  if (givenCode?.kind === "pf1") {
+    if (fleet !== undefined && fleet !== givenCode.code.fleet) throw new UsageError("the code is for the fleet " + givenCode.code.fleet + ", and --fleet says " + fleet, "A code names its fleet: leave --fleet out.");
+    fleet = givenCode.code.fleet;
+  }
   if (fleet && persistent) {
     throw new UsageError("a space in a fleet is not persistent", "Its work tree is a directory of this machine, and the fleet is what keeps it; drop --persistent.");
   }
@@ -1224,29 +1230,21 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
       }
       // A fleet space tells the gateway which fleet it is joining, so the
       // device is made without the limit that applies to throwaway ones.
-      // The code may carry the fleet's owner key after a "~": only the code goes to the gateway, and the key is pinned (fleet-space.ts).
-      const invite = (() => {
-        const given = str(ctx.parsed, "code");
-        if (!given) return undefined;
-        try {
-          return parseInviteCode(given);
-        } catch (err) {
-          throw new UsageError(err instanceof Error ? err.message : String(err), "Pass the code as 'prime fleets invite' printed it.");
-        }
-      })();
-      const code = invite?.code;
-      device =
-        device ??
-        (await registerAnonymous(gateway!, gatewayToken, code ? { id: fleet, code } : undefined));
+      // A code of the new form never reaches the gateway: the invite key signs a proof of it instead. The old kind may carry the fleet's owner key
+      // after a "~": only the code goes to the gateway, and the key is pinned (fleet-space.ts).
+      const plan = await planFleetJoin(ctx, { fleet, gateway: gateway!, ...(givenCode ? { given: givenCode } : {}) });
+      device = device ?? (await registerAnonymous(gateway!, gatewayToken, plan.registration));
       const setup = await setupFleetSpace(ctx, {
         fleet,
         spaceName: name,
         gateway: gateway!,
         deviceId: device.deviceId,
         deviceToken: device.token,
-        ...(code ? { code } : {}),
-        ...(invite?.ownerFp ? { ownerFp: invite.ownerFp } : {}),
-        create: !code,
+        ...(plan.code ? { code: plan.code } : {}),
+        ...(plan.ownerFp ? { ownerFp: plan.ownerFp } : {}),
+        ...(plan.invite ? { invite: plan.invite } : {}),
+        ...(plan.selfJoin ? { selfJoin: plan.selfJoin } : {}),
+        create: plan.code === undefined && plan.invite === undefined && plan.selfJoin === undefined,
       });
       space.fleet_role = setup.role;
       if (setup.role === "pending") {

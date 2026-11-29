@@ -25,7 +25,11 @@ import { CliError } from "./errors.ts";
 import { loadOrCreateKeyPair, loadOrCreateSignKey, pull, publish, type MemberPaths } from "./fleet-agent.ts";
 import { FleetTrust } from "./fleet-trust.ts";
 import { capsBody, fetchRole, type FleetCredentials } from "./fleet-transport.ts";
-import { fleetKeyFile, fleetStateDir, readFleetState, recordedPosition, resetFleetState, writeFleetState } from "./fleets.ts";
+import { fleetKeyFile, fleetStateDir, openSelfJoin, readFleetState, recordedPosition, resetFleetState, writeFleetState, type SelfJoin } from "./fleets.ts";
+import { claimInvite, memberClaimKeys, noteRosterHead, recordJoin, registrationFor, type GivenCode } from "./fleet-claim.ts";
+import type { InviteCode } from "./fleet-invite.ts";
+import type { FleetRegistration } from "./connect.ts";
+import { yellow } from "./output.ts";
 
 export interface FleetSpaceSetup {
   /** The device identity the space uses with the gateway. */
@@ -54,16 +58,46 @@ export interface FleetSpaceOptions {
   gateway: string;
   deviceId: string;
   deviceToken: string;
-  /** The invite code, when the space is joining an existing fleet. */
+  /** The invite code of the old kind, when the space is joining an existing fleet. */
   code?: string;
   /** The fingerprint of the fleet's owner key the invite named: pinned once the space has joined (see `FleetTrust.pinOwner`). */
   ownerFp?: string;
+  /** A code of the new form: the space claims with it, and nobody has to be online (chain mode) or the owner's machine signs the `add` (held). */
+  invite?: InviteCode;
+  /** This machine holds the fleet's owner key: the space is its own, and the owner's side of its admission is done here. */
+  selfJoin?: SelfJoin;
   /** True when the space is the first member and creates the fleet. */
   create: boolean;
   /** How long to wait for the publisher to publish a snapshot for this member. */
   waitMs?: number;
   /** How long to wait for the operator to admit this member. */
   approvalWaitMs?: number;
+}
+
+
+/** How a space joins a fleet: what code it has, and what a device made for it shows the gateway. */
+export interface FleetJoinPlan {
+  /** A code of the new form. */
+  invite?: InviteCode;
+  /** The old kind of code, and the owner fingerprint it carried. */
+  code?: string;
+  ownerFp?: string;
+  /** This machine's own space, admitted by the owner key it holds. */
+  selfJoin?: SelfJoin;
+  registration?: FleetRegistration;
+}
+
+/**
+ * Decide how a space joins before anything is made for it: a code of the new form is all it needs; with no code at all, a machine that holds the
+ * fleet's owner key joins its own space (`openSelfJoin`, which makes the held invite now, so that the device can be registered with its proof); anything else
+ * is the old way (a gateway code the operator approves, or a fleet this space makes).
+ */
+export async function planFleetJoin(ctx: Ctx, f: { fleet: string; gateway: string; given?: GivenCode }): Promise<FleetJoinPlan> {
+  if (f.given?.kind === "pf1") return { invite: f.given.code, registration: registrationFor(f.given.code) };
+  if (f.given?.kind === "legacy") return { code: f.given.code, ...(f.given.ownerFp !== undefined ? { ownerFp: f.given.ownerFp } : {}), registration: { id: f.fleet, code: f.given.code } };
+  const self = await openSelfJoin(ctx, f.fleet, f.gateway);
+  if (self) return { selfJoin: self, registration: registrationFor(self.code) };
+  return {};
 }
 
 /**
@@ -99,40 +133,61 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
   // need a second invite.
   const already = await fleetCall(creds, "GET", "/fleets/" + encodeURIComponent(opts.fleet) + "/me", undefined);
   const isMember = already.status === 200 && already.json?.status === "member";
+  const code = opts.invite ?? opts.selfJoin?.code;
+  // A claim in chain mode puts the member in the roster at once: there is nobody to wait for.
+  let admittedAtOnce = false;
   if (!isMember) {
-    if (opts.create) {
-      const created = await fleetCall(creds, "POST", "/fleets/" + encodeURIComponent(opts.fleet), {
-        pubkey: keys.publicKey,
-        spub: loadOrCreateSignKey(paths.keyFile).publicKey,
+    if (code) {
+      const claimed = await claimInvite({
+        creds,
+        code,
+        keysFor: (role) => {
+          if (role === "caller") throw new CliError("this code is for a machine that only calls the fleet, not for a space", "Use it with: prime fleets join --code -");
+          return memberClaimKeys(paths.keyFile, opts.deviceId);
+        },
+        label: opts.spaceName,
       });
-      if (created.status === 403) {
-        throw new CliError(
-          "only the operator may create a fleet",
-          "The operator sets the fleet up in the admin interface and admits the spaces that join it. Ask for an invite code and run: prime spaces create --fleet " +
-            opts.fleet +
-            " --code <code>",
-        );
-      }
-      if (created.status >= 400) {
-        // The fleet already exists: this space joins it instead.
+      // The owner's own space: its claim waits at the gateway for the owner key, which is here.
+      if (opts.selfJoin && claimed.status === "pending") await opts.selfJoin.admit();
+      // What a new membership records: it starts knowing nothing of the fleet (what an earlier one under this name left beside the key is not this
+      // fleet's), then the owner key the code named, which fleet of the name this is (the genesis's), and the witness the invite named.
+      recordJoin(paths.keyFile, creds, code, claimed);
+      admittedAtOnce = claimed.status === "member";
+      // The same goes for where the member was in it.
+      resetFleetState(ctx.configPath, opts.fleet, opts.spaceName);
+    } else {
+      if (opts.create) {
+        const created = await fleetCall(creds, "POST", "/fleets/" + encodeURIComponent(opts.fleet), {
+          pubkey: keys.publicKey,
+          spub: loadOrCreateSignKey(paths.keyFile).publicKey,
+        });
+        if (created.status === 403) {
+          throw new CliError(
+            "only the operator may create a fleet",
+            "The operator makes the fleet (prime fleets create " + opts.fleet + ") and gives a code to every machine that joins it: prime spaces create --code -",
+          );
+        }
+        if (created.status >= 400) {
+          // The fleet already exists: this space joins it instead.
+          await joinFleet(ctx, creds, opts);
+        }
+      } else {
         await joinFleet(ctx, creds, opts);
       }
-    } else {
-      await joinFleet(ctx, creds, opts);
+      // A new membership starts knowing nothing of the fleet: what an earlier one under this name left
+      // beside the key is not this fleet's. Only once it has been made: a join that failed changes nothing.
+      FleetTrust.forget(paths.keyFile);
+      // ... and then the owner key the invite named is pinned: before the forget it would be forgotten with the rest.
+      if (opts.ownerFp !== undefined) FleetTrust.pinOwner(paths.keyFile, opts.ownerFp);
+      // The same goes for where the member was in it: a position from the fleet that had this name before would be taken
+      // for a place in this one (a head far ahead of the new fleet's, or a publish that was never written down).
+      resetFleetState(ctx.configPath, opts.fleet, opts.spaceName);
     }
-    // A new membership starts knowing nothing of the fleet: what an earlier one under this name left
-    // beside the key is not this fleet's. Only once it has been made: a join that failed changes nothing.
-    FleetTrust.forget(paths.keyFile);
-    // ... and then the owner key the invite named is pinned: before the forget it would be forgotten with the rest.
-    if (opts.ownerFp !== undefined) FleetTrust.pinOwner(paths.keyFile, opts.ownerFp);
-    // The same goes for where the member was in it: a position from the fleet that had this name before would be taken
-    // for a place in this one (a head far ahead of the new fleet's, or a publish that was never written down).
-    resetFleetState(ctx.configPath, opts.fleet, opts.spaceName);
   }
 
   // The operator admits the member. The space waits for that: a space that
   // is not in the fleet yet cannot take its place in it.
-  if (!isMember) {
+  if (!isMember && !admittedAtOnce) {
     const deadline = Date.now() + (opts.approvalWaitMs ?? 180_000);
     for (;;) {
       const me = await fleetCall(creds, "GET", "/fleets/" + encodeURIComponent(opts.fleet) + "/me", undefined);
@@ -148,6 +203,10 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
   }
   // Which fleet of this name this is, learnt now that the member is in it (see `FleetTrust.pinAtJoin`).
   FleetTrust.pinAtJoin(paths.keyFile, role.incarnation);
+  // A member that joined with a code reads the roster it joined in as a member does, so that the head it saw is the one it joined at.
+  if (code) {
+    await noteRosterHead(paths.keyFile, creds, opts.fleet).catch((err: unknown) => ctx.note(yellow("  could not read the roster as a member yet: " + (err instanceof Error ? err.message : String(err)))));
+  }
 
   // Take a place in the fleet. The fleet decides: the first member with no
   // state becomes the primary, any other member becomes a replica.
