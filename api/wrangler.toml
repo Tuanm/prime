@@ -159,8 +159,9 @@ R2_BUDGET_USD_MONTH = "5"
 # FLEET_LEASE_MS = "45000"
 
 # Invites that are entries of a signed roster, and their claims (a joiner is a member in one step, the owner offline).
-# Off until every device runs a build that reads them. A held invite, its claim and an uninvite are never behind it.
-# FLEET_SIGNED_INVITES = "on"
+# On: every member that says it reads them (`invite1`) is on a build that does, and a fleet with a member that does not say so still
+# refuses one (members-lack-cap) and makes a held invite instead. A held invite, its claim and an uninvite are never behind it.
+FLEET_SIGNED_INVITES = "on"
 
 # Fleet routes: what one client address may ask in a minute (src/fleet-limits.ts), and the largest body a
 # fleet route forwards. 0 turns a limit off.
