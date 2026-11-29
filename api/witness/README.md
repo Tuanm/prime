@@ -103,8 +103,12 @@ or the owner registry did not answer (`retry-after`), 507 a tier or the witness 
 
 ## What it keeps
 
-- **A claim only creates a slot.** A form-3 proof for a device that has **any** record (live, replaced or removed) is 409
+- **A claim only creates a slot.** A form-3 proof for a device that has a live record is 409
   `this device has a slot; a claim only makes one`: it never displaces, retires or supersedes a key, whatever `n` it claims.
+  A device the owner **removed** may be invited back: the claim creates a slot over the removed record only when the
+  **invite's** `n` (the owner's, signed) is greater than the `n` of the remove (kept in the record); an invite from before the
+  remove is 409. The claim's own `n` is never used, because whoever holds the invite key chooses it. The remove's `n` stays
+  the floor for owner entries.
   Each invite key makes one slot here, ever (a second use is 409), and a key the owner replaced or removed makes none.
   The device record remembers `kind` (`owner`, `claim` or `rotate`) and `ownerN`, the highest `n` of an **owner-signed**
   entry (add, rotate, remove) seen for it, which is null for a record only a claim made. An owner-signed proof takes a claim

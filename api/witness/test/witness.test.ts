@@ -1004,11 +1004,36 @@ describe("form 3: a claim creates a slot and never takes one", () => {
     expect(fleetDb(f.key)!.query("SELECT COUNT(*) AS n FROM retired").get()).toEqual({ n: 0 });
   });
 
-  test("★ a claim for a removed device's record is refused too: any record is a slot", async () => {
-    const { env, f } = await heldFleet();
+  test("★ a removed device that is invited back may make a slot, when the invite is after the remove", async () => {
+    const { env, f, fleetDb } = await heldFleet();
+    const old = makeSigner();
+    expect((await post(env, f.key, proven(f, old, { device: "dev-G", n: 1 }))).status).toBe(200);
+    expect((await remove(env, f.key, removal(f, "dev-G", 6))).status).toBe(200);
+    const back = makeSigner();
+    const res = await post(env, f.key, claimed(f, makeInvite(f, "member", 7), back, { device: "dev-G", n: 8 }));
+    expect(res.status).toBe(200);
+    expect(deviceRow(fleetDb(f.key)!, "dev-G")).toMatchObject({ spub: back.spub, removed: 0, kind: "claim", owner_n: 6 });
+    expect((await post(env, f.key, checkpoint(f, back, { seq: 2, hash: "h2" }))).status).toBe(200);
+    // the removed key stays out, and an owner entry from before the remove cannot take the slot, but one after it can
+    expect((await post(env, f.key, checkpoint(f, old, { seq: 3, hash: "h3" }))).status).toBe(409);
+    expect((await post(env, f.key, proven(f, old, { device: "dev-G", n: 5, seq: 4, hash: "h4" }))).status).toBe(409);
+    expect((await post(env, f.key, proven(f, makeSigner(), { device: "dev-G", n: 9, op: "rotate" }))).status).toBe(200);
+  });
+
+  test("★ a removed device's record still blocks a claim whose invite came before the remove, and a live one blocks any", async () => {
+    const { env, f, fleetDb } = await heldFleet();
     expect((await post(env, f.key, proven(f, makeSigner(), { device: "dev-G", n: 1 }))).status).toBe(200);
     expect((await remove(env, f.key, removal(f, "dev-G", 6))).status).toBe(200);
-    const res = await post(env, f.key, claimed(f, makeInvite(f), makeSigner(), { device: "dev-G" }));
+    for (const inviteN of [2, 6]) {
+      const res = await post(env, f.key, claimed(f, makeInvite(f, "member", inviteN), makeSigner(), { device: "dev-G", n: 9 }));
+      expect([inviteN, res.status]).toEqual([inviteN, 409]);
+      expect(await errorOf(res)).toContain("removed after this invite was made");
+    }
+    expect(deviceRow(fleetDb(f.key)!, "dev-G")).toMatchObject({ removed: 1 });
+    // a live record, even with an invite after anything: no
+    const live = makeSigner();
+    expect((await post(env, f.key, proven(f, live, { device: "dev-H", n: 10 }))).status).toBe(200);
+    const res = await post(env, f.key, claimed(f, makeInvite(f, "member", 20), makeSigner(), { device: "dev-H", n: 21 }));
     expect(res.status).toBe(409);
     expect(await errorOf(res)).toContain("has a slot");
   });
@@ -1546,7 +1571,7 @@ describe("shared vectors: form 3", () => {
         expect(await res.json()).toEqual({ ok: true, stored: true, tier: "proven" });
         // what the stateless check established is what the vector says
         const checked = await checkProof((parsed as { value: Parameters<typeof checkProof>[0] }).value, f.key);
-        expect(checked).toEqual({ ok: true, result: { kind: v.expect.kind, owner: v.expect.owner, device: v.expect.device, n: v.expect.n, invite: v.expect.invite } });
+        expect(checked).toMatchObject({ ok: true, result: { kind: v.expect.kind, owner: v.expect.owner, device: v.expect.device, n: v.expect.n, invite: v.expect.invite } });
         expect(deviceRow(fleetDb(f.key)!, v.expect.device)).toMatchObject({ spub: v.spub, kind: "claim", removed: 0, owner_n: null, n: v.expect.n });
         expect(fleetDb(f.key)!.query("SELECT pub FROM invites").get()).toEqual({ pub: v.expect.invite });
       } else {

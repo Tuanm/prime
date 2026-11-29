@@ -511,15 +511,20 @@ export class WitnessDO implements DurableObject {
       if (proof.kind === "claim") {
         // A claim only ever creates a slot: it never displaces a key, never supersedes a record, and each invite makes one.
         if (this.sql.exec("SELECT 1 FROM invites WHERE pub = ?", proof.invite).toArray().length > 0) return json({ error: "this invite has already been used here" }, 409);
-        if (dev) return json({ error: "this device has a slot; a claim only makes one" }, 409);
+        // A removed device that is invited back may make a slot, when the owner's invite came after the remove; a live record, or a
+        // removal after the invite, blocks it. The invite's n is the owner's (signed), the claim's is not, so only the invite counts.
+        const removedAt = dev?.removed ? dev.n : null; // a removed record's n is the remove's
+        if (dev && removedAt === null) return json({ error: "this device has a slot; a claim only makes one" }, 409);
+        if (dev && removedAt !== null && proof.inviteN <= removedAt) return json({ error: "this device was removed after this invite was made; a claim only makes a slot for a device that has none" }, 409);
         if (this.sql.exec("SELECT 1 FROM retired WHERE spub = ?", c.spub).toArray().length > 0) return json({ error: "this key was replaced or removed by a later roster entry; it posts no more" }, 409);
         if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices WHERE removed = 0").one().n >= MAX_DEVICES) {
           return json({ error: `this fleet already has the most devices the witness keeps (${MAX_DEVICES})`, tier: "proven" }, 507);
         }
-        if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices").one().n >= MAX_DEVICE_RECORDS) {
+        if (!dev && this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices").one().n >= MAX_DEVICE_RECORDS) {
           return json({ error: "this fleet already has the most device records the witness keeps" }, 507);
         }
-        takeDevice = { device: proof.device, n: proof.n, kind: "claim", ownerN: null };
+        // Over a removed record the remove's n stays the floor: an owner entry from before it still cannot take the slot.
+        takeDevice = { device: proof.device, n: proof.n, kind: "claim", ownerN: removedAt };
         useInvite = proof.invite;
       } else if (current) {
         // The owner vouches for the key a claim made: the record is the owner's from now on (a claim's n orders nothing).
