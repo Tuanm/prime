@@ -231,6 +231,26 @@ export const ROLL_CALL_MS = 10 * 60_000;
 /** How soon after one roll-call another may be opened: each hangs up every member's socket. */
 export const ROLL_CALL_MIN_GAP_MS = 60_000;
 
+/** What a member says (in `caps`) when it reads the invite and claim entries of a signed roster. */
+export const INVITE_CAP = "invite1";
+/** The most invites a fleet has open at once, in the chain and held together. */
+export const INVITE_OPEN_MAX = 16;
+/** How far ahead of the gateway's clock a claim may be dated. */
+export const CLAIM_AHEAD_MS = 60_000;
+/** How many devices an invite key may have registered for it (see `inviteCheck`). */
+export const INVITE_REGISTRATIONS_MAX = 3;
+/** How far a registration proof's own time may be from the gateway's. */
+export const REGISTER_PROOF_WINDOW_MS = 10 * 60_000;
+/** The most owner-signed entries (and claims) one device may post in a minute. */
+export const OWNER_POSTS_PER_MINUTE = 10;
+/** How long a held invite lasts at most from when it was made (the same as an invite of the chain). */
+export const HELD_INVITE_MAX_MS = 3_600_000;
+
+/** Whether the gateway takes invites of the chain and claims of them (`FLEET_SIGNED_INVITES`): held invites and uninvites are never gated by it. */
+export function signedInvitesOn(flag: string | undefined): boolean {
+  return /^(1|true|yes|on)$/i.test((flag ?? "").trim());
+}
+
 export interface Member {
   deviceId: string;
   role: MemberRole;
@@ -293,6 +313,33 @@ export interface PendingRequest {
   keyChange?: true;
   /** The head's sequence when the device asked: a signed add for it may take effect from there on. */
   headSeq?: number;
+  /**
+   * What the device said it can do when it asked (see `cleanCaps`). Once the chain holds an invite or a claim, a device that does not
+   * say `invite1` is not admitted: it could not read the roster it would be a member of.
+   */
+  caps?: string[];
+  /** The held claim this request is the effect of (see fleet-invite.ts), and the invite key it used. The owner signs an `add` for it. */
+  held?: { form: unknown[]; sig: string; pop: string };
+  invitePub?: string;
+}
+
+/** The claim of a caller invite that waits for the owner to sign the `caller` entry (held mode). */
+export interface PendingCaller {
+  /** The caller key the claim adds. */
+  spub: string;
+  invitePub: string;
+  label?: string;
+  claimedAt: number;
+  /** The device (or the fleet's own token, as the fleet's id) that presented it. */
+  by: string;
+  held: { form: unknown[]; sig: string; pop: string };
+}
+
+/** An invite the owner signed in a form of its own that is not an entry of the roster (see fleet-invite.ts), waiting to be claimed. */
+export interface HeldInviteRecord {
+  form: unknown[];
+  sig: string;
+  createdAt: number;
 }
 
 /** What a member sends to change its key without the operator: the old key's proof (see `keyChangeMessage`). */

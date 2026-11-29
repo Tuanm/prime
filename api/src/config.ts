@@ -151,6 +151,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
   FLEET_OPERATOR_SSO_ONLY?: string; // "1"/"true": operator actions need an Access identity, not the shared token
   FLEET_OPERATOR_EMAILS?: string; // comma list of Access emails that may operate (empty = any Access admits)
+  FLEET_SIGNED_INVITES?: string; // "on": invites that are entries of a signed roster, and their claims, are taken (held invites and uninvites never need it)
   FLEET_LEASE_MS?: string; // a fleet's lease when its operator has not set one (default 45000; held to 30000-180000)
   /** "0" stops a relayed call from being written to a fleet's audit log (one row each). */
   FLEET_AUDIT_RELAY?: string;

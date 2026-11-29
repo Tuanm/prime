@@ -1073,14 +1073,18 @@ export default {
       try {
         const wanted = (() => {
           try {
-            return JSON.parse(asked) as { fleet?: unknown; code?: unknown };
+            return JSON.parse(asked) as { fleet?: unknown; code?: unknown; invite?: unknown; proof?: unknown; ts?: unknown };
           } catch {
-            return {} as { fleet?: unknown; code?: unknown };
+            return {} as { fleet?: unknown; code?: unknown; invite?: unknown; proof?: unknown; ts?: unknown };
           }
         })();
         const fleet = typeof wanted.fleet === "string" ? wanted.fleet : "";
         const code = typeof wanted.code === "string" ? wanted.code : "";
-        if (fleet && code && env.FLEET && /^[a-z0-9][a-z0-9-]{0,31}$/.test(fleet)) {
+        // A code of the new form never reaches the gateway: the joiner proves it holds the invite key (`invite` is its public half,
+        // `proof` a signature of it over the fleet and the time, see fleet-invite.ts) and the fleet checks the proof and the invite.
+        const inviteKey = typeof wanted.invite === "string" ? wanted.invite : "";
+        const proof = typeof wanted.proof === "string" ? wanted.proof : "";
+        if (fleet && (code || (inviteKey && proof)) && env.FLEET && /^[a-z0-9][a-z0-9-]{0,31}$/.test(fleet)) {
           // This asks a fleet whether a code is good, so it is held to a few a minute for an address.
           const probeLimited = await limitAsk(env, "invite-check", request);
           if (probeLimited) return probeLimited;
@@ -1092,7 +1096,7 @@ export default {
           const checked = await stub.fetch("https://fleet/invite-check", {
             method: "POST",
             headers,
-            body: JSON.stringify({ code }),
+            body: JSON.stringify(inviteKey && proof ? { invite: inviteKey, proof, ts: wanted.ts } : { code }),
           });
           exempt = checked.ok;
         }

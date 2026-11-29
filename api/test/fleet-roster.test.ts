@@ -452,12 +452,17 @@ describe("admitting a member with a signed add", () => {
     expect((await post(w, chain.make("add", { device: "dev-c", xpub: xpubOf("dev-c"), spub: sKey("dev-c").pub, role: "member", seqAt: 4 }))).status).toBe(200);
   });
 
-  test("is the owner device's to post, as well as the operator's, and a plain member's is refused", async () => {
+  test("is the operator's to post, the owner device's, a member's or a waiting device's (the signature is the authority), and a stranger's is refused", async () => {
     const { w, chain } = await signedFleet();
     await knock(w, "dev-b");
     const add = chain.make("add", { device: "dev-b", xpub: xpubOf("dev-b"), spub: sKey("dev-b").pub, role: "member", seqAt: 0 });
-    expect((await post(w, add, "dev-a", "device")).status).toBe(403);
-    expect((await post(w, add, "owner", "device")).status).toBe(200);
+    expect((await post(w, add, "stranger", "device")).status).toBe(403);
+    expect((await post(w, add, "dev-a", "device")).status).toBe(200);
+    chain.accept(add);
+    // The same carried by the owner device is the answer it had; and a device that waits to join may carry the entry that admits it.
+    await knock(w, "dev-c");
+    const addC = chain.make("add", { device: "dev-c", xpub: xpubOf("dev-c"), spub: sKey("dev-c").pub, role: "member", seqAt: 0 });
+    expect((await post(w, addC, "dev-c", "device")).status).toBe(200);
   });
 
   test("the roster keeps at most as many entries as it may", async () => {

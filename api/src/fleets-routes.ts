@@ -56,8 +56,11 @@ const ALLOWED_ACTIONS = new Set([
   "remove-fence",
   "epoch-key",
   "roll-call",
+  "claim",
+  "claims",
+  "owner-device",
 ]);
-const READ_ACTIONS = new Set(["members", "pending", "me", "role", "head", "keys", "index", "audit", "roster"]);
+const READ_ACTIONS = new Set(["members", "pending", "me", "role", "head", "keys", "index", "audit", "roster", "claims"]);
 
 /**
  * The routes a paused fleet does not serve.
@@ -67,7 +70,7 @@ const READ_ACTIONS = new Set(["members", "pending", "me", "role", "head", "keys"
  * answered here, from the registry's copy, so a paused fleet's object is not
  * woken by a member that keeps asking.
  */
-const PAUSED_ACTIONS = new Set(["join", "bootstrap", "head/advance", "snapshot"]);
+const PAUSED_ACTIONS = new Set(["join", "bootstrap", "head/advance", "snapshot", "claim"]);
 const PAUSED_RETRY_MS = 60_000;
 /** How seldom the registry is told that a member of a paused fleet is alive. */
 const PAUSED_SEEN_MS = 60 * 60_000;
@@ -794,8 +797,23 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
       const rosterUrl = new URL("https://fleet/roster");
       const after = url.searchParams.get("after");
       if (after !== null) rosterUrl.searchParams.set("after", after);
+      // The chain behind an invite code is read the same way (the invite key is the capability).
+      const invite = url.searchParams.get("invite");
+      if (invite !== null) rosterUrl.searchParams.set("invite", invite);
       const rosterHeaders = new Headers({ "x-prime-caller": "admin", "x-prime-actor": "fleet-token", "x-prime-device": "", "x-prime-fleet": fleetId });
       return await fleets.get(fleets.idFromName(fleetId)).fetch(new Request(rosterUrl, { method: "GET", headers: rosterHeaders }));
+    }
+    // The fleet itself may present the claim of a caller invite: a client that reaches the fleet by its own token is a caller, and has
+    // no device to prove. Only the claim of a caller key is open to it (the object refuses a claim that names a device, which a token does not prove).
+    if (claimed === fleetId && action === "claim" && request.method === "POST" && deps.authorizeFleetToken) {
+      const proved = await deps.authorizeFleetToken(fleetId);
+      if (!proved.ok) return proved.response;
+      const fleets = env.FLEET;
+      if (!fleets) return Response.json({ error: "fleets are not enabled on this gateway" }, { status: 503 });
+      const text = await readBoundedText(request, fleetBodyMax(env));
+      if (text instanceof Response) return text;
+      const claimHeaders = new Headers({ "content-type": "application/json", "x-prime-caller": "device", "x-prime-device": fleetId, "x-prime-fleet": fleetId });
+      return await fleets.get(fleets.idFromName(fleetId)).fetch(new Request("https://fleet/claim", { method: "POST", headers: claimHeaders, body: text }));
     }
     if (!claimed) {
       // A caller that came with the gateway token and no device is an operator of an earlier gateway: say
@@ -973,6 +991,19 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
   if (action === "roster") {
     const after = url.searchParams.get("after");
     if (after !== null) target.searchParams.set("after", after);
+    // The chain behind an invite code, for a device that holds one and is no member yet.
+    const invite = url.searchParams.get("invite");
+    if (invite !== null) target.searchParams.set("invite", invite);
+  }
+  // The claim of a held invite is asked for by the invite key; a held invite is taken back by it.
+  if (action === "claims") {
+    const invite = url.searchParams.get("invite");
+    if (invite !== null) target.searchParams.set("invite", invite);
+  }
+  const takesBackInvite = action === "invite" && request.method === "DELETE";
+  if (takesBackInvite) {
+    const pub = url.searchParams.get("pub");
+    if (pub !== null) target.searchParams.set("pub", pub);
   }
   if (action === "audit") {
     for (const name of ["after", "limit", "tail"]) {
@@ -985,13 +1016,26 @@ export async function handleFleetRoutes(deps: FleetDeps): Promise<Response | nul
     target.pathname = "/members";
   }
   // The roster is read and written at one name.
-  const method = action === "roster" ? (request.method === "POST" ? "POST" : "GET") : action !== undefined && READ_ACTIONS.has(action) ? "GET" : "POST";
+  const method = takesBackInvite ? "DELETE" : action === "roster" ? (request.method === "POST" ? "POST" : "GET") : action !== undefined && READ_ACTIONS.has(action) ? "GET" : "POST";
   // Every route takes a small JSON document; what is bigger is refused here, not handed to the object.
   let body: string | undefined;
   if (method === "POST") {
     const read = await readBoundedText(request, fleetBodyMax(env));
     if (read instanceof Response) return read;
     body = read;
+  }
+  // The owner device is the operator's to name, and it is a device the gateway knows: a name that is no device is nobody's to hold.
+  if (action === "owner-device" && method === "POST" && caller.admin) {
+    let named: unknown;
+    try {
+      named = (JSON.parse(body ?? "{}") as { deviceId?: unknown } | null)?.deviceId;
+    } catch {
+      return Response.json({ error: "invalid json" }, { status: 400 });
+    }
+    if (typeof named !== "string" || !/^[A-Za-z0-9._~:+=/-]{1,128}$/.test(named)) return Response.json({ error: "deviceId is a device's id" }, { status: 400 });
+    const known = await knownDevices(env);
+    if (known === null) return Response.json({ error: "the gateway could not say which devices it knows: try again in a moment" }, { status: 503, headers: { "retry-after": "5" } });
+    if (!known.has(named)) return Response.json({ error: "the gateway knows no device " + named, code: "unknown-device" }, { status: 404 });
   }
   // The one thing set through the fleet routes is the lease. The label and the pause are the admin page's: the
   // registry that answers for a paused fleet without waking it is told there, and would not be told here.

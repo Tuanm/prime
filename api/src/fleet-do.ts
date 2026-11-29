@@ -14,9 +14,11 @@
 //    Object is local, so the lock is microseconds.
 
 import {
+  type HeldInviteRecord,
   type Invite,
   type KeyProof,
   type Member,
+  type PendingCaller,
   type PendingRequest,
   cleanKeyProof,
   cleanLabel,
@@ -53,11 +55,20 @@ import {
   MAX_PENDING,
   newInviteCode,
   validFleetId,
+  CLAIM_AHEAD_MS,
+  HELD_INVITE_MAX_MS,
+  INVITE_CAP,
+  INVITE_OPEN_MAX,
+  INVITE_REGISTRATIONS_MAX,
+  OWNER_POSTS_PER_MINUTE,
+  REGISTER_PROOF_WINDOW_MS,
+  signedInvitesOn,
 } from "./fleets";
 import { AUDIT_PAGE_MAX, AuditLog, type AuditDetail, actorOf, auditLimits } from "./fleet-audit";
 import { HitMeter, meterStorage, sendUsage } from "./usage";
 import { EPOCH_KEY_MAX_AHEAD_MS, EPOCH_KEY_MIN_INTERVAL_MS, epochKeySigned, parseEpochKey } from "./fleet-epoch";
-import { ROSTER_MAX_ENTRIES, RosterRefusal, type SignedEntry, begin, entryHash, extend, foldTrusted, fleetKeyOf, parseSigned } from "./fleet-roster";
+import { type ChainState, ROSTER_MAX_ENTRIES, RosterRefusal, type SignedEntry, begin, entryHash, extend, foldTrusted, fleetKeyOf, parseClaimExtra, parseSigned } from "./fleet-roster";
+import { type HeldClaim, type HeldInvite, HELD_INVITE_TAG, heldClaimSigned, heldInviteSigned, parseHeldClaim, parseHeldInvite, registerProofHolds } from "./fleet-invite";
 import type { Env } from "./config";
 
 
@@ -94,10 +105,22 @@ interface FleetMeta {
    * Only while it is open does a paused fleet note its members' keys (see `pausedNote`).
    */
   rollCallUntil?: number;
+  /**
+   * The device that runs the fleet: the one the operator named when it made the fleet or put it under an owner key, or set with
+   * `POST /owner-device`. It may do what an owner member may (delete the fleet, post the owner's entries). In a signed fleet it is
+   * the one place the gateway's owner comes from: no claim and no `add` makes a device the owner.
+   */
+  ownerDevice?: string;
 }
 
+/** How long a caller's held claim waits for the owner's `caller` entry before it is let go. */
+const PENDING_CALLER_KEEP_MS = 24 * 3_600_000;
+
+/** What a device id looks like (the same as the name of a device in an entry of the roster). */
+const OWNER_DEVICE_RE = /^[A-Za-z0-9._~:+=/-]{1,128}$/;
+
 /** The routes a paused fleet refuses. */
-const PAUSED_ROUTES = new Set(["/join", "/bootstrap", "/head/advance"]);
+const PAUSED_ROUTES = new Set(["/join", "/bootstrap", "/head/advance", "/claim"]);
 /** How long a member is told to wait before asking a paused fleet again. */
 const PAUSED_RETRY_MS = 60_000;
 /** How long a viewer is told to wait before asking again: it will never be given the lease, so there is no hurry. */
@@ -533,6 +556,9 @@ export class FleetDO implements DurableObject {
     // A fleet of the name made again has no chain, and nobody fenced.
     await this.storage.delete("roster");
     await this.storage.delete("rosterMode");
+    await this.storage.delete("heldInvites");
+    await this.storage.delete("pendingCallers");
+    await this.storage.delete("inviteRegs");
     await this.storage.delete("fence");
     this.signedMemo = false;
     this.fenceMemo = {};
@@ -1196,8 +1222,12 @@ export class FleetDO implements DurableObject {
     }
 
     if (path === "/create" && request.method === "POST") return this.create(caller, body, request);
-    if (path === "/invite" && request.method === "POST") return this.invite(caller, body);
-    if (path === "/invite-check" && request.method === "POST") return this.inviteCheck(body);
+    if (path === "/invite" && request.method === "POST") return this.invite(caller, body, request.headers.get("x-prime-fleet") ?? "");
+    if (path === "/invite" && request.method === "DELETE") return this.revokeHeld(caller, url);
+    if (path === "/invite-check" && request.method === "POST") return this.inviteCheck(body, named);
+    if (path === "/claim" && request.method === "POST") return this.claim(caller, body, request);
+    if (path === "/claims" && request.method === "GET") return this.claims(caller, url);
+    if (path === "/owner-device" && request.method === "POST") return this.setOwnerDevice(caller, body);
     if (path === "/join" && request.method === "POST") {
       await this.touch();
       return this.join(caller, body, request);
@@ -1246,7 +1276,7 @@ export class FleetDO implements DurableObject {
     if (path === "/keys" && request.method === "GET") return this.keys(caller);
     // Not `touch()`: a key posted in the background is no sign that anyone works in the fleet (bootstrap and `applied` are).
     if (path === "/epoch-key" && request.method === "POST") return this.epochKey(caller, body, request);
-    if (path === "/roster" && request.method === "GET") return this.rosterGet(caller, url);
+    if (path === "/roster" && request.method === "GET") return this.rosterGet(caller, url, named);
     if (path === "/roster" && request.method === "POST") return this.rosterPost(caller, body, request);
     if (path === "/remove-fence" && request.method === "POST") return this.removeFence(caller, body, request);
     if (path === "/vacate" && request.method === "POST") return this.vacate(caller, body);
@@ -1272,13 +1302,59 @@ export class FleetDO implements DurableObject {
   private async requireOperatorOrOwner(caller: Caller): Promise<Response | null> {
     if (caller.kind === "admin") return null;
     if (caller.kind !== "device") return this.deny();
-    const members = await this.members();
-    const member = members[caller.deviceId];
-    if (!member || member.role !== "owner") return this.deny();
+    if (!(await this.isOwnerDevice(caller.deviceId))) return this.deny();
     // The owner speaks for its fleet by acting on it.
     caller.asOwner = true;
     await this.touch();
     return null;
+  }
+
+  /**
+   * Whether a device runs this fleet: it is the device the operator set (`meta.ownerDevice`), or a member whose role is owner (one
+   * made under the open roster, which keeps it). A claim never makes either (see `rosterAdd`), so a leaked invite cannot delete a fleet.
+   */
+  private async isOwnerDevice(deviceId: string): Promise<boolean> {
+    if (deviceId === "") return false;
+    if ((await this.meta()).ownerDevice === deviceId) return true;
+    return (await this.members())[deviceId]?.role === "owner";
+  }
+
+  /**
+   * Who may post an entry the owner key signed (or a held invite): the operator, the owner device, a live member, or a device whose
+   * request to join waits. The signature is the authority, so who carries it is no matter, but every post folds the whole chain: the
+   * ones that are let in are the few that have a reason to, and each is held to OWNER_POSTS_PER_MINUTE (see `takePost`).
+   */
+  private async mayPostOwnerSigned(caller: Caller): Promise<boolean> {
+    if (caller.kind === "admin") return true;
+    if (caller.kind !== "device" || caller.deviceId === "") return false;
+    if (await this.isOwnerDevice(caller.deviceId)) {
+      caller.asOwner = true;
+      await this.touch();
+      return true;
+    }
+    if ((await this.members())[caller.deviceId] !== undefined) return true;
+    return (await this.joinRequests())[caller.deviceId] !== undefined;
+  }
+
+  /** When each device posted lately (memory: a limit that a restart lets go of is a limit on a spammer for a minute). */
+  private readonly posts = new Map<string, number[]>();
+
+  /** Whether a device may post once more in this minute; a post that is let in is counted. */
+  private takePost(key: string): boolean {
+    const now = Date.now();
+    const recent = (this.posts.get(key) ?? []).filter((at) => now - at < 60_000);
+    if (recent.length >= OWNER_POSTS_PER_MINUTE) {
+      this.posts.set(key, recent);
+      return false;
+    }
+    recent.push(now);
+    this.posts.set(key, recent);
+    if (this.posts.size > 256) for (const [k, v] of this.posts) if (v.every((at) => now - at >= 60_000)) this.posts.delete(k);
+    return true;
+  }
+
+  private tooManyPosts(): Response {
+    return Response.json({ error: "too many owner-signed posts from this device: wait a minute", code: "rate-limited", retryAfterMs: 60_000 }, { status: 429, headers: { "retry-after": "60" } });
   }
 
   private async create(caller: Caller, body: Record<string, unknown>, request: Request): Promise<Response> {
@@ -1312,6 +1388,13 @@ export class FleetDO implements DurableObject {
       // first one in takes it.
       await this.storage.put("created", Date.now());
       await this.storage.put("fleetName", fleetId);
+      // The device the operator names runs the fleet from the start (it may be no member yet).
+      if (caller.deviceId && OWNER_DEVICE_RE.test(caller.deviceId)) {
+        const meta = await this.meta();
+        meta.ownerDevice = caller.deviceId;
+        await this.storage.put("meta", meta);
+        this.metaKept = { ...meta };
+      }
       // A log that was kept when the fleet before it was deleted (the bucket was down then) is carried on, and says so.
       await this.storage.delete("auditOrphan");
       const carried = await this.auditLog().held();
@@ -1342,7 +1425,10 @@ export class FleetDO implements DurableObject {
     return Object.keys(members).length > 0;
   }
 
-  private async invite(caller: Caller, body: Record<string, unknown>): Promise<Response> {
+  private async invite(caller: Caller, body: Record<string, unknown>, fleetId: string): Promise<Response> {
+    // An invite the owner signed in a held form (see fleet-invite.ts): the signature is the authority, so the post is let in as an
+    // owner-signed entry is. The legacy invite of an open fleet is the operator's or the owner's.
+    if (body.held !== undefined) return this.inviteHeld(caller, body.held, fleetId);
     const denied = await this.requireOperatorOrOwner(caller);
     if (denied) return denied;
 
@@ -1371,12 +1457,135 @@ export class FleetDO implements DurableObject {
     return out;
   }
 
+  /**
+   * Keep an invite the owner signed in the held form. It is the owner's, for the key that signs the chain now, for this fleet and
+   * incarnation, with a pub that is no key of the chain and no invite of it (G10). Held mode is never gated by the flag.
+   */
+  private async inviteHeld(caller: Caller, raw: unknown, fleetId: string): Promise<Response> {
+    let held: HeldInvite;
+    try {
+      held = parseHeldInvite(raw);
+    } catch (error) {
+      return Response.json({ error: error instanceof RosterRefusal ? error.message : "malformed held invite", ...(error instanceof RosterRefusal ? error.extra : {}) }, { status: 400 });
+    }
+    if (!(await this.mayPostOwnerSigned(caller))) return this.deny();
+    if (caller.kind === "device" && !this.takePost(caller.deviceId)) return this.tooManyPosts();
+    let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
+    await this.state.blockConcurrencyWhile(async () => {
+      if (!(await this.exists())) {
+        out = Response.json({ error: "fleet does not exist" }, { status: 404 });
+        return;
+      }
+      const state = await this.chainState(fleetId);
+      if (!state) {
+        out = Response.json({ error: "this fleet's roster is not signed: a held invite is the owner key's", code: "not-signed" }, { status: 409 });
+        return;
+      }
+      const [, formFleet, formIncarnation, pub, role, expMs, , , gate] = held.form;
+      if (formFleet !== fleetId || formIncarnation !== state.incarnation) {
+        out = Response.json({ error: "the held invite is of another fleet, or of an earlier fleet of the name", code: "wrong-fleet" }, { status: 409 });
+        return;
+      }
+      // Signed by the owner key that holds the chain now: one signed by an earlier owner key is not an invite any more (R7b).
+      if (!(await heldInviteSigned(held, state.owner))) {
+        out = Response.json({ error: "the held invite is not signed by the fleet's owner key", code: "bad-signature" }, { status: 401 });
+        return;
+      }
+      const now = Date.now();
+      if (!(expMs > now && expMs <= now + HELD_INVITE_MAX_MS)) {
+        out = Response.json({ error: "a held invite ends in the future and at most an hour from now", code: "invite-expiry", now, exp: expMs }, { status: 400 });
+        return;
+      }
+      // G10: a key that is an invite of the chain is not also a held one, and no key of the chain is an invite key.
+      if (state.invites.has(pub)) {
+        out = Response.json({ error: "this invite key is an invite of the roster already", code: "invite-in-chain" }, { status: 409 });
+        return;
+      }
+      if (state.usedKeys.has(pub)) {
+        out = Response.json({ error: "this invite key is already a key of this fleet", code: "invite-key-reused" }, { status: 409 });
+        return;
+      }
+      const records = await this.heldInvites();
+      // The ones that ended are let go as another is made.
+      for (const [k, rec] of Object.entries(records)) if ((rec.form[5] as number) <= now) delete records[k];
+      if (records[pub]) {
+        out = Response.json({ ok: true, invitePub: pub, expiresAt: (records[pub]!.form as unknown[])[5], again: true });
+        return;
+      }
+      if (this.openInvites(state, records, now) >= INVITE_OPEN_MAX) {
+        out = Response.json({ error: "the fleet has " + INVITE_OPEN_MAX + " invites open: let some end, or withdraw them", code: "too-many-invites" }, { status: 409 });
+        return;
+      }
+      records[pub] = { form: held.form, sig: held.sig, createdAt: now };
+      await this.storage.put("heldInvites", records);
+      await this.audit(caller, "invite-created", undefined, { held: true, role, gate, expiresAt: expMs });
+      out = Response.json({ ok: true, invitePub: pub, expiresAt: expMs });
+    });
+    return out;
+  }
+
+  /** `DELETE /invite?pub=`: the owner takes back an invite it signed in the held form. */
+  private async revokeHeld(caller: Caller, url: URL): Promise<Response> {
+    const pub = url.searchParams.get("pub") ?? "";
+    if (!/^[A-Za-z0-9_-]{43}$/.test(pub)) return Response.json({ error: "pub is the invite key (base64url of 32 bytes)" }, { status: 400 });
+    if (!(await this.mayPostOwnerSigned(caller))) return this.deny();
+    let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
+    await this.state.blockConcurrencyWhile(async () => {
+      const records = await this.heldInvites();
+      const removed = records[pub] !== undefined;
+      if (removed) {
+        delete records[pub];
+        await this.storage.put("heldInvites", records);
+        await this.audit(caller, "invite-revoked", undefined, { held: true });
+      }
+      out = Response.json({ ok: true, removed });
+    });
+    return out;
+  }
+
+  /** The held invites that wait to be claimed: by invite key. */
+  private async heldInvites(): Promise<Record<string, HeldInviteRecord>> {
+    return (await this.storage.get<Record<string, HeldInviteRecord>>("heldInvites")) ?? {};
+  }
+
+  /** How many invites are open now: unused, not withdrawn and not ended, in the chain and held. */
+  private openInvites(state: ChainState, held: Record<string, HeldInviteRecord>, now: number): number {
+    let open = 0;
+    for (const inv of state.invites.values()) if (inv.claimedBy === undefined && inv.closedBy === undefined && inv.exp > now) open++;
+    for (const rec of Object.values(held)) if ((rec.form[5] as number) > now) open++;
+    return open;
+  }
+
+  /** Whether the chain holds an invite or a claim (G9: from then on a device must say it reads them to be admitted). */
+  private async chainHoldsInvites(fleetId: string): Promise<boolean> {
+    if (!(await this.rosterSigned())) return false;
+    return ((await this.chainState(fleetId))?.invites.size ?? 0) > 0;
+  }
+
+  private needsCap(): Response {
+    return Response.json(
+      { error: "this fleet's roster holds invites, which this member's build does not read: upgrade prime on it and ask again", code: "needs-cap", need: INVITE_CAP },
+      { status: 409 },
+    );
+  }
+
+  /** The chain this fleet keeps, folded; null when its roster is not signed. */
+  private async chainState(fleetId: string): Promise<ChainState | null> {
+    const entries = (await this.storage.get<SignedEntry[]>("roster")) ?? [];
+    return entries.length === 0 ? null : foldTrusted(entries, fleetId, await this.incarnation());
+  }
+
   //
   // Whether an invite is worth having, without using it.
   //
   // The code is the proof, so this needs no credential of its own: a caller
   // that holds a valid code learns the same thing by joining.
-  private async inviteCheck(body: Record<string, unknown>): Promise<Response> {
+  //
+  // An invite of the new form (`{invite, proof, ts}`) is the invite key's public half, and the proof is a signature of that key over the
+  // fleet and the time: the holder of the code made it, and the gateway never saw the secret. It is for an invite that is open (in the
+  // chain, unused and not ended, or held and not ended), and is let through for at most INVITE_REGISTRATIONS_MAX devices a key.
+  private async inviteCheck(body: Record<string, unknown>, fleetId: string): Promise<Response> {
+    if (body.invite !== undefined) return this.inviteKeyCheck(body, fleetId);
     const code = typeof body.code === "string" ? body.code : "";
     if (!inviteShape(code)) return Response.json({ ok: false, error: "invalid invite code" }, { status: 400 });
     const codeHash = await hashCode(code);
@@ -1387,6 +1596,39 @@ export class FleetDO implements DurableObject {
     return Response.json({ ok: true, expiresAt: invite.expiresAt });
   }
 
+  private async inviteKeyCheck(body: Record<string, unknown>, fleetId: string): Promise<Response> {
+    const refusal = (error: string, status = 403): Response => Response.json({ ok: false, error }, { status });
+    const pub = typeof body.invite === "string" ? body.invite : "";
+    const proof = typeof body.proof === "string" ? body.proof : "";
+    const ts = body.ts;
+    if (!/^[A-Za-z0-9_-]{43}$/.test(pub) || typeof ts !== "number" || !Number.isSafeInteger(ts)) return refusal("invalid invite proof", 400);
+    const now = Date.now();
+    if (Math.abs(now - ts) > REGISTER_PROOF_WINDOW_MS) return refusal("the proof is not of this time: check this machine's clock");
+    if (!validFleetId(fleetId) || !(await registerProofHolds(fleetId, pub, ts, proof))) return refusal("the proof is not the invite key's");
+    let out: Response = refusal("unknown or already-used invite");
+    // Counted as one step: two registrations at once may not both take the last place.
+    await this.state.blockConcurrencyWhile(async () => {
+      let expiresAt: number | undefined;
+      const state = await this.chainState(fleetId);
+      const inv = state?.invites.get(pub);
+      if (inv && inv.claimedBy === undefined && inv.closedBy === undefined && inv.exp > now) expiresAt = inv.exp;
+      const held = (await this.heldInvites())[pub];
+      if (held && (held.form[5] as number) > now) expiresAt = Math.max(expiresAt ?? 0, held.form[5] as number);
+      if (expiresAt === undefined) return;
+      const regs = (await this.storage.get<Record<string, { n: number; exp: number }>>("inviteRegs")) ?? {};
+      for (const [k, r] of Object.entries(regs)) if (r.exp <= now) delete regs[k];
+      const used = regs[pub]?.n ?? 0;
+      if (used >= INVITE_REGISTRATIONS_MAX) {
+        out = refusal("this invite has had as many devices registered as it may", 429);
+        return;
+      }
+      regs[pub] = { n: used + 1, exp: expiresAt };
+      await this.storage.put("inviteRegs", regs);
+      out = Response.json({ ok: true, expiresAt });
+    });
+    return out;
+  }
+
   private async join(caller: Caller, body: Record<string, unknown>, request: Request): Promise<Response> {
     if (caller.kind !== "device") return this.deny();
     const code = typeof body.code === "string" ? body.code : "";
@@ -1394,6 +1636,7 @@ export class FleetDO implements DurableObject {
     const label = cleanLabel(body.label);
     const pubkey = cleanPubkey(body.pubkey);
     const spub = cleanSpub(body.spub);
+    const caps = cleanCaps(body.caps);
     const codeHash = await hashCode(code);
 
     let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
@@ -1421,6 +1664,13 @@ export class FleetDO implements DurableObject {
         delete invites[codeHash];
         await this.storage.put("invites", invites);
         out = Response.json({ error: "invite expired" }, { status: 403 });
+        return;
+      }
+
+      // G9: once the roster holds an invite or a claim, a member must read them: a device that does not say it can is not let wait for
+      // an admission it could not take (it would be a member of a roster it refuses). Asked before the code is used up.
+      if (!caps.includes(INVITE_CAP) && (await this.chainHoldsInvites(request.headers.get("x-prime-fleet") ?? ""))) {
+        out = this.needsCap();
         return;
       }
 
@@ -1475,6 +1725,7 @@ export class FleetDO implements DurableObject {
         ...(pubkey ? { pubkey } : {}),
         ...(spub ? { spub } : {}),
         ...(body.role === "viewer" ? { role: "viewer" as const } : {}),
+        ...(caps.length > 0 ? { caps } : {}),
         requestedAt: now,
         ...(askedAt ? { headSeq: askedAt.seq } : {}),
       };
@@ -1576,6 +1827,7 @@ export class FleetDO implements DurableObject {
         ...(request.pubkey ? { pubkey: request.pubkey } : {}),
         ...(request.spub ? { spub: request.spub } : {}),
         ...(request.label ? { label: request.label } : {}),
+        ...(request.caps && request.caps.length > 0 ? { caps: request.caps } : {}),
       };
       members[deviceId] = member;
       await this.storage.put("members", members);
@@ -1655,6 +1907,19 @@ export class FleetDO implements DurableObject {
           out = Response.json({ ok: true, removed: "pending" });
         } else {
           out = Response.json({ error: "no key change waiting" }, { status: 404 });
+        }
+        return;
+      }
+      // The owner declines the held claim of a caller key by the key.
+      if (typeof body.callerKey === "string") {
+        const waiting = await this.pendingCallers();
+        if (waiting[body.callerKey]) {
+          delete waiting[body.callerKey];
+          await this.putPendingCallers(waiting);
+          await this.audit(caller, "request-declined", undefined, { caller: true });
+          out = Response.json({ ok: true, removed: "pending-caller" });
+        } else {
+          out = Response.json({ error: "no such request" }, { status: 404 });
         }
         return;
       }
@@ -1815,9 +2080,13 @@ export class FleetDO implements DurableObject {
     // their ids in full. Any other member sees the other ids cut short:
     // knowing a member's full id is not something a member needs, and the
     // primary gets the keys it needs from the dedicated route instead.
+    if (caller.kind === "device" && !members[caller.deviceId] && (await this.meta()).ownerDevice === caller.deviceId) {
+      // The device that runs the fleet sees what an owner does, member or not.
+      return Response.json({ ok: true, members: Object.values(members).map(withoutEpoch), left: await this.leftKeys(), fences: await this.fencesShown(), pendingRemoves: await this.pendingRemoves() });
+    }
     if (caller.kind === "device" && members[caller.deviceId]) {
       const self = members[caller.deviceId]!;
-      if (self.role === "owner") return Response.json({ ok: true, members: Object.values(members).map(withoutEpoch), left: await this.leftKeys(), fences: await this.fencesShown(), pendingRemoves: await this.pendingRemoves() });
+      if (self.role === "owner" || (await this.meta()).ownerDevice === caller.deviceId) return Response.json({ ok: true, members: Object.values(members).map(withoutEpoch), left: await this.leftKeys(), fences: await this.fencesShown(), pendingRemoves: await this.pendingRemoves() });
       const redacted = Object.values(members).map(withoutEpoch).map((m) =>
         m.deviceId === self.deviceId ? m : { ...m, deviceId: m.deviceId.slice(0, 8) + "…" },
       );
@@ -1838,7 +2107,9 @@ export class FleetDO implements DurableObject {
     const denied = await this.requireOperatorOrOwner(caller);
     if (denied) return denied;
     const pending = await this.joinRequests();
-    return Response.json({ ok: true, pending: Object.values(pending) });
+    // The caller keys whose held claim waits for the owner's `caller` entry are listed beside (an older reader looks only at `pending`).
+    const callers = Object.values(await this.pendingCallers());
+    return Response.json({ ok: true, pending: Object.values(pending), ...(callers.length > 0 ? { callers } : {}) });
   }
 
   private async lease(): Promise<Lease | null> {
@@ -2691,7 +2962,312 @@ export class FleetDO implements DurableObject {
     return true;
   }
 
-  private async rosterGet(caller: Caller, url: URL): Promise<Response> {
+  // ---- the owner device ----
+
+  /** Make `deviceId` the fleet's owner device (the block that holds the object shut is the caller's). */
+  private async putOwnerDevice(caller: Caller, deviceId: string): Promise<void> {
+    const meta = await this.meta();
+    const was = meta.ownerDevice;
+    if (was === deviceId) return;
+    meta.ownerDevice = deviceId;
+    await this.storage.put("meta", meta);
+    this.metaKept = { ...meta };
+    await this.audit(caller, "owner-device-set", deviceId, was !== undefined ? { was } : undefined);
+  }
+
+  /**
+   * `POST /owner-device {deviceId}`: the operator names the device that runs the fleet (see `FleetMeta.ownerDevice`). The Worker has
+   * checked that the gateway knows the device. It is the only way to set one on a fleet that was put under an owner key without
+   * naming one (a fleet made before this), and it is audited.
+   */
+  private async setOwnerDevice(caller: Caller, body: Record<string, unknown>): Promise<Response> {
+    const denied = await this.requireAdmin(caller);
+    if (denied) return denied;
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+    if (!OWNER_DEVICE_RE.test(deviceId)) return Response.json({ error: "deviceId is a device's id" }, { status: 400 });
+    let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
+    await this.state.blockConcurrencyWhile(async () => {
+      if (!(await this.exists())) {
+        out = Response.json({ error: "no such fleet" }, { status: 404 });
+        return;
+      }
+      await this.putOwnerDevice(caller, deviceId);
+      out = Response.json({ ok: true, ownerDevice: deviceId });
+    });
+    return out;
+  }
+
+  // ---- claims ----
+
+  private async pendingCallers(): Promise<Record<string, PendingCaller>> {
+    return (await this.storage.get<Record<string, PendingCaller>>("pendingCallers")) ?? {};
+  }
+
+  private async putPendingCallers(waiting: Record<string, PendingCaller>): Promise<void> {
+    if (Object.keys(waiting).length === 0) await this.storage.delete("pendingCallers");
+    else await this.storage.put("pendingCallers", waiting);
+  }
+
+  /** A refusal of a claim, with the code a joiner reads and what goes with it. */
+  private claimRefusal(status: number, code: string, error: string, extra: Record<string, unknown> = {}): Response {
+    return Response.json({ error, code, ...extra }, { status });
+  }
+
+  /**
+   * A joiner presents the claim of an invite (see fleet-invite.ts, and the design's rules G1-G6). In chain mode the claim is an entry:
+   * once it is checked against the chain (R2-R8) it is appended and the device is a member, in this one step, and nobody has to be
+   * there. In held mode the claim is a form of its own: it is checked against the held invite, and waits as a request for the owner to
+   * sign an `add` (or a `caller` entry); the answer is 202. A claim never makes a member the gateway's owner.
+   *
+   * What the gateway decides alone is time and place: its clock, the head it reads. A joiner takes the time of its claim from the
+   * gateway's clock (a refusal says it), so a machine whose clock is off is no reason to refuse it.
+   */
+  private async claim(caller: Caller, body: Record<string, unknown>, request: Request): Promise<Response> {
+    if (caller.kind !== "device" || caller.deviceId === "") return this.deny();
+    const fleetId = request.headers.get("x-prime-fleet") ?? "";
+    const heldMode = body.held !== undefined;
+    let signed: SignedEntry | undefined;
+    let heldClaim: HeldClaim | undefined;
+    try {
+      if (heldMode) heldClaim = parseHeldClaim(body.held);
+      else {
+        signed = parseSigned(body);
+        if (signed.entry[6] !== "claim") return this.claimRefusal(400, "not-a-claim", "this route takes a claim entry (or a held claim)");
+      }
+    } catch (error) {
+      if (error instanceof RosterRefusal) return Response.json({ error: error.message, ...(error.extra ?? {}) }, { status: error.status });
+      throw error;
+    }
+    // Chain mode is the flag's; held mode and everything about it is not (M-4).
+    if (!heldMode && !signedInvitesOn(this.env.FLEET_SIGNED_INVITES)) {
+      return this.claimRefusal(503, "invites-off", "this gateway does not take invites that are entries of the roster: ask for a held invite");
+    }
+    if (!this.takePost("claim:" + caller.deviceId)) return this.tooManyPosts();
+    const label = cleanLabel(body.label);
+    const caps = cleanCaps(body.caps);
+    let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
+    let announce: number | undefined;
+    try {
+      await this.state.blockConcurrencyWhile(async () => {
+        if (!(await this.exists())) {
+          out = Response.json({ error: "no such fleet" }, { status: 404 });
+          return;
+        }
+        const entries = (await this.storage.get<SignedEntry[]>("roster")) ?? [];
+        if (entries.length === 0) {
+          out = this.claimRefusal(409, "not-signed", "this fleet's roster is not signed: there is no owner key to claim an invite of");
+          return;
+        }
+        const state = await foldTrusted(entries, fleetId, await this.incarnation());
+        if (!state) throw new RosterRefusal("the roster could not be read", 500);
+        const done = signed ? await this.claimInChain(caller, signed, entries, state, fleetId, label, caps) : await this.claimHeld(caller, heldClaim!, state, fleetId, label, caps);
+        out = done.out;
+        announce = done.announce;
+      });
+    } catch (error) {
+      if (error instanceof RosterRefusal) return Response.json({ error: error.message, ...(error.extra ?? {}) }, { status: error.status });
+      throw error;
+    }
+    if (announce !== undefined) this.broadcast({ type: "roster", n: announce });
+    return out;
+  }
+
+  /** The checks of a claim that do not depend on its form: the device is the caller's own, and is not in the fleet or waiting to be (G5, G6). */
+  private async claimerRefusal(caller: Caller, role: string, device: string | null, state: ChainState, label: string | undefined, caps: string[], retry: boolean): Promise<Response | null> {
+    if (!caps.includes(INVITE_CAP)) return this.claimRefusal(409, "needs-cap", "a claim says that its member reads invites (caps), and this one does not", { need: INVITE_CAP });
+    if (role === "caller") return null;
+    // The claim of a member or a viewer is the device's own: a credential that proves one device does not claim in the name of another.
+    if (device !== caller.deviceId) return this.claimRefusal(403, "device-mismatch", "a claim names the device that presents it");
+    const members = await this.members();
+    if (members[device] || state.live.has(device)) return this.claimRefusal(409, "device-is-member", device + " is a member of this fleet already");
+    const pending = await this.joinRequests();
+    if (pending[device] && !retry) return this.claimRefusal(409, "device-is-pending", device + " has a request waiting: it is answered first");
+    if (Object.keys(members).length >= MAX_MEMBERS) return this.claimRefusal(409, "fleet-full", "fleet is full");
+    const clash = findClash(members, pending, device, label);
+    if (clash) return this.claimRefusal(409, "label-taken", "a space called \"" + clash + "\" is already in this fleet, or waits to join it", { hint: "give this space another name with --name" });
+    return null;
+  }
+
+  private async claimInChain(
+    caller: Caller,
+    signed: SignedEntry,
+    entries: SignedEntry[],
+    state: ChainState,
+    fleetId: string,
+    label: string | undefined,
+    caps: string[],
+  ): Promise<{ out: Response; announce?: number }> {
+    const e = signed.entry;
+    const n = e[3] as number;
+    const role = e[10] as "member" | "viewer" | "caller";
+    // The same claim again (a retry after the answer was lost) is the answer it had.
+    const known = entries[n];
+    if (known && known.sig === signed.sig && JSON.stringify(known.entry) === JSON.stringify(e)) {
+      return { out: Response.json({ ok: true, status: "member", n, hash: await entryHash(known), role, again: true }) };
+    }
+    if (entries.length >= ROSTER_MAX_ENTRIES) return { out: this.claimRefusal(409, "roster-full", "the roster has " + ROSTER_MAX_ENTRIES + " entries, which is as long as it may be") };
+    const invitePub = parseClaimExtra(e[12] as string | null)!.invitePub;
+    const inv = state.invites.get(invitePub);
+    if (!inv) return { out: this.claimRefusal(409, "claim-no-invite", "the roster holds no invite of this key") };
+    // What became of the invite is said before the chain having moved: a claim made from an older chain than the one that holds the
+    // winner's is one that lost, and that is what it needs to be told.
+    if (inv.claimedBy) {
+      return { out: this.claimRefusal(409, "invite-used", "this invite was used", { by: inv.claimedBy.device, n: inv.claimedBy.n }) };
+    }
+    if (inv.closedBy !== undefined) return { out: this.claimRefusal(409, "invite-withdrawn", "this invite was withdrawn", { n: inv.closedBy }) };
+    if (n !== state.head.n + 1 || e[4] !== state.head.hash) {
+      return { out: this.claimRefusal(409, "chain-moved", "the roster has moved since this claim was made: read it and sign the claim again", { head: state.head.n, hash: state.head.hash }) };
+    }
+    // G3: the gateway's clock decides whether the invite has ended and whether a claim is dated from the future.
+    const now = Date.now();
+    if (now > inv.exp) return { out: this.claimRefusal(409, "invite-expired", "this invite ended at " + inv.exp + ", and it is " + now + " by the gateway's clock", { gatewayNow: now, exp: inv.exp }) };
+    const at = e[5] as number;
+    if (at > now + CLAIM_AHEAD_MS) {
+      return { out: this.claimRefusal(409, "claim-ahead", "the claim is dated " + at + ", which is ahead of the gateway's clock (" + now + "): date it from there", { gatewayNow: now, at }) };
+    }
+    const device = e[7] as string | null;
+    const refused = await this.claimerRefusal(caller, role, device, state, label, caps, false);
+    if (refused) return { out: refused };
+    // G4: a member or viewer is sealed for from the head it claims at, which is the head now.
+    if (role !== "caller") {
+      const head = await this.readHeadOrNull(fleetId);
+      if (head === null) throw new RosterRefusal("the fleet's head could not be read", 503);
+      const seqAt = e[11] as number;
+      if (seqAt > head.seq) return { out: this.claimRefusal(409, "ahead-of-head", "the claim is from snapshot " + seqAt + ", and the head is at " + head.seq, { head: head.seq }) };
+      if (seqAt !== head.seq) return { out: this.claimRefusal(409, "head-moved", "the fleet published since: the claim is from snapshot " + seqAt + ", and the head is at " + head.seq, { head: head.seq }) };
+    }
+    const next = await extend(state, signed);
+    if (role === "caller") {
+      entries.push(signed);
+      await this.storage.put("roster", entries);
+      await this.audit(caller, "caller-claimed", undefined, { n, via: "invite", ...(label !== undefined ? { label } : {}) });
+      return { out: Response.json({ ok: true, status: "member", n, hash: next.head.hash, role }), announce: n };
+    }
+    const members = await this.members();
+    const spub = e[9] as string;
+    const xpub = e[8] as string;
+    members[device!] = {
+      deviceId: device!,
+      // The role the invite was for, and never the owner (M-5): a claim is a place in the fleet, not its control.
+      role,
+      addedAt: now,
+      addedBy: "invite",
+      pubkey: xpub,
+      spub,
+      ...(label ? { label } : {}),
+      caps,
+    };
+    await this.storage.put("members", members);
+    entries.push(signed);
+    await this.storage.put("roster", entries);
+    await this.audit(caller, "member-admitted", device!, { role, via: "invite", n, key: await keyFingerprintLong(xpub) });
+    return { out: Response.json({ ok: true, status: "member", n, hash: next.head.hash, role, ...(await this.chunkedWarning()) }), announce: n };
+  }
+
+  private async claimHeld(caller: Caller, held: HeldClaim, state: ChainState, fleetId: string, label: string | undefined, caps: string[]): Promise<{ out: Response; announce?: number }> {
+    const [, formFleet, formIncarnation, invitePub, device, xpub, spub, role, at, formLabel] = held.form;
+    if (formFleet !== fleetId || formIncarnation !== state.incarnation) {
+      return { out: this.claimRefusal(409, "wrong-fleet", "the claim is of another fleet, or of an earlier fleet of the name") };
+    }
+    const pending = await this.joinRequests();
+    const waiting = await this.pendingCallers();
+    // A caller's claim that nobody answered in a day is let go as another comes.
+    for (const [k, c] of Object.entries(waiting)) if (Date.now() - c.claimedAt > PENDING_CALLER_KEEP_MS) delete waiting[k];
+    // The same claim again (a retry after the answer was lost) is the answer it had.
+    const again = role === "caller" ? waiting[spub] : device !== null ? pending[device] : undefined;
+    if (again?.held && JSON.stringify(again.held.form) === JSON.stringify(held.form) && again.held.sig === held.sig) {
+      return { out: Response.json({ ok: true, status: "pending", again: true }, { status: 202 }) };
+    }
+    const records = await this.heldInvites();
+    const rec = records[invitePub];
+    if (!rec) {
+      const taken = Object.values(pending).some((p) => p.invitePub === invitePub) || Object.values(waiting).some((p) => p.invitePub === invitePub);
+      return { out: taken ? this.claimRefusal(409, "invite-used", "this invite was used") : this.claimRefusal(404, "no-such-invite", "no such invite") };
+    }
+    const form = rec.form as unknown[];
+    const invite = { form: form as HeldInvite["form"], sig: rec.sig };
+    // The invite is the owner's, for the key that holds the chain now: one signed by an earlier owner key is not one (R7b).
+    if (invite.form[0] !== HELD_INVITE_TAG || !(await heldInviteSigned(invite, state.owner))) {
+      return { out: this.claimRefusal(409, "invite-withdrawn", "this invite was signed by an owner key the fleet no longer has") };
+    }
+    // G10: a key that came to be an invite of the chain is no held one.
+    if (state.invites.has(invitePub)) return { out: this.claimRefusal(409, "invite-in-chain", "this invite key is an invite of the roster") };
+    const now = Date.now();
+    const exp = invite.form[5];
+    if (now > exp) return { out: this.claimRefusal(409, "invite-expired", "this invite ended at " + exp + ", and it is " + now + " by the gateway's clock", { gatewayNow: now, exp }) };
+    if (at > now + CLAIM_AHEAD_MS) {
+      return { out: this.claimRefusal(409, "claim-ahead", "the claim is dated " + at + ", which is ahead of the gateway's clock (" + now + "): date it from there", { gatewayNow: now, at }) };
+    }
+    const checked = await heldClaimSigned(held);
+    if (!checked.sig) return { out: this.claimRefusal(401, "claim-bad-sig", "the claim is not signed by the invite key it names") };
+    if (!checked.pop) return { out: this.claimRefusal(401, "claim-bad-pop", "the claim does not carry the proof that its key is held by the one who claims") };
+    if (role !== invite.form[4]) return { out: this.claimRefusal(409, "claim-role-mismatch", "the claim is for the role " + role + ", and its invite is for " + invite.form[4]) };
+    // R6: the key a code makes is known to whoever saw the code, and no key of the fleet is a claim's.
+    if (spub === invitePub) return { out: this.claimRefusal(400, "claim-spub-is-invite-key", "the claim has the invite key as its own key") };
+    if (state.usedKeys.has(spub)) return { out: this.claimRefusal(400, "claim-key-reused", "the claim has a key that is already a key of this fleet") };
+    const refused = await this.claimerRefusal(caller, role, device, state, label ?? formLabel ?? undefined, caps, false);
+    if (refused) return { out: refused };
+    if (Object.keys(pending).length + Object.keys(waiting).length >= MAX_PENDING) return { out: this.claimRefusal(429, "too-many-pending", "too many pending requests") };
+    delete records[invitePub];
+    await this.storage.put("heldInvites", records);
+    const heldRow = { form: held.form as unknown[], sig: held.sig, pop: held.pop };
+    if (role === "caller") {
+      waiting[spub] = { spub, invitePub, ...(label ?? formLabel ? { label: (label ?? formLabel)! } : {}), claimedAt: now, by: caller.deviceId, held: heldRow };
+      await this.putPendingCallers(waiting);
+      await this.audit(caller, "claim-held", undefined, { role, ...(label ?? formLabel ? { label: (label ?? formLabel)! } : {}) });
+      return { out: Response.json({ ok: true, status: "pending", requestedAt: now }, { status: 202 }) };
+    }
+    // The floor of the `add` the owner signs: the head as it is now (as a join records it).
+    const head = await this.readHeadOrNull(fleetId);
+    const name = label ?? formLabel ?? undefined;
+    pending[device!] = {
+      deviceId: device!,
+      ...(name ? { label: name } : {}),
+      pubkey: xpub!,
+      spub,
+      ...(role === "viewer" ? { role: "viewer" as const } : {}),
+      caps,
+      requestedAt: now,
+      ...(head ? { headSeq: head.seq } : {}),
+      held: heldRow,
+      invitePub,
+    };
+    await this.storage.put("pending", pending);
+    await this.audit(caller, "claim-held", device!, { role, ...(name ? { label: name } : {}), key: await keyFingerprintLong(xpub!) });
+    return { out: Response.json({ ok: true, status: "pending", requestedAt: now }, { status: 202 }) };
+  }
+
+  /** `GET /claims?invite=<pub>`: the claim that used a held invite, for the owner's machine that waits for it (the held key is the capability). */
+  private async claims(caller: Caller, url: URL): Promise<Response> {
+    if (caller.kind !== "admin" && caller.kind !== "device") return this.deny();
+    const pub = url.searchParams.get("invite") ?? "";
+    if (!/^[A-Za-z0-9_-]{43}$/.test(pub)) return Response.json({ error: "invite is the invite key (base64url of 32 bytes)" }, { status: 400 });
+    const row = Object.values(await this.joinRequests()).find((p) => p.invitePub === pub && p.held);
+    if (row) return Response.json({ ok: true, held: row.held, deviceId: row.deviceId, ...(row.label ? { label: row.label } : {}), claimedAt: row.requestedAt });
+    const caller_ = Object.values(await this.pendingCallers()).find((p) => p.invitePub === pub);
+    if (caller_) return Response.json({ ok: true, held: caller_.held, deviceId: null, ...(caller_.label ? { label: caller_.label } : {}), claimedAt: caller_.claimedAt });
+    return Response.json({ error: "no claim of this invite is waiting", code: "no-claim" }, { status: 404 });
+  }
+
+  /**
+   * What a client reads before it makes an invite: whether the roster takes invites that are entries (`chain`) or only held ones, and
+   * why not. It picks the mode from this before it signs anything. The members that lack the cap are named to the operator and the
+   * owner only.
+   */
+  private async inviteAdvice(caller: Caller): Promise<Record<string, unknown>> {
+    const members = Object.values(await this.members());
+    const lacking = members.filter((m) => !(m.caps ?? []).includes(INVITE_CAP)).map((m) => m.deviceId);
+    const flag = signedInvitesOn(this.env.FLEET_SIGNED_INVITES);
+    const showNames = caller.kind === "admin" || (caller.kind === "device" && (await this.isOwnerDevice(caller.deviceId)));
+    return {
+      chain: flag && lacking.length === 0,
+      ...(!flag ? { reason: "flag-off" } : lacking.length > 0 ? { reason: "members-lack-cap", count: lacking.length, ...(showNames ? { members: lacking } : {}) } : {}),
+    };
+  }
+
+  private async rosterGet(caller: Caller, url: URL, fleetId: string): Promise<Response> {
+    const asked = url.searchParams.get("invite");
+    if (asked !== null) return this.rosterOfInvite(caller, asked, fleetId);
     if (caller.kind !== "admin" && !(await this.members())[caller.deviceId]) return this.deny();
     const entries = (await this.storage.get<SignedEntry[]>("roster")) ?? [];
     const afterAsked = url.searchParams.get("after");
@@ -2707,6 +3283,42 @@ export class FleetDO implements DurableObject {
       fleetKey: await fleetKeyOf(entries[0]!.entry),
       head: { n: entries.length - 1, hash: await entryHash(entries[entries.length - 1]!) },
       entries: entries.filter((e) => (e.entry[3] as number) > after),
+      // The mode an invite is made in, and how much of the chain is used.
+      invites: await this.inviteAdvice(caller),
+      chainBudget: { used: entries.length, max: ROSTER_MAX_ENTRIES },
+    });
+  }
+
+  /**
+   * The chain, for a device that holds an invite code and is not (yet) a member: the chain is public material (entries, keys,
+   * fingerprints), and the invite key is the capability. The answer says what became of the invite, the head sequence a claim is made
+   * at, and the gateway's clock (a claim takes its time from it). A held invite comes with the owner's signature on it.
+   */
+  private async rosterOfInvite(caller: Caller, pub: string, fleetId: string): Promise<Response> {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(pub)) return Response.json({ error: "invite is the invite key (base64url of 32 bytes)" }, { status: 400 });
+    if (caller.kind !== "admin" && caller.kind !== "device") return this.deny();
+    const entries = (await this.storage.get<SignedEntry[]>("roster")) ?? [];
+    const none = (): Response => Response.json({ error: "no such invite", code: "no-such-invite" }, { status: 404 });
+    if (entries.length === 0) return none();
+    const state = await foldTrusted(entries, fleetId, await this.incarnation());
+    const inv = state?.invites.get(pub);
+    const held = (await this.heldInvites())[pub];
+    if (!state || (!inv && !held)) return none();
+    if (inv?.claimedBy) {
+      return Response.json({ error: "this invite was used", code: "invite-used", by: inv.claimedBy.device, n: inv.claimedBy.n }, { status: 409 });
+    }
+    if (inv?.closedBy !== undefined) return Response.json({ error: "this invite was withdrawn", code: "invite-withdrawn", n: inv.closedBy }, { status: 409 });
+    const head = await this.readHeadOrNull(fleetId);
+    return Response.json({
+      ok: true,
+      mode: "signed",
+      incarnation: state.incarnation,
+      fleetKey: await fleetKeyOf(entries[0]!.entry),
+      head: state.head,
+      entries,
+      ...(head !== null ? { headSeq: head.seq } : {}),
+      now: Date.now(),
+      ...(held ? { held: { form: held.form, sig: held.sig } } : {}),
     });
   }
 
@@ -2715,18 +3327,24 @@ export class FleetDO implements DurableObject {
     try {
       signed = parseSigned(body);
     } catch (error) {
-      return Response.json({ error: error instanceof RosterRefusal ? error.message : "malformed entry" }, { status: 400 });
+      return Response.json({ error: error instanceof RosterRefusal ? error.message : "malformed entry", ...(error instanceof RosterRefusal ? error.extra : {}) }, { status: 400 });
     }
     const op = signed.entry[6];
-    // A member changes the signing key it holds its own place with; everything else is the owner key's, sent by the operator or
-    // by the owner device.
+    // A claim is the joiner's, and its effect (the member) is made by the claim route in the same step: it is not posted here.
+    if (op === "claim") return Response.json({ error: "a claim is posted to /claim, not to the roster", code: "claim-route" }, { status: 400 });
+    // A member changes the signing key it holds its own place with; everything else is the owner key's, carried by the operator, the
+    // owner device, a member, or a device that waits to join.
     const self = op === "rotate-self" && caller.kind === "device" && caller.deviceId === signed.entry[7];
     if (!self) {
-      const denied = await this.requireOperatorOrOwner(caller);
-      if (denied) return denied;
+      // A member's own key change is the member's to send (or the operator's, or the owner's): it is not an entry any member may carry.
+      if (op === "rotate-self") {
+        const denied = await this.requireOperatorOrOwner(caller);
+        if (denied) return denied;
+      } else if (!(await this.mayPostOwnerSigned(caller))) return this.deny();
+      if (caller.kind === "device" && !this.takePost(caller.deviceId)) return this.tooManyPosts();
     }
     const fleetId = request.headers.get("x-prime-fleet") ?? "";
-    let result: { out: Response; freed?: string; left?: string } = { out: Response.json({ error: "unreachable" }, { status: 500 }) };
+    let result: { out: Response; freed?: string; left?: string; announce?: number } = { out: Response.json({ error: "unreachable" }, { status: 500 }) };
     await this.state.blockConcurrencyWhile(async () => {
       try {
         result = await this.rosterApply(caller, signed, fleetId);
@@ -2737,11 +3355,13 @@ export class FleetDO implements DurableObject {
     });
     if (result.freed) this.broadcast({ type: "lease-free" }, result.freed);
     if (result.left) this.hangUp("removed", result.left);
+    // The members are told the roster has a new entry, so that one that listens reads it at once instead of at its next look.
+    if (result.announce !== undefined) this.broadcast({ type: "roster", n: result.announce });
     return result.out;
   }
 
   /** Check an entry against the chain and the fleet, apply what it says to the members, and keep it. */
-  private async rosterApply(caller: Caller, signed: SignedEntry, fleetId: string): Promise<{ out: Response; freed?: string; left?: string }> {
+  private async rosterApply(caller: Caller, signed: SignedEntry, fleetId: string): Promise<{ out: Response; freed?: string; left?: string; announce?: number }> {
     const entries = (await this.storage.get<SignedEntry[]>("roster")) ?? [];
     const incarnation = await this.incarnation();
     const e = signed.entry;
@@ -2759,7 +3379,9 @@ export class FleetDO implements DurableObject {
       await this.storage.put("rosterMode", true);
       this.signedMemo = true;
       await this.audit(caller, "roster-genesis", undefined, { owner: String(e[12]).slice(0, 12) });
-      return { out: Response.json({ ok: true, n: 0, hash: state.head.hash, fleetKey: await fleetKeyOf(e) }) };
+      // The device the operator names with the genesis runs the fleet from now on (the owner key is the chain's authority; this is the gateway's).
+      if (caller.deviceId && OWNER_DEVICE_RE.test(caller.deviceId)) await this.putOwnerDevice(caller, caller.deviceId);
+      return { out: Response.json({ ok: true, n: 0, hash: state.head.hash, fleetKey: await fleetKeyOf(e) }), announce: 0 };
     }
     if (entries.length >= ROSTER_MAX_ENTRIES) throw new RosterRefusal("the roster has " + ROSTER_MAX_ENTRIES + " entries, which is as long as it may be: put the fleet under a new genesis", 409);
     const state = await foldTrusted(entries, fleetId, incarnation);
@@ -2769,11 +3391,13 @@ export class FleetDO implements DurableObject {
     if (known && known.sig === signed.sig && JSON.stringify(known.entry) === JSON.stringify(e)) {
       return { out: Response.json({ ok: true, n: e[3], hash: await entryHash(known), again: true }) };
     }
+    if (op === "invite") await this.gateInvite(state, signed);
     const next = await extend(state, signed);
 
     let effect: { freed?: string; left?: string } = {};
     let headSeq = 0;
-    const needsHead = op === "add" || op === "rotate" || op === "rotate-self" || op === "role";
+    // An invite of a member or viewer is made at the head the owner read, which is no later than the head now.
+    const needsHead = op === "add" || op === "rotate" || op === "rotate-self" || op === "role" || (op === "invite" && e[11] !== null);
     if (needsHead) {
       const head = await this.readHeadOrNull(fleetId);
       if (head === null) throw new RosterRefusal("the fleet's head could not be read", 503);
@@ -2784,7 +3408,7 @@ export class FleetDO implements DurableObject {
     }
     switch (op) {
       case "add":
-        await this.rosterAdd(caller, signed, headSeq);
+        await this.rosterAdd(caller, signed, headSeq, state.invites.size > 0);
         break;
       case "rotate":
         await this.rosterRotate(caller, signed, fleetId);
@@ -2802,16 +3426,53 @@ export class FleetDO implements DurableObject {
         if (removed.gone) return { out: Response.json({ ok: true, n: e[3], fleet: "gone" }), ...effect };
         break;
       }
+      case "caller": {
+        // A caller whose held claim waited for this entry is no longer waiting.
+        const waiting = await this.pendingCallers();
+        if (typeof e[9] === "string" && waiting[e[9]]) {
+          delete waiting[e[9]];
+          await this.putPendingCallers(waiting);
+        }
+        break;
+      }
+      case "owner-rotate":
+        // The invites the old owner key signed in the held form end with it (R7b): the claim of one is checked against the owner now.
+        await this.storage.delete("heldInvites");
+        break;
       default:
         break;
     }
     entries.push(signed);
     await this.storage.put("roster", entries);
     await this.audit(caller, "roster-entry", typeof e[7] === "string" ? e[7] : undefined, { op, n: e[3] as number, ...(typeof e[11] === "number" ? { seqAt: e[11] } : {}) });
-    return { out: Response.json({ ok: true, n: e[3], hash: next.head.hash, ...(op === "add" ? await this.chunkedWarning() : {}) }), ...effect };
+    return { out: Response.json({ ok: true, n: e[3], hash: next.head.hash, ...(op === "add" ? await this.chunkedWarning() : {}) }), ...effect, announce: e[3] as number };
   }
 
-  private async rosterAdd(caller: Caller, signed: SignedEntry, headSeq: number): Promise<void> {
+  /**
+   * What the gateway asks of an invite that is an entry of the chain before it folds it in: the flag is on (held invites and uninvites
+   * never need it) and every member reads invites (G7), the fleet has room for another (G8), and its key is not a held invite's (G10).
+   */
+  private async gateInvite(state: ChainState, signed: SignedEntry): Promise<void> {
+    if (!signedInvitesOn(this.env.FLEET_SIGNED_INVITES)) {
+      throw new RosterRefusal("this gateway does not take invites that are entries of the roster: make a held invite", 503, { code: "invites-off" });
+    }
+    const lacking = Object.values(await this.members()).filter((m) => !(m.caps ?? []).includes(INVITE_CAP));
+    if (lacking.length > 0) {
+      throw new RosterRefusal(
+        lacking.length + " member(s) of this fleet do not say they read invites, and one that does not would refuse the roster: make a held invite, or upgrade them",
+        409,
+        { code: "members-lack-cap", count: lacking.length },
+      );
+    }
+    const pub = signed.entry[9] as string;
+    const held = await this.heldInvites();
+    if (held[pub]) throw new RosterRefusal("this invite key is a held invite already: it is not also an invite of the roster", 409, { code: "invite-is-held" });
+    if (this.openInvites(state, held, Date.now()) >= INVITE_OPEN_MAX) {
+      throw new RosterRefusal("the fleet has " + INVITE_OPEN_MAX + " invites open: let some end, or withdraw them", 409, { code: "too-many-invites" });
+    }
+  }
+
+  private async rosterAdd(caller: Caller, signed: SignedEntry, headSeq: number, chainHoldsInvites: boolean): Promise<void> {
     const e = signed.entry;
     const device = e[7] as string;
     const xpub = e[8] as string;
@@ -2827,9 +3488,19 @@ export class FleetDO implements DurableObject {
       }
       return;
     }
+    // The gateway's owner is not made by an entry: a signed `add` is a place in the fleet, and the owner device is the operator's to name
+    // (when it makes the fleet or puts it under a key, or with the owner-device route). So a member that is admitted is never made the
+    // owner because it is the first, or because it was added as one.
+    if (role === "owner") {
+      throw new RosterRefusal("the fleet's owner device is set by the operator (create, secure, or POST /owner-device): an add does not make a new device the owner", 409, { code: "owner-by-operator" });
+    }
     const pending = await this.joinRequests();
     const request = pending[device];
     if (!request || request.keyChange) throw new RosterRefusal("no request from " + device + " is waiting", 409);
+    // G9: once the roster holds an invite or a claim, a member must read them. A request made before that was known to the gateway has no caps.
+    if (chainHoldsInvites && !(request.caps ?? []).includes(INVITE_CAP)) {
+      throw new RosterRefusal("this fleet's roster holds invites, which " + device + " does not say it reads: it asks again after it is upgraded", 409, { code: "needs-cap", need: INVITE_CAP });
+    }
     // A member that is new takes effect from where the fleet's head was when it asked to join, or later: an earlier sequence would make
     // its key a valid sender for snapshots made before it was in the fleet. (Not from the head as it is now: on a fleet that publishes
     // every few seconds the owner could never sign in time. A low one is for a member that was in the fleet before the roster, above.)
@@ -2843,23 +3514,21 @@ export class FleetDO implements DurableObject {
     }
     if (request.pubkey !== xpub || request.spub !== spub) throw new RosterRefusal("the entry is for another key than the request of " + device + " offers (it was replaced since)", 409);
     if (Object.keys(members).length >= MAX_MEMBERS) throw new RosterRefusal("fleet is full", 409);
-    const owned = Object.values(members).some((m) => m.role === "owner");
-    if (role === "owner" && owned) throw new RosterRefusal("the fleet has an owner already", 409);
     delete pending[device];
     const member: Member = {
       deviceId: device,
-      // A fleet left with only viewers is owned by the next member that is not one.
-      role: role === "owner" || (role === "member" && !owned) ? "owner" : role,
+      role,
       addedAt: Date.now(),
       addedBy: caller.deviceId || "operator",
       pubkey: xpub,
       spub,
       ...(request.label ? { label: request.label } : {}),
+      ...(request.caps && request.caps.length > 0 ? { caps: request.caps } : {}),
     };
     members[device] = member;
     await this.storage.put("members", members);
     await this.storage.put("pending", pending);
-    await this.audit(caller, "member-admitted", device, { role: member.role, via: "roster", key: await keyFingerprintLong(xpub) });
+    await this.audit(caller, "member-admitted", device, { role: member.role, via: request.held ? "held-claim" : "roster", key: await keyFingerprintLong(xpub) });
   }
 
   private async rosterRotate(caller: Caller, signed: SignedEntry, fleetId: string): Promise<void> {
