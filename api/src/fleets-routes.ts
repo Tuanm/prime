@@ -228,6 +228,8 @@ async function publishSnapshot(deps: FleetDeps, fleetId: string): Promise<Respon
 
   let manifest: {
     seq?: number;
+    parentManifest?: unknown;
+    parentSeq?: unknown;
     packKey?: string;
     packHash?: string;
     full?: unknown;
@@ -342,6 +344,11 @@ async function publishSnapshot(deps: FleetDeps, fleetId: string): Promise<Respon
       manifestHash,
       packKey,
       extraKeys,
+      // The snapshot it says it follows: the object checks it is the head it is published on (null when it says none).
+      parent:
+        manifest.parentManifest === undefined && manifest.parentSeq === undefined
+          ? null
+          : { manifest: manifest.parentManifest, seq: manifest.parentSeq },
       // A small edit goes to the members that listen in the event that announces it: the object checks it is what the key
       // says, and does not store it.
       ...(!chunked && !deltaChunked && manifest.full !== true && pack.length <= INLINE_PACK_BYTES
@@ -359,7 +366,7 @@ async function publishSnapshot(deps: FleetDeps, fleetId: string): Promise<Respon
       },
     }),
   });
-  const result = (await moved.json().catch(() => ({}))) as { ok?: boolean; head?: unknown; error?: string; chunks?: boolean; members?: number };
+  const result = (await moved.json().catch(() => ({}))) as { ok?: boolean; head?: unknown; error?: string; code?: string; chunks?: boolean; members?: number };
   if (!moved.ok) {
     // The head did not move, so what was stored for it belongs to no snapshot. (A refusal that
     // never reached the object, or a publisher that dies after uploading its change pack and
@@ -367,7 +374,10 @@ async function publishSnapshot(deps: FleetDeps, fleetId: string): Promise<Respon
     // (A member that is told to catch up stores the change pack again before it sends the manifest
     // that names it: what it sent for a refused publish is not kept for one that may not come.)
     await dropUnreferenced(bucket, stub, deviceId, fleetId, [packKey, manifestKey, ...extraKeys]);
-    return Response.json({ ok: false, error: result.error ?? "the head did not move", ...(result.chunks === false ? { chunks: false, members: result.members } : {}) }, { status: moved.status });
+    return Response.json(
+      { ok: false, error: result.error ?? "the head did not move", ...(typeof result.code === "string" ? { code: result.code } : {}), ...(result.chunks === false ? { chunks: false, members: result.members } : {}) },
+      { status: moved.status },
+    );
   }
   return Response.json({ ok: true, head: result.head, seq, manifestKey });
 }

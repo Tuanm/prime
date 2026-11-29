@@ -414,7 +414,7 @@ describe("a member that does not read pieces, in a fleet whose head is in pieces
     await admitLate(w, "dev-old");
     expect((await w.call("acme", "/bootstrap", "device", "dev-old", {})).json.reason).toBe("upgrade-required");
     await w.call("acme", "/bootstrap", "device", "dev-a", { caps: ["chunks"] });
-    expect((await w.publishManifest("acme", { seq: 2, seal: "tag", full: false }, bytesOf(5, 9))).status).toBe(200);
+    expect((await w.publishManifest("acme", { seq: 2, seal: "tag", full: true }, bytesOf(5, 9))).status).toBe(200);
     expect((await w.call("acme", "/bootstrap", "device", "dev-old", {})).json.reason).not.toBe("upgrade-required");
   });
 
@@ -652,5 +652,27 @@ describe("the sweep and a snapshot in pieces", () => {
     expect(report.orphans).toBe(1);
     expect(w.bucket.deleted).toEqual(["fleets/acme/packs/" + orphan.hash]);
     for (const p of [...pieces, ...delta]) expect(w.bucket.objects.has("fleets/acme/packs/" + p.hash)).toBe(true);
+  });
+});
+
+describe("the snapshot a publish follows, through the Worker and the object", () => {
+  const pack = (fill: number) => bytesOf(8, fill);
+
+  test("★ a change on the key the head was published under is taken; the same change under an older one is refused with its code", async () => {
+    const w = world();
+    await w.fleet("acme");
+    const first = await w.publishManifest("acme", { seq: 1, seal: "tag", full: true }, pack(1));
+    expect(first.status).toBe(200);
+    const second = await w.publishManifest("acme", { seq: 2, seal: "tag", full: false, parentManifest: first.json.manifestKey, parentSeq: 1 }, pack(2));
+    expect(second.status).toBe(200);
+    // What a build before 26.11.49 sent: the publisher's own last manifest, not the head's.
+    const stale = await w.publishManifest("acme", { seq: 3, seal: "tag", full: false, parentManifest: first.json.manifestKey, parentSeq: 2 }, pack(3));
+    expect(stale.status).toBe(409);
+    expect(stale.json.code).toBe("parent-mismatch");
+    const right = await w.publishManifest("acme", { seq: 3, seal: "tag", full: false, parentManifest: second.json.manifestKey, parentSeq: 2 }, pack(3));
+    expect(right.status).toBe(200);
+    // A whole tree needs no parent.
+    const whole = await w.publishManifest("acme", { seq: 4, seal: "tag", full: true }, pack(4));
+    expect(whole.status).toBe(200);
   });
 });

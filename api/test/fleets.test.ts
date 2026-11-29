@@ -2327,6 +2327,84 @@ describe("head advance", () => {
     expect(bucket.objects.get("fleets/acme/head")!.body).toContain("m1");
   });
 
+  describe("the snapshot a publish says it follows", () => {
+    const m = (n: number) => "fleets/acme/manifests/" + n.toString(16).repeat(64).slice(0, 64);
+    async function chainOfTwo() {
+      const made = makeDo();
+      await makeFleet(made.doInstance, "dev-owner");
+      await call(made.doInstance, "/bootstrap", { caller: "device", device: "dev-owner", body: {} });
+      const advance = (body: Record<string, unknown>) => call(made.doInstance, "/head/advance", { caller: "device", device: "dev-owner", body });
+      // 1: a whole tree that follows nothing. 2: a change on top of it.
+      expect((await advance({ expectedSeq: 0, manifestKey: m(1), manifestHash: "h1", parent: null, meta: { full: true } })).status).toBe(200);
+      expect((await advance({ expectedSeq: 1, manifestKey: m(2), manifestHash: "h2", parent: { manifest: m(1), seq: 1 }, meta: { full: false } })).status).toBe(200);
+      return { ...made, advance };
+    }
+
+    test("★ a change that names an older snapshot than the head is refused, and the head stays", async () => {
+      const { advance, bucket } = await chainOfTwo();
+      // What a build before 26.11.49 sent after a takeover: the right sequence, the manifest of its own last publish.
+      const refused = await advance({ expectedSeq: 2, manifestKey: m(3), manifestHash: "h3", parent: { manifest: m(1), seq: 2 }, meta: { full: false } });
+      expect(refused.status).toBe(409);
+      expect(refused.json.code).toBe("parent-mismatch");
+      expect(refused.json.error).toMatch(/follow the head/);
+      expect(refused.json.expectedParentSeq).toBe(2);
+      expect(refused.json.expectedParentManifest).toBe(m(2));
+      expect(JSON.parse(bucket.objects.get("fleets/acme/head")!.body).seq).toBe(2);
+    });
+
+    test("★ a change that names the wrong sequence, or only one of the two, is refused", async () => {
+      const { advance } = await chainOfTwo();
+      expect((await advance({ expectedSeq: 2, manifestKey: m(3), manifestHash: "h3", parent: { manifest: m(2), seq: 1 }, meta: { full: false } })).json.code).toBe("parent-mismatch");
+      expect((await advance({ expectedSeq: 2, manifestKey: m(3), manifestHash: "h3", parent: { manifest: m(2) }, meta: { full: false } })).json.code).toBe("parent-mismatch");
+      expect((await advance({ expectedSeq: 2, manifestKey: m(3), manifestHash: "h3", parent: { seq: 2 }, meta: { full: false } })).json.code).toBe("parent-mismatch");
+    });
+
+    test("★ a change with no parent at all is refused when there is a head to follow", async () => {
+      const { advance } = await chainOfTwo();
+      const refused = await advance({ expectedSeq: 2, manifestKey: m(3), manifestHash: "h3", parent: null, meta: { full: false } });
+      expect(refused.status).toBe(409);
+      expect(refused.json.code).toBe("parent-mismatch");
+    });
+
+    test("a change that names the head is accepted", async () => {
+      const { advance } = await chainOfTwo();
+      const ok = await advance({ expectedSeq: 2, manifestKey: m(3), manifestHash: "h3", parent: { manifest: m(2), seq: 2 }, meta: { full: false } });
+      expect(ok.status).toBe(200);
+      expect(ok.json.head.seq).toBe(3);
+    });
+
+    test("a whole tree that names no parent is accepted on top of any head", async () => {
+      const { advance } = await chainOfTwo();
+      const ok = await advance({ expectedSeq: 2, manifestKey: m(3), manifestHash: "h3", parent: null, meta: { full: true } });
+      expect(ok.status).toBe(200);
+    });
+
+    test("★ a whole tree that names a wrong parent is refused too: its link is what a walker would believe", async () => {
+      const { advance } = await chainOfTwo();
+      const refused = await advance({ expectedSeq: 2, manifestKey: m(3), manifestHash: "h3", parent: { manifest: m(1), seq: 2 }, meta: { full: true } });
+      expect(refused.json.code).toBe("parent-mismatch");
+    });
+
+    test("a first snapshot follows nothing: naming a parent is refused, naming none is not", async () => {
+      const { doInstance } = makeDo();
+      await makeFleet(doInstance, "dev-owner");
+      await call(doInstance, "/bootstrap", { caller: "device", device: "dev-owner", body: {} });
+      const named = await call(doInstance, "/head/advance", { caller: "device", device: "dev-owner", body: { expectedSeq: 0, manifestKey: m(1), manifestHash: "h1", parent: { manifest: m(9), seq: 1 }, meta: { full: true } } });
+      expect(named.json.code).toBe("parent-mismatch");
+      const none = await call(doInstance, "/head/advance", { caller: "device", device: "dev-owner", body: { expectedSeq: 0, manifestKey: m(1), manifestHash: "h1", parent: null, meta: { full: false } } });
+      expect(none.status).toBe(200);
+    });
+
+    test("a caller that does not say what the snapshot follows (a gateway that predates the check) is not asked", async () => {
+      const { doInstance } = makeDo();
+      await makeFleet(doInstance, "dev-owner");
+      await call(doInstance, "/bootstrap", { caller: "device", device: "dev-owner", body: {} });
+      await call(doInstance, "/head/advance", { caller: "device", device: "dev-owner", body: { expectedSeq: 0, manifestKey: m(1), manifestHash: "h1", meta: { full: true } } });
+      const ok = await call(doInstance, "/head/advance", { caller: "device", device: "dev-owner", body: { expectedSeq: 1, manifestKey: m(2), manifestHash: "h2", meta: { full: false } } });
+      expect(ok.status).toBe(200);
+    });
+  });
+
   test("a member without the lease cannot advance the head", async () => {
     const { doInstance } = makeDo();
     await makeFleet(doInstance, "dev-owner");
@@ -2934,7 +3012,7 @@ describe("the Worker answers for a paused fleet", () => {
 
 
 describe("the Worker publishes a snapshot", () => {
-  async function publishVia(manifest: Record<string, unknown>, opts: { refuse?: boolean; refuseWith?: string; retained?: string[] } = {}) {
+  async function publishVia(manifest: Record<string, unknown>, opts: { refuse?: boolean; refuseWith?: string; refuseCode?: string; retained?: string[] } = {}) {
     const advances: Array<Record<string, any>> = [];
     const asked: string[][] = [];
     const stub = {
@@ -2943,7 +3021,7 @@ describe("the Worker publishes a snapshot", () => {
         if (url.endsWith("/role")) return Response.json({ member: true, primary: true, epoch: 1 });
         if (url.endsWith("/head/advance")) {
           advances.push(JSON.parse(String(init?.body ?? "{}")));
-          if (opts.refuse) return Response.json({ error: opts.refuseWith ?? "stale sequence" }, { status: 409 });
+          if (opts.refuse) return Response.json({ error: opts.refuseWith ?? "stale sequence", ...(opts.refuseCode ? { code: opts.refuseCode } : {}) }, { status: 409 });
           return Response.json({ ok: true, head: { seq: manifest.seq } });
         }
         if (url.endsWith("/unreferenced")) {
@@ -2984,6 +3062,28 @@ describe("the Worker publishes a snapshot", () => {
     expect(advances[0]!.expectedSeq).toBe(3);
     expect(advances[0]!.meta).toEqual({ full: true, packBytes: 1234, deltaBytes: 56 });
     expect(advances[0]!.extraKeys).toEqual([delta]);
+  });
+
+  test("★ the object is told which snapshot the manifest says it follows, and null when it says none", async () => {
+    const followed = await publishVia({ seq: 4, full: false, parentManifest: "fleets/acme/manifests/" + "d".repeat(64), parentSeq: 3 });
+    expect(followed.advances[0]!.parent).toEqual({ manifest: "fleets/acme/manifests/" + "d".repeat(64), seq: 3 });
+    const alone = await publishVia({ seq: 1, full: true });
+    expect(alone.advances[0]!.parent).toBeNull();
+    // Half a link is passed on as it is: the object is the one that judges it.
+    const half = await publishVia({ seq: 4, full: false, parentSeq: 3 });
+    expect(half.advances[0]!.parent).toEqual({ seq: 3 });
+  });
+
+  test("a refusal for a wrong parent is passed on with its code, and what was stored for it is dropped", async () => {
+    const { res, deleted } = await publishVia(
+      { seq: 4, full: false, parentManifest: "x", parentSeq: 3 },
+      { refuse: true, refuseWith: "this snapshot says it follows snapshot 3", refuseCode: "parent-mismatch" },
+    );
+    expect(res.status).toBe(409);
+    const said = (await res.json()) as { error: string; code?: string };
+    expect(said.error).toMatch(/follows snapshot 3/);
+    expect(said.code).toBe("parent-mismatch");
+    expect(deleted.length).toBeGreaterThan(0);
   });
 
   test("a snapshot bigger than the Worker can hold is refused before it is read, with its size and the limit", async () => {
