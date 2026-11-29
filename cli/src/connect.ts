@@ -165,17 +165,23 @@ function authHeaders(gatewayToken: string | undefined): Record<string, string> {
   return headers;
 }
 
+/**
+ * What a device that is made for a fleet shows of the invite it comes with: the old code (which the gateway checks), or, for a code of the new form,
+ * the invite key's public half and its signature over the fleet and the time (`signRegisterProof`): the code itself never reaches the gateway.
+ */
+export type FleetRegistration = { id: string; code: string } | { id: string; invite: string; proof: string; ts: number };
+
 export async function registerAnonymous(
   gateway: string,
   gatewayToken: string | undefined,
-  fleet?: { id: string; code: string },
+  fleet?: FleetRegistration,
 ): Promise<AnonymousDevice> {
   let response: Response;
   try {
     response = await fetch(`${gateway}/api/devices/anonymous`, {
       method: "POST",
       headers: { ...authHeaders(gatewayToken), "content-type": "application/json" },
-      body: JSON.stringify(fleet ? { fleet: fleet.id, code: fleet.code } : {}),
+      body: JSON.stringify(fleet ? ("code" in fleet ? { fleet: fleet.id, code: fleet.code } : { fleet: fleet.id, invite: fleet.invite, proof: fleet.proof, ts: fleet.ts }) : {}),
       signal: AbortSignal.timeout(CONNECT_TIMEOUT_MS),
     });
   } catch (err) {
