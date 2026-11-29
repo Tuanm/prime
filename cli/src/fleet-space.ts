@@ -29,7 +29,7 @@ import { fleetKeyFile, fleetStateDir, openSelfJoin, readFleetState, recordedPosi
 import { claimInvite, memberClaimKeys, noteRosterHead, recordJoin, registrationFor, type GivenCode } from "./fleet-claim.ts";
 import type { InviteCode } from "./fleet-invite.ts";
 import type { FleetRegistration } from "./connect.ts";
-import { yellow } from "./output.ts";
+import { dim, yellow } from "./output.ts";
 
 export interface FleetSpaceSetup {
   /** The device identity the space uses with the gateway. */
@@ -151,7 +151,7 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
       if (opts.selfJoin && claimed.status === "pending") await opts.selfJoin.admit();
       // What a new membership records: it starts knowing nothing of the fleet (what an earlier one under this name left beside the key is not this
       // fleet's), then the owner key the code named, which fleet of the name this is (the genesis's), and the witness the invite named.
-      recordJoin(paths.keyFile, creds, code, claimed);
+      recordJoin(paths.keyFile, creds, code, claimed, { space: opts.spaceName, say: (text) => ctx.note(dim("  " + text)) });
       admittedAtOnce = claimed.status === "member";
       // The same goes for where the member was in it.
       resetFleetState(ctx.configPath, opts.fleet, opts.spaceName);
