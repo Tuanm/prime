@@ -2452,7 +2452,7 @@ async function fleetsTrustPin(ctx: Ctx, rawFleet: string): Promise<void> {
   if (replaced) ctx.out(yellow("it had pinned " + replaced + " before"));
 }
 
-const ROSTER_USAGE =
+export const ROSTER_USAGE =
   "Usage: prime fleets roster init <fleet-id> [--owner-key <file>] [--yes --expect <digest>]\n" +
   "       prime fleets roster show <fleet-id> [--space <name>]\n" +
   "       prime fleets roster pin <fleet-id> --space <name> --owner <fingerprint> | --clear\n" +

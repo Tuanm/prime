@@ -54,6 +54,15 @@ const FLEET_ROSTER_FLAGS: FlagSpec[] = [
   flag("witness", "string", "The witness's address, to tell it of a removal (or PRIME_FLEET_WITNESS)", { placeholder: "<url>" }),
   flag("register-owner", "boolean", "With `witness`: register the fleet's owner key at the witness (needs the witness admin token)"),
   flag("reprove", "string", "With `witness`: the owner signs a member's place again (same keys), to give the witness an owner's proof", { placeholder: "<device>" }),
+  flag("key", "string", "With `add-caller` and `remove-caller`: the caller's public key, in full (43-44 characters of base64, as `prime devices callers` or a refused call prints it)", { placeholder: "<public-key>" }),
+  flag("self", "boolean", "With `add-caller` and `remove-caller`: this machine's own caller key"),
+  flag("label", "string", "With `add-caller`: a name for the caller, kept in the roster (at most 100 characters)", { placeholder: "<text>" }),
+  flag("manifest", "string", "With `trust accept`: the hash of the manifest to take, as the refusal printed it (64 hexadecimal characters)", { placeholder: "<hash>" }),
+];
+
+const FLEET_SNAPSHOTS_FLAGS: FlagSpec[] = [
+  ...FLEET_FLAGS,
+  flag("limit", "number", "At most this many snapshots (default 20)", { placeholder: "<n>" }),
 ];
 
 const FLEET_INVITE_FLAGS: FlagSpec[] = [
@@ -139,6 +148,7 @@ export function fleetFlagsFor(sub: string | undefined): FlagSpec[] {
   if (sub === "remove") return FLEET_REMOVE_FLAGS;
   if (sub === "sync") return FLEET_SYNC_FLAGS;
   if (sub === "log") return FLEET_LOG_FLAGS;
+  if (sub === "snapshots") return FLEET_SNAPSHOTS_FLAGS;
   if (sub === "agent") return FLEET_AGENT_FLAGS;
   if (sub === "set") return FLEET_SET_FLAGS;
   if (sub === "witness") return FLEET_WITNESS_FLAGS;
