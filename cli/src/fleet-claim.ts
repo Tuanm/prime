@@ -30,7 +30,7 @@ import { CliError, UsageError } from "./errors.ts";
 import { str, type ParsedArgs } from "./args.ts";
 import { prompts } from "./prompt.ts";
 import type { FleetRegistration } from "./connect.ts";
-import { FleetTrust, ownKeysOf } from "./fleet-trust.ts";
+import { FleetTrust, RosterRefusedError, checkOwnKeys, ownKeysOf } from "./fleet-trust.ts";
 import { capsBody, type FleetCredentials } from "./fleet-transport.ts";
 import { normalizeWitnessUrl, updateWitnessState } from "./fleet-witness.ts";
 import { pinFleetOwner } from "./fleet-reply-trust.ts";
@@ -293,6 +293,15 @@ async function finishChain(
     }
     throw err;
   }
+  // M3 at once: the place the roster gives this device must hold the keys this machine claimed with (a claim for this device made with other keys is not this machine's).
+  if (f.role !== "caller") {
+    try {
+      checkOwnKeys(v, keys.device!, { xpubs: keys.xpub !== null ? [keys.xpub] : [], spubs: [keys.key.publicKey] });
+    } catch (err) {
+      if (err instanceof RosterError) throw new CliError("the roster holds other keys than this machine's for its claim: " + err.message, "Do not trust this gateway with the fleet. Tell the operator.");
+      throw err;
+    }
+  }
   return { mode: "chain", status: "member", role: f.role, fleet: f.fleet, incarnation: v.incarnation, invitePub: f.invitePub, ...(f.witness ? { witness: f.witness } : {}), n, ...(f.again ? { again: true } : {}) };
 }
 
@@ -332,7 +341,15 @@ export function recordJoin(keyFile: string | undefined, creds: FleetCredentials,
  */
 export async function noteRosterHead(keyFile: string, creds: FleetCredentials, fleet: string): Promise<void> {
   const pair = loadOrCreateKeyPair(keyFile);
-  await FleetTrust.beside(keyFile).verifiedRoster(creds, fleet, ownKeysOf(pair));
+  try {
+    await FleetTrust.beside(keyFile).verifiedRoster(creds, fleet, ownKeysOf(pair));
+  } catch (err) {
+    // A roster that names other keys for this device, or that this member does not accept, ends the join: the space is not taken in. Anything else (the gateway not answering) is the caller's to report.
+    if (err instanceof RosterError || err instanceof RosterRefusedError) {
+      throw new CliError("this machine was admitted, and the roster it reads as a member is not one it can use: " + err.message, "Do not use this fleet from this machine. Tell the operator: the roster gives this device's place to other keys, or is not the owner's.");
+    }
+    throw err;
+  }
 }
 
 // ---- the code on the command line --------------------------------------------------------------------

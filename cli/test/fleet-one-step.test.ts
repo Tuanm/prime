@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { OPERATOR_TOKEN, inProcessGateway, type InProcessGateway } from "./helpers/in-process-gateway";
-import { claimWait, fleetsApprove, fleetsCreate, fleetsInvite, fleetsJoin, fleetsRevoke, fleetsRoster, fleetsSecure, openSelfJoin, prepareFleetCredentials, secureTiming, useAccessRunner } from "../src/fleets";
-import { claimInvite, memberClaimKeys, recordJoin } from "../src/fleet-claim";
-import { deriveInviteKey, formatInviteCode, parseInviteCodeV1, verifyRegisterProof } from "../src/fleet-invite";
+import { headWarning, claimWait, fleetsApprove, fleetsCreate, fleetsInvite, fleetsJoin, fleetsRevoke, fleetsRoster, fleetsSecure, openSelfJoin, prepareFleetCredentials, secureTiming, useAccessRunner } from "../src/fleets";
+import { callerClaimKeys, claimInvite, memberClaimKeys, noteRosterHead, recordJoin } from "../src/fleet-claim";
+import { deriveInviteKey, formatInviteCode, parseInviteCodeV1, signHeldClaim, verifyRegisterProof } from "../src/fleet-invite";
 import { registerAnonymous } from "../src/connect";
 import { registrationFor } from "../src/fleet-claim";
 import { setupFleetSpace } from "../src/fleet-space";
@@ -522,6 +522,164 @@ describe("the mode is chosen from what the gateway says", () => {
   });
 });
 
+describe("a join whose roster gives the device's place to other keys", () => {
+  test("is stopped: at the claim when the roster holds other keys than the machine claimed with, and at the first read as a member", async () => {
+    const { op, fleet } = await createdFleet();
+    await fleetsInvite(ctxOf(op, "invite", [fleet]));
+    const parsed = parseInviteCodeV1(codeOf());
+    const dev = gw.device();
+    const m = machine([dev]);
+    const keyFile = fleetKeyFile(m.configPath, fleet, "s1");
+    const creds = { gateway: gw.url, deviceId: dev.deviceId, deviceToken: dev.token };
+    // The keys the machine believes are its own at the end are not the ones it claimed with.
+    let asked = 0;
+    const other = memberClaimKeys(join(dir, "other-keys"), dev.deviceId);
+    const claimed = await claimInvite({ creds, code: parsed, keysFor: () => (asked++ === 0 ? memberClaimKeys(keyFile, dev.deviceId) : other), label: "s1" }).then(
+      () => undefined,
+      (e: Error) => e,
+    );
+    expect(claimed?.message).toContain("the roster holds other keys than this machine's for its claim");
+    expect(claimed?.message).toContain("names another key (xpub) than this member");
+    // The claim is in the roster all the same (the gateway took it): reading it as the member, with keys that are not the claim's, is refused too.
+    const read = await noteRosterHead(join(dir, "third-keys"), creds, fleet).then(
+      () => undefined,
+      (e: Error) => e,
+    );
+    expect(read?.message).toContain("this machine was admitted, and the roster it reads as a member is not one it can use");
+    // With its own keys it reads it.
+    await noteRosterHead(keyFile, creds, fleet);
+  });
+});
+
+describe("the owner's machine signs for what the claim says, whatever the gateway lets through", () => {
+  /** What a gateway that lies would answer for the claim of the invite: a claim made with the key given. */
+  async function claimedWith(pickKey: (invite: ReturnType<typeof deriveInviteKey>) => ReturnType<typeof callerClaimKeys>["key"]) {
+    gw.env.FLEET_SIGNED_INVITES = "";
+    const { op, fleet } = await createdFleet();
+    await fleetsInvite(ctxOf(op, "invite", [fleet], { "no-wait": true }));
+    const parsed = parseInviteCodeV1(codeOf());
+    const inviteKey = deriveInviteKey(parsed);
+    const incarnation = (await chainOf(fleet)).v.incarnation;
+    const dev = gw.device();
+    const xpub = memberClaimKeys(join(dir, "liar-" + dev.deviceId), dev.deviceId).xpub;
+    const forged = signHeldClaim(inviteKey, { fleet, incarnation, invitePub: inviteKey.publicKey, device: dev.deviceId, xpub, role: "member", at: Date.now(), label: null, key: pickKey(inviteKey) });
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = new URL(new Request(input as never).url);
+      if (url.pathname.endsWith("/claims")) return Response.json({ ok: true, held: { form: forged.form, sig: forged.sig, pop: forged.pop }, deviceId: dev.deviceId, claimedAt: Date.now() });
+      return real(input as never, init);
+    }) as typeof fetch;
+    return { op, fleet, restore: () => void (globalThis.fetch = real) };
+  }
+
+  test("a claim whose signing key is the invite's own is not signed", async () => {
+    const t = await claimedWith((invite) => invite);
+    try {
+      await expect(fleetsApprove(ctxOf(t.op, "approve", [t.fleet]))).rejects.toThrow("1 claim(s) were not admitted");
+    } finally {
+      t.restore();
+    }
+    expect(said()).toContain("its signing key is the invite's own");
+    expect((await chainOf(t.fleet)).ops).toEqual(["genesis", "caller"]);
+  });
+
+  test("a claim whose signing key is already a key of the chain (the operator's caller key) is not signed", async () => {
+    const t = await claimedWith(() => callerClaimKeys().key);
+    try {
+      await expect(fleetsApprove(ctxOf(t.op, "approve", [t.fleet]))).rejects.toThrow("1 claim(s) were not admitted");
+    } finally {
+      t.restore();
+    }
+    expect(said()).toContain("its signing key is already a key of this fleet");
+    expect((await chainOf(t.fleet)).ops).toEqual(["genesis", "caller"]);
+  });
+});
+
+describe("what the operator signs against the head", () => {
+  const seqOfInvite = async (fleet: string): Promise<number> => {
+    const { entries } = await chainOf(fleet);
+    return entries.filter((e) => e.entry[6] === "invite").at(-1)!.entry[11] as number;
+  };
+
+  test("an invite is from the snapshot the fleet is at, which the gateway's roster answer says to the operator", async () => {
+    const { op, fleet } = await createdFleet();
+    gw.setHead(fleet, 5);
+    await fleetsInvite(ctxOf(op, "invite", [fleet]));
+    expect(await seqOfInvite(fleet)).toBe(5);
+    // a held invite's claim is signed as an add from the head as well
+    gw.setHead(fleet, 8);
+    await fleetsInvite(ctxOf(op, "invite", [fleet]));
+    expect(await seqOfInvite(fleet)).toBe(8);
+  });
+
+  test("a gateway that does not say it: one warning, and the invite is from the start", async () => {
+    const { op, fleet } = await createdFleet();
+    gw.setHead(fleet, 5);
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const res = await real(input as never, init);
+      if (new URL(new Request(input as never).url).pathname.endsWith("/roster") && res.status === 200) {
+        const json = (await res.json()) as Record<string, unknown>;
+        delete json.headSeq;
+        return Response.json(json);
+      }
+      return res;
+    }) as typeof fetch;
+    const wrote: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => (wrote.push(String(chunk)), true)) as typeof process.stderr.write;
+    headWarning.said = false;
+    try {
+      await fleetsInvite(ctxOf(op, "invite", [fleet]));
+      await fleetsInvite(ctxOf(op, "invite", [fleet]));
+    } finally {
+      process.stderr.write = realWrite;
+      globalThis.fetch = real;
+    }
+    expect(await seqOfInvite(fleet)).toBe(0);
+    expect(wrote.filter((l) => l.includes("does not say which snapshot the fleet is at")).length).toBe(1);
+  });
+});
+
+describe("how long an invite lasts", () => {
+  test("--ttl takes a unit; for a signed roster a number alone is seconds, and more than an hour is refused", async () => {
+    const { op, fleet } = await createdFleet();
+    const exp = async (flags: Record<string, string>): Promise<number> => {
+      out.length = 0;
+      await fleetsInvite(ctxOf(op, "invite", [fleet], flags));
+      return Number(/expires in (\d+)s/.exec(said())![1]);
+    };
+    expect(await exp({ ttl: "90s" })).toBeGreaterThan(85);
+    expect(await exp({ ttl: "90s" })).toBeLessThanOrEqual(90);
+    expect(await exp({ ttl: "2m" })).toBeGreaterThan(115);
+    expect(await exp({ ttl: "120" })).toBeGreaterThan(115);
+    expect(await exp({ ttl: "120000ms" })).toBeGreaterThan(115);
+    await expect(fleetsInvite(ctxOf(op, "invite", [fleet], { ttl: "7200" }))).rejects.toThrow(/--ttl is a time from 1s to 1h/);
+    await expect(fleetsInvite(ctxOf(op, "invite", [fleet], { ttl: "soon" }))).rejects.toThrow(/--ttl is a time from 1s to 1h/);
+  });
+
+  test("for an invite of the old kind a number alone is refused (it was milliseconds), and a unit says what is meant", async () => {
+    const { op } = await openFleet("old", ["d1"]);
+    const asked: Array<Record<string, unknown>> = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const req = new Request(input as never, init);
+      if (req.method === "POST" && new URL(req.url).pathname === "/fleets/old/invite") asked.push((await req.clone().json()) as Record<string, unknown>);
+      return real(input as never, init);
+    }) as typeof fetch;
+    try {
+      await expect(fleetsInvite(ctxOf(op, "invite", ["old"], { ttl: "600" }))).rejects.toThrow("--ttl needs a unit for this fleet's invite");
+      await expect(fleetsInvite(ctxOf(op, "invite", ["old"], { ttl: "600000" }))).rejects.toThrow(/--ttl is a time from 1s to 1h/);
+      expect(asked.length).toBe(0);
+      await fleetsInvite(ctxOf(op, "invite", ["old"], { ttl: "600000ms" }));
+      await fleetsInvite(ctxOf(op, "invite", ["old"], { ttl: "10m" }));
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect(asked.map((b) => b.ttlMs)).toEqual([600000, 600000]);
+  });
+});
+
 describe("an invite that is taken back", () => {
   test("revoke signs an `uninvite` for a chain invite and deletes a held one: neither can be claimed after", async () => {
     const { op, fleet } = await createdFleet();
@@ -653,7 +811,7 @@ describe("prime fleets secure", () => {
     expect((await chainOf("old")).ops).toEqual([]);
     expect(existsSync(op.ownerKey("old"))).toBe(false);
     // --without leaves it out, and the rest is signed
-    await fleetsSecure(ctxOf(op, "secure", ["old"], { wait: "150ms", without: ["d2"], yes: true }));
+    await fleetsSecure(ctxOf(op, "secure", ["old"], { wait: "150ms", without: ["d2"], yes: true, expect: "1" }));
     expect((await chainOf("old")).v.tenures.map((t) => t.device)).toEqual(["d1"]);
   });
 
@@ -671,6 +829,7 @@ describe("prime fleets secure", () => {
     out.length = 0;
     await fleetsSecure(ctxOf(op, "secure", ["old"]));
     expect(said()).toContain("nothing was signed or sent: there is no terminal to ask at");
+    await expect(fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true }))).rejects.toThrow("--yes needs --expect <n>: the number of members you compared");
     await expect(fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true, expect: "3" }))).rejects.toThrow("the fleet has 2 member(s) now, and --expect said 3: nothing was signed");
     expect((await chainOf("old")).ops).toEqual([]);
     await fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true, expect: "2" }));
@@ -685,11 +844,11 @@ describe("prime fleets secure", () => {
         await tellKeys(f, "d1", keys.d1!.spub);
         await tellKeys(f, "d1", planted);
       })();
-    await expect(fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true }))).rejects.toThrow(/offered two signing keys, and nothing was signed/);
+    await expect(fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true, expect: "1" }))).rejects.toThrow(/offered two signing keys, and nothing was signed/);
     expect(said()).toContain("TWO SIGNING KEYS");
     expect(said()).toContain("--accept d1=" + ownerFingerprint(keys.d1!.spub));
     expect((await chainOf("old")).ops).toEqual([]);
-    await fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true, accept: ["d1=" + ownerFingerprint(keys.d1!.spub)] }));
+    await fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true, expect: "1", accept: ["d1=" + ownerFingerprint(keys.d1!.spub)] }));
     expect((await chainOf("old")).v.tenures[0]!.spub).toBe(keys.d1!.spub);
   });
 
@@ -708,7 +867,7 @@ describe("prime fleets secure", () => {
     }) as typeof fetch;
     process.env.PRIME_WITNESS_ADMIN_TOKEN = "fake-admin-token";
     try {
-      await fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true, witness: "https://witness.test" }));
+      await fleetsSecure(ctxOf(op, "secure", ["old"], { yes: true, expect: "1", witness: "https://witness.test" }));
     } finally {
       delete process.env.PRIME_WITNESS_ADMIN_TOKEN;
       globalThis.fetch = real;

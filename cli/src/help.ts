@@ -538,8 +538,8 @@ const FLEETS = `prime fleets - groups of devices that hold the same work
 USAGE
   prime fleets list                              The fleets this machine knows
   prime fleets create <fleet-id>                 Create a fleet that is signed from the start: the owner key, this machine's caller key, the owner device
-  prime fleets secure <fleet-id> [--yes] [--wait <time>] [--without <id,...>] [--expect <n>] [--compare] [--no-caller]  Put a fleet that exists (paused too) under an owner key: a roll-call for the members' keys, the table, then signs
-  prime fleets invite <fleet-id> [--caller|--viewer] [--label <text>] [--ttl <s>] [--approve] [--no-wait] [--list]  Mint a single-use code; it is all a machine needs to join
+  prime fleets secure <fleet-id> [--yes --expect <n>] [--wait <time>] [--without <id,...>] [--compare] [--no-caller]  Put a fleet that exists (paused too) under an owner key: a roll-call for the members' keys, the table, then signs
+  prime fleets invite <fleet-id> [--caller|--viewer] [--label <text>] [--ttl <time>] [--approve] [--no-wait] [--list]  Mint a single-use code; it is all a machine needs to join
   prime fleets join --code -                     A machine that only calls the fleet joins with the code (read at a prompt); for a member: prime spaces create --code -
   prime fleets join <fleet-id> --code <code>     Join with an invite code of the old kind
   prime fleets pending <fleet-id>                List the requests waiting for approval
@@ -791,8 +791,8 @@ export function usageLine(topic: string, sub?: string): string {
   if (topic === "fleets") {
     if (sub === "create") return "Usage: prime fleets create <fleet-id>";
     if (sub === "create") return "Usage: prime fleets create <fleet-id> [--no-caller] [--witness <url>] [--sso | --no-sso]";
-    if (sub === "secure") return "Usage: prime fleets secure <fleet-id> [--yes] [--wait <time>] [--without <id,...>] [--expect <n>] [--accept <device>=<fp>] [--compare] [--no-caller] [--witness <url>]";
-    if (sub === "invite") return "Usage: prime fleets invite <fleet-id> [--caller | --viewer | --role <member|viewer>] [--label <text>] [--ttl <s>] [--approve] [--wait | --no-wait] [--list]";
+    if (sub === "secure") return "Usage: prime fleets secure <fleet-id> [--yes --expect <n>] [--wait <time>] [--without <id,...>] [--accept <device>=<fp>] [--compare] [--no-caller] [--witness <url>]";
+    if (sub === "invite") return "Usage: prime fleets invite <fleet-id> [--caller | --viewer | --role <member|viewer>] [--label <text>] [--ttl <time>] [--approve] [--wait | --no-wait] [--list]";
     if (sub === "join") return "Usage: prime fleets join --code - [--space <name>] [--label <label>]      (the old kind of code: prime fleets join <fleet-id> --code <code>)";
     if (sub === "approve") return "Usage: prime fleets approve <fleet-id> --member <id> [--viewer | --role <member|viewer>] [--key <fingerprint>] [--signing-key <fingerprint>]";
     if (sub === "remove") return "Usage: prime fleets remove <fleet-id> --member <id> [--key-change]";

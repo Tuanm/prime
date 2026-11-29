@@ -564,11 +564,19 @@ function inviteRole(ctx: Ctx): "member" | "viewer" | "caller" {
   return caller ? "caller" : (asked ?? "member");
 }
 
-function inviteTtlMs(ctx: Ctx): number {
-  if (!ctx.parsed.flags.has("ttl")) return DEFAULT_INVITE_TTL_MS;
-  const seconds = Number(ctx.parsed.flags.get("ttl"));
-  if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600) throw new UsageError("--ttl is a number of seconds, from 1 to 3600", "An invite is short-lived; make another when it has ended.");
-  return Math.round(seconds * 1000);
+/**
+ * `--ttl`: `90s`, `10m` or `600000ms`; a bare number is seconds. `bare` says it had no unit: an invite of the old kind took milliseconds there, so a bare number
+ * is refused for it (a script written for that would otherwise ask for days).
+ */
+function inviteTtl(ctx: Ctx): { ms: number; bare: boolean } | undefined {
+  if (!ctx.parsed.flags.has("ttl")) return undefined;
+  const raw = String(ctx.parsed.flags.get("ttl")).trim().toLowerCase();
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m)?$/.exec(raw);
+  const ms = m ? Math.round(m[2] === "ms" ? Number(m[1]) : m[2] === "m" ? Number(m[1]) * 60_000 : Number(m[1]) * 1000) : NaN;
+  if (!m || !Number.isFinite(ms) || ms < 1000 || ms > 3_600_000) {
+    throw new UsageError("--ttl is a time from 1s to 1h: " + JSON.stringify(raw) + " is not", "Write it as 90s, 10m or 600000ms; a number alone is seconds (it was milliseconds for an invite of the old kind). An invite is short-lived; make another when it has ended.");
+  }
+  return { ms, bare: m[2] === undefined };
 }
 
 /** The reason the gateway gave for not taking invites that are entries of the roster, in words. */
@@ -608,7 +616,8 @@ export async function fleetsInvite(ctx: Ctx): Promise<void> {
   }
   if (approve && bool(ctx.parsed, "no-wait")) throw new UsageError("--approve and --no-wait ask for different things", "The claim is answered while this command waits, or later by 'prime fleets approve " + fleetId + "'.");
   const role = inviteRole(ctx);
-  const ttlMs = inviteTtlMs(ctx);
+  const ttl = inviteTtl(ctx);
+  const ttlMs = ttl?.ms ?? DEFAULT_INVITE_TTL_MS;
   const t = target(ctx, spaceArg(ctx));
   const state = await getRosterState(t, fleetId);
   // An open roster, or a gateway from before invites of the owner key, has the old kind only: a code the device presents and waits to have approved.
@@ -619,7 +628,10 @@ export async function fleetsInvite(ctx: Ctx): Promise<void> {
         state.mode !== "signed" ? "Sign it first: prime fleets secure " + fleetId : "Update the gateway first.",
       );
     }
-    return legacyInvite(ctx, fleetId, t);
+    if (ttl?.bare === true) {
+      throw new UsageError("--ttl needs a unit for this fleet's invite: it was milliseconds here before, and is seconds for a signed roster", "Write " + Math.round(ttl.ms / 1000) + "s, or " + ttl.ms + "ms for what it meant.");
+    }
+    return legacyInvite(ctx, fleetId, t, ttl?.ms);
   }
   const file = ownerKeyPath(ctx, fleetId, t.gateway);
   const owner = requireOwnerKey(ctx, fleetId, t.gateway);
@@ -750,6 +762,9 @@ async function admitHeldClaim(
   const [, , , , device, xpub, spub, role, claimAt, claimLabel] = claim.form;
   if (role !== record.role) return refuse("it asks to be a " + role + ", and the invite is for a " + record.role);
   if (device !== null && liveMembers(v).some((m) => m.device === device)) return refuse(device + " is in the roster already");
+  // The key checks the gateway makes of a claim, made here too: the owner signs for what the claim says, not for what the gateway let through.
+  if (spub === record.pub) return refuse("its signing key is the invite's own, which everyone who saw the code holds");
+  if (v.usedKeys.has(spub)) return refuse("its signing key is already a key of this fleet (an owner's, a member's, a caller's or an invite's)");
   // H3: the owner's clock decides, not the claim's own date.
   const now = Date.now();
   const late = now > record.exp + HELD_SIGN_GRACE_MS;
@@ -914,8 +929,7 @@ function invitesList(ctx: Ctx, fleetId: string): void {
 }
 
 /** An invite of the old kind: a code the gateway makes, which the device that presents it waits to have approved. For a roster that is open, or a gateway from before invites of the owner key. */
-async function legacyInvite(ctx: Ctx, fleetId: string, t: FleetTarget): Promise<void> {
-  const ttlMs = ctx.parsed.flags.has("ttl") ? Number(ctx.parsed.flags.get("ttl")) * 1000 : undefined;
+async function legacyInvite(ctx: Ctx, fleetId: string, t: FleetTarget, ttlMs: number | undefined): Promise<void> {
   const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/invite", { ttlMs });
   failOn(res.status, res.json, "could not mint an invite");
   const invite = res.json as FleetInvite;
@@ -1048,7 +1062,10 @@ async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
   });
   recordJoin(outcome.role === "caller" ? undefined : keyFile, creds, code, outcome);
   if (outcome.status === "member" && outcome.role !== "caller" && keyFile !== undefined) {
-    await noteRosterHead(keyFile, creds, fleetId).catch((err: unknown) => ctx.note(yellow("could not read the roster as a member yet: " + (err instanceof Error ? err.message : String(err)))));
+    await noteRosterHead(keyFile, creds, fleetId).catch((err: unknown) => {
+      if (err instanceof CliError) throw err;
+      ctx.note(yellow("could not read the roster as a member yet: " + (err instanceof Error ? err.message : String(err))));
+    });
   }
   if (ctx.json) {
     printJson({ fleet: fleetId, status: outcome.status, role: outcome.role, mode: outcome.mode, ...(outcome.n !== undefined ? { entry: outcome.n } : {}), ownerFingerprint: code.ownerFp });
@@ -2055,14 +2072,30 @@ async function getRosterState(t: FleetTarget, fleetId: string, after?: number): 
   };
 }
 
+/** Whether the gateway was said not to tell the head (once per run); a test puts it back. */
+export const headWarning = { said: false };
+
 /**
- * The snapshot the fleet is at. Only a member's credential may read it: the operator's own does not (the answer is 403), and the head is then taken to be 0 (an
- * invite's floor), while an `add` that is below its floor is answered with the head, which the caller signs again with (`hint`).
+ * The snapshot the fleet is at, as the gateway's roster answer says it (`headSeq`: the operator's credential cannot read `/head`, a member's can). A gateway from
+ * before that field is asked for `/head`; when that is refused too, there is no way to know, 0 is used with one warning (an invite is then dated from the start
+ * of the fleet, which the gateway's own checks still bound), and an `add` that is below its floor is answered with the head, which the caller signs again with (`hint`).
  */
 async function headSeqOf(t: FleetTarget, fleetId: string, hint?: number): Promise<number> {
   if (hint !== undefined) return hint;
-  const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/head");
-  if (res.status === 404 || res.status === 403) return 0;
+  const base = "/fleets/" + encodeURIComponent(fleetId);
+  // `after` past the end of the chain: the answer is the head and the advice, without the entries.
+  const roster = await call(t, "GET", base + "/roster?after=" + Number.MAX_SAFE_INTEGER);
+  const told = roster.json?.headSeq;
+  if (roster.status < 400 && typeof told === "number" && Number.isSafeInteger(told) && told >= 0) return told;
+  const res = await call(t, "GET", base + "/head");
+  if (res.status === 404) return 0;
+  if (res.status === 403) {
+    if (!headWarning.said) {
+      headWarning.said = true;
+      process.stderr.write("this gateway does not say which snapshot the fleet is at to the operator's credential: what is signed against it is dated from the start (update the gateway)\n");
+    }
+    return 0;
+  }
   failOn(res.status, res.json, "could not read the head");
   const seq = res.json?.head?.seq;
   return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
@@ -2583,6 +2616,10 @@ export async function fleetsSecure(ctx: Ctx): Promise<void> {
     const raw = String(ctx.parsed.flags.get("expect"));
     if (!/^\d+$/.test(raw)) throw new UsageError("--expect is the number of members you expect to sign, as a number", "'prime fleets roster init' takes a digest instead.");
     expectCount = Number(raw);
+  }
+  // A yes with nobody comparing: the count of members that were compared binds it (as `roster init --yes` is bound by a digest).
+  if (yes && !dry && expectCount === undefined) {
+    throw new UsageError("--yes needs --expect <n>: the number of members you compared", "Run it once without --yes (or with --compare) to see the table, then: prime fleets secure " + fleetId + " --yes --expect <n>");
   }
   const file = ownerKeyPath(ctx, fleetId, t.gateway);
 
