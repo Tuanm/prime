@@ -565,6 +565,9 @@ export class FleetDO implements DurableObject {
     await this.storage.delete("heldUsed");
     await this.storage.delete("pendingCallers");
     await this.storage.delete("callerDevices");
+    await this.storage.delete("callerKept");
+    await this.storage.delete("callerKeepDirty");
+    this.callerKeysMemo = undefined;
     await this.storage.delete("inviteRegs");
     await this.storage.delete("fence");
     this.signedMemo = false;
@@ -652,7 +655,10 @@ export class FleetDO implements DurableObject {
     const members = await this.members();
     // A caller (a machine that joined with a caller invite) is no member, and the gateway may relay its calls: the primary decides, from
     // its roster, whether the key that signed one is let in. It reads and writes nothing else of the fleet.
-    const asCaller = !members[caller.deviceId] && (await this.callerDeviceLive(caller.deviceId, request.headers.get("x-prime-fleet") ?? ""));
+    const named = request.headers.get("x-prime-fleet") ?? "";
+    const asCaller = !members[caller.deviceId] && (await this.callerDeviceLive(caller.deviceId, named));
+    // A registry that could not be told when this device was noted is told on its next call.
+    if (asCaller) await this.syncCallerKeeps(named);
     if (!members[caller.deviceId] && !asCaller) return Response.json({ member: false, primary: null });
     // A viewer cannot make the fleet's tools be called: the gateway refuses it before it asks the primary.
     const viewer = members[caller.deviceId]?.role === "viewer";
@@ -2907,8 +2913,9 @@ export class FleetDO implements DurableObject {
   // each entry to the member list the older members read.
 
   private signedMemo?: boolean;
-  /** The devices of callers changed (a claim, a key taken out): the registry is told after the lock (nothing in it touches the network). */
-  private callerKeepDirty = false;
+  /** The registry is told what changed of the devices of callers after the lock (nothing in it touches the network), one telling at a time. */
+  private keepRunning = false;
+  private callerKeysMemo?: { stamp: string; keys: Set<string> };
   private fenceMemo?: Record<string, Fence>;
   /** Publishes that are running, by the device that makes them: a fence waits for them to land. */
   private readonly advancing = new Map<string, Set<Promise<void>>>();
@@ -3068,40 +3075,98 @@ export class FleetDO implements DurableObject {
     keys.push(spub);
     all[deviceId] = keys.slice(-CALLER_KEYS_PER_DEVICE);
     await this.storage.put("callerDevices", all);
-    this.callerKeepDirty = true;
+    await this.markCallerKeepsDirty();
+  }
+
+  /** What the registry has to be told is kept in storage, so that an object that is evicted before it has told it still does. */
+  private async markCallerKeepsDirty(): Promise<void> {
+    await this.storage.put("callerKeepDirty", ((await this.storage.get<number>("callerKeepDirty")) ?? 0) + 1);
+  }
+
+  /**
+   * The caller keys the chain lists, folded once for as long as the chain is the same (a caller's call, its question and its read of the
+   * roster each ask, and the fold checks every signature). A chain that cannot be folded lists nobody.
+   */
+  private async liveCallerKeys(fleetId: string): Promise<Set<string>> {
+    try {
+      const entries = (await this.storage.get<SignedEntry[]>("roster")) ?? [];
+      if (entries.length === 0) return new Set();
+      const stamp = fleetId + ":" + entries.length + ":" + entries[entries.length - 1]!.sig;
+      if (this.callerKeysMemo?.stamp === stamp) return this.callerKeysMemo.keys;
+      const state = await foldTrusted(entries, fleetId, await this.incarnation());
+      const keys = new Set(state ? state.callers.keys() : []);
+      this.callerKeysMemo = { stamp, keys };
+      return keys;
+    } catch {
+      return new Set();
+    }
   }
 
   /**
    * Tell the registry which of the devices that presented a caller key still hold one that the chain lists, so that it does not collect those
-   * (their machines never connect, and may call once a month) and does collect the others as any anonymous device. A device none of whose
-   * keys is listed any more is forgotten here once the registry has been told. Best effort: what could not be told is told at the next claim
-   * or entry that touches the callers.
+   * (their machines never connect, and may call once a month) and does collect the others as any anonymous device. Only what changed is told
+   * (`callerKept` holds who it was last told is kept). One runs at a time, and a device is forgotten here only if it is still dead when the
+   * lock is held, so that a caller noted while the registry was being asked is never lost. Best effort: what could not be told stays marked, and
+   * is told at the next claim, roster entry, or call of a caller.
    */
   private async syncCallerKeeps(fleetId: string): Promise<void> {
-    if (!this.callerKeepDirty || !validFleetId(fleetId)) return;
-    this.callerKeepDirty = false;
+    // One at a time: what is marked while one runs is told by that one, which looks again before it is done, so a request does not wait for
+    // another's slow registry.
+    if (this.keepRunning) return;
+    this.keepRunning = true;
     try {
-      const all = await this.callerDevices();
-      const state = await this.chainState(fleetId);
-      const reg = this.env.REGISTRY.get(this.env.REGISTRY.idFromName("global"));
+      for (let round = 0; round < 3; round++) if (!(await this.syncCallerKeepsOnce(fleetId))) break;
+    } catch {
+      // the mark stays, and the next one tells it
+    } finally {
+      this.keepRunning = false;
+    }
+  }
+
+  /** One round; whether another is wanted (something was marked while it ran, and the registry was reachable). */
+  private async syncCallerKeepsOnce(fleetId: string): Promise<boolean> {
+    if (!validFleetId(fleetId)) return false;
+    const mark = await this.storage.get<number>("callerKeepDirty");
+    if (mark === undefined) return false;
+    const all = await this.callerDevices();
+    const live = await this.liveCallerKeys(fleetId);
+    const want = new Set(Object.entries(all).filter(([, keys]) => keys.some((k) => live.has(k))).map(([device]) => device));
+    const kept = new Set((await this.storage.get<string[]>("callerKept")) ?? []);
+    const reg = this.env.REGISTRY.get(this.env.REGISTRY.idFromName("global"));
+    let told = true;
+    let again = false;
+    const tell = async (device: string, on: boolean): Promise<void> => {
+      try {
+        const res = await reg.fetch("https://registry/anon/keep?id=" + encodeURIComponent(device) + "&fleet=" + encodeURIComponent(fleetId) + "&on=" + (on ? "1" : "0"), { method: "POST" });
+        if (!res.ok) throw new Error("the registry answered " + res.status);
+        if (on) kept.add(device);
+        else kept.delete(device);
+      } catch {
+        told = false;
+      }
+    };
+    for (const device of want) if (!kept.has(device)) await tell(device, true);
+    for (const device of [...kept]) if (!want.has(device)) await tell(device, false);
+    await this.state.blockConcurrencyWhile(async () => {
+      if (kept.size === 0) await this.storage.delete("callerKept");
+      else await this.storage.put("callerKept", [...kept]);
+      // Forgotten: the devices that are dead now (not as they were when the registry was asked) and are not kept at the registry.
+      const fresh = await this.callerDevices();
+      const liveNow = await this.liveCallerKeys(fleetId);
       let pruned = false;
-      for (const [device, keys] of Object.entries(all)) {
-        const live = state !== null && keys.some((k) => state.callers.has(k));
-        try {
-          const res = await reg.fetch("https://registry/anon/keep?id=" + encodeURIComponent(device) + "&fleet=" + encodeURIComponent(fleetId) + "&on=" + (live ? "1" : "0"), { method: "POST" });
-          if (!res.ok) throw new Error("the registry answered " + res.status);
-          if (!live) {
-            delete all[device];
-            pruned = true;
-          }
-        } catch {
-          this.callerKeepDirty = true;
+      for (const [device, keys] of Object.entries(fresh)) {
+        if (!keys.some((k) => liveNow.has(k)) && !kept.has(device)) {
+          delete fresh[device];
+          pruned = true;
         }
       }
-      if (pruned) await this.storage.put("callerDevices", all);
-    } catch {
-      this.callerKeepDirty = true;
-    }
+      if (pruned) await this.storage.put("callerDevices", fresh);
+      // Nothing more to tell, unless something was marked while this ran or the registry could not be reached.
+      if (!told) return;
+      if ((await this.storage.get<number>("callerKeepDirty")) === mark) await this.storage.delete("callerKeepDirty");
+      else again = true;
+    });
+    return again;
   }
 
   /** Whether this device presented the claim of a caller key that the chain still lists. */
@@ -3109,8 +3174,8 @@ export class FleetDO implements DurableObject {
     if (deviceId === "") return false;
     const keys = (await this.callerDevices())[deviceId];
     if (!keys || keys.length === 0) return false;
-    const state = await this.chainState(fleetId);
-    return state !== null && keys.some((k) => state.callers.has(k));
+    const live = await this.liveCallerKeys(fleetId);
+    return keys.some((k) => live.has(k));
   }
 
   /** A refusal of a claim, with the code a joiner reads and what goes with it. */
@@ -3290,7 +3355,8 @@ export class FleetDO implements DurableObject {
     const records = await this.heldInvites();
     const rec = records[invitePub];
     if (!rec) {
-      const used = (await this.heldUsed())[invitePub];
+      const recorded = (await this.heldUsed())[invitePub];
+      const used = recorded !== undefined && recorded.exp > Date.now() ? recorded : undefined;
       const taken = used !== undefined || Object.values(pending).some((p) => p.invitePub === invitePub) || Object.values(waiting).some((p) => p.invitePub === invitePub);
       return { out: taken ? this.claimRefusal(409, "invite-used", "this invite was used", { held: true, ...(used?.by ? { by: used.by } : {}) }) : this.claimRefusal(404, "no-such-invite", "no such invite") };
     }
@@ -3425,7 +3491,13 @@ export class FleetDO implements DurableObject {
       // A held invite that was claimed is not open, and is not one that was never made: whoever holds the code is told which.
       const used = (await this.heldUsed())[pub];
       if (used !== undefined && used.exp > Date.now()) {
-        return Response.json({ error: "this invite was used", code: "invite-used", held: true, ...(used.by ? { by: used.by } : {}) }, { status: 409 });
+        // The device that used it asks again (the same command run again): it is given the chain, so that it can check it against the code and
+        // go on from where it was. To anyone else the chain is not shown: the invite is no longer open.
+        const own = used.by !== null && used.by === caller.deviceId;
+        return Response.json(
+          { error: "this invite was used", code: "invite-used", held: true, ...(used.by ? { by: used.by } : {}), ...(own ? { incarnation: state.incarnation, entries } : {}) },
+          { status: 409 },
+        );
       }
       return none();
     }
@@ -3568,7 +3640,7 @@ export class FleetDO implements DurableObject {
       }
       case "caller-remove":
         // The device that presented the key is no caller of this fleet any more: the registry is told once the lock is let go.
-        this.callerKeepDirty = true;
+        await this.markCallerKeepsDirty();
         break;
       case "owner-rotate":
         // The invites the old owner key signed in the held form end with it (R7b): the claim of one is checked against the owner now.
@@ -4002,7 +4074,10 @@ export class FleetDO implements DurableObject {
     const member = members[caller.deviceId];
     const pending = await this.joinRequests();
     if (member) return Response.json({ ok: true, status: "member", member, ...(pending[caller.deviceId]?.keyChange ? { keyChange: "pending" } : {}) });
-    if (await this.callerDeviceLive(caller.deviceId, fleetId)) return Response.json({ ok: true, status: "caller" });
+    if (await this.callerDeviceLive(caller.deviceId, fleetId)) {
+      await this.syncCallerKeeps(fleetId);
+      return Response.json({ ok: true, status: "caller" });
+    }
     if (pending[caller.deviceId]) return Response.json({ ok: true, status: "pending" });
     return Response.json({ ok: true, status: "none" });
   }
