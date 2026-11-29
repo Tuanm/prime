@@ -1644,6 +1644,8 @@ export async function syncFleetSpace(
   spaceName: string,
   space: SpaceEntry,
   force = false,
+  /** Publish the whole tree, not the change (implies `force`): only the primary can. */
+  wholeTree = false,
 ): Promise<string> {
   const work = space.work_dir;
   if (!work) throw new CliError("the space " + spaceName + " has no work directory yet");
@@ -1668,6 +1670,9 @@ export async function syncFleetSpace(
   // Take a place in the fleet first. The lease is short-lived, so a member
   // that has not spoken for a while has to take it again before it may write.
   const placed = await bootstrap(creds, fleetId);
+  if (wholeTree && !placed.primary) {
+    throw new CliError("this device is not the primary of the fleet " + fleetId + ", and only the primary publishes: run this where the fleet's primary is ('prime fleets status " + fleetId + " --space " + spaceName + "' says which it is)");
+  }
   if (placed.primary) {
     // A snapshot is taken every round: it is what says whether there is
     // anything to publish at all.
@@ -1683,7 +1688,7 @@ export async function syncFleetSpace(
     // back with a new key, needs a snapshot sealed for it.
     const members = await fetchMemberKeys(creds, fleetId);
     const roster = rosterOf(members);
-    if (state.tree !== undefined && !force) {
+    if (state.tree !== undefined && !force && !wholeTree) {
       if (roster === (state.roster ?? "") && snap.tree === state.tree) {
         return "unchanged";
       }
@@ -1697,7 +1702,7 @@ export async function syncFleetSpace(
       state.seq ?? 0,
       state.memberCount ?? 0,
       state.roster,
-      withChain(state),
+      withChain(state, wholeTree ? { wholeTree: true } : undefined),
     );
     writeFleetState(configPath, fleetId, spaceName, {
       ...state,
@@ -1709,7 +1714,7 @@ export async function syncFleetSpace(
       // Remember the tree, so the next round knows there is nothing to do.
       tree: snap.tree,
     });
-    return "published " + result.seq;
+    return "published " + result.seq + (wholeTree ? " (whole tree)" : "");
   }
 
   // A mirror that was edited locally cannot be updated without losing the
@@ -1788,8 +1793,10 @@ export async function fleetsSync(ctx: Ctx): Promise<void> {
   }
 
   const watch = bool(ctx.parsed, "watch");
+  const whole = bool(ctx.parsed, "full");
+  if (whole && watch) throw new UsageError("--full cannot be combined with --watch", "--full publishes the whole tree once. Run it on its own, then --watch as before.");
   if (!watch) {
-    const what = await syncFleetSpace(ctx.configPath, fleetId, spaceName, space, bool(ctx.parsed, "force"));
+    const what = await syncFleetSpace(ctx.configPath, fleetId, spaceName, space, bool(ctx.parsed, "force"), whole);
     if (ctx.json) {
       printJson({ fleet: fleetId, space: spaceName, result: what });
       return;
