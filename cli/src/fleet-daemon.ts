@@ -57,6 +57,7 @@ import { IgnoreFilter } from "./fleet-ignore.ts";
 import { MAX_STAGED_PATHS, NestedRepoCache, SETTLE_QUIET_MS, settle, snapshot, stampTree } from "./fleet-sync.ts";
 import { capsBody, fetchMemberKeys, fetchRole, fetchRoster, noteInline, plainText, releaseLease, reportApplied, type FleetCredentials } from "./fleet-transport.ts";
 import { detectRuntime, spaceContainerRunning, type RuntimeInfo } from "./spaces.ts";
+import { readRosterRefusal, type RosterRefusal } from "./fleet-refusal.ts";
 import { fleetKeyFile, fleetStateDir, hasUnwrittenPosition, readFleetState, recordedPosition, recordPublished, updateFleetState, writeFleetState, type FleetMemberState } from "./fleets.ts";
 
 export interface FleetAgentState {
@@ -1190,6 +1191,17 @@ export function fleetAgentStatus(configPath: string): {
     ...(state.paused ? { paused: true } : {}),
     ...(state.replica ? { replica: state.replica } : {}),
   };
+}
+
+/** The spaces of this configuration whose roster the agent found and did not accept (see fleet-refusal.ts), for `prime fleets agent`. */
+export function rosterRefusals(configPath: string): Array<{ space: string; refusal: RosterRefusal }> {
+  const out: Array<{ space: string; refusal: RosterRefusal }> = [];
+  for (const { name, space } of fleetSpaces(configPath)) {
+    if (!space.fleet) continue;
+    const refusal = readRosterRefusal(fleetKeyFile(configPath, space.fleet, name));
+    if (refusal !== undefined) out.push({ space: name, refusal });
+  }
+  return out;
 }
 
 /** The spaces in the configuration that belong to a fleet. */

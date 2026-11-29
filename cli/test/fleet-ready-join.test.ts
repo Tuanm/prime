@@ -2,16 +2,17 @@
 // lets this machine's key call it, the agent is a login service, a second run changes nothing, and what fails says the command that is left.
 // The service manager and the agent are stand-ins (`useAgentReadiness`): nothing is installed or started.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { OPERATOR_TOKEN, inProcessGateway, type InProcessGateway } from "./helpers/in-process-gateway";
-import { claimWait, fleetsCreate, fleetsInvite, fleetsJoin, fleetKeyFile } from "../src/fleets";
+import { claimWait, fleetsCreate, fleetsInvite, fleetsJoin, fleetKeyFile, fleetsStatus } from "../src/fleets";
 import { readCallers, loadOrCreateCallerKey } from "../src/caller-key";
 import { CliError } from "../src/errors";
 import { FleetTrust, forgetRosterAnswers } from "../src/fleet-trust";
-import { verifyChain } from "../src/fleet-roster";
+import { generateOwnerKey, normalizeFingerprint, ownerFingerprint, verifyChain } from "../src/fleet-roster";
+import { noteRosterRefusal } from "../src/fleet-refusal";
 import { useAgentReadiness } from "../src/spaces";
 import type { ReadyAgentDeps } from "../src/fleet-daemon";
 import { usePrompts } from "../src/prompt";
@@ -109,6 +110,8 @@ function memberMachine(fleet: string): { m: Machine; secretDir: string; keyFile:
   mkdirSync(secretDir, { recursive: true });
   const m = machine([dev], { s1: { id: "space-1", fleet, gateway: gw.url, gateway_device: dev.deviceId, remote_token: dev.token, secret_dir: secretDir } });
   m.callerKey = join(dir, "caller-" + machines + ".pem");
+  // a member's machine is not the operator's: it speaks as its space's device
+  delete (m.config.defaults as { fleet_operator_token?: string }).fleet_operator_token;
   return { m, secretDir, keyFile: fleetKeyFile(m.configPath, fleet, "s1") };
 }
 
@@ -184,6 +187,8 @@ describe("a member that joins with a code is ready to call and to serve", () => 
     const second = memberMachine(fleet);
     await expect(join_(second.m, code)).rejects.toThrow("this code was used by device");
     expect(existsSync(join(second.secretDir, "callers.json"))).toBe(false);
+    // and it leaves nothing of the member's behind: no key file was made to find out
+    expect(existsSync(second.keyFile)).toBe(false);
   });
 
   test("--no-enrol and --no-service leave the callers file and the service out; the join itself is whole", async () => {
@@ -246,6 +251,101 @@ describe("a member that joins with a code is ready to call and to serve", () => 
     expect(opsOf(fleet)).toContain("claim");
     expect(existsSync(join(secretDir, "callers.json"))).toBe(false);
     expect(svc.calls).toEqual([]);
+  });
+});
+
+describe("the same join run again finds what an earlier run or an earlier fleet left", () => {
+  const trustOf = (keyFile: string): Record<string, unknown> => JSON.parse(readFileSync(keyFile + ".trust.json", "utf8"));
+  const editTrust = (keyFile: string, change: (t: Record<string, unknown>) => void): void => {
+    const t = trustOf(keyFile);
+    change(t);
+    writeFileSync(keyFile + ".trust.json", JSON.stringify(t) + "\n");
+  };
+
+  test("what this fleet's membership knows stays (the owner pinned, what was taken in); the owner key of the code is the one pinned", async () => {
+    const { fleet, code } = await fleetWithInvite();
+    const { m, keyFile } = memberMachine(fleet);
+    useAgentReadiness(manager().deps);
+    await join_(m, code);
+    editTrust(keyFile, (t) => void (t.sealedFrom = 3));
+    await join_(m, code);
+    expect(trustOf(keyFile).sealedFrom).toBe(3);
+    expect(noted()).not.toContain("earlier fleet");
+  });
+
+  test("★ the owner key pinned is another than the code's: nothing is changed, and the command that replaces the pin is the one printed", async () => {
+    const { fleet, code } = await fleetWithInvite();
+    const { m, keyFile } = memberMachine(fleet);
+    useAgentReadiness(manager().deps);
+    await join_(m, code);
+    const other = normalizeFingerprint(ownerFingerprint(generateOwnerKey().publicKey));
+    editTrust(keyFile, (t) => {
+      t.ownerFp = other;
+      delete t.rosterHead;
+      delete t.rosterHeadSeenAt;
+    });
+    const err = await join_(m, code).then(
+      () => undefined,
+      (e: CliError) => e,
+    );
+    expect(err?.message).toContain("this machine pinned the owner key " + other + " for the fleet acme");
+    expect(err?.message).toContain("nothing was changed");
+    expect(err?.hint).toContain("prime fleets trust pin acme --space s1 --owner ");
+    expect(trustOf(keyFile).ownerFp).toBe(other);
+  });
+
+  test("★ the same owner key and another fleet of the name: what that fleet left is dropped, with a line, and this fleet's incarnation is learnt", async () => {
+    const { fleet, code } = await fleetWithInvite();
+    const { m, keyFile } = memberMachine(fleet);
+    useAgentReadiness(manager().deps);
+    await join_(m, code);
+    const incarnation = verifyChain((gw.world(fleet).data.get("roster") ?? []) as never[], { fleet }).incarnation;
+    expect(trustOf(keyFile).incarnation).toBe(incarnation);
+    editTrust(keyFile, (t) => {
+      t.incarnation = "an-older-fleet";
+      t.sealedFrom = 9;
+    });
+    notes.length = 0;
+    await join_(m, code);
+    expect(noted()).toContain("an earlier fleet named acme");
+    const after = trustOf(keyFile);
+    expect(after.incarnation).toBe(incarnation);
+    expect(after.sealedFrom).toBeUndefined();
+    expect(after.ownerFp).toBeDefined();
+  });
+});
+
+describe("a roster the agent did not accept is said by `prime fleets status`", () => {
+  test("★ the words, the keys this machine holds, and the command that asks the operator to sign them", async () => {
+    const { fleet, code } = await fleetWithInvite();
+    const { m, keyFile } = memberMachine(fleet);
+    useAgentReadiness(manager().deps);
+    await join_(m, code);
+    const device = (m.config.spaces as Record<string, { gateway_device: string }>).s1!.gateway_device;
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    expect(said()).not.toContain("ROSTER REFUSED");
+    noteRosterRefusal(keyFile, { fleet, device, code: "m3-other-xpub", message: "the fleet's roster was refused: the roster names another key (xpub) than this member's for its device " + device });
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    expect(said()).toContain("ROSTER REFUSED");
+    expect(said()).toContain("the roster names another key (xpub) than this member's for its device " + device);
+    expect(said()).toContain("prime fleets approve " + fleet + " --member " + device + " --key ");
+    expect(said()).toContain("--signing-key ");
+    expect(said()).toContain("--rotate");
+    // as data
+    out.length = 0;
+    const ctx = ctxOf(m, "status", [fleet], { space: "s1" });
+    (ctx as { json: boolean }).json = true;
+    const printed: string[] = [];
+    const write = process.stdout.write;
+    process.stdout.write = ((t: string) => void printed.push(String(t))) as never;
+    try {
+      await fleetsStatus(ctx);
+    } finally {
+      process.stdout.write = write;
+    }
+    expect(JSON.parse(printed.join("\n")).rosterRefused).toMatchObject({ fleet, device, space: "s1", code: "m3-other-xpub" });
   });
 });
 

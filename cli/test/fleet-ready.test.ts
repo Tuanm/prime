@@ -12,11 +12,15 @@ import { readFleetCallers } from "../src/fleet-callers.ts";
 import { SettingsPendingError, applyRosterEvent, readyFleetAgent, serviceSkipReason, type ReadyAgentDeps } from "../src/fleet-daemon.ts";
 import { agentMayEnrolHost, enrolHostCaller, memberIsPinned } from "../src/fleet-enrol.ts";
 import { parseFleetEvent } from "../src/fleet-events.ts";
-import { generateMemberKeyPair, type MemberKeyPair } from "../src/fleet-crypto.ts";
+import { generateMemberKeyPair, keyFingerprintOf, type MemberKeyPair } from "../src/fleet-crypto.ts";
 import { entryHash, generateOwnerKey, makeEntry, normalizeFingerprint, ownerFingerprint, signEntry, type SignedEntry } from "../src/fleet-roster.ts";
 import { FleetTrust, HEAD_SEEN_WRITE_MS, forgetRosterAnswers } from "../src/fleet-trust.ts";
 import { enrolFleetSpace, readyFleetMachine, useAgentReadiness } from "../src/spaces.ts";
-import { fleetKeyFile } from "../src/fleets.ts";
+import { readRosterRefusal, noteRosterRefusal } from "../src/fleet-refusal.ts";
+import { rosterRefusals } from "../src/fleet-daemon.ts";
+import { rosterMembers } from "../src/fleet-agent.ts";
+import { saveConfig } from "../src/config.ts";
+import { fleetKeyFile, fleetsAgent } from "../src/fleets.ts";
 import type { Ctx } from "../src/context.ts";
 import { applyTestTimeout } from "./setup";
 
@@ -304,6 +308,8 @@ function memberKeys(keyFile: string): MemberKeyPair {
   return full;
 }
 
+const memberKeysOf = (keyFile: string): MemberKeyPair => JSON.parse(readFileSync(keyFile, "utf8")) as MemberKeyPair;
+
 class Chain {
   entries: SignedEntry[] = [];
   readonly owner = generateOwnerKey();
@@ -394,6 +400,11 @@ describe("M3 in the agent: the roster must name this member's own keys for its d
       await refreshFleetCallers(l.loop);
       expect(readFleetCallers(l.file).file).toMatchObject({ roster: "refused", callers: [] });
       expect(readFleetCallers(l.file).file!.note).toContain("names another key (xpub) than this member's for its device dev-a");
+      // kept for `prime fleets status`: the words name the key the roster has and the one this member holds
+      const kept = readRosterRefusal(l.keyFile)!;
+      expect(kept).toMatchObject({ fleet: "acme", device: "dev-a", code: "m3-other-xpub" });
+      expect(kept.message).toContain("the roster has key " + keyFingerprintOf(other.publicKey));
+      expect(kept.message).toContain("this member holds " + keyFingerprintOf(memberKeysOf(l.keyFile).publicKey));
 
       // the same machine, whose own keys are the ones the roster names
       const good = new Chain();
@@ -405,6 +416,13 @@ describe("M3 in the agent: the roster must name this member's own keys for its d
       forgetRosterAnswers();
       await refreshFleetCallers(l2.loop);
       expect(readFleetCallers(l2.file).file).toMatchObject({ roster: "signed" });
+      expect(readRosterRefusal(l2.keyFile)).toBeUndefined();
+      // a roster that is accepted again takes the kept refusal away
+      noteRosterRefusal(l2.keyFile, { fleet: "acme", device: "dev-a", message: "old" });
+      forgetRosterAnswers();
+      l2.loop.callersWriter!.markStale();
+      await refreshFleetCallers(l2.loop);
+      expect(readRosterRefusal(l2.keyFile)).toBeUndefined();
     } finally {
       g.stop();
     }
@@ -501,6 +519,77 @@ describe("the roster is read again every ten minutes, whatever the space is doin
       g.stop();
     }
     expect(FLEET_ROSTER_RECHECK_MS).toBe(10 * MIN);
+  });
+});
+
+describe("M3 on the pull and publish paths, and where a refusal is shown", () => {
+  test("★ a member's trust judges the roster against its own keys, as the agent's pull and publish do; a trust that only looks does not", async () => {
+    const chain = new Chain();
+    chain.member("dev-a", { publicKey: generateMemberKeyPair().publicKey, sign: { publicKey: generateOwnerKey().publicKey } });
+    const g = gatewayOf(() => chain.entries);
+    try {
+      const creds = { gateway: g.url, deviceId: "dev-a", deviceToken: "t", timeoutMs: 2000 };
+      const keyFile = join(scratch(), "member.key");
+      memberKeys(keyFile);
+      FleetTrust.pinOwner(keyFile, chain.fp);
+      await expect(FleetTrust.forMember(keyFile).verifiedRoster(creds, "acme")).rejects.toThrow("names another key (xpub) than this member's for its device dev-a");
+      forgetRosterAnswers();
+      await expect(FleetTrust.forMember(keyFile).refreshRoster(creds, "acme")).rejects.toThrow("names another key (xpub)");
+      // a command that only looks (a listing, the operator's) has no keys to hold it to
+      forgetRosterAnswers();
+      expect((await FleetTrust.beside(keyFile).verifiedRoster(creds, "acme"))!.head.n).toBe(1);
+      // a member whose key file is not there has nothing to be held to
+      forgetRosterAnswers();
+      expect((await FleetTrust.forMember(join(scratch(), "none.key")).verifiedRoster(creds, "acme", undefined))).not.toBeUndefined();
+    } finally {
+      g.stop();
+    }
+  });
+
+  test("★ the primary's publish refuses to seal for a roster that names other keys for it", async () => {
+    const chain = new Chain();
+    const other = generateMemberKeyPair();
+    chain.member("dev-a", { publicKey: other.publicKey, sign: { publicKey: generateOwnerKey().publicKey } });
+    const g = gatewayOf(() => chain.entries);
+    try {
+      const creds = { gateway: g.url, deviceId: "dev-a", deviceToken: "t", timeoutMs: 2000 };
+      const keyFile = join(scratch(), "member.key");
+      const mine = memberKeys(keyFile);
+      FleetTrust.pinOwner(keyFile, chain.fp);
+      await expect(rosterMembers(creds, "acme", keyFile, mine.publicKey, 1, [{ deviceId: "dev-a", pubkey: other.publicKey }])).rejects.toThrow("names another key (xpub) than this member's");
+    } finally {
+      g.stop();
+    }
+  });
+
+  test("★ `prime fleets agent` says the roster of a space that was refused, with the words and the command; one that is fine says nothing", async () => {
+    const root = scratch();
+    const configPath = join(root, "config.yaml");
+    const config = { defaults: {}, devices: {}, spaces: { s1: { id: "space-1", fleet: "acme", gateway: "http://x", gateway_device: "dev-a" }, s2: { id: "space-2", fleet: "acme" } }, codeMcp: {} } as never;
+    saveConfig(configPath, config);
+    const keyFile = fleetKeyFile(configPath, "acme", "s1");
+    memberKeys(keyFile);
+    expect(rosterRefusals(configPath)).toEqual([]);
+    noteRosterRefusal(keyFile, { fleet: "acme", device: "dev-a", code: "m3-other-spub", message: "the fleet's roster was refused: the roster names another signing key (spub) than this member's for its device dev-a" });
+    expect(rosterRefusals(configPath).map((r) => r.space)).toEqual(["s1"]);
+    const lines: string[] = [];
+    // eslint-disable-next-line no-control-regex
+    const ctx = { config, configPath, json: false, quiet: false, out: (t: string) => void lines.push(t.replace(/\u001b\[[0-9;]*m/g, "")), note: () => undefined, parsed: { positionals: ["fleets", "agent", "status"], flags: new Map(), help: false } } as unknown as Ctx;
+    await fleetsAgent(ctx);
+    const said = lines.join("\n");
+    expect(said).toContain("ROSTER REFUSED");
+    expect(said).toContain("another signing key (spub)");
+    expect(said).toContain("prime fleets approve acme --member dev-a --key ");
+    const printed: string[] = [];
+    const write = process.stdout.write;
+    process.stdout.write = ((t: string) => void printed.push(String(t))) as never;
+    try {
+      (ctx as { json: boolean }).json = true;
+      await fleetsAgent(ctx);
+    } finally {
+      process.stdout.write = write;
+    }
+    expect(JSON.parse(printed.join("")).roster_refused).toMatchObject([{ space: "s1", fleet: "acme", code: "m3-other-spub" }]);
   });
 });
 
