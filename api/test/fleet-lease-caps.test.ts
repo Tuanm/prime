@@ -206,7 +206,8 @@ describe("the lease a fleet runs on", () => {
     const refused = await setLease(w, 2_000, "owner", "device");
     expect(refused.status).toBe(400);
     expect(refused.json.min).toBe(LEASE_MIN_MS);
-    expect(w.data.get("meta")).toBeUndefined();
+    // (The device the operator named when it made the fleet is the only thing the object holds of it.)
+    expect(w.data.get("meta")).toEqual({ ownerDevice: "owner" });
     expect((await setLease(w, LEASE_MIN_MS, "owner", "device")).status).toBe(200);
     expect((await setLease(w, 2_000)).status).toBe(200);
   });
@@ -258,7 +259,7 @@ describe("the lease a fleet runs on", () => {
     const [a, b] = await Promise.all([call(w, "/meta", "operator", "admin", { label: "Acme" }), setLease(w, 90_000, "owner", "device")]);
     expect(a.status).toBe(200);
     expect(b.status).toBe(200);
-    expect(w.data.get("meta")).toEqual({ label: "Acme", leaseMs: 90_000 });
+    expect(w.data.get("meta")).toEqual({ label: "Acme", leaseMs: 90_000, ownerDevice: "owner" });
   });
 
   test("the lease apart from that means what it did: a renewal keeps the epoch, and a lapse is a new one", async () => {
@@ -307,7 +308,7 @@ describe("who may set the lease", () => {
     const w = await fleetOf(["a"]);
     expect((await setLease(w, 60_000, "a", "device")).status).toBe(403);
     expect((await setLease(w, 60_000, "stranger", "device")).status).toBe(403);
-    expect(w.data.get("meta")).toBeUndefined();
+    expect(w.data.get("meta")).toEqual({ ownerDevice: "owner" });
   });
 
   describe("through the fleet routes", () => {
@@ -347,7 +348,7 @@ describe("who may set the lease", () => {
       const res = await route(w, { leaseMs: 60_000, label: "x", disabled: true }, { operator: true });
       expect(res.status).toBe(200);
       const meta = w.data.get("meta") as Record<string, unknown>;
-      expect(meta).toEqual({ leaseMs: 60_000 });
+      expect(meta).toEqual({ leaseMs: 60_000, ownerDevice: "owner" });
       expect((await route(w, { label: "x", disabled: true }, { operator: true })).status).toBe(400);
       expect((await route(w, { leaseMs: 5_000 }, { operator: true })).status).toBe(400);
     });
