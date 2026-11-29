@@ -3288,9 +3288,12 @@ export class FleetDO implements DurableObject {
     const after = afterAsked !== null && Number.isSafeInteger(Number(afterAsked)) ? Number(afterAsked) : -1;
     const incarnation = await this.incarnation();
     if (entries.length === 0) return Response.json({ ok: true, mode: "open", incarnation, entries: [] });
+    // The snapshot the fleet is at: the operator's credential cannot read the head itself, and what it signs (an invite's floor) must not be dated before it.
+    const head = await this.readHeadOrNull(fleetId);
     return Response.json({
       ok: true,
       mode: "signed",
+      ...(head !== null ? { headSeq: head.seq } : {}),
       // The members the chain lists that the fleet no longer has: their removal waits for the owner's signature, at that `seqAt`.
       pendingRemoves: await this.pendingRemoves(),
       incarnation,
