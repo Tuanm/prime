@@ -135,5 +135,6 @@ describe("credentials in --json", () => {
     const shown = await listJson(config, ["--show-secrets"]);
     expect(shown.spaces[0]!.remote_token).toBe("RT1");
     expect(shown.spaces[0]!.token).toBe("T1");
-  });
+    // Each list looks for the space's runtime, which a busy runner can take seconds to answer.
+  }, 30_000);
 });
