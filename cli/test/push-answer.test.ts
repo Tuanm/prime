@@ -61,7 +61,7 @@ describe("answer sealing and signature", () => {
     const s = sealAnswer(binding, epk.publicB64u, answer, agent);
 
     test("another call: any field of the binding (the HPKE info differs)", () => {
-      for (const b of [{ ...binding, callNonce: "M".repeat(22) }, { ...binding, op: "status" }, { ...binding, member: "m2" }, { ...binding, pushId: "Q".repeat(22) }, { ...binding, fleet: "x" }, { ...binding, incarnation: "inc2" }]) {
+      for (const b of [{ ...binding, callNonce: "M".repeat(22) }, { ...binding, op: "status" as const }, { ...binding, member: "m2" }, { ...binding, pushId: "Q".repeat(22) }, { ...binding, fleet: "x" }, { ...binding, incarnation: "inc2" }]) {
         refused(() => open(s.sealed, { binding: b }), /does not open/);
       }
     });

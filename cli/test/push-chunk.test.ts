@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createCipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,9 +17,11 @@ import {
   MAX_PLAIN_BYTES,
   zstdCodecId,
   zstdDeclaredSize,
+  zstdIsSingleFrame,
   type DecodeInput,
   type NamingContext,
 } from "../src/push/chunk.ts";
+import { zstdPack, zstdUnpack, ZstdError } from "../src/push/zstd.ts";
 
 const K = Buffer.alloc(32, 7);
 const ctx: NamingContext = { secret: K, fleet: "acme", incarnation: "inc1" };
@@ -254,3 +259,119 @@ describe("chunk object", () => {
     expect(decodeChunk(inputOf(n)).equals(noise)).toBe(true);
   });
 });
+
+describe("exactly one zstd frame", () => {
+  const skippable = Buffer.concat([Buffer.from("502a4d18", "hex"), Buffer.from([4, 0, 0, 0]), Buffer.from("junk")]);
+  const frameOf = (data: Buffer, params: Record<number, number> = {}) => zstdCompressSync(data, { params: { [zlibConstants.ZSTD_c_compressionLevel]: 3, ...params } });
+
+  test("real frames of every shape are one frame: tiny, repetitive, noisy, multi-block, with a checksum", () => {
+    for (const data of [Buffer.from("x"), Buffer.alloc(100_000, 7), randomBytes(50_000), randomBytes(600_000), text(1_000_000), Buffer.alloc(3_000_000, 0)]) {
+      expect(zstdIsSingleFrame(frameOf(data))).toBe(true);
+      expect(zstdIsSingleFrame(frameOf(data, { [zlibConstants.ZSTD_c_checksumFlag]: 1 }))).toBe(true);
+    }
+  });
+
+  test("anything after the frame is refused: a byte, a second frame, a skippable frame, a cut frame", () => {
+    const f = frameOf(text(5000));
+    expect(zstdIsSingleFrame(f)).toBe(true);
+    expect(zstdIsSingleFrame(Buffer.concat([f, Buffer.from([0])]))).toBe(false);
+    expect(zstdIsSingleFrame(Buffer.concat([f, f]))).toBe(false);
+    expect(zstdIsSingleFrame(Buffer.concat([f, skippable]))).toBe(false);
+    expect(zstdIsSingleFrame(Buffer.concat([skippable, f]))).toBe(false);
+    expect(zstdIsSingleFrame(f.subarray(0, f.length - 1))).toBe(false);
+    expect(zstdIsSingleFrame(Buffer.alloc(0))).toBe(false);
+    const withSum = frameOf(text(5000), { [zlibConstants.ZSTD_c_checksumFlag]: 1 });
+    expect(zstdIsSingleFrame(withSum.subarray(0, withSum.length - 2))).toBe(false);
+  });
+
+  test("a document or answer with a trailing skippable frame (which a decoder skips) is refused", () => {
+    const data = Buffer.from("a document of some length ".repeat(40));
+    const packed = zstdPack(data);
+    expect(zstdUnpack(packed, 10_000).equals(data)).toBe(true);
+    expect(() => zstdUnpack(Buffer.concat([packed, skippable]), 10_000)).toThrow(/exactly one frame/);
+    expect(() => zstdUnpack(Buffer.concat([packed, packed]), 10_000)).toThrow(ZstdError);
+  });
+
+  test("a chunk whose payload has a trailing skippable frame is chunk-corrupt", () => {
+    const plain = text(20_000);
+    const frame = frameOf(plain);
+    const good = forge(ctx, plain, frame, FMT_ZSTD, plain.length);
+    expect(decodeChunk(good).equals(plain)).toBe(true);
+    const bad = forge(ctx, plain, Buffer.concat([frame, skippable]), FMT_ZSTD, plain.length);
+    expect(() => decodeChunk(bad)).toThrow(/exactly one frame/);
+  });
+});
+
+describe("the output bound is what stops a bomb (measured in a fresh process)", () => {
+  // The bomb: an honest first frame that declares plainLen, followed by frames that inflate to 768 MiB. With node:zlib's
+  // maxOutputLength the decode stops at plainLen; without it the whole 768 MiB would be produced before any check could refuse it.
+  const dir = mkdtempSync(join(tmpdir(), "push-bomb-"));
+  const bomb = zstdCompressSync(Buffer.alloc(256 * 1024 * 1024), { params: { [zlibConstants.ZSTD_c_compressionLevel]: 3 } });
+
+  function run(script: string, input: unknown): { ok: boolean; maxRssMiB: number; message: string } {
+    const inputPath = join(dir, "in.json");
+    writeFileSync(inputPath, JSON.stringify(input));
+    const scriptPath = join(dir, "run.ts");
+    writeFileSync(scriptPath, script);
+    const r = spawnSync(process.execPath, [scriptPath, inputPath], { encoding: "utf8", timeout: 60_000, env: { ...process.env, HOME: dir } });
+    const last = r.stdout.trim().split("\n").pop() ?? "{}";
+    return JSON.parse(last);
+  }
+
+  const srcUrl = (name: string): string => new URL(`../src/push/${name}`, import.meta.url).href;
+
+  test("decodeChunk: peak memory stays small", () => {
+    const plain = text(4000);
+    const honest = frameOf2(plain);
+    const payload = Buffer.concat([honest, bomb, bomb, bomb]);
+    expect(payload.length).toBeLessThan(100_000);
+    const input = forge(ctx, plain, payload, FMT_ZSTD, plain.length);
+    const out = run(
+      `import { readFileSync } from "node:fs";
+       import { decodeChunk } from ${JSON.stringify(srcUrl("chunk.ts"))};
+       const j = JSON.parse(readFileSync(process.argv[2], "utf8"));
+       let ok = true, message = "";
+       try { decodeChunk({ ...j, object: Buffer.from(j.object, "base64"), chunkKey: Buffer.from(j.chunkKey, "base64") }); } catch (e) { ok = false; message = e.message; }
+       console.log(JSON.stringify({ ok, message, maxRssMiB: process.resourceUsage().maxRSS / 1024 }));`,
+      { ...input, object: Buffer.from(input.object).toString("base64"), chunkKey: Buffer.from(input.chunkKey).toString("base64") },
+    );
+    expect(out.ok).toBe(false);
+    console.log(`bounded decode peak RSS ${out.maxRssMiB.toFixed(0)} MiB`);
+    expect(out.maxRssMiB).toBeLessThan(100);
+  });
+
+  test("zstdUnpack: peak memory stays small", () => {
+    const honest = frameOf2(Buffer.from("tiny"));
+    const out = run(
+      `import { readFileSync } from "node:fs";
+       import { zstdUnpack } from ${JSON.stringify(srcUrl("zstd.ts"))};
+       const j = JSON.parse(readFileSync(process.argv[2], "utf8"));
+       let ok = true, message = "";
+       try { zstdUnpack(Buffer.from(j.frame, "base64"), 1000); } catch (e) { ok = false; message = e.message; }
+       console.log(JSON.stringify({ ok, message, maxRssMiB: process.resourceUsage().maxRSS / 1024 }));`,
+      { frame: Buffer.concat([honest, bomb, bomb, bomb]).toString("base64") },
+    );
+    expect(out.ok).toBe(false);
+    console.log(`bounded decode peak RSS ${out.maxRssMiB.toFixed(0)} MiB`);
+    expect(out.maxRssMiB).toBeLessThan(100);
+  });
+
+  test("the harness measures what it claims: unbounded decoding of the same bomb does take that memory", () => {
+    const out = run(
+      `import { readFileSync } from "node:fs";
+       import { zstdDecompressSync } from "node:zlib";
+       const j = JSON.parse(readFileSync(process.argv[2], "utf8"));
+       let n = 0;
+       try { n = zstdDecompressSync(Buffer.from(j.frame, "base64")).length; } catch (e) {}
+       console.log(JSON.stringify({ ok: n > 0, message: String(n), maxRssMiB: process.resourceUsage().maxRSS / 1024 }));`,
+      { frame: Buffer.concat([bomb, bomb, bomb]).toString("base64") },
+    );
+    expect(out.ok).toBe(true);
+    expect(out.maxRssMiB).toBeGreaterThan(500);
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+function frameOf2(data: Buffer): Buffer {
+  return zstdCompressSync(data, { params: { [zlibConstants.ZSTD_c_compressionLevel]: 3 } });
+}

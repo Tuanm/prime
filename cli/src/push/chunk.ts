@@ -16,7 +16,7 @@
 // chunk always gives the same bytes, and two uploads of it are one object. A change of the zstd build changes the codec, hence the name.
 //
 // Decoding a zstd payload is bounded: the frame header is read first and must declare exactly `plainLen`, and the decoder is the node:zlib
-// one with `maxOutputLength = plainLen`. (Bun.zstdDecompressSync ignores that limit, so it is never used.)
+// one with `maxOutputLength = plainLen`, and the payload must be exactly one frame. (Bun.zstdDecompressSync ignores that limit, so it is never used.)
 
 import { createCipheriv, createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
@@ -177,14 +177,23 @@ export function encodeChunk(ctx: NamingContext, plain: Uint8Array, options: Enco
 
 // ---- decode ---------------------------------------------------------------------
 
-/**
- * The content size a zstd frame declares, from its header alone. Returns undefined when it declares none, is not a plain zstd frame,
- * or names a dictionary: such a payload is refused, not decoded.
- */
-export function zstdDeclaredSize(frame: Uint8Array): number | undefined {
+interface FrameHeader {
+  /** The content size the header declares. */
+  declared: number;
+  /** Where the first block header starts. */
+  blocksAt: number;
+  /** Whether a 4-byte content checksum follows the last block. */
+  checksum: boolean;
+}
+
+function u32le(b: Uint8Array, at: number): number {
+  return (b[at]! | (b[at + 1]! << 8) | (b[at + 2]! << 16) | (b[at + 3]! << 24)) >>> 0;
+}
+
+/** The header of a plain zstd frame that declares its content size; undefined for anything else (a skippable frame, a dictionary, no size). */
+function readFrameHeader(frame: Uint8Array): FrameHeader | undefined {
   if (frame.length < 6) return undefined;
-  const magic = (frame[0]! | (frame[1]! << 8) | (frame[2]! << 16) | (frame[3]! << 24)) >>> 0;
-  if (magic !== 0xfd2fb528) return undefined;
+  if (u32le(frame, 0) !== 0xfd2fb528) return undefined;
   const descriptor = frame[4]!;
   const fcsFlag = descriptor >> 6;
   const singleSegment = (descriptor & 0x20) !== 0;
@@ -195,17 +204,48 @@ export function zstdDeclaredSize(frame: Uint8Array): number | undefined {
   if (fcsSize === 0) return undefined;
   const at = 5 + (singleSegment ? 0 : 1);
   if (frame.length < at + fcsSize) return undefined;
-  let size: number;
-  if (fcsSize === 1) size = frame[at]!;
-  else if (fcsSize === 2) size = (frame[at]! | (frame[at + 1]! << 8)) + 256;
-  else if (fcsSize === 4) size = (frame[at]! | (frame[at + 1]! << 8) | (frame[at + 2]! << 16) | (frame[at + 3]! << 24)) >>> 0;
+  let declared: number;
+  if (fcsSize === 1) declared = frame[at]!;
+  else if (fcsSize === 2) declared = (frame[at]! | (frame[at + 1]! << 8)) + 256;
+  else if (fcsSize === 4) declared = u32le(frame, at);
   else {
-    const low = (frame[at]! | (frame[at + 1]! << 8) | (frame[at + 2]! << 16) | (frame[at + 3]! << 24)) >>> 0;
-    const high = (frame[at + 4]! | (frame[at + 5]! << 8) | (frame[at + 6]! << 16) | (frame[at + 7]! << 24)) >>> 0;
+    const high = u32le(frame, at + 4);
     if (high > 0x1fffff) return undefined; // beyond 2^53
-    size = high * 2 ** 32 + low;
+    declared = high * 2 ** 32 + u32le(frame, at);
   }
-  return size;
+  return { declared, blocksAt: at + fcsSize, checksum: (descriptor & 0x04) !== 0 };
+}
+
+/**
+ * The content size a zstd frame declares, from its header alone. Returns undefined when it declares none, is not a plain zstd frame,
+ * or names a dictionary: such a payload is refused, not decoded.
+ */
+export function zstdDeclaredSize(frame: Uint8Array): number | undefined {
+  return readFrameHeader(frame)?.declared;
+}
+
+/**
+ * Whether `frame` is exactly one zstd frame: its blocks are walked from the header to the last one (and the checksum, if it has one), and
+ * nothing may follow. A decoder accepts trailing bytes, and further frames; a payload that has them is not canonical and is refused.
+ */
+export function zstdIsSingleFrame(frame: Uint8Array): boolean {
+  const header = readFrameHeader(frame);
+  if (!header) return false;
+  let at = header.blocksAt;
+  for (;;) {
+    if (at + 3 > frame.length) return false;
+    const word = frame[at]! | (frame[at + 1]! << 8) | (frame[at + 2]! << 16);
+    const last = (word & 1) === 1;
+    const type = (word >> 1) & 3;
+    const size = word >> 3;
+    if (type === 3) return false; // reserved
+    // An RLE block is one byte standing for `size` bytes; the others are `size` bytes long.
+    at += 3 + (type === 1 ? 1 : size);
+    if (at > frame.length) return false;
+    if (last) break;
+  }
+  if (header.checksum) at += 4;
+  return at === frame.length;
 }
 
 export interface DecodeInput {
@@ -266,6 +306,7 @@ export function decodeChunk(input: DecodeInput): Buffer {
     }
   }
   if (plain.length !== input.plainLen) throw new ChunkError("chunk-corrupt", "the decoded length is not the manifest's");
+  if (fmt === FMT_ZSTD && !zstdIsSingleFrame(payload)) throw new ChunkError("chunk-corrupt", "the zstd payload is not exactly one frame");
   if (createHash("sha256").update(plain).digest("hex") !== input.plainSha256) throw new ChunkError("chunk-corrupt", "the plaintext's hash is not the manifest's");
   return plain;
 }

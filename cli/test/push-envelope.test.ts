@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { constants as zlibConstants, zstdCompressSync } from "node:zlib";
 import { keyIdOf } from "../src/fleet-crypto.ts";
-import { EnvelopeError, ENVELOPE_TAG, MAX_WRAPS, openEnvelope, readEnvelope, sealEnvelope, type Recipient } from "../src/push/envelope.ts";
+import { DOC_OBJECT_MAX, EnvelopeError, ENVELOPE_TAG, inlineEnvelope, INLINE_ENVELOPE_MAX, MAX_WRAPS, maxEnvelopeBytes, openEnvelope, readEnvelope, sealEnvelope, type Recipient } from "../src/push/envelope.ts";
 import { generateX25519Pair, openBase } from "../src/push/hpke.ts";
 import { LIMITS } from "../src/push/format.ts";
 
@@ -37,7 +37,7 @@ describe("document envelope", () => {
     }
   });
 
-  test("the associated data is the literal JSON of the envelope without its body (m17), and the wrap's info and aad are as documented", () => {
+  test("the associated data is the literal JSON of the envelope without its body, and the wrap's info and aad are as documented", () => {
     const env = seal();
     const v = JSON.parse(env.toString());
     const ad = Buffer.from(JSON.stringify([ENVELOPE_TAG, "plan", fleet, incarnation, pushId, v[5]]));
@@ -150,6 +150,37 @@ describe("document envelope", () => {
       expect(openEnvelope(env, { kind: "manifest", fleet, incarnation, pushId, deviceId: "m1", secrets: [members[1]!.pair.secret] }).docBytes.length).toBe(big.length);
       expect(() => seal({ docBytes: big })).toThrow(EnvelopeError);
     });
+  });
+
+  test("the caps are on the encoded envelope: 32 MiB stored, 512 KiB inline", () => {
+    expect(maxEnvelopeBytes("manifest")).toBe(DOC_OBJECT_MAX);
+    expect(maxEnvelopeBytes("plan")).toBe(DOC_OBJECT_MAX);
+    expect(INLINE_ENVELOPE_MAX).toBe(512 * 1024);
+    // 26 MiB that does not compress is within the manifest's plaintext limit, but as base64url it is more than a d- document may be
+    expect(() => sealEnvelope({ kind: "manifest", fleet, incarnation, pushId, recipients, docBytes: randomBytes(26 * 1024 * 1024) })).toThrow(/too large/);
+    // the plaintext limits still apply
+    expect(() => seal({ docBytes: randomBytes(LIMITS.planBytes + 1) })).toThrow(EnvelopeError);
+    // what fits is accepted by the reader too
+    const ok = sealEnvelope({ kind: "manifest", fleet, incarnation, pushId, recipients, docBytes: randomBytes(20 * 1024 * 1024) });
+    expect(ok.length).toBeLessThanOrEqual(DOC_OBJECT_MAX);
+    expect(openEnvelope(ok, { kind: "manifest", fleet, incarnation, pushId, deviceId: "m1", secrets: [members[1]!.pair.secret] }).docBytes.length).toBe(20 * 1024 * 1024);
+  });
+
+  test("inline: the base64url string as sent is what is measured, not the plaintext or the stored bytes", () => {
+    const small = seal();
+    const text = inlineEnvelope(small);
+    expect(text).toBeDefined();
+    expect(Buffer.from(text!, "base64url").equals(small)).toBe(true);
+    expect(text!.length).toBeLessThanOrEqual(INLINE_ENVELOPE_MAX);
+    // stored bytes just under 512 KiB are over it once encoded (x4/3)
+    const edge = Buffer.alloc(Math.floor((INLINE_ENVELOPE_MAX * 3) / 4) - 100, 1);
+    expect(inlineEnvelope(edge)).toBeDefined();
+    expect(inlineEnvelope(Buffer.alloc(Math.floor((INLINE_ENVELOPE_MAX * 3) / 4) + 10, 1))).toBeUndefined();
+    expect(inlineEnvelope(Buffer.alloc(INLINE_ENVELOPE_MAX - 1, 1))).toBeUndefined();
+    // a document of 400 KiB of noise: its envelope is under 512 KiB stored, over it as base64url
+    const noisy = sealEnvelope({ kind: "plan", fleet, incarnation, pushId, recipients: [recipients[0]!], docBytes: randomBytes(380 * 1024) });
+    expect(noisy.length).toBeLessThan(INLINE_ENVELOPE_MAX);
+    expect(inlineEnvelope(noisy)).toBeUndefined();
   });
 
   test("sealing refuses no recipients, too many, duplicates, a bad xpub or device id, and an empty document", () => {

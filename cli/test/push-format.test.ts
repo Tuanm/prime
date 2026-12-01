@@ -51,7 +51,7 @@ function build(overrides: Partial<Manifest> = {}): Built {
     { path: "a.txt", kind: "f", mode: 420, size: a.length, sha256: sha(a), target: null, parts: [[0, 0, a.length]], ifMatch: "" },
     { path: "b.txt", kind: "f", mode: null, size: b.length, sha256: sha(b), target: null, parts: [[0, a.length, b.length]], ifMatch: sha("old b") },
     { path: "dir/big.bin", kind: "f", mode: 493, size: big1.length + big2.length, sha256: sha(Buffer.concat([big1, big2])), target: null, parts: [[1, 0, big1.length], [2, 0, big2.length]], ifMatch: "" },
-    { path: "dir/link", kind: "l", mode: null, size: 5, sha256: null, target: "b.txt", parts: null, ifMatch: "" },
+    { path: "dir/link", kind: "l", mode: null, size: 5, sha256: sha("b.txt"), target: "b.txt", parts: null, ifMatch: "" },
   ];
   const deletes = [{ path: "old/gone.js", ifMatch: sha("gone") }];
   const base: Manifest = {
@@ -97,7 +97,7 @@ describe("plan", () => {
     entries: [
       { path: "z.txt", kind: "f", mode: 420, size: 3, sha256: sha("zzz") },
       { path: "a/exec.sh", kind: "f", mode: 493, size: 4, sha256: sha("echo") },
-      { path: "a/link", kind: "l", mode: null, size: 1, sha256: null },
+      { path: "a/link", kind: "l", mode: null, size: 1, sha256: sha("x") },
       { path: "empty", kind: "d", mode: null, size: 0, sha256: null },
       { path: "win.txt", kind: "f", mode: null, size: 1, sha256: sha("w") },
     ],
@@ -130,7 +130,10 @@ describe("plan", () => {
     ["an unknown kind", (v) => (v[10][0][1] = "x")],
     ["a bad mode", (v) => (v[10][0][2] = 511)],
     ["a file without a hash", (v) => (v[10][0][4] = null)],
-    ["a link with a hash", (v) => (v[10][2][4] = sha("x"))],
+    ["a link without a hash", (v) => (v[10][2][4] = null)],
+    ["a link with a mode", (v) => (v[10][2][2] = 420)],
+    ["a directory with a hash", (v) => (v[10][3][4] = sha("x"))],
+    ["a .git alias", (v) => (v[10][0][0] = "a/.git./x")],
     ["a directory with a size", (v) => (v[10][3][3] = 5)],
     ["a duplicate path", (v) => (v[10][1][0] = "z.txt")],
     ["a huge file", (v) => (v[10][0][3] = LIMITS.fileBytes + 1)],
@@ -303,8 +306,44 @@ describe("manifest", () => {
         m.entries.push({ path: "dir/big.bin/inner", kind: "f", mode: 420, size: 0, sha256: sha(""), target: null, parts: [], ifMatch: "" });
         m.entries.sort((x, y) => Buffer.compare(Buffer.from(x.path), Buffer.from(y.path)));
       }, /file and a directory/);
-      check((m) => (m.deletes[0]!.path = "a.txt"), /written and deleted/);
+      check((m) => (m.deletes[0]!.path = "a.txt"), /same as or inside/);
+      // entry a/b with delete a, and entry a with delete a/b: refused in both directions, by whole segments
+      check((m) => (m.deletes[0]!.path = "dir"), /same as or inside/);
+      check((m) => (m.deletes[0]!.path = "dir/big.bin/x"), /same as or inside/);
+      check((m) => (m.deletes[0]!.path = "dir/big.bin/x"), /same as or inside/);
+      {
+        const { manifest } = build();
+        manifest.deletes[0]!.path = "dir/big"; // a sibling name that merely starts with the same letters
+        manifest.rootHash = computeRootHash(manifest);
+        expect(decodeManifest(encodeManifest(manifest)).deletes[0]!.path).toBe("dir/big");
+      }
       check((m) => (m.deletes[0]!.path = ".git/hooks/x"), /\.git/);
+    });
+    test("link rows are tied to their target", () => {
+      check((m) => (m.entries[3]!.size = 6), /length of its target/);
+      check((m) => (m.entries[3]!.sha256 = null), /hash of its target/);
+      check((m) => (m.entries[3]!.sha256 = sha("other")), /hash of its target/);
+      check((m) => (m.entries[3]!.mode = 420), /no mode/);
+      // a multibyte target counts bytes
+      const { manifest } = build();
+      manifest.entries[3]!.target = "é.txt";
+      manifest.entries[3]!.size = 6;
+      manifest.entries[3]!.sha256 = sha("é.txt");
+      manifest.rootHash = computeRootHash(manifest);
+      expect(decodeManifest(encodeManifest(manifest)).entries[3]!.size).toBe(6);
+    });
+    test("links: the pair that walks out through another link, loops, and a set that stays inside", () => {
+      const withLinks = (rows: Array<[string, string]>) => (m: Manifest) => {
+        for (const [path, target] of rows) m.entries.push({ path, kind: "l", mode: null, size: Buffer.byteLength(target), sha256: sha(target), target, parts: null, ifMatch: "" });
+        m.entries.sort((x, y) => Buffer.compare(Buffer.from(x.path), Buffer.from(y.path)));
+      };
+      // d/x -> ".." (one up from d: dest's top) and d/l -> "x/../..": on disk the second walks through the first to two levels above dest
+      check(withLinks([["d/x", ".."], ["d/l", "x/../.."]]), /goes up after going down/);
+      check(withLinks([["a/l1", "l2"], ["a/l2", "l1"]]), /loops/);
+      const { manifest } = build();
+      withLinks([["d/x", ".."], ["d/l", "x/dir"], ["e/f/g", "../../a.txt"]])(manifest);
+      manifest.rootHash = computeRootHash(manifest);
+      expect(decodeManifest(encodeManifest(manifest)).entries.filter((e) => e.kind === "l").length).toBe(4);
     });
     test("links", () => {
       check((m) => (m.entries[3]!.target = "../../escape"), /link/);
@@ -357,7 +396,7 @@ describe("manifest", () => {
   });
 });
 
-describe("plan answer checks (B1)", () => {
+describe("plan answer checks", () => {
   const plan: Plan = {
     fleet: "acme",
     incarnation: "inc1",
@@ -426,10 +465,19 @@ describe("plan answer checks (B1)", () => {
     refused((a) => (a.deletes = [["../escape", sha("x")]]));
     refused((a) => (a.deletes = [["/abs", sha("x")]]));
     refused((a) => (a.deletes = [["a.txt", sha("x")]])); // also an entry
+    refused((a) => (a.deletes = [["a.txt/inner", sha("x")]])); // below an entry
+    refused((a) => (a.deletes = [["d", sha("x")], ["d/x", sha("x")]])); // inside another delete
     refused((a) => (a.deletes = [["d/x", sha("x")], ["d/x", sha("x")]]));
     refused((a) => (a.deletes = [["d/x"]]));
     refused((a) => (a.deletes = [[".git/config", sha("x")]]));
     refused((a) => (a.deletes = "x"));
+  });
+
+  test("a delete above an entry is refused too, by whole segments", () => {
+    const nested: Plan = { ...plan, entries: [{ path: "a/b", kind: "f", mode: 420, size: 1, sha256: sha("a") }] };
+    const answer = { ...good(), verdicts: [[0, "new", null]], deletes: [["a", sha("x")]] };
+    expect(() => checkPlanAnswer(answer, { ...ctx2, plan: nested })).toThrow(PlanAnswerError);
+    expect(checkPlanAnswer({ ...answer, deletes: [["ab", sha("x")]] }, { ...ctx2, plan: nested }).deletes.length).toBe(1);
   });
 
   test("member, push, version, shape", () => {
@@ -450,7 +498,7 @@ describe("plan answer checks (B1)", () => {
   });
 });
 
-describe("projected size (M6)", () => {
+describe("projected size", () => {
   test("nothing is subtracted; the margin is 1.1", () => {
     expect(projectedWholeBytes(100, 50)).toBe(150);
     const limit = 512 * 1024 * 1024;

@@ -62,13 +62,18 @@ export class PushGatewayError extends Error {
     readonly code: string,
     readonly retryAfterS?: number,
     readonly detail?: unknown,
+    /** Whether the body said a string `code` (JSON) or the store did (XML): a gateway with push answers every error that way. */
+    readonly coded: boolean = true,
   ) {
     super(message);
     this.name = "PushGatewayError";
   }
-  /** The gateway has no push routes (an older one). */
+  /**
+   * The gateway has no push routes (an older one): a 404 whose body is not JSON, or is JSON with no string `code`. A 404 with a code
+   * (`not-found`) is a gateway that has push and does not have that object.
+   */
   get oldGateway(): boolean {
-    return this.status === 404 && (this.code === "http-404" || this.code === "not-found");
+    return this.status === 404 && !this.coded;
   }
 }
 
@@ -295,18 +300,25 @@ function errorFrom(res: Response, text: string): PushGatewayError {
   let code = `http-${res.status}`;
   let message = `the gateway answered ${res.status}`;
   let detail: unknown;
+  let coded = false;
   try {
     const j = JSON.parse(text) as Record<string, unknown>;
-    if (typeof j.code === "string" && /^[a-z0-9-]{1,64}$/.test(j.code)) code = j.code;
+    if (typeof j.code === "string") {
+      coded = true;
+      if (/^[A-Za-z0-9-]{1,64}$/.test(j.code)) code = j.code;
+    }
     if (typeof j.error === "string") message = j.error.slice(0, 300);
     detail = j;
   } catch {
     // Not JSON: the store behind a presigned URL answers in XML. Its code word, if any, is kept.
     const xml = /<Code>([A-Za-z]{1,64})<\/Code>/.exec(text);
-    if (xml) code = xml[1]!;
+    if (xml) {
+      code = xml[1]!;
+      coded = true;
+    }
   }
   const retry = Number(res.headers.get("retry-after"));
-  return new PushGatewayError(message, res.status, code, Number.isFinite(retry) && retry > 0 ? retry : undefined, detail);
+  return new PushGatewayError(message, res.status, code, Number.isFinite(retry) && retry > 0 ? retry : undefined, detail, coded);
 }
 
 /** Read a body up to `max` bytes. Past it: with `strict` an error, otherwise the rest is dropped. */

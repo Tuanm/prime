@@ -20,6 +20,26 @@ export const MAX_WRAPS = 64;
 export type EnvelopeKind = "plan" | "manifest";
 
 const MAX_PLAINTEXT: Record<EnvelopeKind, number> = { plan: LIMITS.planBytes, manifest: LIMITS.manifestBytes };
+/** The gateway's cap on a `d-` document. */
+export const DOC_OBJECT_MAX = 32 * 1024 * 1024;
+
+/** The inline limit: an envelope sent in the call's arguments is at most this long as the base64url string that is sent. */
+export const INLINE_ENVELOPE_MAX = 512 * 1024;
+
+/**
+ * The most an envelope may be as stored (its JSON, with the body in base64url): what the gateway takes for a document, and what
+ * `readEnvelope` takes. `sealEnvelope` refuses a larger one, so a caller fails before it uploads. The plaintext limits (plan 8 MiB,
+ * manifest 32 MiB) still apply after decoding.
+ */
+export function maxEnvelopeBytes(_kind: EnvelopeKind): number {
+  return DOC_OBJECT_MAX;
+}
+
+/** The envelope as it goes inline in a call, or undefined when that string is longer than the inline limit (it goes as a `d-` document). */
+export function inlineEnvelope(envelope: Uint8Array): string | undefined {
+  const text = Buffer.from(envelope).toString("base64url");
+  return text.length <= INLINE_ENVELOPE_MAX ? text : undefined;
+}
 
 export class EnvelopeError extends Error {
   constructor(
@@ -85,7 +105,11 @@ export function sealEnvelope(input: SealEnvelopeInput): Buffer {
   const cipher = createCipheriv("aes-256-gcm", dk, nonce, { authTagLength: 16 });
   cipher.setAAD(envelopeAd(kind, fleet, incarnation, pushId, wraps));
   const body = Buffer.concat([cipher.update(zstdPack(input.docBytes)), cipher.final(), cipher.getAuthTag()]);
-  return Buffer.from(JSON.stringify([ENVELOPE_TAG, kind, fleet, incarnation, pushId, wraps, nonce.toString("base64url"), body.toString("base64url")]), "utf8");
+  const envelope = Buffer.from(JSON.stringify([ENVELOPE_TAG, kind, fleet, incarnation, pushId, wraps, nonce.toString("base64url"), body.toString("base64url")]), "utf8");
+  if (envelope.length > maxEnvelopeBytes(kind)) {
+    throw new EnvelopeError("bad-doc", `the sealed ${kind} is ${envelope.length} bytes, more than the ${maxEnvelopeBytes(kind)} that can be sent: it is too large`);
+  }
+  return envelope;
 }
 
 export interface OpenEnvelopeInput {
@@ -107,7 +131,7 @@ export interface OpenedEnvelope {
 
 /** The parsed (not yet decrypted) wraps of an envelope, after the shape checks. */
 export function readEnvelope(bytes: Uint8Array, expect: { kind: EnvelopeKind; fleet: string; incarnation: string; pushId: string }): { wraps: Wrap[]; nonce: Buffer; body: Buffer } {
-  if (bytes.length > MAX_PLAINTEXT[expect.kind] + 2 * 1024 * 1024) throw new EnvelopeError("bad-doc", "the envelope is too large");
+  if (bytes.length > maxEnvelopeBytes(expect.kind)) throw new EnvelopeError("bad-doc", "the envelope is too large");
   let v: unknown;
   try {
     v = parseBounded(bytes, 4);

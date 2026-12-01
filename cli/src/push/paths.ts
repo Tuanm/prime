@@ -6,7 +6,7 @@
 //  2. No `.git` segment, in any case.
 //  3. Names that collide when case is folded are refused where the file system folds case.
 //  4. The parent chain is checked as `verifyDirChain` does it.
-//  5. Links: relative target only, resolving inside the push root, never followed.
+//  5. Links: relative target only, `..` only at the start and no more than the link is deep, never followed.
 //
 // Bun has no openat/renameat, so a check and the rename that follows it are not atomic. What is done about it: every ancestor is
 // lstat-ed right before the use, its (dev, ino) is compared with the one seen when the directory was made or first checked, and
@@ -43,6 +43,18 @@ function wellFormed(s: string): boolean {
 }
 
 const DRIVE = /^[A-Za-z]:/;
+// Code points an HFS+ file system ignores when it compares names (git's is_hfs_dotgit): `.g\u200cit` is `.git` there.
+const HFS_IGNORABLE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
+/**
+ * Whether a path segment is `.git` or something a file system would treat as it: any case; HFS+ ignorable code points inside; on NTFS
+ * trailing dots and spaces (`.git.`, `.git `), the 8.3 short name `GIT~1`, and a stream suffix (`.git::$INDEX_ALLOCATION`).
+ */
+export function isDotGitAlias(segment: string): boolean {
+  const folded = segment.replace(HFS_IGNORABLE, "").toLowerCase();
+  const base = folded.split(":")[0]!.replace(/[. ]+$/, "");
+  return base === ".git" || base === "git~1";
+}
 
 /** Whether `p` is a path the rules let through: dest-relative, `/`-separated, NFC. The empty string is not a path (see `checkDest` for dest). */
 export function checkRelPath(p: unknown): PathVerdict {
@@ -60,7 +72,7 @@ export function checkRelPath(p: unknown): PathVerdict {
     if (s === "") return refuse("empty segment");
     if (s === "." || s === "..") return refuse(`"${s}" segment`);
     if (Buffer.byteLength(s, "utf8") > MAX_SEGMENT_BYTES) return refuse("a segment is longer than 255 bytes");
-    if (s.toLowerCase() === ".git") return refuse(".git segment");
+    if (isDotGitAlias(s)) return refuse(".git segment");
   }
   return OK;
 }
@@ -92,29 +104,95 @@ export function isInside(parent: string, child: string): boolean {
 }
 
 /**
- * Whether a link at `linkPath` (dest-relative) with this target stays inside the push root: a relative target, no NUL or backslash,
- * and the `..` segments never climb above the root. (What the link then resolves to on disk is not followed, ever.)
+ * Whether a link at `linkPath` (dest-relative) with this target is one that can stay inside the push root.
+ *
+ * The target is a string of at most 1024 bytes: UTF-8, NFC, no NUL or backslash, not absolute, no trailing `/`, and already normalised: no
+ * empty or `.` segment. `..` may only be a leading run (`../../a/b` is fine, `a/../b` is not: `a/..` is not nothing when `a` is itself a
+ * link), and at most as many as the link's depth, the number of directory segments of its own path. The segments after that pass the rules
+ * of a path's segments, `.git` aliases included. Links also have to be resolved together (`checkLinkSet`). What a link resolves to on disk
+ * is never followed.
  */
 export function checkLinkTarget(linkPath: string, target: unknown): PathVerdict {
   if (typeof target !== "string" || target.length === 0) return refuse("empty link target");
   if (!wellFormed(target)) return refuse("link target is not valid UTF-8");
+  if (target.normalize("NFC") !== target) return refuse("link target is not NFC");
   if (target.includes("\0") || target.includes("\\")) return refuse("link target contains NUL or a backslash");
   if (Buffer.byteLength(target, "utf8") > MAX_LINK_TARGET_BYTES) return refuse("link target is longer than 1024 bytes");
   if (target.startsWith("/") || DRIVE.test(target)) return refuse("absolute link target");
+  if (target.endsWith("/")) return refuse("link target ends with a slash");
   const at = checkRelPath(linkPath);
   if (!at.ok) return at;
-  // The link's own directory, as a depth below the root; each segment of the target moves it.
-  let depth = linkPath.split("/").length - 1;
+  const depth = linkPath.split("/").length - 1;
+  let ups = 0;
+  let descended = false;
   for (const segment of target.split("/")) {
-    if (segment === "" || segment === ".") continue;
+    if (segment === "" || segment === ".") return refuse("link target is not normalised");
     if (segment === "..") {
-      depth--;
-      if (depth < 0) return refuse("link target leaves the push root");
-    } else {
-      depth++;
+      if (descended) return refuse("link target goes up after going down");
+      if (++ups > depth) return refuse("link target leaves the push root");
+      continue;
+    }
+    descended = true;
+    if (Buffer.byteLength(segment, "utf8") > MAX_SEGMENT_BYTES) return refuse("a segment of the link target is longer than 255 bytes");
+    if (isDotGitAlias(segment)) return refuse("link target names .git");
+  }
+  return OK;
+}
+
+/** The most substitutions of links by their targets one resolution may make (the system's SYMLOOP_MAX). */
+export const MAX_LINK_HOPS = 40;
+
+/**
+ * The links of a push resolved together, lexically, from each link's own directory. Whenever the path so far is itself a link of the set,
+ * its target is substituted and resolution goes on, up to MAX_LINK_HOPS substitutions. Refused (with the reason) if a resolution leaves the
+ * root, loops, or needs more substitutions than that. `links` maps a dest-relative link path to its target.
+ */
+export function checkLinkSet(links: ReadonlyMap<string, string>): PathVerdict {
+  for (const start of links.keys()) {
+    const queue = links.get(start)!.split("/");
+    const stack = start.split("/").slice(0, -1);
+    let hops = 0;
+    while (queue.length > 0) {
+      const segment = queue.shift()!;
+      if (segment === "" || segment === ".") continue;
+      if (segment === "..") {
+        if (stack.length === 0) return refuse(`link ${JSON.stringify(start)} leads out of the push root`);
+        stack.pop();
+        continue;
+      }
+      stack.push(segment);
+      const target = links.get(stack.join("/"));
+      if (target !== undefined) {
+        if (++hops > MAX_LINK_HOPS) return refuse(`link ${JSON.stringify(start)} loops or is more than ${MAX_LINK_HOPS} links deep`);
+        stack.pop();
+        queue.unshift(...target.split("/"));
+      }
     }
   }
   return OK;
+}
+
+/**
+ * A path in one set that is the same as, inside, or a parent of a path in the other (in either direction), or undefined.
+ * Used so that nothing is written below something that is deleted, nor deleted below something that is written.
+ */
+export function findPathConflict(a: readonly string[], b: readonly string[]): [string, string] | undefined {
+  const inA = new Set(a);
+  const inB = new Set(b);
+  for (const q of b) {
+    if (inA.has(q)) return [q, q];
+    for (let slash = q.indexOf("/"); slash >= 0; slash = q.indexOf("/", slash + 1)) {
+      const parent = q.slice(0, slash);
+      if (inA.has(parent)) return [parent, q];
+    }
+  }
+  for (const p of a) {
+    for (let slash = p.indexOf("/"); slash >= 0; slash = p.indexOf("/", slash + 1)) {
+      const parent = p.slice(0, slash);
+      if (inB.has(parent)) return [p, parent];
+    }
+  }
+  return undefined;
 }
 
 /** Paths that are one name where the file system folds case (and, on macOS, normalization). Each group is two or more of the input. */

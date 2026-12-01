@@ -4,7 +4,7 @@
 // node:zlib's with `maxOutputLength` set to that size (Bun.zstdDecompressSync ignores such a limit, so it is never used).
 
 import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { zstdDeclaredSize } from "./chunk.ts";
+import { zstdDeclaredSize, zstdIsSingleFrame } from "./chunk.ts";
 
 export class ZstdError extends Error {
   constructor(message: string) {
@@ -29,5 +29,6 @@ export function zstdUnpack(frame: Uint8Array, maxBytes: number): Buffer {
     throw new ZstdError("the zstd frame does not decode within its declared size");
   }
   if (out.length !== declared) throw new ZstdError("the decoded size is not the declared one");
+  if (!zstdIsSingleFrame(frame)) throw new ZstdError("the zstd data is not exactly one frame");
   return out;
 }

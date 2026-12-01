@@ -33,7 +33,7 @@ export interface AnswerBinding {
   fleet: string;
   incarnation: string;
   pushId: string;
-  op: PushOp | string;
+  op: PushOp;
   member: string;
   callNonce: string;
 }

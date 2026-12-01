@@ -295,10 +295,23 @@ describe("errors, timeouts, redirects", () => {
     expect(e2.detail.members).toEqual(["m3"]);
   });
 
-  test("a 404 with no code is an old gateway; non-JSON and XML bodies still give a code", async () => {
+  test("only a 404 with no code is an old gateway; a coded 404 is a gateway with push that lacks the object", async () => {
     respond = () => new Response("not found", { status: 404 });
-    const err = (await client().missing([cName], T).catch((e) => e)) as PushGatewayError;
-    expect(err.oldGateway).toBe(true);
+    expect(((await client().missing([cName], T).catch((e) => e)) as PushGatewayError).oldGateway).toBe(true);
+    respond = () => Response.json({ error: "no such fleet action" }, { status: 404 });
+    expect(((await client().missing([cName], T).catch((e) => e)) as PushGatewayError).oldGateway).toBe(true);
+    respond = () => Response.json({ error: "x", code: 7 }, { status: 404 });
+    expect(((await client().missing([cName], T).catch((e) => e)) as PushGatewayError).oldGateway).toBe(true);
+    respond = () => Response.json({ error: "no such object", code: "not-found" }, { status: 404 });
+    const coded = (await client().missing([cName], T).catch((e) => e)) as PushGatewayError;
+    expect(coded.code).toBe("not-found");
+    expect(coded.oldGateway).toBe(false);
+    respond = () => new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+    const g404: MintedGet = { name: dName, method: "GET", kind: "r2", url: new URL(`http://${storeHost}/prime-push/d/acme/${id}`), headers: {} };
+    expect(((await client().get(g404, 100, T).catch((e) => e)) as PushGatewayError).oldGateway).toBe(false);
+    // a 500 with no code is not an old gateway either
+    respond = () => new Response("oops", { status: 500 });
+    expect(((await client().missing([cName], T).catch((e) => e)) as PushGatewayError).oldGateway).toBe(false);
     respond = () => new Response("<Error><Code>SignatureDoesNotMatch</Code></Error>", { status: 403 });
     const m: MintedPut = { name: cName, method: "PUT", kind: "r2", url: new URL(`http://${storeHost}/prime-push/c/acme/${id}`), headers: {} };
     const e2 = (await client().put(m, Buffer.from("x"), sha(Buffer.from("x")), T).catch((e) => e)) as PushGatewayError;

@@ -162,7 +162,10 @@ export async function* cdcChunks(source: AsyncIterable<Uint8Array>, options: Cdc
   for (const chunk of cdc.finish()) yield chunk;
 }
 
-/** Read a file in blocks (1 MiB by default), never the whole of it at once. */
+/**
+ * Read a file in blocks (1 MiB by default), never the whole of it at once. Every block is a view of one buffer that is reused for the
+ * next read: a consumer must copy what it keeps (`FastCdc.push` does).
+ */
 export async function* readBlocks(path: string, blockBytes = 1024 * 1024): AsyncGenerator<Buffer> {
   const handle = await open(path, "r");
   try {

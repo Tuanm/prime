@@ -5,7 +5,10 @@ import { join } from "node:path";
 import {
   assertRelPath,
   checkDest,
+  checkLinkSet,
   checkLinkTarget,
+  findPathConflict,
+  isDotGitAlias,
   checkRelPath,
   defaultRootAllowed,
   ensureDirChain,
@@ -76,6 +79,20 @@ describe("wire paths", () => {
     expect(checkRelPath(42 as unknown).ok).toBe(false);
   });
 
+  test(".git aliases: NTFS, 8.3, streams and HFS+ ignorables", () => {
+    for (const alias of [".git", ".GIT", ".Git", ".git.", ".git..", ".git ", ".git. .", "git~1", "GIT~1", "git~1.", ".git::$INDEX_ALLOCATION", ".git:stream", ".g\u200cit", ".\u200dgit", "\ufeff.git", ".git\u202e", ".gi\u206at", ".g\u200fit"]) {
+      expect(isDotGitAlias(alias)).toBe(true);
+      const v = checkRelPath(`dir/${alias}/config`);
+      expect(v.ok).toBe(false);
+      expect(checkRelPath(alias).ok).toBe(false);
+    }
+    for (const fine of [".gitignore", ".github", "git", "git~2", ".git-keep", "a.git", "gitt", "x:y", ".gi", "git~10", "legit"]) expect(isDotGitAlias(fine)).toBe(false);
+    expect(checkRelPath("dir/.gitignore").ok).toBe(true);
+    // dest is held to the same rule
+    expect(checkDest(".git.").ok).toBe(false);
+    expect(checkDest("app/.g\u200cit").ok).toBe(false);
+  });
+
   test("dest may be empty (the work dir itself)", () => {
     expect(checkDest("")).toEqual({ ok: true });
     expect(checkDest("app/vendor")).toEqual({ ok: true });
@@ -97,19 +114,96 @@ describe("wire paths", () => {
 });
 
 describe("link targets", () => {
-  test("relative targets that stay inside the push root", () => {
+  test("relative, normalised targets whose leading .. do not exceed the link's depth", () => {
     expect(checkLinkTarget("a/l", "b").ok).toBe(true);
     expect(checkLinkTarget("a/l", "../b").ok).toBe(true);
     expect(checkLinkTarget("a/b/l", "../../x/y").ok).toBe(true);
     expect(checkLinkTarget("l", "dir/file").ok).toBe(true);
-    expect(checkLinkTarget("a/l", "./b/../c").ok).toBe(true);
+    expect(checkLinkTarget("a/b/l", "..").ok).toBe(true);
+    expect(checkLinkTarget("a/b/l", "../..").ok).toBe(true);
   });
-  test("absolute, escaping, empty or odd targets", () => {
-    for (const [at, t] of [["a/l", "/etc/passwd"], ["a/l", "../../x"], ["l", "../x"], ["a/b/l", "../../../x"], ["l", ""], ["l", "C:/x"], ["l", "a\\b"], ["l", "a\0b"], ["l", "x".repeat(1025)], ["a/l", "b/../../../c"]] as const) {
-      expect(checkLinkTarget(at, t).ok).toBe(false);
-    }
+
+  const refused: Array<[string, string, string]> = [
+    ["a/l", "/etc/passwd", "absolute"],
+    ["l", "C:/x", "absolute"],
+    ["a/l", "../../x", "leaves"],
+    ["l", "../x", "leaves"],
+    ["l", "..", "leaves"],
+    ["a/b/l", "../../../x", "leaves"],
+    ["l", "", "empty"],
+    ["l", "a\\b", "backslash"],
+    ["l", "a\0b", "NUL"],
+    ["l", "x".repeat(1025), "1024"],
+    // `..` only as a leading run: a/.. is not nothing when a is a link
+    ["a/l", "b/../c", "after going down"],
+    ["a/b/l", "x/../..", "after going down"],
+    ["a/l", "b/..", "after going down"],
+    // already normalised: no empty or . segments, no trailing slash
+    ["a/l", "./b", "normalised"],
+    ["a/l", "b//c", "normalised"],
+    ["a/l", "b/./c", "normalised"],
+    ["a/l", "b/", "slash"],
+    // NFC, segment length and .git aliases
+    ["l", "e\u0301", "NFC"],
+    ["l", "x/" + "y".repeat(256), "255"],
+    ["l", ".git/config", ".git"],
+    ["l", "a/.GIT./x", ".git"],
+    ["l", "a/GIT~1", ".git"],
+  ];
+  for (const [at, target, why] of refused) {
+    test(`refuses ${JSON.stringify(target.length > 30 ? target.slice(0, 20) + "…" : target)} at ${at} (${why})`, () => {
+      const v = checkLinkTarget(at, target);
+      expect(v.ok).toBe(false);
+      if (!v.ok) expect(v.reason).toContain(why);
+    });
+  }
+  test("a bad link path or a non-string target", () => {
     expect(checkLinkTarget("../l", "x").ok).toBe(false);
     expect(checkLinkTarget("l", 5 as unknown).ok).toBe(false);
+  });
+});
+
+describe("link sets", () => {
+  const set = (o: Record<string, string>) => checkLinkSet(new Map(Object.entries(o)));
+  test("links that stay inside, alone and chained through each other", () => {
+    expect(set({ "a/l": "../b", "b": "c" }).ok).toBe(true);
+    expect(set({ "d/x": "..", "d/l": "x/dir" }).ok).toBe(true);
+    expect(set({ "a/l1": "../b/l2", "b/l2": "../c" }).ok).toBe(true);
+    expect(set({}).ok).toBe(true);
+  });
+  test("a chain that leaves the root is refused although each link alone passes the per-link rule", () => {
+    // each of these is fine alone at its own depth; resolved together the first one walks out
+    expect(checkLinkTarget("a/l1", "../l2").ok).toBe(true);
+    const v = set({ "a/l1": "../l2", l2: "../x" });
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.reason).toContain("out of the push root");
+    // the pair that escapes by walking through another link: d/x -> .. and d/l -> x/../..
+    expect(set({ "d/x": "..", "d/l": "x/../.." }).ok).toBe(false);
+    expect(checkLinkTarget("d/l", "x/../..").ok).toBe(false);
+  });
+  test("a loop, and too many substitutions", () => {
+    const loop = set({ "a/l1": "l2", "a/l2": "l1" });
+    expect(loop.ok).toBe(false);
+    if (!loop.ok) expect(loop.reason).toContain("loops");
+    const chain: Record<string, string> = {};
+    for (let i = 0; i < 45; i++) chain[`l${i}`] = `l${i + 1}`;
+    expect(set(chain).ok).toBe(false);
+    const short: Record<string, string> = {};
+    for (let i = 0; i < 30; i++) short[`l${i}`] = `l${i + 1}`;
+    expect(set(short).ok).toBe(true);
+  });
+});
+
+describe("path conflicts", () => {
+  test("same path, or one inside the other, in either direction, by whole segments", () => {
+    expect(findPathConflict(["a/b"], ["a"])).toEqual(["a/b", "a"]);
+    expect(findPathConflict(["a"], ["a/b"])).toEqual(["a", "a/b"]);
+    expect(findPathConflict(["a"], ["a"])).toEqual(["a", "a"]);
+    expect(findPathConflict(["x/y/z"], ["x"])).toEqual(["x/y/z", "x"]);
+    expect(findPathConflict(["ab"], ["a"])).toBeUndefined();
+    expect(findPathConflict(["a/b"], ["a/c"])).toBeUndefined();
+    expect(findPathConflict(["a/bc"], ["a/b"])).toBeUndefined();
+    expect(findPathConflict([], ["a"])).toBeUndefined();
   });
 });
 

@@ -9,7 +9,7 @@ import type { KeyObject } from "node:crypto";
 import { publicKeyFromRaw } from "../caller-key.ts";
 import { comparePaths } from "./pack.ts";
 import { MAX_OBJECT_BYTES, MAX_PLAIN_BYTES } from "./chunk.ts";
-import { checkDest, checkLinkTarget, checkRelPath } from "./paths.ts";
+import { checkDest, checkLinkTarget, checkRelPath, checkLinkSet, findPathConflict } from "./paths.ts";
 
 export const PLAN_TAG = "prime-push-plan-v1";
 export const MANIFEST_TAG = "prime-push-v1";
@@ -103,7 +103,7 @@ export type WireMode = 420 | 493 | null;
 /** `[chunkIndex, offset, length]` into the manifest's chunk table. */
 export type Part = [chunkIndex: number, offset: number, length: number];
 
-/** A plan entry: what the caller means to send. `sha256` is null only for a link or a directory. */
+/** A plan entry: what the caller means to send. `sha256` is null only for a directory; a link's is the hash of its target. */
 export interface PlanEntry {
   path: string;
   kind: EntryKind;
@@ -267,8 +267,14 @@ export function decodePlan(bytes: Uint8Array): Plan {
     if (!isInt(size, 0, LIMITS.fileBytes)) bad("an entry's size is out of range");
     if (kind === "f") {
       if (!isHex64(sha256)) bad("a file's sha256 is 64 hex digits");
-    } else if (sha256 !== null) bad("a link or directory has no sha256");
-    if (kind === "d" && size !== 0) bad("a directory has size 0");
+    } else if (kind === "l") {
+      // A link's size is the byte length of its target and its sha256 the hash of the target, as in the manifest.
+      if (!isHex64(sha256)) bad("a link's sha256 is the hash of its target");
+      if (mode !== null) bad("a link has no mode");
+    } else {
+      if (sha256 !== null || mode !== null) bad("a directory has no sha256 or mode");
+      if (size !== 0) bad("a directory has size 0");
+    }
     total += size as number;
     entries.push({ path: path as string, kind: kind as EntryKind, mode: mode as WireMode, size: size as number, sha256: sha256 as string | null });
   }
@@ -394,13 +400,19 @@ function manifestFromValue(v: unknown): Manifest {
       const verdict = checkLinkTarget(path as string, target);
       if (!verdict.ok) bad(`link ${JSON.stringify(path)}: ${verdict.reason}`);
       if (parts !== null) bad("a link has no parts");
-      if (sha256 !== null && !isHex64(sha256)) bad("a link's sha256");
+      if (mode !== null) bad("a link has no mode");
+      // A link's size is the byte length of its target, and its hash is the hash of the target's bytes: what `ifMatch` compares.
+      if (size !== Buffer.byteLength(target as string, "utf8")) bad("a link's size is not the length of its target");
+      if (sha256 !== sha256Hex(target as string)) bad("a link's sha256 is not the hash of its target");
     }
     entries.push({ path: path as string, kind: kind as "f" | "l", mode: mode as WireMode, size: size as number, sha256: sha256 as string | null, target: target as string | null, parts: checkedParts, ifMatch: ifMatchOf(ifMatch, force) });
   }
   if (nextNewChunk !== chunks.length) bad("a chunk is not used by any file");
   if (total > LIMITS.bytes) bad("the push is larger than the limit");
   checkPathSet(entries.map((e) => e.path), "entries");
+  const links = new Map(entries.filter((e) => e.kind === "l").map((e) => [e.path, e.target!] as const));
+  const set = checkLinkSet(links);
+  if (!set.ok) bad(set.reason);
 
   if (!Array.isArray(deletesRaw) || deletesRaw.length > LIMITS.entries) return bad("too many deletes");
   const deletes: ManifestDelete[] = [];
@@ -411,8 +423,8 @@ function manifestFromValue(v: unknown): Manifest {
   }
   checkPathSet(deletes.map((d) => d.path), "deletes");
   if (deletes.length > 0 && !del) bad("deletes without the delete flag");
-  const entryPaths = new Set(entries.map((e) => e.path));
-  for (const d of deletes) if (entryPaths.has(d.path)) bad("a path is both written and deleted");
+  const conflict = findPathConflict(entries.map((e) => e.path), deletes.map((d) => d.path));
+  if (conflict) bad(`${JSON.stringify(conflict[0])} is written and ${JSON.stringify(conflict[1])} is deleted: one is the same as or inside the other`);
 
   const manifest: Manifest = {
     fleet: fleet as string,
@@ -482,7 +494,7 @@ export function openManifestDoc(doc: Uint8Array): OpenedManifest {
   return { manifest, manifestBytes };
 }
 
-// ---- plan answer: the caller's checks (B1) -------------------------------------------------------
+// ---- plan answer: the caller's checks -------------------------------------------------------
 
 export const VERDICTS = ["new", "same", "changed", "ignored", "secret", "type-conflict", "invalid", "nested-repo"] as const;
 export type Verdict = (typeof VERDICTS)[number];
@@ -562,7 +574,6 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
     verdicts.push([index, verdict as Verdict, sha as string | null]);
   }
 
-  const entryPaths = new Set(ctx.plan.entries.map((e) => e.path));
   if (!Array.isArray(a.deletes)) return refusePlan("deletes");
   const seen = new Set<string>();
   const deletes: PlanAnswer["deletes"] = [];
@@ -571,11 +582,17 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
     const p = row[0];
     // Paths are relative to `dest`, so "under dest" is exactly "a valid relative path": no `..`, nothing absolute, no `.git`.
     if (!checkRelPath(p).ok) return refusePlan(`a delete is outside the destination: ${JSON.stringify(p)}`);
-    if (entryPaths.has(p)) return refusePlan("a delete is also one of the pushed entries");
     if (seen.has(p)) return refusePlan("a delete is listed twice");
     seen.add(p);
     deletes.push([p, row[1]]);
   }
+  for (const [p] of deletes) {
+    for (let slash = p.indexOf("/"); slash >= 0; slash = p.indexOf("/", slash + 1)) {
+      if (seen.has(p.slice(0, slash))) return refusePlan(`a delete is inside another delete: ${JSON.stringify(p)}`);
+    }
+  }
+  const clash = findPathConflict(ctx.plan.entries.map((e) => e.path), deletes.map((d) => d[0]));
+  if (clash) return refusePlan(`a delete is one of the pushed entries or is above or below one: ${JSON.stringify(clash[1])}`);
   return {
     v: 1,
     pushId: a.pushId as string,
@@ -590,7 +607,7 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
   };
 }
 
-// ---- projected size (M6) ----------------------------------------------------------------------------
+// ---- projected size ----------------------------------------------------------------------------
 
 /**
  * The estimate of the next whole-tree pack: the last whole size (sealed, compressed) plus the plaintext bytes of the new and changed files.
