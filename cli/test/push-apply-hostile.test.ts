@@ -1048,7 +1048,8 @@ describe("a space that does not say push1", () => {
     expect((await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } }))?.status).toBe("planned");
   });
 
-  test("has no inbox made and no agent file written, until it may", async () => {
+  // The inbox is never served on Windows (see the test of that), so there is no coming up to see.
+  test.skipIf(process.platform === "win32")("has no inbox made and no agent file written, until it may", async () => {
     const w = await world();
     w.offers = false;
     const channel = startPushChannel(w.loop, "test", { env: w.env, pollMs: 20 })!;
