@@ -106,6 +106,7 @@ export function scanInbox(stateDir: string, options: ScanOptions = {}): InboxSca
   const uid = "uid" in options ? options.uid : currentUid();
   const max = options.max ?? INBOX_BACKLOG_MAX;
   const dir = join(stateDir, PUSH_IN);
+  let inbox: { dev: number; ino: number };
   try {
     for (const d of [stateDir, dir]) {
       const st = lstatSync(d);
@@ -114,9 +115,26 @@ export function scanInbox(stateDir: string, options: ScanOptions = {}): InboxSca
         return out;
       }
     }
+    const st = lstatSync(dir);
+    inbox = { dev: Number(st.dev), ino: Number(st.ino) };
   } catch {
     return out;
   }
+  // The space may swap the directory for a link after it was checked: every file name below goes through the path, so before anything is removed the
+  // directory is looked at again, and the scan stops when it is not the one that was checked. (A removal is of a file whose name must match a job's.)
+  let swapped = false;
+  const inboxIsStill = (): boolean => {
+    if (swapped) return false;
+    try {
+      const now = lstatSync(dir);
+      if (now.isDirectory() && !now.isSymbolicLink() && Number(now.dev) === inbox.dev && Number(now.ino) === inbox.ino) return true;
+    } catch {
+      // gone
+    }
+    swapped = true;
+    out.skipped.push({ name: dir, reason: "was replaced while it was read" });
+    return false;
+  };
   let names: string[];
   try {
     names = readdirSync(dir).sort();
@@ -124,6 +142,7 @@ export function scanInbox(stateDir: string, options: ScanOptions = {}): InboxSca
     return out;
   }
   for (const name of names) {
+    if (swapped) break;
     if (!JOB_NAME.test(name)) continue;
     if (out.jobs.length >= max) {
       out.overflow = true;
@@ -133,6 +152,7 @@ export function scanInbox(stateDir: string, options: ScanOptions = {}): InboxSca
     const refuse = (reason: string): void => {
       out.skipped.push({ name, reason });
       try {
+        if (!inboxIsStill()) return;
         const st = lstatSync(file);
         if (!st.isDirectory()) unlinkSync(file);
       } catch {
@@ -153,6 +173,7 @@ export function scanInbox(stateDir: string, options: ScanOptions = {}): InboxSca
       refuse("too large");
       continue;
     }
+    if (!inboxIsStill()) break;
     let fd: number;
     try {
       fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | O_NONBLOCK);
@@ -182,6 +203,7 @@ export function scanInbox(stateDir: string, options: ScanOptions = {}): InboxSca
     if (text === undefined) continue;
     // Only the file that was read is removed.
     try {
+      if (!inboxIsStill()) continue;
       const after = lstatSync(file);
       if (!after.isFile() || after.dev !== before.dev || after.ino !== before.ino) {
         out.skipped.push({ name, reason: "changed after it was read" });

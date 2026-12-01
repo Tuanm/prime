@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { CALLER_REFUSED_CODE, parseCallSig } from "../src/caller-key.ts";
 import { IgnoreFilter } from "../src/fleet-ignore.ts";
-import { capsOfSpace, mayOfferPush, observeTaken, pushEnabled, startPushChannel } from "../src/fleet-push-host.ts";
+import { capsOfSpace, mayOfferPush, observeTaken, pushEnabled, startPushChannel, warmPushCaps } from "../src/fleet-push-host.ts";
 import { PUSH_CAP, MEMBER_CAPS, capsBody } from "../src/fleet-transport.ts";
 import { mergeFleetState, readFleetState, updateFleetState } from "../src/fleets.ts";
 import { parseCodeMcpArgs, toCodeMcpArgv } from "../src/code-mcp-options.ts";
@@ -175,19 +175,22 @@ describe("the whole channel: the tool server writes, the agent answers, the call
     }
   });
 
-  test("PRIME_FLEET_PUSH=off: the inbox is not served and the channel is not made", async () => {
+  test("PRIME_FLEET_PUSH=off: the inbox is not served and agent.json is not kept, but the engine that settles journals is there", async () => {
     const w = new PushWorld();
     worlds.push(w);
     process.env.PRIME_FLEET_PUSH = "off";
     expect(pushEnabled()).toBe(false);
-    expect(startPushChannel(w.loop, "test", { env: w.env })).toBeUndefined();
+    const channel = startPushChannel(w.loop, "test", { env: w.env });
+    expect(channel?.engine).toBeDefined();
     expect(existsSync(join(w.stateDir, PUSH_IN))).toBe(false);
+    expect(existsSync(join(w.secretDir, PUSH_OUT, "agent.json"))).toBe(false);
+    channel!.stop();
   });
 });
 
 describe("whether a space may say push1", () => {
   const podmanInfo = (map: unknown, rootless = true) => ({ host: { security: { rootless }, idMappings: { uidmap: map } } });
-  const base = { entrypoint: ENTRYPOINT_VERSION, entrypointNow: ENTRYPOINT_VERSION, rootful: false, uid: 1000 } as const;
+  const base = { entrypoint: ENTRYPOINT_VERSION, entrypointNow: ENTRYPOINT_VERSION, rootful: false, uid: 1000, platform: "linux" } as const;
 
   test("Apple's container is offered push on the caller signature alone; rootless podman only with the default map", () => {
     expect(mayOfferPush({ ...base, runtime: "apple" })).toEqual({ ok: true });
@@ -212,9 +215,35 @@ describe("whether a space may say push1", () => {
     expect(capsOfSpace({ space: {} })).not.toContain(PUSH_CAP);
     process.env.PRIME_FLEET_PUSH = "off";
     expect(capsOfSpace({ space: { ...apple.space }, runtime: apple.runtime })).not.toContain(PUSH_CAP);
-    expect(capsBody().caps).not.toContain(PUSH_CAP);
+    expect(capsBody(capsOfSpace({ space: { ...apple.space }, runtime: apple.runtime })).caps).not.toContain(PUSH_CAP);
     delete process.env.PRIME_FLEET_PUSH;
-    expect(capsBody().caps).toContain(PUSH_CAP);
+    // A bootstrap that does not name the capabilities of a space (a command's) never says push1.
+    expect(capsBody().caps).not.toContain(PUSH_CAP);
+    expect(capsBody(capsOfSpace({ space: { ...apple.space }, runtime: apple.runtime })).caps).toContain(PUSH_CAP);
+  });
+
+  test("podman on a platform other than Linux is not offered, whatever its map says", () => {
+    const info = podmanInfo([{ container_id: 0, host_id: 1000, size: 1 }]);
+    expect(mayOfferPush({ ...base, runtime: "podman", uid: 1000, podmanInfo: info, platform: "linux" }).ok).toBe(true);
+    expect(mayOfferPush({ ...base, runtime: "podman", uid: 1000, podmanInfo: info, platform: "darwin" }).ok).toBe(false);
+  });
+
+  test("podman is asked once, in the background, and what it said is used without waiting for it", async () => {
+    const loop = { space: { entrypoint: ENTRYPOINT_VERSION }, runtime: { kind: "podman" as const, bin: "podman" } };
+    let asked = 0;
+    let release: (v: unknown) => void = () => {};
+    const slow = (): Promise<unknown> => {
+      asked++;
+      return new Promise((r) => (release = r));
+    };
+    const first = warmPushCaps(loop, Date.now(), slow);
+    void warmPushCaps(loop, Date.now(), slow);
+    expect(asked).toBe(1);
+    expect(capsOfSpace(loop)).not.toContain(PUSH_CAP);
+    release(podmanInfo([{ container_id: 0, host_id: 1000, size: 1 }]));
+    await first;
+    await warmPushCaps(loop, Date.now(), slow);
+    expect(asked).toBe(1);
   });
 });
 

@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 
 import { keyIdOf as callerKeyId } from "./caller-key.ts";
 import { fetchHeadManifest, loadOrCreateKeyPair, loadOrCreateSignKey, manifestIdOf, publish, sinceWholeOf, withChain, type MemberPaths, type PublishResult, type PushRef } from "./fleet-agent.ts";
+import { writePushBlock } from "./fleet-push-block.ts";
 import { ownKeysOfFile } from "./fleet-callers-agent.ts";
 import { observeLedger, openSnapshotMeta, pushEntriesFrom, pushLedgerFrom, type PushEntry } from "./fleet-crypto.ts";
 import { PushEngine, x25519Secret, type PushEnv } from "./fleet-push-apply.ts";
@@ -18,14 +19,13 @@ import { FleetTrust } from "./fleet-trust.ts";
 import { metaBindingOf } from "./fleet-trust.ts";
 import { findSecrets, isAllowed, readAllow, secretPathReason } from "./fleet-secrets.ts";
 import { findNestedRepos, foldsCase, gitEnv, snapshot } from "./fleet-sync.ts";
-import { MEMBER_CAPS, PUSH_CAP, isDoubt, fetchHead, fetchIndex, fetchManifest, fetchRole, type FleetCredentials, type FleetHead } from "./fleet-transport.ts";
+import { CHUNKED_BYTES_MAX, MEMBER_CAPS, PUSH_CAP, isDoubt, fetchHead, fetchIndex, fetchManifest, fetchRole, type FleetCredentials, type FleetHead } from "./fleet-transport.ts";
 import { readFleetState, recordPublished, updateFleetState, writeFleetState, type FleetMemberState } from "./fleets.ts";
 import { AGENT_BEAT_MS, Outbox, PushAdmission, currentUid, ensureHostDir, podmanUidMap, scanInbox, PUSH_IN } from "./push/agent-channel.ts";
 import { PushGateway } from "./push/gateway.ts";
-import { ENTRYPOINT_VERSION, podmanInfoJson, spaceStateDir, type RuntimeInfo } from "./spaces.ts";
+import { ENTRYPOINT_VERSION, podmanInfoJsonAsync, spaceStateDir, type RuntimeInfo } from "./spaces.ts";
 
 const exec = promisify(execFile);
-const DEFAULT_CHUNKED_LIMIT = 4 * 1024 * 1024 * 1024;
 
 /** One at a time, in the order asked: what writes a member's store and its work tree does not interleave. */
 export class Mutex {
@@ -173,12 +173,16 @@ export function makePushEnv(loop: PushLoop, version: string, overrides: Partial<
       const r = await roleNow();
       let lastWholeBytes = state().sinceWhole?.wholeBytes ?? 0;
       if (lastWholeBytes === 0) {
-        const entries = await fetchIndex(creds, fleet, 0).catch(() => null);
-        lastWholeBytes = (entries ? sinceWholeOf(entries)?.wholeBytes : undefined) ?? 0;
+        // What the whole tree weighs is not guessed: a fleet that cannot say makes the push wait, not pass a check it did not make.
+        const entries = await fetchIndex(creds, fleet, 0);
+        if (entries === null) throw new Error("the fleet's index could not be read");
+        lastWholeBytes = sinceWholeOf(entries)?.wholeBytes ?? 0;
       }
-      return { lastWholeBytes, chunkedLimit: r?.chunkedLimit ?? DEFAULT_CHUNKED_LIMIT };
+      // A gateway that does not say its limit is held to the largest one there is.
+      return { lastWholeBytes, chunkedLimit: r?.chunkedLimit ?? CHUNKED_BYTES_MAX };
     },
     foldsCase: () => foldsCase(paths.work),
+    onBlock: (block) => writePushBlock(paths.keyFile, block),
     close: () => ignore.close(),
     ...overrides,
   };
@@ -247,6 +251,8 @@ export interface PushCapInput {
   /** `podman info --format json`, parsed, when the runtime is podman. */
   podmanInfo?: unknown;
   uid: number | undefined;
+  /** The platform the agent runs on (default: this one): podman on macOS runs in a virtual machine whose mapping is not the one checked here. */
+  platform?: string;
 }
 
 /**
@@ -260,6 +266,7 @@ export function mayOfferPush(i: PushCapInput): { ok: true } | { ok: false; reaso
   if (i.rootful) return { ok: false, reason: "push is not supported in rootful spaces" };
   if (i.runtime === "apple") return { ok: true };
   if (i.runtime === "podman") {
+    if ((i.platform ?? process.platform) !== "linux") return { ok: false, reason: "push is not supported on podman outside Linux (its machine is a virtual one)" };
     if (i.uid === undefined) return { ok: false, reason: "push needs podman's default rootless mapping (container root = your user)" };
     const verdict = podmanUidMap(i.podmanInfo, i.uid);
     return verdict.ok ? { ok: true } : { ok: false, reason: "push needs podman's default rootless mapping (container root = your user): " + verdict.reason };
@@ -275,23 +282,30 @@ export interface PushChannel {
 }
 
 /**
- * Start serving a space's inbox: the host makes `push-in` (private, owned by the agent's user), watches it with a one-second poll behind, and
- * keeps `push-out/agent.json` fresh. The jobs are handled concurrently with the space's rounds (the engine serialises what writes).
+ * The agent's side of a space's pushes: the engine, which settles the space's journals whatever else is true (a `written` push is never published
+ * without its ledger entry, and a `writing` one is put back, with the channel off or not), and, when push is on and the inbox can be made, the
+ * channel: the host makes `push-in` (private, owned by the agent's user), watches it with a one-second poll behind, and keeps `push-out/agent.json`
+ * fresh. The jobs are handled concurrently with the space's rounds (the engine serialises what writes).
  */
 export function startPushChannel(loop: PushLoop, version: string, options: { env?: PushEnv; pollMs?: number; wake?: () => void } = {}): PushChannel | undefined {
   const secretDir = loop.space.secret_dir;
-  if (!secretDir || !pushEnabled()) return undefined;
+  if (!secretDir) return undefined;
   const stateDir = spaceStateDir(secretDir);
   const env = options.env ?? makePushEnv(loop, version);
-  try {
-    ensureHostDir(join(stateDir, PUSH_IN));
-  } catch (err) {
-    env.log(`push is off for this space: ${err instanceof Error ? err.message : String(err)}`);
-    return undefined;
-  }
   const admission = new PushAdmission(loop.fleet, loop.creds.deviceId);
   const outbox = new Outbox(secretDir);
   const engine = new PushEngine(env, admission, { outbox });
+  void engine.recover().catch((err) => env.log(`push: recovery: ${err instanceof Error ? err.message : String(err)}`));
+  let serving = pushEnabled();
+  if (serving) {
+    try {
+      ensureHostDir(join(stateDir, PUSH_IN));
+    } catch (err) {
+      env.log(`push is off for this space (its journals are still settled): ${err instanceof Error ? err.message : String(err)}`);
+      serving = false;
+    }
+  }
+  if (!serving) return { engine, stop: () => env.close?.() };
   let scanning = false;
   const inflight = new Set<Promise<void>>();
   const scan = (): void => {
@@ -326,7 +340,6 @@ export function startPushChannel(loop: PushLoop, version: string, options: { env
   } catch {
     // The poll covers it.
   }
-  void engine.recover().catch((err) => env.log(`push: recovery: ${err instanceof Error ? err.message : String(err)}`));
   return {
     engine,
     stop: () => {
@@ -337,30 +350,46 @@ export function startPushChannel(loop: PushLoop, version: string, options: { env
   };
 }
 
-const OFFER_CACHE_MS = 60_000;
-const offered = new WeakMap<object, { at: number; push: boolean }>();
+const PODMAN_INFO_TTL_MS = 10 * 60_000;
+const podmanSeen = new WeakMap<object, { at: number; info: unknown }>();
+const podmanAsking = new WeakMap<object, Promise<void>>();
+
+/**
+ * Ask podman what its uid map is, without holding anything up: one question at a time per space, never more than once in ten minutes, and the answer
+ * that is already there is used while a new one is on its way. The first caller can wait for it (`await`); the heartbeat never has to.
+ */
+export function warmPushCaps(loop: { space: object; runtime?: RuntimeInfo | undefined }, now: number = Date.now(), ask: () => Promise<unknown> = podmanInfoJsonAsync): Promise<void> {
+  if (loop.runtime?.kind !== "podman" || !pushEnabled()) return Promise.resolve();
+  const seen = podmanSeen.get(loop.space);
+  if (seen && now - seen.at < PODMAN_INFO_TTL_MS) return Promise.resolve();
+  const running = podmanAsking.get(loop.space);
+  if (running) return running;
+  const p = ask()
+    .then((info) => void podmanSeen.set(loop.space, { at: Date.now(), info }))
+    .catch(() => void podmanSeen.set(loop.space, { at: Date.now(), info: undefined }))
+    .finally(() => void podmanAsking.delete(loop.space));
+  podmanAsking.set(loop.space, p);
+  // A stale answer is used meanwhile.
+  return seen ? Promise.resolve() : p;
+}
 
 /**
  * The capabilities a space's member says each time it takes a place: every one this build has, and `push1` only when this space can honestly
- * offer it (`mayOfferPush`). Whether it can is kept for a minute, as `podman info` is not asked at every beat.
+ * offer it (`mayOfferPush`). Podman's answer is the one `warmPushCaps` kept (none yet: not offered), so this never waits for a process.
  */
-export function capsOfSpace(loop: { space: { entrypoint?: number }; runtime?: RuntimeInfo | undefined }, now: number = Date.now()): readonly string[] {
-  let hit = offered.get(loop.space);
-  if (!hit || now - hit.at >= OFFER_CACHE_MS) {
-    let push = false;
-    if (pushEnabled()) {
-      const kind = loop.runtime?.kind;
-      push = mayOfferPush({
-        runtime: kind === "apple" || kind === "podman" || kind === "docker" ? kind : "other",
-        entrypoint: loop.space.entrypoint,
-        entrypointNow: ENTRYPOINT_VERSION,
-        rootful: false,
-        ...(kind === "podman" ? { podmanInfo: podmanInfoJson() } : {}),
-        uid: currentUid(),
-      }).ok;
-    }
-    hit = { at: now, push };
-    offered.set(loop.space, hit);
+export function capsOfSpace(loop: { space: { entrypoint?: number }; runtime?: RuntimeInfo | undefined }): readonly string[] {
+  let push = false;
+  if (pushEnabled()) {
+    const kind = loop.runtime?.kind;
+    void warmPushCaps(loop);
+    push = mayOfferPush({
+      runtime: kind === "apple" || kind === "podman" || kind === "docker" ? kind : "other",
+      entrypoint: loop.space.entrypoint,
+      entrypointNow: ENTRYPOINT_VERSION,
+      rootful: false,
+      ...(kind === "podman" ? { podmanInfo: podmanSeen.get(loop.space)?.info } : {}),
+      uid: currentUid(),
+    }).ok;
   }
-  return hit.push ? MEMBER_CAPS : MEMBER_CAPS.filter((c) => c !== PUSH_CAP);
+  return push ? MEMBER_CAPS : MEMBER_CAPS.filter((c) => c !== PUSH_CAP);
 }

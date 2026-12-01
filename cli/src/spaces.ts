@@ -244,6 +244,23 @@ export function podmanInfoJson(): unknown {
   }
 }
 
+/** The same, without holding the process: for what runs on a timer (the agent's heartbeat). Gives up after `timeoutMs`; undefined when podman cannot say. */
+export async function podmanInfoJsonAsync(timeoutMs = 10_000): Promise<unknown> {
+  try {
+    const proc = Bun.spawn({ cmd: ["podman", "info", "--format", "json"], stdout: "pipe", stderr: "ignore", stdin: "ignore", env: podmanEnv() });
+    const timer = setTimeout(() => proc.kill(), timeoutMs);
+    try {
+      const out = await new Response(proc.stdout).text();
+      if ((await proc.exited) !== 0) return undefined;
+      return JSON.parse(out);
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 function dockerReachable(): boolean {
   return exec("docker", ["info"], 20_000).code === 0;
 }

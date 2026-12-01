@@ -52,7 +52,11 @@ export function plainText(text: string, max = 400): string {
 }
 
 /** The part of a bootstrap body that says what the member can do: nothing at all while it can do nothing more. */
-export function capsBody(caps: readonly string[] = MEMBER_CAPS.filter((c) => c !== PUSH_CAP || (process.env.PRIME_FLEET_PUSH ?? "").trim().toLowerCase() !== "off")): { caps?: string[] } {
+/**
+ * `push1` is left out unless the caller names it: only the agent's own space can say it honestly (its runtime and entrypoint were looked at, see
+ * `capsOfSpace`), and a bootstrap from a command, or from a space that cannot take a push, must not advertise it.
+ */
+export function capsBody(caps: readonly string[] = MEMBER_CAPS.filter((c) => c !== PUSH_CAP)): { caps?: string[] } {
   return caps.length > 0 ? { caps: [...caps] } : {};
 }
 

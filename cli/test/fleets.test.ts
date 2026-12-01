@@ -345,7 +345,8 @@ describe("what a member says it can do", () => {
   test("this build says what it reads beyond the first form of the wire, and a list is said as it is", async () => {
     const { MEMBER_CAPS, capsBody, fleetHas } = await import("../src/fleet-transport");
     expect(MEMBER_CAPS).toEqual(["meta2", "inline", "chunks", "epoch", "invite1", "push1"]);
-    expect(capsBody()).toEqual({ caps: ["meta2", "inline", "chunks", "epoch", "invite1", "push1"] });
+    expect(capsBody()).toEqual({ caps: ["meta2", "inline", "chunks", "epoch", "invite1"] });
+    expect(capsBody(MEMBER_CAPS)).toEqual({ caps: ["meta2", "inline", "chunks", "epoch", "invite1", "push1"] });
     expect(capsBody([])).toEqual({});
     expect(capsBody(["meta2", "inline"])).toEqual({ caps: ["meta2", "inline"] });
     expect(fleetHas({ fleetCaps: ["meta2"] }, "meta2")).toBe(true);
@@ -377,7 +378,7 @@ describe("what a member says it can do", () => {
       (globalThis as { fetch: unknown }).fetch = real;
       caps.pop();
     }
-    expect(sent).toEqual([{ seals: true, caps: ["meta2", "inline", "chunks", "epoch", "invite1", "push1", "test1"] }]);
+    expect(sent).toEqual([{ seals: true, caps: ["meta2", "inline", "chunks", "epoch", "invite1", "test1"] }]);
   });
 
   test("`prime fleets sync` says what the fleet asks for when it needs an update, with nothing a terminal would act on", async () => {
@@ -488,7 +489,7 @@ describe("taking a place in the fleet", () => {
     } finally {
       (globalThis as { fetch: unknown }).fetch = real;
     }
-    expect(sent).toEqual({ seals: true, caps: ["meta2", "inline", "chunks", "epoch", "invite1", "push1"] });
+    expect(sent).toEqual({ seals: true, caps: ["meta2", "inline", "chunks", "epoch", "invite1"] });
   });
 });
 
