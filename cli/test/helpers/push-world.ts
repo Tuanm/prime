@@ -358,7 +358,12 @@ export class PushWorld {
   close(): void {
     this.env.close?.();
     (globalThis as { __restoreFetch?: () => void }).__restoreFetch?.();
-    rmSync(this.root, { recursive: true, force: true });
+    try {
+      rmSync(this.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } catch (err) {
+      // Windows holds a directory while a process that was stopped a moment ago lets go of it; the temp directory is the system's to clean.
+      if (process.platform !== "win32") throw err;
+    }
   }
 }
 

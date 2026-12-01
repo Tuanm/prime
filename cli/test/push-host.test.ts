@@ -209,7 +209,8 @@ describe("whether a space may say push1", () => {
     expect(mayOfferPush({ ...base, runtime: "podman", uid: undefined, podmanInfo: podmanInfo([{ container_id: 0, host_id: 1000, size: 1 }]) }).ok).toBe(false);
   });
 
-  test("a space's capabilities carry push1 only when it may, and the kill switch takes it out of every ask", () => {
+  // Nothing is offered on Windows (see the test below), so what this asks for is the other platforms'.
+  test.skipIf(process.platform === "win32")("a space's capabilities carry push1 only when it may, and the kill switch takes it out of every ask", () => {
     const apple = { space: { entrypoint: ENTRYPOINT_VERSION }, runtime: { kind: "apple" as const, bin: "container" } };
     expect(capsOfSpace({ space: { ...apple.space }, runtime: apple.runtime })).toEqual(MEMBER_CAPS);
     expect(capsOfSpace({ space: { entrypoint: 1 }, runtime: apple.runtime })).not.toContain(PUSH_CAP);
