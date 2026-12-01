@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { keyIdOf as callerKeyIdOf, type CallerEntry } from "./caller-key.ts";
 import { callersOfRoster } from "./fleet-callers.ts";
 import { keyIdOf, ledgerRefuses, LedgerFullError, carryPushes, pushEntryProblem, PUSH_LEDGER_GRACE_MS, PUSH_LEDGER_MAX, type PushEntry, type PushLedgerState } from "./fleet-crypto.ts";
-import type { PushRef, PublishResult } from "./fleet-agent.ts";
+import { EmptyTreeRefusedError, type PushRef, type PublishResult } from "./fleet-agent.ts";
 import { liveMembers, type VerifiedRoster } from "./fleet-roster.ts";
 import { PublishAmbiguousError, PublishFencedError, PublishPostponed, SnapshotTooBigError, type FleetHead } from "./fleet-transport.ts";
 import { sealAnswer, type AnswerBinding, type AnswerBody } from "./push/answer.ts";
@@ -1013,6 +1013,17 @@ export class PushEngine {
       }
       const pre = await this.env.treeNow();
       const prePaths = await this.env.treePaths(pre);
+      // The agent never publishes an empty work tree over a fleet that holds files (see `EmptyTreeRefusedError`): a push that would leave nothing
+      // (it deletes everything there is) is refused here, before anything is written, and not found out at the publish.
+      if (prePaths.size > 0) {
+        const gone = new Set(items.filter((i) => i.kind === "x").map((i) => i.rel));
+        const added = items.filter((i) => i.kind !== "x" && !prePaths.has(i.rel)).length;
+        const left = [...prePaths].filter((p) => !gone.has(p)).length + added;
+        if (left === 0 && (await this.env.trackedUnder("")).length > 0) {
+          this.purgeStaging(s.pushId);
+          return failed(fail("refused", "limits", { reason: "the push would leave the work tree empty: the agent does not publish an empty tree over a fleet that holds files" }));
+        }
+      }
       const ref = refOf(manifest);
       const journal: Journal = {
         v: 1,
@@ -1163,6 +1174,12 @@ export class PushEngine {
     if (err instanceof SnapshotTooBigError) {
       if (!(await this.undo(journal))) await fail("refused", "host-write-anomaly");
       else await fail("refused", "snapshot-too-big", err.sizes ? { projected: { wholeBytes: err.sizes.bytes, limit: err.sizes.limit } } : undefined);
+      return;
+    }
+    if (err instanceof EmptyTreeRefusedError) {
+      // Nothing of the push is kept: the work tree is put back, and the push is refused as the check before the write would have.
+      if (!(await this.undo(journal))) await fail("refused", "host-write-anomaly");
+      else await fail("refused", "limits", { reason: "the push would leave the work tree empty: the agent does not publish an empty tree over a fleet that holds files" });
       return;
     }
     if (err instanceof LedgerFullError) {

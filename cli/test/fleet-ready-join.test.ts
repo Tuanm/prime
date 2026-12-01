@@ -436,6 +436,26 @@ describe("a push that holds a space is said by `prime fleets status`", () => {
     await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
     expect(said()).not.toContain("PUSH HELD");
   });
+
+  test("★ a blocked publish and a hold for a push at once: both are said, and the hold is said to win the lease", async () => {
+    const { fleet, code } = await fleetWithInvite();
+    const { m, keyFile } = memberMachine(fleet);
+    useAgentReadiness(manager().deps);
+    await join_(m, code);
+    recordPublishFailure(keyFile, { reason: "failing", message: "the gateway said no", since: Date.now() - 3600_000, rounds: 9 });
+    writePushBlock(keyFile, { reason: "ledger-full", detail: "the fleet's push ledger is full", pushId: "r".repeat(22) });
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    const text = said();
+    expect(text).toContain("PUBLISH BLOCKED");
+    expect(text).toContain("PUSH HELD");
+    expect(text).toContain("the hold wins");
+    // Once only the hold is left, the line about the lease is not said.
+    clearPublishFailure(keyFile);
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    expect(said()).not.toContain("the hold wins");
+  });
 });
 
 describe("a machine that only calls the fleet", () => {

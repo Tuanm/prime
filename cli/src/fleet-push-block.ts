@@ -59,10 +59,10 @@ export function pushBlockHint(note: PushBlockNote, fleet: string, space: string)
     case "journal-unreadable":
       return "the journal of a push cannot be read; look at the push directory of this member, then: " + clear + " --discard";
     case "invalid-entry":
-      return "the push cannot be listed in the fleet's ledger: the clocks of the caller and of this member are to agree within 10 minutes (fix the time of the device that is ahead). It clears by itself when the clocks agree";
+      return "the push cannot be listed in the fleet's ledger: the clocks of the caller and of this member are to agree within 10 minutes (fix the time of the device that is ahead). It clears by itself when the clocks agree. The space gives up its place in the fleet after ten minutes so that another member can take over";
     case "ledger-full":
-      return "the fleet's push ledger is full; it clears by itself as pushes expire (a day at most) and the push is published then";
+      return "the fleet's push ledger is full; it clears by itself as pushes expire (a day at most) and the push is published then. The space gives up its place in the fleet after ten minutes so that another member can take over";
     case "unresolved":
-      return "the fleet could not be asked what became of the push; it is asked again every round and the hold clears by itself";
+      return "the fleet could not be asked what became of the push; it is asked again every round and the hold clears by itself. The space gives up its place in the fleet after ten minutes so that another member can take over";
   }
 }

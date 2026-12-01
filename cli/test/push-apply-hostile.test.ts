@@ -12,6 +12,7 @@ import { holdForPush, PUSH_HOLD_LEASE_MS, type SpaceLoop } from "../src/fleet-da
 import { readPushBlock } from "../src/fleet-push-block.ts";
 import { anomalies, clearHeldPush } from "../src/fleet-push-resolve.ts";
 import { startPushChannel } from "../src/fleet-push-host.ts";
+import { EmptyTreeRefusedError } from "../src/fleet-agent.ts";
 import { PublishAmbiguousError, PublishFencedError, PublishPostponed } from "../src/fleet-transport.ts";
 import { listJournals, lookAt, pushDir, readJournal, writeJournal } from "../src/push/apply-fs.ts";
 import { writePushBlock } from "../src/fleet-push-block.ts";
@@ -1077,6 +1078,28 @@ describe("clearing a push when the journals cannot all be looked at", () => {
     writeFileSync(broken, "{not json");
     expect((await clearHeldPush(w.gitDir, w.work, y.b.pushId, { keyFile: w.paths.keyFile })).done).toBe("rolled-back");
     expect(readPushBlock(w.paths.keyFile)).toBeDefined();
+  });
+});
+
+describe("a push and the empty tree", () => {
+  test("a push that would leave the work tree empty over a fleet that holds files is refused before anything is written", async () => {
+    const w = await world({ "README.md": "hello\n" });
+    const { done } = await w.push([], { delete: true, deletes: [{ path: "README.md", ifMatch: sha256Hex("hello\n") }] });
+    expect(done).toMatchObject({ status: "refused", code: "limits" });
+    expect(w.read("README.md")).toBe("hello\n");
+    expect(phases(w)).toEqual([]);
+    expect(w.gateway.head?.seq).toBe(1);
+  });
+
+  test("a publish that the agent refuses as an empty tree puts the files back and refuses the push", async () => {
+    const w = await world();
+    w.env.publish = async () => {
+      throw new EmptyTreeRefusedError("the work dir is empty", 3);
+    };
+    const { done } = await w.push([{ path: "a.txt", content: "a\n" }]);
+    expect(done).toMatchObject({ status: "refused", code: "limits" });
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+    expect(phases(w)).toEqual([]);
   });
 });
 

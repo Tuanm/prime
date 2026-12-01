@@ -1589,6 +1589,8 @@ export async function holdForPush(loop: SpaceLoop, held: { reason: string; detai
   loop.primary = false;
   loop.claim = false;
   loop.callersWriter?.update(false);
+  // The place is given up: a publish that was blocked belonged to the one that holds it (the hold is what `prime fleets status` says from here).
+  noteNoLongerPrimary(loop);
   report("push: this space gave up its place in the fleet so that another member can take over; it asks again when the hold is over");
 }
 
@@ -1649,7 +1651,7 @@ export interface SpaceLoop {
   /** A round, a catch-up and the write and publish of a push do not interleave: each runs holding this. */
   exclusive?: Mutex;
   /** Told of each snapshot this member published outside a round (a push): what a checkpoint says it holds. */
-  onPublished?: (result: { seq: number; manifestKey: string }) => void;
+  onPublished?: (result: { seq: number; manifestKey: string; treeSize?: Parameters<typeof recordHeadroom>[1] | undefined }) => void;
   /** Told of each snapshot taken into the store (the push engine's catch-up goes through the same notice as a round's). */
   noteTaken?: (p: { seq: number; manifestHash?: string; pushes?: PushEntry[] | null | undefined }) => void;
   /** When it last took a place in the fleet. */
@@ -2606,6 +2608,8 @@ function logLines(loop: SpaceLoop, lines: string[]): void {
 export function notePublishFailure(loop: SpaceLoop, err: unknown): void {
   if (loop.publishTried !== true || !loop.primary) return;
   if (err instanceof PublishPostponed || err instanceof PublishFencedError) return;
+  // A full push ledger holds the space for a push (see the push engine, `prime fleets status`): it is that hold that is said, not a publish that fails.
+  if (err instanceof LedgerFullError) return;
   const message = err instanceof Error ? err.message : String(err);
   // The run of failures: when it began and how long it is, whichever failure writes the record first.
   loop.publishFailedSince ??= Date.now();
@@ -2632,6 +2636,16 @@ export function notePublishFailure(loop: SpaceLoop, err: unknown): void {
     return;
   }
   if (loop.publishFailures >= FAILING_ROUNDS) logLines(loop, recordPublishFailure(loop.paths.keyFile, { reason: "failing", message, ...run }));
+}
+
+/**
+ * A push's publish went through outside a round: the snapshot is the member's checkpoint, and it carried the whole tree, so what was blocked is published with
+ * it (the block ends) and its size is looked at as a round's is. A push that fails does none of this: it follows its own outcomes, and never says a publish is blocked.
+ */
+export function notePushPublished(loop: SpaceLoop, r: { seq: number; manifestKey: string; treeSize?: Parameters<typeof recordHeadroom>[1] | undefined }): void {
+  if (r.manifestKey !== "") noteHeld(loop, r.seq, manifestIdOf(r.manifestKey));
+  notePublished(loop);
+  if (r.treeSize) logLines(loop, recordHeadroom(loop.paths.keyFile, r.treeSize));
 }
 
 /** The member's changes are published (or there is nothing left that is not): a block that was recorded ends, and the log says so. */
@@ -2847,9 +2861,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
     });
     loop.exclusive = new Mutex();
     loop.noteTaken = (p) => noteTaken(loop, p);
-    loop.onPublished = (r) => {
-      if (r.manifestKey !== "") noteHeld(loop, r.seq, manifestIdOf(r.manifestKey));
-    };
+    loop.onPublished = (r) => notePushPublished(loop, r);
     loops.set(name, loop);
     // The heartbeat runs on its own clock, not as a step of the round: a round
     // that spends a minute pulling a large pack would otherwise let the place

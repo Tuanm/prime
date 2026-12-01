@@ -5,7 +5,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { claimPlace, heartbeat, round } from "../src/fleet-daemon.ts";
+import { claimPlace, heartbeat, holdForPush, notePublishFailure, notePushPublished, PUSH_HOLD_LEASE_MS, round } from "../src/fleet-daemon.ts";
+import { FAILING_ROUNDS, readPublishNotes, recordPublishFailure } from "../src/fleet-publish-notes.ts";
 import { LedgerFullError, PUSH_LEDGER_MAX } from "../src/fleet-crypto.ts";
 import { updateFleetState } from "../src/fleets.ts";
 import { listJournals, readJournal, writeJournal } from "../src/push/apply-fs.ts";
@@ -234,3 +235,80 @@ describe("a round with a push that was written and not published", () => {
     });
   });
 });
+
+describe("a push beside a publish that is blocked", () => {
+  const ledgerFull = () => new LedgerFullError("the ledger is full");
+
+  test("a round that is held for a push is not a publish that fails, and a ledger that is full is the push's hold, not a failing publish", async () => {
+    const { w } = await writtenPush();
+    w.env.headLedger = async () => {
+      throw new Error("the gateway cannot be reached");
+    };
+    const loop = loopOf(w);
+    loop.publishTried = false;
+    await round(loop, { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, () => undefined);
+    expect(loop.publishTried).toBe(false);
+    // The round's publish that the ledger refused is thrown to the loop, which counts failures: this one is not counted, however often.
+    loop.publishTried = true;
+    for (let i = 0; i < FAILING_ROUNDS + 2; i++) notePublishFailure(loop, ledgerFull());
+    expect(readPublishNotes(w.paths.keyFile).blocked).toBeUndefined();
+    expect(loop.publishFailures ?? 0).toBe(0);
+    // Any other error still counts.
+    for (let i = 0; i < FAILING_ROUNDS; i++) notePublishFailure(loop, new Error("the gateway said no"));
+    expect(readPublishNotes(w.paths.keyFile).blocked?.reason).toBe("failing");
+  });
+
+  test("the publish of a push is a success of the member's publishing: a block ends with it", async () => {
+    const w = new PushWorld();
+    worlds.push(w);
+    await w.firstSnapshot();
+    const loop = loopOf(w);
+    recordPublishFailure(w.paths.keyFile, { reason: "failing", message: "the gateway said no", since: Date.now() - 60_000, rounds: 3 });
+    loop.publishFailures = 3;
+    loop.onPublished = (r: Parameters<typeof notePushPublished>[1]) => notePushPublished(loop, r);
+    // The engine's own publish records through the loop, as it does in the agent.
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    const planned = await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    expect(planned?.status).toBe("planned");
+    Object.assign(w.loop, { onPublished: loop.onPublished });
+    expect(readPublishNotes(w.paths.keyFile).blocked).toBeDefined();
+    await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } });
+    expect((await w.settle(b))?.status).toBe("published");
+    expect(readPublishNotes(w.paths.keyFile).blocked).toBeUndefined();
+    expect(loop.publishFailures).toBe(0);
+  });
+
+  test("a push that fails never says a publish is blocked: it follows its own outcomes", async () => {
+    const w = new PushWorld();
+    worlds.push(w);
+    await w.firstSnapshot();
+    const { PublishFencedError, SnapshotTooBigError } = await import("../src/fleet-transport.ts");
+    for (const err of [new PublishFencedError("another primary"), new SnapshotTooBigError("too big", { bytes: 10, limit: 5 })]) {
+      w.env.publish = async () => {
+        throw err;
+      };
+      const { done } = await w.push([{ path: "a" + Math.random().toString(36).slice(2, 6) + ".txt", content: "a\n" }]);
+      expect(["retry", "refused"]).toContain(done?.status ?? "");
+      expect(readPublishNotes(w.paths.keyFile).blocked).toBeUndefined();
+    }
+  });
+
+  test("when the hold has lasted ten minutes the space gives up the lease and a blocked publish with it: the hold is what is said", async () => {
+    const w = new PushWorld();
+    worlds.push(w);
+    await w.firstSnapshot();
+    const loop = loopOf(w);
+    recordPublishFailure(w.paths.keyFile, { reason: "failing", message: "the gateway said no", since: Date.now() - 3600_000, rounds: 9 });
+    loop.publishFailures = 9;
+    const said: string[] = [];
+    const t0 = Date.now();
+    await holdForPush(loop, { reason: "host-write-anomaly", detail: "x" }, (m) => void said.push(m), t0);
+    expect(loop.primary).toBe(true);
+    expect(readPublishNotes(w.paths.keyFile).blocked).toBeDefined();
+    await holdForPush(loop, { reason: "host-write-anomaly", detail: "x" }, (m) => void said.push(m), t0 + PUSH_HOLD_LEASE_MS + 1);
+    expect(loop.primary).toBe(false);
+    expect(readPublishNotes(w.paths.keyFile).blocked).toBeUndefined();
+    expect(said.join("\n")).toContain("gave up its place");
+  });
+});
+

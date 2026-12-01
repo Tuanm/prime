@@ -1548,6 +1548,8 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
     ctx.out("");
     ctx.out(red("PUSH HELD") + "  " + held.note.reason + ": " + held.note.detail + (held.note.pushId ? dim("  (push " + held.note.pushId + ", since " + new Date(held.note.since).toISOString() + ")") : ""));
     ctx.out(dim("  " + held.hint));
+    // Both can be true: a blocked publish keeps the lease, but a space held for a push gives it up after ten minutes, and that wins.
+    if (publish?.notes.blocked !== undefined) ctx.out(dim("  this space also has a blocked publish above: the hold wins, and the space gives up the lease after ten minutes (the unpublished changes stay in its work tree)"));
   }
 }
 
