@@ -1,0 +1,124 @@
+// What the agent's round does about pushes: it settles journals first, holds itself while one cannot be settled, and publishes what a push wrote
+// together with the push's ref, recording the ledger that comes back.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { round } from "../src/fleet-daemon.ts";
+import { LedgerFullError, PUSH_LEDGER_MAX } from "../src/fleet-crypto.ts";
+import { updateFleetState } from "../src/fleets.ts";
+import { listJournals } from "../src/push/apply-fs.ts";
+import { PushWorld } from "./helpers/push-world.ts";
+import { applyTestTimeout } from "./setup";
+
+applyTestTimeout();
+
+const worlds: PushWorld[] = [];
+afterEach(() => {
+  for (const w of worlds.splice(0)) w.close();
+});
+
+async function writtenPush(): Promise<{ w: PushWorld; pushId: string }> {
+  const w = new PushWorld();
+  worlds.push(w);
+  await w.firstSnapshot();
+  w.env.hooks = {
+    afterWrite: () => {
+      throw new Error("the agent was killed");
+    },
+  };
+  const { b } = await w.push([{ path: "a.txt", content: "a\n" }]);
+  w.env.hooks = undefined;
+  return { w, pushId: b.pushId };
+}
+
+function loopOf(w: PushWorld) {
+  // What a round reads of a space; the agent's own type is not exported whole.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const loop: any = {
+    ...w.loop,
+    space: { secret_dir: w.secretDir },
+    dirty: true,
+    claim: false,
+    claimAt: 0,
+    headDirty: false,
+    lastHeadCheck: 0,
+    lastPublish: 0,
+    lastCheck: 0,
+    primary: true,
+    lastBootstrap: Date.now(),
+    timing: {},
+    paused: false,
+    events: { connected: true },
+    push: { engine: w.engine, stop() {} },
+  };
+  return loop;
+}
+
+describe("a round with a push that was written and not published", () => {
+  test("publishes the push's ref with its snapshot, records the ledger, and settles the journal", async () => {
+    const { w, pushId } = await writtenPush();
+    expect(listJournals(w.gitDir).journals.map((j) => j.phase)).toEqual(["written"]);
+    const said: string[] = [];
+    await round(loopOf(w), { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
+    expect(said.join("\n")).toContain("published 2");
+    expect(w.gateway.head!.seq).toBe(2);
+    expect(w.state().pushLedger?.pushes.map((e) => [e[0], e[1]])).toEqual([[pushId, 2]]);
+    expect(listJournals(w.gitDir).journals).toEqual([]);
+    expect(w.read("a.txt")).toBe("a\n");
+  });
+
+  test("a space whose journal cannot be settled holds its round: nothing is snapshotted or published", async () => {
+    const { w } = await writtenPush();
+    w.env.headLedger = async () => {
+      throw new Error("the gateway cannot be reached");
+    };
+    const said: string[] = [];
+    writeFileSync(join(w.work, "later.txt"), "later\n");
+    await round(loopOf(w), { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
+    expect(said.join("\n")).toContain("rounds are held");
+    expect(w.gateway.head!.seq).toBe(1);
+    expect(listJournals(w.gitDir).journals.map((j) => j.phase)).toEqual(["written"]);
+  });
+
+  test("a publish that the ledger has no room for holds the space, and the files stay", async () => {
+    const { w, pushId } = await writtenPush();
+    const loop = loopOf(w);
+    const now = Date.now();
+    const full = Array.from({ length: PUSH_LEDGER_MAX }, (_, i): [string, number, number, string] => [("s" + i).padEnd(22, "_"), 1, now + 3_600_000, "ab".repeat(16)]);
+    w.env.headLedger = async () => ({ seq: 1, pushes: full });
+    // The round's publish was refused by the ledger (see fleet-agent.ts): the engine is told, as the round tells it.
+    w.engine.noteRoundLedgerFull(new LedgerFullError("the ledger is full"), [{ id: pushId, exp: Date.now() + 1000, root: "ab".repeat(16) }]);
+    const held = await w.engine.beforeRound();
+    expect(held).toMatchObject({ reason: "ledger-full", pushId });
+    const said: string[] = [];
+    await round(loop, { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
+    expect(said.join("\n")).toContain("rounds are held");
+    expect(existsSync(join(w.work, "a.txt"))).toBe(true);
+    expect(w.gateway.head!.seq).toBe(1);
+  });
+
+  test("a round whose publish the ledger has no room for tells the engine, which holds the space", async () => {
+    const { w, pushId } = await writtenPush();
+    const now = Date.now();
+    const full = Array.from({ length: PUSH_LEDGER_MAX }, (_, i): [string, number, number, string] => [("q" + i).padEnd(22, "_"), 1, now + 3_600_000, "ab".repeat(16)]);
+    updateFleetState(w.configPath, "acme", "a", { pushLedger: { seq: 1, pushes: full } });
+    await expect(round(loopOf(w), { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, () => undefined)).rejects.toThrow(LedgerFullError);
+    expect(w.engine.blocked()).toMatchObject({ reason: "ledger-full", pushId });
+    expect(w.gateway.head!.seq).toBe(1);
+    expect(existsSync(join(w.work, "a.txt"))).toBe(true);
+  });
+
+  test("a space held for want of room in the ledger is let go when entries have expired and there is room again", async () => {
+    const { w, pushId } = await writtenPush();
+    const now = Date.now();
+    const full = Array.from({ length: PUSH_LEDGER_MAX }, (_, i): [string, number, number, string] => [("r" + i).padEnd(22, "_"), 1, now + 3_600_000, "ab".repeat(16)]);
+    w.engine.noteRoundLedgerFull(new LedgerFullError("the ledger is full"), [{ id: pushId, exp: now + 1000, root: "ab".repeat(16) }]);
+    w.env.headLedger = async () => ({ seq: 1, pushes: full });
+    expect(await w.engine.beforeRound()).toMatchObject({ reason: "ledger-full" });
+    w.env.headLedger = async () => ({ seq: 1, pushes: full.slice(0, 10) });
+    expect(await w.engine.beforeRound()).toBeUndefined();
+    expect(w.engine.blocked()).toBeUndefined();
+  });
+});

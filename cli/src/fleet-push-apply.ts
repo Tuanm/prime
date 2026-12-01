@@ -1016,7 +1016,15 @@ export class PushEngine {
       if (outcome === "unresolved") block = this.blockedBy;
     }
     if (block === undefined && (this.blockedBy?.reason === "unresolved" || this.blockedBy?.reason === "journal-unreadable" || this.blockedBy?.reason === "host-write-anomaly")) this.blockedBy = undefined;
-    if (block === undefined && this.blockedBy?.reason === "ledger-full" && !listJournals(this.env.gitDir).journals.some((j) => j.pushId === this.blockedBy!.pushId && j.phase === "written")) this.blockedBy = undefined;
+    if (block === undefined && this.blockedBy?.reason === "ledger-full") {
+      // Held for want of room in the ledger: it is let go when the push it was for is gone, or when entries have expired and there is room again.
+      const waiting = listJournals(this.env.gitDir).journals.some((j) => j.pushId === this.blockedBy!.pushId && j.phase === "written");
+      if (!waiting) this.blockedBy = undefined;
+      else {
+        const ledger = await this.currentLedger().catch(() => undefined);
+        if (ledger !== undefined && this.ledgerFree(ledger) > 0) this.blockedBy = undefined;
+      }
+    }
     return block ?? this.blockedBy;
   }
 
