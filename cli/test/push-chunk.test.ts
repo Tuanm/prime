@@ -318,6 +318,18 @@ describe("the output bound is what stops a bomb (measured in a fresh process)", 
     return JSON.parse(last);
   }
 
+  // The peak resident memory of the child, in MiB, as the platform measures it for that process alone. On Linux, getrusage's maxrss of a
+  // child counts what its parent held when it was forked (so a big test process gives a big number for a small child); VmHWM of
+  // /proc/self/status starts from the child's own address space. Elsewhere maxRSS is the child's own, in KiB.
+  const PEAK = `import { readFileSync } from "node:fs";
+    function peakMiB() {
+      if (process.platform === "linux") {
+        const m = /^VmHWM:\\s+(\\d+) kB/m.exec(readFileSync("/proc/self/status", "utf8"));
+        if (m) return Number(m[1]) / 1024;
+      }
+      return process.resourceUsage().maxRSS / 1024;
+    }`;
+
   const srcUrl = (name: string): string => new URL(`../src/push/${name}`, import.meta.url).href;
 
   test("decodeChunk: peak memory stays small", () => {
@@ -327,12 +339,12 @@ describe("the output bound is what stops a bomb (measured in a fresh process)", 
     expect(payload.length).toBeLessThan(100_000);
     const input = forge(ctx, plain, payload, FMT_ZSTD, plain.length);
     const out = run(
-      `import { readFileSync } from "node:fs";
+      `${PEAK}
        import { decodeChunk } from ${JSON.stringify(srcUrl("chunk.ts"))};
        const j = JSON.parse(readFileSync(process.argv[2], "utf8"));
        let ok = true, message = "";
        try { decodeChunk({ ...j, object: Buffer.from(j.object, "base64"), chunkKey: Buffer.from(j.chunkKey, "base64") }); } catch (e) { ok = false; message = e.message; }
-       console.log(JSON.stringify({ ok, message, maxRssMiB: process.resourceUsage().maxRSS / 1024 }));`,
+       console.log(JSON.stringify({ ok, message, maxRssMiB: peakMiB() }));`,
       { ...input, object: Buffer.from(input.object).toString("base64"), chunkKey: Buffer.from(input.chunkKey).toString("base64") },
     );
     expect(out.ok).toBe(false);
@@ -343,12 +355,12 @@ describe("the output bound is what stops a bomb (measured in a fresh process)", 
   test("zstdUnpack: peak memory stays small", () => {
     const honest = frameOf2(Buffer.from("tiny"));
     const out = run(
-      `import { readFileSync } from "node:fs";
+      `${PEAK}
        import { zstdUnpack } from ${JSON.stringify(srcUrl("zstd.ts"))};
        const j = JSON.parse(readFileSync(process.argv[2], "utf8"));
        let ok = true, message = "";
        try { zstdUnpack(Buffer.from(j.frame, "base64"), 1000); } catch (e) { ok = false; message = e.message; }
-       console.log(JSON.stringify({ ok, message, maxRssMiB: process.resourceUsage().maxRSS / 1024 }));`,
+       console.log(JSON.stringify({ ok, message, maxRssMiB: peakMiB() }));`,
       { frame: Buffer.concat([honest, bomb, bomb, bomb]).toString("base64") },
     );
     expect(out.ok).toBe(false);
@@ -358,12 +370,12 @@ describe("the output bound is what stops a bomb (measured in a fresh process)", 
 
   test("the harness measures what it claims: unbounded decoding of the same bomb does take that memory", () => {
     const out = run(
-      `import { readFileSync } from "node:fs";
+      `${PEAK}
        import { zstdDecompressSync } from "node:zlib";
        const j = JSON.parse(readFileSync(process.argv[2], "utf8"));
        let n = 0;
        try { n = zstdDecompressSync(Buffer.from(j.frame, "base64")).length; } catch (e) {}
-       console.log(JSON.stringify({ ok: n > 0, message: String(n), maxRssMiB: process.resourceUsage().maxRSS / 1024 }));`,
+       console.log(JSON.stringify({ ok: n > 0, message: String(n), maxRssMiB: peakMiB() }));`,
       { frame: Buffer.concat([bomb, bomb, bomb]).toString("base64") },
     );
     expect(out.ok).toBe(true);
