@@ -8,6 +8,7 @@
 // (podman/docker). The space's token is the only credential and is generated per
 // space.
 
+import { PUSH_IN, ensureHostDir } from "./push/agent-channel.ts";
 import { bool, num, str, strList, type ParsedArgs } from "./args.ts";
 import { addCaller, loadOrCreateCallerKey } from "./caller-key.ts";
 import { saveConfig, type Config, type SpaceEntry } from "./config.ts";
@@ -229,6 +230,17 @@ function podmanRootless(): boolean {
     return info.host?.security?.rootless === true;
   } catch {
     return false;
+  }
+}
+
+/** `podman info --format json`, parsed; undefined when podman cannot say (a machine without it, a timeout, text that is not JSON). */
+export function podmanInfoJson(): unknown {
+  const r = podmanExec(["info", "--format", "json"], 20_000);
+  if (r.code !== 0) return undefined;
+  try {
+    return JSON.parse(r.out);
+  } catch {
+    return undefined;
   }
 }
 
@@ -541,7 +553,7 @@ function networkDelete(runtime: RuntimeInfo, name: string | undefined): void {
  * is started with (the flags of its tool server, its mounts), so that a fleet space made by an older build is recreated by
  * `prime update` even when the image has not changed. It is recorded in the space's entry and on the container as a label.
  */
-export const ENTRYPOINT_VERSION = 2;
+export const ENTRYPOINT_VERSION = 3;
 
 function shellArg(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
@@ -575,6 +587,7 @@ export function entrypointScript(space: SpaceEntry): string {
 /** Where the host's two directories for a space are inside it. */
 const SPACE_CALLERS_FILE = "/run/prime/callers.json";
 const SPACE_STATE_DIR = "/run/prime-state";
+const SPACE_SECRET_DIR = "/run/prime";
 /**
  * The tool server of a space is told which keys may sign calls to it (a file the host writes and the space can only
  * read), where it keeps its own state, and where to journal the calls it runs (a file the host reads). The image of a
@@ -587,7 +600,9 @@ const SPACE_AUTH_PROBE =
   // The callers file is on a read-only mount, so it comes with a state directory of its own or not at all: an image that knows --callers
   // and not --caller-state would keep its reply key beside the callers file, where it cannot write it.
   `case "$help" in *'--caller-state <dir>'*) set -- "$@" --callers ${SPACE_CALLERS_FILE} --caller-state ${SPACE_STATE_DIR}/caller-auth;; esac; ` +
-  `case "$help" in *'--activity-log <file>'*) set -- "$@" --activity-log ${SPACE_STATE_DIR}/activity.jsonl;; esac; `;
+  `case "$help" in *'--activity-log <file>'*) set -- "$@" --activity-log ${SPACE_STATE_DIR}/activity.jsonl;; esac; ` +
+  // A fleet push: jobs go to a directory of the state mount (the host makes it), answers come from the read-only secret mount.
+  `case "$help" in *'--push-in <dir>'*) set -- "$@" --push-in ${SPACE_STATE_DIR}/push-in --push-out ${SPACE_SECRET_DIR}/push-out;; esac; `;
 
 /** The directory the host keeps for what a space's tool server writes: the journal of its calls, its reply key and log. */
 /** Where the space's tool server keeps its reply key and the log of calls it refused: `--caller-state` in the entrypoint, under the state directory. */
@@ -618,6 +633,12 @@ export function ensureSpaceAuth(ctx: Ctx, secretDir: string, options: { enrol?: 
   const state = spaceStateDir(secretDir);
   mkdirSync(state, { recursive: true, mode: 0o700 });
   chmodSync(state, 0o700);
+  // The inbox of fleet pushes is made by the host, so that it is the host's user that owns it (see push/agent-channel.ts).
+  try {
+    ensureHostDir(join(state, PUSH_IN));
+  } catch (err) {
+    ctx.note(yellow("  warning: the push inbox could not be made: " + (err instanceof Error ? err.message : String(err))));
+  }
   const file = spaceCallersFile(secretDir);
   // A space that is in a fleet is let in by the fleet's signed roster (fleet-callers.json), and it enforces once that lists
   // someone: enrolling this machine's key here would make it refuse the fleet's other callers before the roster says who they are.

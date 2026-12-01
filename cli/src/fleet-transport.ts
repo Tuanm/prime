@@ -29,12 +29,19 @@ export const EPOCH_CAP = "epoch";
 export const INVITE_CAP = "invite1";
 
 /**
+ * What a member says when its space can take a push from the fleet's callers (see push/ and fleet-push-host.ts): the agent serves the space's
+ * inbox, and the space's container passes the push flags. A space that cannot (an old entrypoint, a runtime whose owner check means nothing, the
+ * kill switch `PRIME_FLEET_PUSH=off`) does not say it.
+ */
+export const PUSH_CAP = "push1";
+
+/**
  * What this build can do beyond the first form of the wire, said to the fleet each time a place is taken (`caps` in
  * the body of a bootstrap). A format that only some members read is used by a publisher only when every member of the
  * fleet lists its name (`role.fleetCaps`; see `fleetHas`). Short lower-case names, added here as the code that
  * reads and writes the form lands, and nowhere else: this build says only what it does.
  */
-export const MEMBER_CAPS: readonly string[] = [META_CAP, INLINE_CAP, CHUNKS_CAP, EPOCH_CAP, INVITE_CAP];
+export const MEMBER_CAPS: readonly string[] = [META_CAP, INLINE_CAP, CHUNKS_CAP, EPOCH_CAP, INVITE_CAP, PUSH_CAP];
 
 /** What a capability's name looks like: the pattern the gateway keeps (`^[a-z0-9][a-z0-9-]{0,23}$`), so that both sides read the same names. */
 export const CAP_NAME = /^[a-z0-9][a-z0-9-]{0,23}$/;
@@ -45,7 +52,7 @@ export function plainText(text: string, max = 400): string {
 }
 
 /** The part of a bootstrap body that says what the member can do: nothing at all while it can do nothing more. */
-export function capsBody(caps: readonly string[] = MEMBER_CAPS): { caps?: string[] } {
+export function capsBody(caps: readonly string[] = MEMBER_CAPS.filter((c) => c !== PUSH_CAP || (process.env.PRIME_FLEET_PUSH ?? "").trim().toLowerCase() !== "off")): { caps?: string[] } {
   return caps.length > 0 ? { caps: [...caps] } : {};
 }
 

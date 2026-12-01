@@ -19,6 +19,7 @@
 
 import { loadRunVault, runCodeInChild } from "./run-tool.ts";
 import { ActivityJournal } from "./activity-journal.ts";
+import { isPushCall, runPushCall, type PushChannelDirs } from "./push-inbox-writer.ts";
 import { CALL_RAW_ONLY, CallerAuth, type ReplyBinding, parseCallerAuthMode } from "./caller-auth.ts";
 import { callersPath } from "./caller-key.ts";
 import { spawn, spawnSync, file, write } from "bun";
@@ -161,6 +162,9 @@ Options:
   --activity-log <file>  Keep a journal of the tool calls (time, tool, and the key
                          that signed it or "unsigned"; never the arguments),
                          at most 1 MiB, oldest lines dropped first
+  --push-in <dir>        Where the tool server writes the jobs of a fleet push for its host
+                         (a directory only the two of them can use)
+  --push-out <dir>       Where the host's answers to those jobs are read from (read-only here)
   -h, --help             Show this help and exit`;
 
 // Bare --gateway (no value) connects to the default managed gateway.
@@ -193,6 +197,8 @@ try {
       callers: { type: "string" },
       "caller-state": { type: "string" },
       "activity-log": { type: "string" },
+      "push-in": { type: "string" },
+      "push-out": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
     strict: true,
@@ -6218,6 +6224,11 @@ if (gatewayDomain) {
     log: (text) => console.error(`[${deviceId}] ${text}`),
   });
   console.error(`[${deviceId}] ${callerAuth.describeMode()}`);
+  // A space of a fleet is given where its host's agent reads jobs and writes answers (see push-inbox-writer.ts).
+  const pushDirs: PushChannelDirs | undefined =
+    typeof args["push-in"] === "string" && args["push-in"] && typeof args["push-out"] === "string" && args["push-out"]
+      ? { inDir: resolve(args["push-in"]), outDir: resolve(args["push-out"]) }
+      : undefined;
   const BASE_DELAY_MS = 1000;
   const MAX_DELAY_MS = 60_000;
   let retries = 0;
@@ -6310,6 +6321,20 @@ if (gatewayDomain) {
         const admission = callerAuth.admit(msg);
         if (admission.action === "refuse") {
           reply(admission.response, admission.reply);
+          return;
+        }
+        // A push to the fleet this member is primary of: the job goes to the host's agent, which opens it, and the answer is the host's.
+        // Only here are the raw frame and its signature at hand (handle() gets neither).
+        if (pushDirs && isPushCall(admission.request)) {
+          const out = await runPushCall(pushDirs, {
+            request: admission.request,
+            ...(admission.keyId ? { keyId: admission.keyId } : {}),
+            ...(admission.reply?.fleet === true ? { fleet: true } : {}),
+            ...(typeof msg.raw === "string" ? { raw: msg.raw } : {}),
+            ...(typeof msg.callerSig === "string" ? { callerSig: msg.callerSig } : {}),
+            member: deviceId,
+          });
+          reply(out, admission.reply);
           return;
         }
         // In-process dispatch: handle() mirrors the /mcp HTTP handler exactly

@@ -344,8 +344,8 @@ describe("the lock on a member's state file", () => {
 describe("what a member says it can do", () => {
   test("this build says what it reads beyond the first form of the wire, and a list is said as it is", async () => {
     const { MEMBER_CAPS, capsBody, fleetHas } = await import("../src/fleet-transport");
-    expect(MEMBER_CAPS).toEqual(["meta2", "inline", "chunks", "epoch", "invite1"]);
-    expect(capsBody()).toEqual({ caps: ["meta2", "inline", "chunks", "epoch", "invite1"] });
+    expect(MEMBER_CAPS).toEqual(["meta2", "inline", "chunks", "epoch", "invite1", "push1"]);
+    expect(capsBody()).toEqual({ caps: ["meta2", "inline", "chunks", "epoch", "invite1", "push1"] });
     expect(capsBody([])).toEqual({});
     expect(capsBody(["meta2", "inline"])).toEqual({ caps: ["meta2", "inline"] });
     expect(fleetHas({ fleetCaps: ["meta2"] }, "meta2")).toBe(true);
@@ -377,7 +377,7 @@ describe("what a member says it can do", () => {
       (globalThis as { fetch: unknown }).fetch = real;
       caps.pop();
     }
-    expect(sent).toEqual([{ seals: true, caps: ["meta2", "inline", "chunks", "epoch", "invite1", "test1"] }]);
+    expect(sent).toEqual([{ seals: true, caps: ["meta2", "inline", "chunks", "epoch", "invite1", "push1", "test1"] }]);
   });
 
   test("`prime fleets sync` says what the fleet asks for when it needs an update, with nothing a terminal would act on", async () => {
@@ -399,7 +399,7 @@ describe("what a member says it can do", () => {
     const src = join(import.meta.dir, "../src");
     const asking = readdirSync(src).filter((f) => f.endsWith(".ts") && /["`]\/bootstrap["`]/.test(readFileSync(join(src, f), "utf8")));
     expect(asking.sort()).toEqual(["fleet-daemon.ts", "fleet-space.ts", "fleets.ts"]);
-    for (const f of asking) expect(readFileSync(join(src, f), "utf8"), f).toContain("capsBody()");
+    for (const f of asking) expect(readFileSync(join(src, f), "utf8"), f).toMatch(/capsBody\(/);
   });
 
   test("the role says what every member can do, and nothing that is not a name of one", async () => {
@@ -488,7 +488,7 @@ describe("taking a place in the fleet", () => {
     } finally {
       (globalThis as { fetch: unknown }).fetch = real;
     }
-    expect(sent).toEqual({ seals: true, caps: ["meta2", "inline", "chunks", "epoch", "invite1"] });
+    expect(sent).toEqual({ seals: true, caps: ["meta2", "inline", "chunks", "epoch", "invite1", "push1"] });
   });
 });
 
