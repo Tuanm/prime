@@ -18,7 +18,7 @@ import { FleetTrust } from "./fleet-trust.ts";
 import { metaBindingOf } from "./fleet-trust.ts";
 import { findSecrets, isAllowed, readAllow, secretPathReason } from "./fleet-secrets.ts";
 import { findNestedRepos, foldsCase, gitEnv, snapshot } from "./fleet-sync.ts";
-import { MEMBER_CAPS, PUSH_CAP, fetchHead, fetchIndex, fetchManifest, fetchRole, type FleetCredentials, type FleetHead } from "./fleet-transport.ts";
+import { MEMBER_CAPS, PUSH_CAP, isDoubt, fetchHead, fetchIndex, fetchManifest, fetchRole, type FleetCredentials, type FleetHead } from "./fleet-transport.ts";
 import { readFleetState, recordPublished, updateFleetState, writeFleetState, type FleetMemberState } from "./fleets.ts";
 import { AGENT_BEAT_MS, Outbox, PushAdmission, currentUid, ensureHostDir, podmanUidMap, scanInbox, PUSH_IN } from "./push/agent-channel.ts";
 import { PushGateway } from "./push/gateway.ts";
@@ -106,10 +106,10 @@ export function makePushEnv(loop: PushLoop, version: string, overrides: Partial<
       try {
         m = await fetchHeadManifest(creds, fleet, head.manifestKey);
       } catch (err) {
-        // The gateway no longer has it, or other bytes than were asked for: an answer that says nothing of the ledger. Anything else is a doubt.
-        const name = err instanceof Error ? err.constructor.name : "";
-        if (name === "PayloadGoneError" || name === "HashMismatchError") return { seq: head.seq, pushes: undefined };
-        throw err;
+        // A head that cannot be asked for (the network, a gateway that is down) is a doubt: nothing is said of the ledger. One that was asked
+        // for and refused (gone, other bytes) is an answer that says nothing of it either: not known, which is not "no ledger".
+        if (isDoubt(err)) throw err;
+        return { seq: head.seq, pushes: undefined };
       }
       // The gateway names the head's manifest; a manifest of another sequence or fleet is not it.
       if (m.fleet !== fleet || m.seq !== head.seq) return { seq: head.seq, pushes: undefined, sender: m.senderPublicKey };

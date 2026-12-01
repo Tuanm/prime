@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { round } from "../src/fleet-daemon.ts";
 import { LedgerFullError, PUSH_LEDGER_MAX } from "../src/fleet-crypto.ts";
 import { updateFleetState } from "../src/fleets.ts";
-import { listJournals } from "../src/push/apply-fs.ts";
+import { listJournals, readJournal, writeJournal } from "../src/push/apply-fs.ts";
 import { PushWorld } from "./helpers/push-world.ts";
 import { applyTestTimeout } from "./setup";
 
@@ -120,5 +120,16 @@ describe("a round with a push that was written and not published", () => {
     w.env.headLedger = async () => ({ seq: 1, pushes: full.slice(0, 10) });
     expect(await w.engine.beforeRound()).toBeUndefined();
     expect(w.engine.blocked()).toBeUndefined();
+  });
+
+  test("a written journal whose entry cannot be listed holds the space and is named, not retried as a failing publish", async () => {
+    const { w, pushId } = await writtenPush();
+    const journal = readJournal(w.gitDir, pushId)!;
+    writeJournal(w.gitDir, { ...journal, exp: Date.now() + 40 * 60 * 60 * 1000 });
+    expect(await w.engine.beforeRound()).toMatchObject({ reason: "invalid-entry", pushId });
+    const said: string[] = [];
+    await round(loopOf(w), { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
+    expect(said.join("\n")).toContain("rounds are held");
+    expect(w.gateway.head!.seq).toBe(1);
   });
 });

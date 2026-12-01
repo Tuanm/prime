@@ -491,3 +491,14 @@ describe("what the caller can and cannot be fooled by", () => {
     expect(existsSync(join(w.work, "a.txt"))).toBe(false);
   });
 });
+
+describe("an entry that no publish could list", () => {
+  test("a manifest dated far ahead of this member's clock is refused before anything is written, and the answer names the clocks", async () => {
+    const w = await world();
+    const ahead = Date.now() + 20 * 60 * 60 * 1000;
+    const { done } = await w.push([{ path: "a.txt", content: "a\n" }], { createdAt: ahead, expiresAt: ahead + 6 * 60 * 60 * 1000 });
+    expect(done).toMatchObject({ status: "refused" });
+    expect(["limits", "expired"]).toContain(done!.code!);
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+  });
+});

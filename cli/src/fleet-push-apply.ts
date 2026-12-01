@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 
 import { keyIdOf as callerKeyIdOf, type CallerEntry } from "./caller-key.ts";
 import { callersOfRoster } from "./fleet-callers.ts";
-import { keyIdOf, ledgerRefuses, LedgerFullError, carryPushes, PUSH_LEDGER_GRACE_MS, PUSH_LEDGER_MAX, type PushEntry, type PushLedgerState } from "./fleet-crypto.ts";
+import { keyIdOf, ledgerRefuses, LedgerFullError, carryPushes, pushEntryProblem, PUSH_LEDGER_GRACE_MS, PUSH_LEDGER_MAX, type PushEntry, type PushLedgerState } from "./fleet-crypto.ts";
 import type { PushRef, PublishResult } from "./fleet-agent.ts";
 import { liveMembers, type VerifiedRoster } from "./fleet-roster.ts";
 import { PublishAmbiguousError, PublishFencedError, PublishPostponed, SnapshotTooBigError, type FleetHead } from "./fleet-transport.ts";
@@ -55,6 +55,7 @@ import {
   type Plan,
   type Verdict,
 } from "./push/format.ts";
+import { withApplyLock } from "./fleet-sync.ts";
 import { PushGatewayError, type PushGateway } from "./push/gateway.ts";
 import { checkRelPath, fileModeFor, findFoldCollisions } from "./push/paths.ts";
 
@@ -139,7 +140,7 @@ const MIN_WAIT_MS = 500;
 
 /** A blocked state of the space: rounds do not run while it lasts (design §2.9.3 step 13, §2.9.5 rule 7). */
 export interface PushBlock {
-  reason: "unresolved" | "host-write-anomaly" | "ledger-full" | "journal-unreadable";
+  reason: "unresolved" | "host-write-anomaly" | "ledger-full" | "journal-unreadable" | "invalid-entry";
   detail: string;
   pushId?: string;
 }
@@ -629,11 +630,16 @@ export class PushEngine {
     const ledger = await this.currentLedger();
     if (ledger === undefined) return fail("retry", "ledger-unknown", { retryAfterMs: 2000 });
     const ref = refOf(manifest);
+    // The entry must be one a reader of the ledger accepts, before anything is written: a manifest dated ahead of this member's clock by more than the skew
+    // allowed (member clocks are to be within 10 minutes of each other) would be refused by every publish after the files were written.
+    const problem = pushEntryProblem([ref.id, ledger.seq + 1, ref.exp, ref.root], now);
+    if (problem !== undefined) return fail("refused", "limits", { reason: problem + " (the clocks of the caller and of this member are to be within 10 minutes of each other)" });
     try {
       carryPushes(ledger.pushes, [[ref.id, ledger.seq + 1, ref.exp, ref.root]], now);
     } catch (err) {
       if (err instanceof LedgerFullError) return fail("refused", "ledger-full");
-      return fail("refused", "internal");
+      this.env.log(`push: ${args.pushId}: the ledger refused the entry: ${errText(err)}`);
+      return fail("refused", "limits");
     }
     // 6. Download what is not staged, and check it.
     s.phase = "downloading";
@@ -717,98 +723,109 @@ export class PushEngine {
     s.phase = "checking";
     // The head may have moved while chunks came down: the member catches up again before it looks at the files (the pull takes the apply lock itself).
     const builtOn = await this.env.catchUp();
-    // 8. If-match, hashing now, and what is there is recorded.
-    const items: JournalItem[] = [];
-    const conflicts: string[] = [];
-    let backups = 0;
-    for (const { entry, name, id } of staged) {
-      const rel = joinDest(manifest.dest, entry.path);
-      const now = lookAt(join(work, ...rel.split("/")));
-      if (!matches(now, entry.ifMatch)) {
-        conflicts.push(entry.path);
-        continue;
-      }
-      if ((now.kind === "dir" || now.kind === "other") && !manifest.force) {
-        conflicts.push(entry.path);
-        continue;
-      }
-      items.push({
-        rel,
-        kind: entry.kind,
-        newSha256: entry.kind === "f" ? entry.sha256 : sha256Hex(entry.target!),
-        target: entry.target,
-        mode: entry.kind === "f" ? fileModeFor(entry.mode, now.kind === "file" ? now.mode : undefined) : null,
-        backup: now.kind === "absent" ? null : "b" + backups++,
-        staged: name,
-        old: now.kind === "absent" ? null : now.id!,
-        stagedId: id,
-        ...(now.kind === "dir" ? { oldWasDir: true } : {}),
-      });
-    }
-    for (const d of manifest.deletes) {
-      const rel = joinDest(manifest.dest, d.path);
-      const now = lookAt(join(work, ...rel.split("/")));
-      if (now.kind === "absent") {
-        if (d.ifMatch === "" || d.ifMatch === null) continue;
-        conflicts.push(d.path);
-        continue;
-      }
-      if (!matches(now, d.ifMatch) || now.kind === "dir" || now.kind === "other") {
-        conflicts.push(d.path);
-        continue;
-      }
-      items.push({ rel, kind: "x", newSha256: null, target: null, mode: null, backup: "b" + backups++, staged: null, old: now.id!, stagedId: null });
-    }
-    if (conflicts.length > 0) {
-      purgePush(gitDir, s.pushId);
-      return fail("refused", "conflict", { paths: conflicts.slice(0, 200) });
-    }
-    const pre = await this.env.treeNow();
-    const prePaths = await this.env.treePaths(pre);
-    const ref = refOf(manifest);
-    const journal: Journal = {
-      v: 1,
-      pushId: s.pushId,
-      phase: "writing",
-      exp: ref.exp,
-      root: ref.root,
-      publisher: this.env.keys().xpub,
-      builtOn,
-      docs: [s.manifestRef, s.planRef].filter((d): d is string => d !== undefined),
-      items: orderItems(items),
-      startedAt: this.env.now(),
+    // 8 to 10 hold the apply lock of the member's store (a `prime fleets sync` or a takeover in another process writes the same work tree), and nothing
+    // else: the lock is let go before the replication check and the publish. The pull took it itself above, and it is not re-entrant.
+    const failed = async (done: Promise<void>): Promise<undefined> => {
+      await done;
+      return undefined;
     };
-    // The ledger has room for this push, checked again before the first byte is written.
-    const ledger = await this.currentLedger();
-    try {
-      carryPushes(ledger?.pushes ?? [], [[ref.id, (ledger?.seq ?? 0) + 1, ref.exp, ref.root]], this.env.now());
-    } catch (err) {
-      purgePush(gitDir, s.pushId);
-      return fail("refused", err instanceof LedgerFullError ? "ledger-full" : "internal");
-    }
-    // 9. Journal (fsynced), then 10. write.
-    writeJournal(gitDir, journal);
-    s.phase = "writing";
-    try {
-      writeItems({ work, gitDir, journal, crossFs, ...(this.env.hooks?.beforeItem ? { beforeItem: this.env.hooks.beforeItem } : {}) });
-      fsyncDirs(work, journal.items);
-    } catch (err) {
-      if (err instanceof HostWriteAnomaly) {
-        journal.phase = "anomaly";
-        journal.note = err.message;
-        writeJournal(gitDir, journal);
-        this.blockedBy = { reason: "host-write-anomaly", detail: err.message, pushId: s.pushId };
-        this.env.log(`push: ${s.pushId}: host write anomaly: ${err.message}; nothing was purged and rounds are held`);
-        return fail("refused", "host-write-anomaly");
+    const written = await withApplyLock(gitDir, async () => {
+      // 8. If-match, hashing now, and what is there is recorded.
+      const items: JournalItem[] = [];
+      const conflicts: string[] = [];
+      let backups = 0;
+      for (const { entry, name, id } of staged) {
+        const rel = joinDest(manifest.dest, entry.path);
+        const now = lookAt(join(work, ...rel.split("/")));
+        if (!matches(now, entry.ifMatch)) {
+          conflicts.push(entry.path);
+          continue;
+        }
+        if ((now.kind === "dir" || now.kind === "other") && !manifest.force) {
+          conflicts.push(entry.path);
+          continue;
+        }
+        items.push({
+          rel,
+          kind: entry.kind,
+          newSha256: entry.kind === "f" ? entry.sha256 : sha256Hex(entry.target!),
+          target: entry.target,
+          mode: entry.kind === "f" ? fileModeFor(entry.mode, now.kind === "file" ? now.mode : undefined) : null,
+          backup: now.kind === "absent" ? null : "b" + backups++,
+          staged: name,
+          old: now.kind === "absent" ? null : now.id!,
+          stagedId: id,
+          ...(now.kind === "dir" ? { oldWasDir: true } : {}),
+        });
       }
-      await this.rollback(journal);
-      if (err instanceof PushConflict) return fail("refused", err.code === "conflict" ? "invalid-path" : err.code);
-      if (err instanceof Error && (err as { code?: string }).code === "ENOSPC") return fail("refused", "no-space");
-      return fail("refused", err instanceof Error && /outside|escape|resolves/.test(err.message) ? "invalid-path" : "internal");
-    }
-    journal.phase = "written";
-    writeJournal(gitDir, journal);
-    this.env.hooks?.afterWrite?.();
+      for (const d of manifest.deletes) {
+        const rel = joinDest(manifest.dest, d.path);
+        const now = lookAt(join(work, ...rel.split("/")));
+        if (now.kind === "absent") {
+          if (d.ifMatch === "" || d.ifMatch === null) continue;
+          conflicts.push(d.path);
+          continue;
+        }
+        if (!matches(now, d.ifMatch) || now.kind === "dir" || now.kind === "other") {
+          conflicts.push(d.path);
+          continue;
+        }
+        items.push({ rel, kind: "x", newSha256: null, target: null, mode: null, backup: "b" + backups++, staged: null, old: now.id!, stagedId: null });
+      }
+      if (conflicts.length > 0) {
+        purgePush(gitDir, s.pushId);
+        return failed(fail("refused", "conflict", { paths: conflicts.slice(0, 200) }));
+      }
+      const pre = await this.env.treeNow();
+      const prePaths = await this.env.treePaths(pre);
+      const ref = refOf(manifest);
+      const journal: Journal = {
+        v: 1,
+        pushId: s.pushId,
+        phase: "writing",
+        exp: ref.exp,
+        root: ref.root,
+        publisher: this.env.keys().xpub,
+        builtOn,
+        docs: [s.manifestRef, s.planRef].filter((d): d is string => d !== undefined),
+        items: orderItems(items),
+        startedAt: this.env.now(),
+      };
+      // The ledger has room for this push, checked again before the first byte is written.
+      const ledger = await this.currentLedger();
+      try {
+        carryPushes(ledger?.pushes ?? [], [[ref.id, (ledger?.seq ?? 0) + 1, ref.exp, ref.root]], this.env.now());
+      } catch (err) {
+        purgePush(gitDir, s.pushId);
+        return failed(fail("refused", err instanceof LedgerFullError ? "ledger-full" : "limits"));
+      }
+      // 9. Journal (fsynced), then 10. write.
+      writeJournal(gitDir, journal);
+      s.phase = "writing";
+      try {
+        writeItems({ work, gitDir, journal, crossFs, ...(this.env.hooks?.beforeItem ? { beforeItem: this.env.hooks.beforeItem } : {}) });
+        fsyncDirs(work, journal.items);
+      } catch (err) {
+        if (err instanceof HostWriteAnomaly) {
+          journal.phase = "anomaly";
+          journal.note = err.message;
+          writeJournal(gitDir, journal);
+          this.blockedBy = { reason: "host-write-anomaly", detail: err.message, pushId: s.pushId };
+          this.env.log(`push: ${s.pushId}: host write anomaly: ${err.message}; nothing was purged and rounds are held`);
+          return failed(fail("refused", "host-write-anomaly"));
+        }
+        await this.rollback(journal);
+        if (err instanceof PushConflict) return failed(fail("refused", err.code === "conflict" ? "invalid-path" : err.code));
+        if (err instanceof Error && (err as { code?: string }).code === "ENOSPC") return failed(fail("refused", "no-space"));
+        return failed(fail("refused", err instanceof Error && /outside|escape|resolves/.test(err.message) ? "invalid-path" : "internal"));
+      }
+      journal.phase = "written";
+      writeJournal(gitDir, journal);
+      this.env.hooks?.afterWrite?.();
+      return { journal, pre, prePaths };
+    });
+    if (written === undefined) return;
+    const { journal, pre, prePaths } = written;
     // 11. The replication check: what the snapshot will hold is what was pushed.
     s.phase = "checking-tree";
     const problem = await this.replicationProblem(manifest, journal, pre, prePaths);
@@ -1014,8 +1031,14 @@ export class PushEngine {
       }
       const outcome = await this.resolveJournal(journal);
       if (outcome === "unresolved") block = this.blockedBy;
+      // A written journal whose entry no publish can list (an expiry beyond what the ledger takes, because a clock ran ahead) would fail every round that carries
+      // it: the space says so and holds its rounds, and looks again at the next one (the clock may have caught up).
+      else if (outcome === "pending") {
+        const bad = pushEntryProblem([journal.pushId, 1, journal.exp, journal.root], this.env.now());
+        if (bad !== undefined) block = this.blockedBy = { reason: "invalid-entry", detail: "the ledger entry of push " + journal.pushId + " cannot be listed: " + bad, pushId: journal.pushId };
+      }
     }
-    if (block === undefined && (this.blockedBy?.reason === "unresolved" || this.blockedBy?.reason === "journal-unreadable" || this.blockedBy?.reason === "host-write-anomaly")) this.blockedBy = undefined;
+    if (block === undefined && (this.blockedBy?.reason === "unresolved" || this.blockedBy?.reason === "journal-unreadable" || this.blockedBy?.reason === "host-write-anomaly" || this.blockedBy?.reason === "invalid-entry")) this.blockedBy = undefined;
     if (block === undefined && this.blockedBy?.reason === "ledger-full") {
       // Held for want of room in the ledger: it is let go when the push it was for is gone, or when entries have expired and there is room again.
       const waiting = listJournals(this.env.gitDir).journals.some((j) => j.pushId === this.blockedBy!.pushId && j.phase === "written");
