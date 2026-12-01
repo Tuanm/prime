@@ -10,10 +10,12 @@ import {
   PUSH_LEDGER_GRACE_MS,
   PUSH_LEDGER_MAX,
   carryPushes,
+  generateEpochKey,
   generateMemberKeyPair,
   ledgerRefuses,
   observeLedger,
   openPayload,
+  openSnapshotMeta,
   pushEntriesFrom,
   pushLedgerFrom,
   sealManyForMembers,
@@ -29,6 +31,7 @@ import {
   PublishFencedError,
   PublishPostponed,
   SnapshotTooBigError,
+  CHUNKS_CAP,
   isDoubt,
   type FleetCredentials,
   type FleetManifest,
@@ -38,19 +41,64 @@ import { applyTestTimeout } from "./setup";
 applyTestTimeout();
 
 const HOUR = 60 * 60 * 1000;
-const entry = (id: string, seq: number, exp: number, root = "r".repeat(32)): PushEntry => [id, seq, exp, root];
+/** A ledger entry as a push makes it: a 22-character id (the name padded out) and a 32-hex root. */
+const pid = (name: string): string => name.padEnd(22, "_");
+const ROOT = "ab".repeat(16);
+const entry = (name: string, seq: number, exp: number, root = ROOT): PushEntry => [pid(name), seq, exp, root];
 
 describe("the push ledger of a snapshot", () => {
   test("entries that are not well formed are left out, and a value that is not a list is no ledger", () => {
     expect(pushEntriesFrom(undefined)).toBeUndefined();
+    expect(pushEntriesFrom(null)).toBeUndefined();
     expect(pushEntriesFrom({})).toBeUndefined();
     expect(pushEntriesFrom([])).toEqual([]);
-    const good = entry("a", 1, 5);
-    expect(pushEntriesFrom([good, ["b", 1, 2], ["", 1, 2, "r"], ["c", -1, 2, "r"], ["d", 1.5, 2, "r"], ["e", 1, "2", "r"], "x", null])).toEqual([good]);
+    const now = Date.now();
+    const good = entry("a", 1, now + HOUR);
+    const bad: unknown[] = [
+      [pid("b"), 1, 2],
+      ["short", 1, 2, ROOT],
+      ["x".repeat(70_000), 1, 2, ROOT],
+      [pid("c"), -1, 2, ROOT],
+      [pid("d"), 1.5, 2, ROOT],
+      [pid("e"), 1, "2", ROOT],
+      [pid("f"), 1, 2, "r"],
+      [pid("g"), 1, 2, "AB".repeat(16)],
+      [pid("h"), 1, now + 48 * HOUR, ROOT],
+      "x",
+      null,
+    ];
+    expect(pushEntriesFrom([good, ...bad], now)).toEqual([good]);
+  });
+
+  test("an entry that is left out is said once on stderr", () => {
+    const written: string[] = [];
+    const real = process.stderr.write.bind(process.stderr);
+    (process.stderr as { write: unknown }).write = (chunk: string): boolean => {
+      written.push(String(chunk));
+      return true;
+    };
+    try {
+      pushEntriesFrom([["short", 1, 2, ROOT], ["shorter", 1, 2, ROOT]]);
+      pushEntriesFrom([["short", 1, 2, ROOT], ["shorter", 1, 2, ROOT]]);
+    } finally {
+      (process.stderr as { write: unknown }).write = real;
+    }
+    expect(written.filter((w) => w.includes("push ledger")).length).toBe(1);
+    expect(written.join("")).toContain("left out 2 entries");
+  });
+
+  test("a push that is added must be one a reader accepts", () => {
+    const now = 1_000_000_000;
+    expect(() => carryPushes([], [["", 1, now + HOUR, ROOT]], now)).toThrow("cannot be listed");
+    expect(() => carryPushes([], [[pid("a"), 1, now + 100 * HOUR, ROOT]], now)).toThrow("further off");
+    expect(() => carryPushes([], [[pid("a"), 1, 1.5, ROOT]], now)).toThrow("whole number");
+    // An entry carried on that is not valid is left out, not a reason to refuse the publish.
+    const broken = ["not-an-id", 1, now + HOUR, ROOT] as unknown as PushEntry;
+    expect(carryPushes([broken, entry("ok", 1, now + HOUR)], [], now)).toEqual([entry("ok", 1, now + HOUR)]);
   });
 
   test("a ledger read is cut at the most one lists", () => {
-    const many = Array.from({ length: PUSH_LEDGER_MAX + 20 }, (_, i) => entry("p" + i, 1, 10));
+    const many = Array.from({ length: PUSH_LEDGER_MAX + 20 }, (_, i) => entry("p" + i, 1, Date.now() + HOUR));
     expect(pushEntriesFrom(many)!.length).toBe(PUSH_LEDGER_MAX);
   });
 
@@ -95,34 +143,41 @@ describe("ledger-broken: a ledger lost, and what is refused for it", () => {
   const now = 2_000_000_000;
   const live = entry("live", 4, now + 3 * HOUR);
 
-  test("a first sight of a snapshot has nothing to lose", () => {
-    expect(observeLedger(undefined, 5, undefined, now)).toEqual({ seq: 5, pushes: [] });
+  test("a first sight of a snapshot has nothing to lose, and one that is not known says nothing", () => {
+    expect(observeLedger(undefined, 5, null, now)).toEqual({ seq: 5, pushes: [] });
     expect(observeLedger(undefined, 5, [live], now)).toEqual({ seq: 5, pushes: [live] });
+    expect(observeLedger(undefined, 5, undefined, now)).toBeUndefined();
   });
 
   test("the entries are carried on and nothing latches", () => {
-    const state = observeLedger({ seq: 4, pushes: [live] }, 5, [live, entry("next", 5, now + HOUR)], now);
+    const state = observeLedger({ seq: 4, pushes: [live] }, 5, [live, entry("next", 5, now + HOUR)], now)!;
     expect(state.brokenAt).toBeUndefined();
     expect(state.seq).toBe(5);
   });
 
-  test("an unexpired entry that goes missing latches, whether the field is gone or only the entry", () => {
-    expect(observeLedger({ seq: 4, pushes: [live] }, 5, undefined, now)).toEqual({ seq: 5, pushes: [], brokenAt: now });
+  test("an unexpired entry that goes missing latches, whether the field is absent or only the entry is", () => {
+    expect(observeLedger({ seq: 4, pushes: [live] }, 5, null, now)).toEqual({ seq: 5, pushes: [], brokenAt: now });
     expect(observeLedger({ seq: 4, pushes: [live] }, 5, [], now)).toEqual({ seq: 5, pushes: [], brokenAt: now });
     const other = entry("other", 5, now + HOUR);
     expect(observeLedger({ seq: 4, pushes: [live] }, 5, [other], now)).toEqual({ seq: 5, pushes: [other], brokenAt: now });
   });
 
+  test("a snapshot that is not known (nothing opened) is no loss: the member's ledger is left as it was", () => {
+    const state = { seq: 4, pushes: [live], brokenAt: now - HOUR };
+    expect(observeLedger(state, 5, undefined, now)).toBe(state);
+    expect(observeLedger({ seq: 4, pushes: [live] }, 9, undefined, now)).toEqual({ seq: 4, pushes: [live] });
+  });
+
   test("an empty or expired ledger loses nothing, so a rolling upgrade or downgrade does not latch", () => {
-    expect(observeLedger({ seq: 4, pushes: [] }, 5, undefined, now).brokenAt).toBeUndefined();
+    expect(observeLedger({ seq: 4, pushes: [] }, 5, null, now)!.brokenAt).toBeUndefined();
     const expired = entry("expired", 3, now - 1);
-    expect(observeLedger({ seq: 4, pushes: [expired] }, 5, undefined, now).brokenAt).toBeUndefined();
+    expect(observeLedger({ seq: 4, pushes: [expired] }, 5, null, now)!.brokenAt).toBeUndefined();
   });
 
   test("a snapshot at or before the one already seen says nothing new", () => {
     const state = { seq: 5, pushes: [live] };
-    expect(observeLedger(state, 5, undefined, now)).toBe(state);
-    expect(observeLedger(state, 3, undefined, now)).toBe(state);
+    expect(observeLedger(state, 5, null, now)).toBe(state);
+    expect(observeLedger(state, 3, null, now)).toBe(state);
   });
 
   test("only manifests made before the loss was seen are refused", () => {
@@ -142,13 +197,13 @@ describe("ledger-broken: a ledger lost, and what is refused for it", () => {
     expect(ledgerRefuses(state, now - HOUR, now + 25 * HOUR - 1)).toBe(true);
     expect(ledgerRefuses(state, now - HOUR, now + 25 * HOUR)).toBe(false);
     // And the next snapshot seen drops a latch that has run out, but keeps one that has not.
-    expect(observeLedger(state, 6, [], now + 25 * HOUR).brokenAt).toBeUndefined();
-    expect(observeLedger(state, 6, [], now + HOUR).brokenAt).toBe(now);
+    expect(observeLedger(state, 6, [], now + 25 * HOUR)!.brokenAt).toBeUndefined();
+    expect(observeLedger(state, 6, [], now + HOUR)!.brokenAt).toBe(now);
   });
 
   test("a second loss moves the latch to when it was seen", () => {
-    const first = observeLedger({ seq: 4, pushes: [live] }, 5, [], now);
-    const again = observeLedger({ ...first, pushes: [live] }, 6, [], now + HOUR);
+    const first = observeLedger({ seq: 4, pushes: [live] }, 5, [], now)!;
+    const again = observeLedger({ ...first, pushes: [live] }, 6, [], now + HOUR)!;
     expect(again.brokenAt).toBe(now + HOUR);
   });
 });
@@ -176,8 +231,9 @@ describe("the ledger in sealed metadata", () => {
     expect(back!.tipCommit).toBe("c");
     expect(back!.pushes).toBeUndefined();
     expect(pushEntriesFrom(back!.pushes)).toBeUndefined();
-    // Taken in at a member that knew entries, the missing field is a loss; with none known it is not.
-    expect(observeLedger(undefined, 3, back!.pushes).brokenAt).toBeUndefined();
+    // Taken in (as a snapshot that was read and has no ledger: null), at a member that knew entries it is a loss; with none known it is not.
+    expect(observeLedger(undefined, 3, null)!.brokenAt).toBeUndefined();
+    expect(observeLedger({ seq: 2, pushes: [entry("a", 1, Date.now() + HOUR)] }, 3, null)!.brokenAt).toBeGreaterThan(0);
   });
 
   test("a reader that predates the field reads the rest of the metadata as it always did", () => {
@@ -195,13 +251,25 @@ describe("the ledger in sealed metadata", () => {
     expect(metaBindingOf(m, m.packHash, null).seq).toBe(3);
   });
 
+  test("a head wrapped to an epoch key opens its ledger with the epoch keys, and cannot be read without them", () => {
+    const epoch = generateEpochKey(1);
+    const list = [entry("a", 2, Date.now() + HOUR)];
+    const sealed = sealManyForMembers([Buffer.from("pack")], [{ memberId: "m1", publicKey: member.publicKey, epoch: { n: epoch.n, publicKey: epoch.publicKey } }], sender.privateKey, sender.publicKey);
+    const blob = sealed.sealMeta(binding(3), { tipCommit: "c", tree: "t", pushes: list });
+    const args = [sealed.wrapped, sender.publicKey, "m1", member.privateKey, undefined, binding(3), blob] as const;
+    // Without the epoch keys the entry does not open: that is "cannot be read", which a caller must not take for an empty ledger.
+    expect(openSnapshotMeta(...args)).toBeNull();
+    expect(openSnapshotMeta(...args, { epk: sealed.epk, keys: [] })).toBeNull();
+    expect(openSnapshotMeta(...args, { epk: sealed.epk, keys: [epoch] })?.pushes).toEqual(list);
+  });
+
   test("the ledger is kept when the optional parts are dropped for size, and a ledger that cannot fit is refused", () => {
-    const list = Array.from({ length: PUSH_LEDGER_MAX }, (_, i) => entry("p" + i, 1, 9_999_999_999_999));
+    const list = Array.from({ length: PUSH_LEDGER_MAX }, (_, i) => entry("p" + i, 1, Date.now() + HOUR));
     const big = { tipCommit: "c", tree: "t", kept: ["x".repeat(70_000)], actor: { text: "y".repeat(10_000) }, pushes: list };
     const { back } = open(big);
     expect(back?.pushes).toEqual(list);
     expect(back?.kept).toBeUndefined();
-    expect(() => open({ tipCommit: "c", tree: "t", pushes: [entry("x".repeat(70_000), 1, 2)] })).toThrow(LedgerFullError);
+    expect(() => open({ tipCommit: "c", tree: "t", pushes: [["x".repeat(70_000), 1, 2, ROOT]] })).toThrow(LedgerFullError);
   });
 });
 
@@ -244,6 +312,16 @@ class Gateway {
   snapshotFault?: () => Response;
   roleStatus = 200;
   roleExtra: Record<string, unknown> = {};
+  /** What the members say they can do (in the keys answer). */
+  caps?: string[];
+  /** The head answers with a sequence one on from the second time it is asked (a head that moves while a publish is made). */
+  moveHeadAfter?: number;
+  headGets = 0;
+  /** A publisher with no sealed metadata: the manifests it publishes are stored without it (nothing the seal covers). */
+  stripMeta = false;
+  /** How many times the head manifest was asked for. */
+  manifestGets = 0;
+  snapshotPosts = 0;
 
   seed(deviceId: string, pubkey: string): void {
     this.members.set(deviceId, { deviceId, role: "member", pubkey });
@@ -254,7 +332,12 @@ class Gateway {
     const parts = path.split("/").filter(Boolean);
     const kind = parts[2];
     const hash = (b: Buffer) => createHash("sha256").update(b).digest("hex");
-    if (kind === "head" && method === "GET") return this.head ? Response.json({ head: this.head }) : new Response("{}", { status: 404 });
+    if (kind === "head" && method === "GET") {
+      if (!this.head) return new Response("{}", { status: 404 });
+      this.headGets++;
+      if (this.moveHeadAfter !== undefined && this.headGets > this.moveHeadAfter) return Response.json({ head: { ...this.head, seq: this.head.seq + 1 } });
+      return Response.json({ head: this.head });
+    }
     if (kind === "role" && method === "GET") {
       if (this.roleStatus !== 200) return new Response("{}", { status: this.roleStatus });
       return Response.json({ member: this.members.has(deviceId), primary: deviceId === this.primary, epoch: 1, ...this.roleExtra });
@@ -265,8 +348,9 @@ class Gateway {
       return Response.json({ ok: true });
     }
     if (kind === "members" && method === "GET") return Response.json({ members: [...this.members.values()] });
-    if (kind === "keys" && method === "GET") return Response.json({ members: [...this.members.values()].map((m) => ({ deviceId: m.deviceId, pubkey: m.pubkey })) });
+    if (kind === "keys" && method === "GET") return Response.json({ members: [...this.members.values()].map((m) => ({ deviceId: m.deviceId, pubkey: m.pubkey, ...(this.caps ? { caps: this.caps } : {}) })) });
     if (kind === "snapshot" && method === "POST") {
+      this.snapshotPosts++;
       if (this.snapshotFault) return this.snapshotFault();
       const bytes = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ""));
       const len = bytes.readUInt32BE(0);
@@ -274,6 +358,7 @@ class Gateway {
       const manifest = JSON.parse(bytes.subarray(4, 4 + len).toString("utf8")) as Record<string, unknown>;
       manifest.packKey = "fleets/x/packs/" + hash(pack);
       manifest.packHash = hash(pack);
+      if (this.stripMeta) delete manifest.meta;
       const finalManifest = Buffer.from(JSON.stringify(manifest), "utf8");
       const manifestKey = "fleets/x/manifests/" + hash(finalManifest);
       this.payloads.set(String(manifest.packKey), pack);
@@ -291,6 +376,7 @@ class Gateway {
     }
     if ((kind === "packs" || kind === "manifests") && method === "GET") {
       const id = parts[3] ?? "";
+      if (kind === "manifests") this.manifestGets++;
       const found = [...this.payloads.entries()].find(([k]) => k.endsWith("/" + id));
       return found ? new Response(found[1]) : Response.json({ error: "no such payload" }, { status: 404 });
     }
@@ -340,6 +426,8 @@ function touch(paths: MemberPaths, text: string): void {
 }
 
 describe("publishing the ledger", () => {
+  const ref = (name: string, exp: number, root = ROOT) => ({ id: pid(name), exp, root });
+
   test("every snapshot carries a ledger, empty when there are no pushes, and a replica reads it", async () => {
     const w = world();
     try {
@@ -356,21 +444,22 @@ describe("publishing the ledger", () => {
     const w = world();
     try {
       const exp = Date.now() + 6 * HOUR;
-      const push = { id: "push-1", exp, root: "ab".repeat(16) };
+      const push = ref("push-1", exp);
+      const listed: PushEntry[] = [[push.id, 1, exp, ROOT]];
       const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push });
-      expect(first.pushLedger.pushes).toEqual([["push-1", 1, exp, push.root]]);
-      expect((await pull(creds("dev-b"), "x", w.b, 0)).pushes).toEqual([["push-1", 1, exp, push.root]]);
+      expect(first.pushLedger.pushes).toEqual(listed);
+      expect((await pull(creds("dev-b"), "x", w.b, 0)).pushes).toEqual(listed);
 
       // The next publish, with the ledger the member recorded: the entry is carried on, not added again.
       touch(w.a, "two");
       const second = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, withChain({ pushLedger: first.pushLedger }));
-      expect(second.pushLedger).toEqual({ seq: 2, pushes: [["push-1", 1, exp, push.root]] });
-      expect((await pull(creds("dev-b"), "x", w.b, 1)).pushes).toEqual([["push-1", 1, exp, push.root]]);
+      expect(second.pushLedger).toEqual({ seq: 2, pushes: listed });
+      expect((await pull(creds("dev-b"), "x", w.b, 1)).pushes).toEqual(listed);
 
       // A publish that is given the push again (a journal not yet finalised) lists it once, at the sequence it first had.
       touch(w.a, "three");
       const third = await publish(creds("dev-a"), "x", w.a, second.commit, 2, second.members, second.roster, { pushLedger: second.pushLedger, push });
-      expect(third.pushLedger.pushes).toEqual([["push-1", 1, exp, push.root]]);
+      expect(third.pushLedger.pushes).toEqual(listed);
     } finally {
       rmSync(w.root, { recursive: true, force: true });
     }
@@ -380,10 +469,13 @@ describe("publishing the ledger", () => {
     const w = world();
     try {
       const now = Date.now();
-      const kept = entry("kept", 1, now - 10 * 60 * 1000);
-      const gone = entry("gone", 1, now - PUSH_LEDGER_GRACE_MS - 1000);
-      const made = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { pushLedger: { seq: 0, pushes: [kept, gone] } });
-      expect(made.pushLedger.pushes).toEqual([kept]);
+      const kept = ref("kept", now - 10 * 60 * 1000);
+      const gone = ref("gone", now - PUSH_LEDGER_GRACE_MS - 1000);
+      const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push: [kept, gone] });
+      expect(first.pushLedger.pushes.map((e) => e[0])).toEqual([kept.id, gone.id]);
+      touch(w.a, "two");
+      const second = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { pushLedger: first.pushLedger });
+      expect(second.pushLedger.pushes.map((e) => e[0])).toEqual([kept.id]);
     } finally {
       rmSync(w.root, { recursive: true, force: true });
     }
@@ -395,8 +487,7 @@ describe("publishing the ledger", () => {
       // dev-a publishes a snapshot that lists nothing, though dev-b knew of a push that had not expired.
       const first = await publish(creds("dev-a"), "x", w.a, null);
       expect(first.seq).toBe(1);
-      const exp = Date.now() + 5 * HOUR;
-      const known = { seq: 0, pushes: [entry("lost", 1, exp)] };
+      const known = { seq: 0, pushes: [entry("lost", 1, Date.now() + 5 * HOUR)] };
       w.gateway.primary = "dev-b";
       const second = await publish(creds("dev-b"), "x", w.b, null, 0, 0, undefined, { pushLedger: known });
       expect(second.seq).toBe(2);
@@ -414,24 +505,158 @@ describe("publishing the ledger", () => {
   test("a member that caught up to a head with a ledger carries the head's entries, not the older ones it knew", async () => {
     const w = world();
     try {
-      const exp = Date.now() + 5 * HOUR;
-      const push = { id: "kept-push", exp, root: "cd".repeat(16) };
+      const push = ref("kept-push", Date.now() + 5 * HOUR, "cd".repeat(16));
       await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push });
       w.gateway.primary = "dev-b";
       const second = await publish(creds("dev-b"), "x", w.b, null, 0, 0, undefined, {});
-      expect(second.pushLedger).toEqual({ seq: 2, pushes: [["kept-push", 1, exp, push.root]] });
+      expect(second.pushLedger).toEqual({ seq: 2, pushes: [[push.id, 1, push.exp, push.root]] });
     } finally {
       rmSync(w.root, { recursive: true, force: true });
     }
   });
 
-  test("a ledger that is too long to add to is refused before anything is sent", async () => {
+  test("a ledger the member recorded for an older snapshot than the head is not carried on: the head's own list is read", async () => {
+    const w = world();
+    try {
+      const push = ref("on-head", Date.now() + 5 * HOUR);
+      const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push });
+      touch(w.a, "two");
+      // The member applied snapshot 1 but recorded a ledger of snapshot 0, which knew a push the head does not list.
+      const stale = { seq: 0, pushes: [entry("stale", 0, Date.now() + 5 * HOUR)] };
+      const before = w.gateway.manifestGets;
+      const second = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { pushLedger: stale });
+      expect(w.gateway.manifestGets).toBeGreaterThan(before);
+      expect(second.pushLedger.pushes).toEqual([[push.id, 1, push.exp, ROOT]]);
+      // What the head does not list of what the member knew is a loss, and the publisher says so.
+      expect(second.pushLedger.brokenAt).toBeGreaterThan(0);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a ledger recorded for exactly the head is carried on without asking for the head's manifest", async () => {
+    const w = world();
+    try {
+      const push = ref("recorded", Date.now() + 5 * HOUR);
+      const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push });
+      touch(w.a, "two");
+      const before = w.gateway.manifestGets;
+      // A delta publish asks for the head's manifest anyway (is it sealed as a delta needs); a whole tree is the case that did not.
+      const second = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { pushLedger: first.pushLedger, wholeTree: true });
+      expect(w.gateway.manifestGets).toBe(before);
+      expect(second.pushLedger.pushes).toEqual([[push.id, 1, push.exp, ROOT]]);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a recorded ledger that is malformed is not believed, and never throws in a round's publish", async () => {
+    const w = world();
+    try {
+      const push = ref("sound", Date.now() + 5 * HOUR);
+      const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push });
+      touch(w.a, "two");
+      for (const bad of [{ seq: first.seq, pushes: "nope" }, { seq: "1", pushes: [] }, { pushes: [] }, "text", 7, null]) {
+        const again = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { pushLedger: bad as never });
+        expect(again.pushLedger.pushes).toEqual([[push.id, 1, push.exp, ROOT]]);
+        // The next publish would be on the snapshot this one made.
+        w.gateway.head = { ...w.gateway.head!, seq: first.seq };
+        w.gateway.applied.set("dev-a", first.seq);
+      }
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a catch-up that found the work tree already at the head does not tell the head's ledger: it is read, and nothing latches for it", async () => {
+    const w = world();
+    try {
+      const push = ref("unknown-here", Date.now() + 5 * HOUR);
+      const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push });
+      // dev-b knew of the push at snapshot 0; another writer has already brought its work tree to snapshot 1 (so pull() applies nothing,
+      // and its answer says nothing of the snapshot's ledger).
+      w.b.recorded = () => ({ seq: 1, commit: first.commit });
+      w.gateway.primary = "dev-b";
+      const known = { seq: 0, pushes: [[push.id, 1, push.exp, ROOT] as PushEntry] };
+      const second = await publish(creds("dev-b"), "x", w.b, null, 0, 0, undefined, { pushLedger: known });
+      expect(second.seq).toBe(2);
+      // Read from the head's metadata: the entry is there, so nothing was lost, and nothing stale was carried.
+      expect(second.pushLedger).toEqual({ seq: 2, pushes: [[push.id, 1, push.exp, ROOT]] });
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a head published with no ledger field is a loss for a member that knew unexpired entries, through pull and publish alike", async () => {
+    const w = world();
+    try {
+      const push = ref("old-pub", Date.now() + 5 * HOUR);
+      const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push });
+      // A publisher that predates the sealed metadata takes over the head: its snapshot lists nothing.
+      w.gateway.stripMeta = true;
+      touch(w.a, "by the old publisher");
+      const second = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, {});
+      w.gateway.stripMeta = false;
+      expect(second.seq).toBe(2);
+
+      // Pull: the snapshot was read and has no ledger (null, not unknown), and the member that knew the entry latches.
+      const pulled = await pull(creds("dev-b"), "x", w.b, 0);
+      expect(pulled.seq).toBe(2);
+      expect(pulled.pushes).toBeNull();
+      const seen = observeLedger({ seq: 1, pushes: [[push.id, 1, push.exp, ROOT]] }, pulled.seq, pulled.pushes);
+      expect(seen?.brokenAt).toBeGreaterThan(0);
+      expect(observeLedger(undefined, pulled.seq, pulled.pushes)?.brokenAt).toBeUndefined();
+
+      // Publish: a member that knew the entry catches up over that head, carries the head's own (empty) list, and latches.
+      w.gateway.primary = "dev-b";
+      const third = await publish(creds("dev-b"), "x", w.b, null, 0, 0, undefined, { pushLedger: { seq: 1, pushes: [[push.id, 1, push.exp, ROOT]] } });
+      expect(third.pushLedger.pushes).toEqual([]);
+      expect(third.pushLedger.brokenAt).toBeGreaterThan(0);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a ledger that is too long to add to is refused before anything is uploaded or sent", async () => {
     const w = world();
     try {
       const exp = Date.now() + 5 * HOUR;
+      const first = await publish(creds("dev-a"), "x", w.a, null);
       const full = Array.from({ length: PUSH_LEDGER_MAX }, (_, i) => entry("p" + i, 1, exp));
-      await expect(publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { pushLedger: { seq: 0, pushes: full }, push: { id: "one-more", exp, root: "r" } })).rejects.toBeInstanceOf(LedgerFullError);
-      expect(w.gateway.head).toBeNull();
+      touch(w.a, "two");
+      const packs = w.gateway.payloads.size;
+      const posts = w.gateway.snapshotPosts;
+      await expect(
+        publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { pushLedger: { seq: 1, pushes: full }, push: ref("one-more", exp), wholeTree: true }),
+      ).rejects.toBeInstanceOf(LedgerFullError);
+      expect(w.gateway.payloads.size).toBe(packs);
+      expect(w.gateway.snapshotPosts).toBe(posts);
+      expect(w.gateway.head?.seq).toBe(1);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a push that no reader would accept is refused before anything is uploaded", async () => {
+    const w = world();
+    try {
+      await expect(publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push: { id: "short", exp: Date.now() + HOUR, root: ROOT } })).rejects.toThrow("cannot be listed");
+      expect(w.gateway.payloads.size).toBe(0);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("an unreadable head ledger postpones the publish, unless the caller has given up waiting", async () => {
+    const w = world();
+    try {
+      const first = await publish(creds("dev-a"), "x", w.a, null);
+      touch(w.a, "two");
+      const real = w.gateway.handle.bind(w.gateway);
+      w.gateway.handle = async (device, method, path, body) => (path.includes("/manifests/") && method === "GET" ? new Response("{}", { status: 503 }) : real(device, method, path, body));
+      await expect(publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { pushLedger: { seq: 0, pushes: [] }, wholeTree: true })).rejects.toBeInstanceOf(PublishPostponed);
+      const given = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { pushLedger: { seq: 0, pushes: [] }, wholeTree: true, giveUp: 3 });
+      expect(given.seq).toBe(2);
     } finally {
       rmSync(w.root, { recursive: true, force: true });
     }
@@ -534,6 +759,93 @@ describe("what a publish throws", () => {
       expect(err).toBeInstanceOf(PublishPostponed);
       expect(err).toBeInstanceOf(PublishError);
       expect((err as PublishError).outcome).toBe("postponed");
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a 500 and a 502 after the snapshot was sent are ambiguous too, not only a 503", async () => {
+    for (const status of [500, 502, 504]) {
+      const w = world();
+      try {
+        w.gateway.snapshotFault = () => Response.json({ error: "down" }, { status });
+        const err = await publishOnce(w).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(PublishAmbiguousError);
+      } finally {
+        rmSync(w.root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("a 409 that comes back after the catch-up-first retry is fenced, with the snapshot sent twice", async () => {
+    const w = world();
+    try {
+      w.gateway.snapshotFault = () => Response.json({ error: "catch up first", required: 1 }, { status: 409 });
+      const err = await publishOnce(w).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PublishFencedError);
+      expect(w.gateway.snapshotPosts).toBe(2);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a 409 that comes back after the missing pieces were sent again is fenced", async () => {
+    const w = world();
+    try {
+      w.gateway.caps = [CHUNKS_CAP];
+      w.gateway.roleExtra = { snapshotLimit: 10, chunkedLimit: 1_000_000_000, chunkLimit: 64 };
+      w.gateway.snapshotFault = () => Response.json({ error: "pieces missing", missing: ["a".repeat(64)] }, { status: 409 });
+      const err = await publishOnce(w).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PublishFencedError);
+      expect(w.gateway.snapshotPosts).toBe(2);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a member that cannot read a snapshot in pieces makes the publish a too-big one", async () => {
+    const w = world();
+    try {
+      w.gateway.snapshotFault = () => Response.json({ error: "a member cannot read pieces", chunks: false }, { status: 409 });
+      const err = await publishOnce(w).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(SnapshotTooBigError);
+      expect((err as Error).message).toContain("cannot read a snapshot in pieces yet");
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a head seen to move before the change pack goes up is fenced, and nothing is uploaded", async () => {
+    const w = world();
+    try {
+      const first = await publish(creds("dev-a"), "x", w.a, null);
+      touch(w.a, "two");
+      const packs = w.gateway.payloads.size;
+      w.gateway.moveHeadAfter = w.gateway.headGets + 1;
+      const err = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { wholeTree: true }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PublishFencedError);
+      expect((err as Error).message).toBe("the fleet head moved while publishing: another member won");
+      expect(w.gateway.payloads.size).toBe(packs);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a head seen to move before a pack in pieces goes up is fenced, and nothing is uploaded", async () => {
+    const w = world();
+    try {
+      const first = await publish(creds("dev-a"), "x", w.a, null);
+      touch(w.a, "two");
+      w.gateway.caps = [CHUNKS_CAP];
+      w.gateway.roleExtra = { snapshotLimit: 10, chunkedLimit: 1_000_000_000, chunkLimit: 64 };
+      // The gateway was found not to say which fleet of its name it is, and is not asked for the role (the limits) again for a while.
+      forgetIncarnationAnswers();
+      const packs = w.gateway.payloads.size;
+      w.gateway.moveHeadAfter = w.gateway.headGets + 1;
+      // No base: a whole tree with no change pack beside it, sent as pieces.
+      const err = await publish(creds("dev-a"), "x", w.a, null, 1, first.members, first.roster, {}).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PublishFencedError);
+      expect(w.gateway.payloads.size).toBe(packs);
     } finally {
       rmSync(w.root, { recursive: true, force: true });
     }

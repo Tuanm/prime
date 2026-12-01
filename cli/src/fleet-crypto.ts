@@ -320,37 +320,72 @@ export class LedgerFullError extends Error {
   }
 }
 
+/** What a push id looks like (16 random bytes, base64url) and what its root hash is cut to (32 hex characters). */
+const PUSH_ID_RE = /^[A-Za-z0-9_-]{22}$/;
+const PUSH_ROOT_RE = /^[0-9a-f]{32}$/;
+
+/** Why `entry` is not a ledger entry a reader accepts, or undefined when it is: shape, id and root as a push makes them, an expiry no push is given. */
+export function pushEntryProblem(entry: unknown, now = Date.now()): string | undefined {
+  if (!Array.isArray(entry) || entry.length !== 4) return "not a list of four";
+  const [id, seq, exp, root] = entry as unknown[];
+  if (typeof id !== "string" || !PUSH_ID_RE.test(id)) return "the push id is not 22 characters of base64url";
+  if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) return "the sequence is not a whole number";
+  if (typeof exp !== "number" || !Number.isSafeInteger(exp) || exp < 0) return "the expiry is not a whole number";
+  if (exp > now + PUSH_MAX_VALID_MS + LEDGER_BROKEN_SKEW_MS) return "the expiry is further off than a push may be valid";
+  if (typeof root !== "string" || !PUSH_ROOT_RE.test(root)) return "the root is not 32 hex characters";
+  return undefined;
+}
+
+let noted = "";
+
+/** Say once, on stderr, that entries were left out of a ledger (one that is malformed would otherwise go unseen). */
+function noteDroppedPushes(count: number, why: string): void {
+  const said = count + ":" + why;
+  if (noted === said) return;
+  noted = said;
+  process.stderr.write("prime: push ledger: left out " + count + " entr" + (count === 1 ? "y" : "ies") + " that " + (count === 1 ? "is" : "are") + " not valid (" + why + ")\n");
+}
+
 /**
- * The entries of a ledger read from sealed metadata or a state file: the well-formed ones, or undefined when `value` is not a list at
- * all (the field is absent, from a publisher that does not write it). A damaged entry is left out, not a reason to refuse the snapshot.
+ * The entries of a ledger read from sealed metadata or a state file: the well-formed ones (see `pushEntryProblem`), or undefined
+ * when `value` is not a list at all. A damaged entry is left out, and said so once, not a reason to refuse the snapshot or to wedge the
+ * publish that carries it on.
  */
-export function pushEntriesFrom(value: unknown): PushEntry[] | undefined {
+export function pushEntriesFrom(value: unknown, now = Date.now()): PushEntry[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out: PushEntry[] = [];
+  let dropped = 0;
+  let why = "";
   for (const raw of value) {
-    if (out.length >= PUSH_LEDGER_MAX) break;
-    if (!Array.isArray(raw) || raw.length !== 4) continue;
-    const [id, seq, exp, root] = raw as unknown[];
-    if (typeof id !== "string" || id === "" || typeof root !== "string") continue;
-    if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) continue;
-    if (typeof exp !== "number" || !Number.isSafeInteger(exp) || exp < 0) continue;
+    const problem = pushEntryProblem(raw, now);
+    if (problem !== undefined || out.length >= PUSH_LEDGER_MAX) {
+      dropped++;
+      why ||= problem ?? "more than " + PUSH_LEDGER_MAX;
+      continue;
+    }
+    const [id, seq, exp, root] = raw as PushEntry;
     out.push([id, seq, exp, root]);
   }
+  if (dropped > 0) noteDroppedPushes(dropped, why);
   return out;
 }
 
 /**
  * The ledger of the snapshot after `previous`: the entries that have not been expired for longer than the grace, then the new ones
- * (an entry already listed keeps the sequence it was first published at). Throws `LedgerFullError` when that is more than
- * `PUSH_LEDGER_MAX`.
+ * (an entry already listed keeps the sequence it was first published at). A new entry that is not valid (`pushEntryProblem`) is
+ * refused with an Error; one carried on that is not valid is left out. Throws `LedgerFullError` when the result is more than `PUSH_LEDGER_MAX`.
  */
 export function carryPushes(previous: readonly PushEntry[], added: readonly PushEntry[], now = Date.now()): PushEntry[] {
+  for (const e of added) {
+    const problem = pushEntryProblem(e, now);
+    if (problem !== undefined) throw new Error("a push cannot be listed in the ledger: " + problem);
+  }
   const out: PushEntry[] = [];
   const seen = new Set<string>();
   for (const e of [...previous, ...added]) {
     if (seen.has(e[0])) continue;
-    // Only what is carried on is dropped by age: a push being added now is listed whatever it says.
-    if (e[2] + PUSH_LEDGER_GRACE_MS <= now && previous.includes(e)) continue;
+    // Only what is carried on is dropped, by age or for being malformed: a push being added now is listed whatever its expiry is by the clock.
+    if (previous.includes(e) && (e[2] + PUSH_LEDGER_GRACE_MS <= now || pushEntryProblem(e, now) !== undefined)) continue;
     seen.add(e[0]);
     out.push(e);
   }
@@ -370,31 +405,43 @@ export interface PushLedgerState {
 }
 
 /** Whether `value` (read from a state file) is a ledger that can be believed. */
-export function pushLedgerFrom(value: unknown): PushLedgerState | undefined {
+export function pushLedgerFrom(value: unknown, now = Date.now()): PushLedgerState | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const v = value as Record<string, unknown>;
   if (typeof v.seq !== "number" || !Number.isSafeInteger(v.seq) || v.seq < 0) return undefined;
-  const pushes = pushEntriesFrom(v.pushes);
+  const pushes = pushEntriesFrom(v.pushes, now);
   if (pushes === undefined) return undefined;
   const broken = typeof v.brokenAt === "number" && Number.isSafeInteger(v.brokenAt) && v.brokenAt >= 0 ? v.brokenAt : undefined;
   return { seq: v.seq, pushes, ...(broken !== undefined ? { brokenAt: broken } : {}) };
 }
 
 /**
- * The member's ledger after it has seen the snapshot `seq`, whose sealed metadata lists `metaPushes` (anything that is not a list:
- * the field is absent). Called for each snapshot a member takes in at its tip, and by a publisher for the one it builds on.
+ * The ledger a snapshot's sealed metadata lists, as `observeLedger` is told it. THREE things, which are not alike:
+ *  - a list: the snapshot's own ledger;
+ *  - `null`: the snapshot was read and has no ledger (no metadata, or none of this field): a publisher that does not write it;
+ *  - `undefined`: it is NOT KNOWN (the snapshot was not opened: a position kept from before, a pull that found the work tree already
+ *    there, nothing new to fetch).
+ * Only the first two are something a snapshot said. Never pass `undefined` for `null`.
+ */
+export type ListedPushes = PushEntry[] | null | undefined;
+
+/**
+ * The member's ledger after it has seen the snapshot `seq`, whose sealed metadata lists `listed` (see `ListedPushes`). Called for each
+ * snapshot a member takes in at its tip, and by a publisher for the one it builds on. Returns `previous` unchanged when `listed` is
+ * unknown, when `seq` is at or before the snapshot already seen, and so for a first sight that knows nothing: then undefined.
  *
  * The ledger is lost only when entries that have NOT expired, and that the member knew, are missing from the snapshot. An empty or
  * expired ledger loses nothing, so an older publisher that held the lease over `[]` is no harm, and a rolling upgrade or downgrade
- * does not latch. A snapshot at or before the one already seen says nothing new.
+ * does not latch.
  */
-export function observeLedger(previous: PushLedgerState | undefined, seq: number, metaPushes: unknown, now = Date.now()): PushLedgerState {
-  const listed = pushEntriesFrom(metaPushes) ?? [];
+export function observeLedger(previous: PushLedgerState | undefined, seq: number, listed: ListedPushes, now = Date.now()): PushLedgerState | undefined {
+  if (listed === undefined) return previous;
   if (previous !== undefined && seq <= previous.seq) return previous;
-  const lost = previous?.pushes.some((e) => e[2] > now && !listed.some((l) => l[0] === e[0])) === true;
+  const entries = Array.isArray(listed) ? (pushEntriesFrom(listed, now) ?? []) : [];
+  const lost = previous?.pushes.some((e) => e[2] > now && !entries.some((l) => l[0] === e[0])) === true;
   const held = previous?.brokenAt !== undefined && now - previous.brokenAt < LEDGER_BROKEN_HOLD_MS ? previous.brokenAt : undefined;
   const brokenAt = lost ? now : held;
-  return { seq, pushes: listed, ...(brokenAt !== undefined ? { brokenAt } : {}) };
+  return { seq, pushes: entries, ...(brokenAt !== undefined ? { brokenAt } : {}) };
 }
 
 /**
@@ -684,12 +731,47 @@ export function openForMember(
   return openPayload(ciphertext, wrapped, senderPublicKeyB64, memberId, memberPrivateKeyPem)?.plain ?? null;
 }
 
-/** Like `openForMember`, and keeps what is needed to check the snapshot's seal. */
+/**
+ * The key a snapshot is sealed under, unwrapped from this member's entry (`wrapKey` is the key between the sender and this member,
+ * which the tag that says who made the snapshot is made with). Null when it does not open: not for this key, or an epoch key that is gone.
+ */
+function unwrapSnapshotKey(
+  entry: WrappedKey,
+  senderPublicKeyB64: string,
+  memberPrivateKeyPem: string,
+  epochs: { epk?: string; keys: readonly EpochKey[] } | undefined,
+): { snapshotKey: Buffer; wrapKey: Buffer } | null {
+  const raw = Buffer.from(entry.wrapped, "base64");
+  if (raw.length < 12 + 16) return null;
+  const wrapIv = raw.subarray(0, 12);
+  const wrapTag = raw.subarray(raw.length - 16);
+  const wrapBody = raw.subarray(12, raw.length - 16);
+  const wrapKey = sharedSecret(memberPrivateKeyPem, senderPublicKeyB64);
+  try {
+    let unwrapKey = wrapKey;
+    if (entry.epoch !== undefined) {
+      // Wrapped to an epoch key: opened with that epoch's private half, which is gone once it has been deleted.
+      const held = epochs?.keys.find((k) => k.n === entry.epoch);
+      if (!held || typeof epochs?.epk !== "string") return null;
+      // The epoch key opens it whichever long-term key the caller holds, but the tag that says who made the snapshot is made with the long-term key the entry
+      // names: it is opened with that one (a member that rotated its key tries its new key and then its old one, and only one of them is the entry's).
+      if (entry.keyId !== undefined && keyIdOf(publicKeyBytes(createPublicKey(createPrivateKey({ key: memberPrivateKeyPem, format: "pem", type: "pkcs8" }))).toString("base64")) !== entry.keyId) return null;
+      unwrapKey = epochUnwrapKey(held.privateKey, epochs.epk, senderPublicKeyB64);
+    }
+    const unwrapper = createDecipheriv("aes-256-gcm", unwrapKey, wrapIv);
+    unwrapper.setAuthTag(wrapTag);
+    return { snapshotKey: Buffer.concat([unwrapper.update(wrapBody), unwrapper.final()]), wrapKey };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Open only the sealed metadata of a snapshot: the key the snapshot is wrapped under is found for this member and the metadata
  * is read with it; the pack itself is not needed. For a member that wants to say what a snapshot was (see `prime fleets
- * snapshots`) without fetching it. Null when there is no entry for this member, the key does not open, or the metadata is not
- * the one of this manifest.
+ * snapshots`) without fetching it, and for the push ledger of a head. A snapshot wrapped to an epoch key is opened only when `epochs`
+ * (the manifest's `epk` and the epoch keys this member holds) are given. Null when there is no entry for this member, the key does
+ * not open, or the metadata is not the one of this manifest: that is "cannot be read", never "empty".
  */
 export function openSnapshotMeta(
   wrapped: WrappedKey[],
@@ -699,17 +781,15 @@ export function openSnapshotMeta(
   incarnation: string | undefined,
   binding: MetaBinding,
   blob: string,
+  epochs?: { epk?: string; keys: readonly EpochKey[] },
 ): SnapshotMeta | null {
   const entry = wrappedEntryFor(wrapped, memberId, incarnation);
   if (!entry) return null;
-  const raw = Buffer.from(entry.wrapped, "base64");
-  if (raw.length < 12 + 16) return null;
   try {
-    const unwrapper = createDecipheriv("aes-256-gcm", sharedSecret(memberPrivateKeyPem, senderPublicKeyB64), raw.subarray(0, 12));
-    unwrapper.setAuthTag(raw.subarray(raw.length - 16));
-    const snapshotKey = Buffer.concat([unwrapper.update(raw.subarray(12, raw.length - 16)), unwrapper.final()]);
-    return openMetaWith(snapshotKey, binding, blob);
+    const unwrapped = unwrapSnapshotKey(entry, senderPublicKeyB64, memberPrivateKeyPem, epochs);
+    return unwrapped === null ? null : openMetaWith(unwrapped.snapshotKey, binding, blob);
   } catch {
+    // A key that is not a key (a damaged manifest's sender): cannot be read.
     return null;
   }
 }
@@ -727,30 +807,9 @@ export function openPayload(
 ): OpenedPayload | null {
   const entry = wrappedEntryFor(wrapped, memberId, incarnation);
   if (!entry) return null;
-  const raw = Buffer.from(entry.wrapped, "base64");
-  if (raw.length < 12 + 16) return null;
-  const wrapIv = raw.subarray(0, 12);
-  const wrapTag = raw.subarray(raw.length - 16);
-  const wrapBody = raw.subarray(12, raw.length - 16);
-  const wrapKey = sharedSecret(memberPrivateKeyPem, senderPublicKeyB64);
-  let snapshotKey: Buffer;
-  try {
-    let unwrapKey = wrapKey;
-    if (entry.epoch !== undefined) {
-      // Wrapped to an epoch key: opened with that epoch's private half, which is gone once it has been deleted.
-      const held = epochs?.keys.find((k) => k.n === entry.epoch);
-      if (!held || typeof epochs?.epk !== "string") return null;
-      // The epoch key opens it whichever long-term key the caller holds, but the tag that says who made the snapshot is made with the long-term key the entry
-      // names: it is opened with that one (a member that rotated its key tries its new key and then its old one, and only one of them is the entry's).
-      if (entry.keyId !== undefined && keyIdOf(publicKeyBytes(createPublicKey(createPrivateKey({ key: memberPrivateKeyPem, format: "pem", type: "pkcs8" }))).toString("base64")) !== entry.keyId) return null;
-      unwrapKey = epochUnwrapKey(held.privateKey, epochs.epk, senderPublicKeyB64);
-    }
-    const unwrapper = createDecipheriv("aes-256-gcm", unwrapKey, wrapIv);
-    unwrapper.setAuthTag(wrapTag);
-    snapshotKey = Buffer.concat([unwrapper.update(wrapBody), unwrapper.final()]);
-  } catch {
-    return null;
-  }
+  const unwrapped = unwrapSnapshotKey(entry, senderPublicKeyB64, memberPrivateKeyPem, epochs);
+  if (unwrapped === null) return null;
+  const { snapshotKey, wrapKey } = unwrapped;
 
   if (ciphertext.length < 12 + 16) return null;
   const iv = ciphertext.subarray(0, 12);

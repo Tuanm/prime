@@ -100,8 +100,9 @@ describe("publishing with the tool server's journal", () => {
     ]);
     // nothing of it in the clear
     const text = JSON.stringify(manifest);
-    expect(text).not.toContain("bash");
-    expect(text).not.toContain("keyA");
+    // (as JSON strings: the sealed blobs are random base64, which can hold the four letters of a word by chance)
+    expect(text).not.toContain('"bash"');
+    expect(text).not.toContain('"keyA"');
     expect(text).not.toContain("\"actor\"");
 
     // the next snapshot names only what ran since

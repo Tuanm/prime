@@ -19,7 +19,7 @@ import type { ActivityPosition } from "./activity-journal";
 import { actorOf, type ActivitySource } from "./fleet-actor";
 import { findSecrets, keptForMeta, keptFrom, keptWasCut, readAllow, removedSecrets, secretGateMode, type SecretHit } from "./fleet-secrets";
 import { applyCommit, findNestedRepos, gitEnv, ingestPack, removedBetween, snapshot, withApplyLock, type NestedRepoCache } from "./fleet-sync";
-import { carryPushes, generateEpochKey, generateMemberKeyPair, keyIdOf, observeLedger, openPayload, pushEntriesFrom, sealManyForMembers, wrapIdOf, wrappedEntryFor, type MemberKeyPair, type MemberSignKey, type PushEntry, type PushLedgerState } from "./fleet-crypto";
+import { LEDGER_BROKEN_HOLD_MS, carryPushes, generateEpochKey, generateMemberKeyPair, keyIdOf, observeLedger, openPayload, openSnapshotMeta, pushEntriesFrom, pushLedgerFrom, sealManyForMembers, wrapIdOf, wrappedEntryFor, type ListedPushes, type MemberKeyPair, type MemberSignKey, type PushEntry, type PushLedgerState } from "./fleet-crypto";
 import { epochSettings, epochsToWrapTo, noteEpochTakenIn, tickEpoch } from "./fleet-epoch";
 import { FleetTrust, RosterRefusedError, TamperedSnapshotError, gatewayHasNoIncarnation, noteIncarnationAnswer, metaBindingOf, sealFieldsOf, verifySnapshot } from "./fleet-trust";
 import {
@@ -536,8 +536,8 @@ export async function publish(
   const known = options.known;
   const treeUnchanged: Promise<boolean> = known && known.base === base ? known.unchanged().catch(() => false) : Promise.resolve(false);
   let caughtUp = false;
-  // What the head's sealed metadata lists, when this member has just caught up to it (that is the ledger to carry on, whatever it knew).
-  let caughtLedger: { seq: number; pushes: PushEntry[] | undefined } | undefined;
+  // What the head's sealed metadata lists, when this member has just caught up to it (see `ListedPushes`: undefined is not known).
+  let caughtLedger: { seq: number; pushes: ListedPushes } | undefined;
   // Which fleet of this name it is, for the seal: asked of a gateway that has not lately been found not to say. A gateway that
   // does not say leaves it out (and is known not to); one that did not ANSWER leaves it unknown, which is not the same.
   const asksRole = !gatewayHasNoIncarnation(creds, fleet);
@@ -579,6 +579,25 @@ export async function publish(
 
   const seq = (head?.seq ?? 0) + 1;
 
+  // The head's manifest is asked for once, whoever needs it (the ledger below, and the question whether the head can be built on).
+  let headManifestAsked: Promise<FleetManifest> | undefined;
+  const headManifest = (): Promise<FleetManifest> => (headManifestAsked ??= fetchHeadManifest(creds, fleet, head!.manifestKey));
+
+  // The push ledger this snapshot lists, settled before anything is uploaded (a ledger that is refused refuses the publish whole).
+  // ONE rule: it is the ledger of the head this snapshot is built on, carried on (what has not expired for long) with what this
+  // publish adds. The head's list is what the member took in when it caught up to it, or what it recorded for exactly that
+  // snapshot, or else what the head's own sealed metadata says; a ledger the member recorded for another sequence is never carried on
+  // (it would drop what was listed between, and re-list what the head lost). What the head lost is not put back: `observeLedger` latches it.
+  const builtAt = Date.now();
+  const recorded = pushLedgerFrom(options.pushLedger, builtAt);
+  const headLedger = await ledgerOfHead(creds, keys, head, recorded, caughtLedger, headManifest, options.giveUp, builtAt);
+  const pushes = carryPushes(
+    headLedger.entries,
+    pushRefsOf(options.push).map((r): PushEntry => [r.id, seq, r.exp, r.root]),
+    builtAt,
+  );
+  const knownLedger = headLedger.state;
+
   // A fleet whose roster is signed is sealed for the members the roster names, with the keys it names, and for no
   // key the gateway adds to its list: a snapshot sealed for a key that is not a member's is the gateway reading it.
   const { sealFor: members, skipped, signing } = await rosterMembers(creds, fleet, paths.keyFile, keys.publicKey, seq, listed);
@@ -615,7 +634,7 @@ export async function publish(
   // Why the head cannot be built on, when it cannot (the answer is the reason, kept so a whole tree can say why it is one).
   const headUnsealedWhy: string | undefined =
     head !== null && !(noBase || asked || membershipChanged || checkpoint)
-      ? await fetchHeadManifest(creds, fleet, head.manifestKey).then(
+      ? await headManifest().then(
           (m) =>
             m.seal === undefined
               ? "it has no seal"
@@ -756,16 +775,6 @@ export async function publish(
     mainPieces = await putChunks(creds, fleet, main, chunkBytes);
   }
 
-  // The push ledger this snapshot lists: what the snapshot it is built on listed (the head's own, when this member has just caught up
-  // to it; what it knew otherwise) that has not expired for long, and the pushes this publish adds. Always sealed, as `[]` when empty.
-  const builtAt = Date.now();
-  const knownLedger = caughtLedger !== undefined ? observeLedger(options.pushLedger, caughtLedger.seq, caughtLedger.pushes, builtAt) : options.pushLedger;
-  const pushes = carryPushes(
-    (caughtLedger !== undefined ? caughtLedger.pushes : undefined) ?? options.pushLedger?.pushes ?? [],
-    pushRefsOf(options.push).map((r): PushEntry => [r.id, seq, r.exp, r.root]),
-    builtAt,
-  );
-
   const manifest: FleetManifest = {
     fleet,
     seq,
@@ -840,7 +849,7 @@ export async function publish(
     throw new SnapshotTooBigError("a member of the fleet cannot read a snapshot in pieces yet, so this one (" + main.length + " bytes) cannot be published: " + (moved.error ?? "the gateway refused it"));
   }
   // Too big for the gateway to take: the head did not move, and nobody won; the gateway says what to do.
-  if (!moved.ok && moved.status === 413) throw new SnapshotTooBigError(moved.error ?? "the snapshot is too big for the gateway", limit !== undefined ? { bytes: main.length, limit } : undefined);
+  if (!moved.ok && moved.status === 413) throw new SnapshotTooBigError(moved.error ?? "the snapshot is too big for the gateway");
   if (!moved.ok) {
     const said = "the fleet head moved while publishing: " + (moved.error ?? "another member won");
     // The gateway failed after the snapshot was sent: whether the head moved to it is not known. A 409 is its answer that nothing was
@@ -896,6 +905,52 @@ export async function publish(
 }
 
 /**
+ * The push ledger of the head a snapshot is built on, and what the member then knows of the ledger (`state`: its latch, if the head lost
+ * what it knew). Taken from what the member took in when it caught up to the head, or what it recorded for exactly the head's
+ * sequence, or the head's own sealed metadata (read with this member's keys, epoch keys included). A head that has no ledger field lists
+ * none. When the head's list cannot be found out: a request that did not get an answer postpones the publish (unless `giveUp`), and a head
+ * whose metadata cannot be read at all (not sealed for this member, or gone) carries on what the member recorded, which is the best there is.
+ */
+async function ledgerOfHead(
+  creds: FleetCredentials,
+  keys: MemberKeyPair,
+  head: FleetHead | null,
+  recorded: PushLedgerState | undefined,
+  caught: { seq: number; pushes: ListedPushes } | undefined,
+  headManifest: () => Promise<FleetManifest>,
+  giveUp: number | undefined,
+  now: number,
+): Promise<{ entries: PushEntry[]; state: PushLedgerState | undefined }> {
+  const latch = recorded?.brokenAt !== undefined && now - recorded.brokenAt < LEDGER_BROKEN_HOLD_MS ? { brokenAt: recorded.brokenAt } : {};
+  // What was recorded, less a latch that has run out.
+  const own = recorded !== undefined ? { seq: recorded.seq, pushes: recorded.pushes, ...latch } : undefined;
+  // No head: nothing is listed, and no earlier ledger is this fleet's.
+  if (head === null) return { entries: [], state: recorded !== undefined ? { seq: 0, pushes: [], ...latch } : undefined };
+  let listed: ListedPushes = caught !== undefined && caught.seq === head.seq ? caught.pushes : undefined;
+  if (listed === undefined && recorded !== undefined && recorded.seq === head.seq) return { entries: recorded.pushes, state: own };
+  if (listed === undefined) {
+    let m: FleetManifest | undefined;
+    try {
+      m = await headManifest();
+    } catch (err) {
+      if (isDoubt(err) && giveUp === undefined) {
+        throw new PublishPostponed("the head's push ledger could not be read (" + (err instanceof Error ? err.message : String(err)).slice(0, 160) + "), so this snapshot is left for the next round");
+      }
+    }
+    if (m !== undefined && m.meta === undefined) listed = null;
+    else if (m !== undefined && typeof m.meta === "string") {
+      const epochs = { ...(m.epk !== undefined ? { epk: m.epk } : {}), keys: keys.epochs ?? [] };
+      const binding = metaBindingOf(m, m.packHash, m.delta?.packHash ?? null);
+      const open = (privateKey: string) => openSnapshotMeta(m!.wrapped, m!.senderPublicKey, creds.deviceId, privateKey, m!.incarnation, binding, m!.meta as string, epochs);
+      const meta = open(keys.privateKey) ?? (keys.previous ? open(keys.previous.privateKey) : null);
+      if (meta !== null) listed = pushEntriesFrom(meta.pushes) ?? null;
+    }
+  }
+  if (listed === undefined) return { entries: recorded?.pushes ?? [], state: own };
+  return { entries: listed ?? [], state: observeLedger(recorded, head.seq, listed, now) };
+}
+
+/**
  * `putSnapshot`, with a request that got no answer (the network, a time limit) as what it is for a publish: the snapshot was sent
  * and what became of it is not known. The message is the request's own.
  */
@@ -945,8 +1000,8 @@ export interface PullResult {
   tree?: string;
   /** Who that snapshot was sealed for, when it says. */
   roster?: string;
-  /** What that snapshot's sealed metadata lists as pushes (see `PushEntry`); absent when it has no metadata, or the call did not apply it. */
-  pushes?: PushEntry[];
+  /** What that snapshot's sealed metadata lists as pushes (see `ListedPushes`: absent is NOT KNOWN, null is a snapshot with no ledger). */
+  pushes?: ListedPushes;
 }
 
 /** One snapshot to take on the way to the head, and which of its packs to take. */
@@ -1317,7 +1372,7 @@ async function downloadStep(
   trust?: FleetTrust,
   /** The pack, when it is already being downloaded. */
   ahead?: Promise<Buffer>,
-): Promise<{ plain: Buffer; manifest: FleetManifest; pushes?: PushEntry[] }> {
+): Promise<{ plain: Buffer; manifest: FleetManifest; pushes?: ListedPushes }> {
   const sealed = await (ahead ?? fetchPack(creds, fleet, step));
   // The gateway cannot open this: the snapshot key was sealed for us.
   const m = step.manifest;
@@ -1343,8 +1398,14 @@ async function downloadStep(
   // What it says of the commit, tree and roster is read from its sealed metadata when it has any, and that is
   // what the caller goes on with.
   const checked = await verifySnapshot(creds, fleet, m, sealed, m.delta !== undefined && step.packKey === m.delta.packKey, opened, trust);
-  // The pushes its publisher listed: read from the metadata that was just checked (opened again, a few hundred bytes), as a list or not at all.
-  const pushes = typeof m.meta === "string" ? pushEntriesFrom(opened.openMeta(metaBindingOf(m, m.packHash, m.delta?.packHash ?? null), m.meta)?.pushes) : undefined;
+  // The pushes its publisher listed: read from the metadata that was just checked (opened again, a few hundred bytes). A snapshot with
+  // no metadata, or none of this field, lists none (null); one whose metadata is not read here is not known (undefined).
+  let pushes: ListedPushes;
+  if (m.meta === undefined) pushes = null;
+  else if (typeof m.meta === "string") {
+    const meta = opened.openMeta(metaBindingOf(m, m.packHash, m.delta?.packHash ?? null), m.meta);
+    if (meta !== null) pushes = pushEntriesFrom(meta.pushes) ?? null;
+  }
   return { plain: opened.plain, manifest: checked, ...(pushes !== undefined ? { pushes } : {}) };
 }
 
@@ -1380,8 +1441,8 @@ export interface AppliedStep {
   tree: string;
   /** Who the snapshot was sealed for, when it says. */
   roster?: string;
-  /** What its sealed metadata lists as pushes (see `PushEntry`): for `observeLedger`. */
-  pushes?: PushEntry[];
+  /** What its sealed metadata lists as pushes (see `ListedPushes`: absent is NOT KNOWN, null is a snapshot with no ledger): for `observeLedger`. */
+  pushes?: ListedPushes;
 }
 
 /** A snapshot a member holds: its sequence, the commit that names it and its tree. */
@@ -1393,8 +1454,8 @@ export interface Position {
   roster?: string;
   /** The hash its manifest was fetched under, when the position was made by taking it in (what a member's checkpoint says). */
   manifestHash?: string;
-  /** What its sealed metadata lists as pushes (see `PushEntry`), when the position was made by taking it in. */
-  pushes?: PushEntry[];
+  /** What its sealed metadata lists as pushes (see `ListedPushes`), when the position was made by taking it in; absent is NOT KNOWN. */
+  pushes?: ListedPushes;
 }
 
 // How many packs are downloaded at the same time while earlier ones are taken in.
@@ -1507,7 +1568,7 @@ async function ingestRoute(
   from: Position,
   onFetched?: (fetched: Position) => void | Promise<void>,
 ): Promise<Position> {
-  const downloads: Array<Promise<{ plain: Buffer; manifest: FleetManifest; pushes?: PushEntry[] }> | undefined> = [];
+  const downloads: Array<Promise<{ plain: Buffer; manifest: FleetManifest; pushes?: ListedPushes }> | undefined> = [];
   const trust = FleetTrust.forMember(paths.keyFile);
   const start = (i: number): void => {
     if (i < plan.chain.length && downloads[i] === undefined) {
