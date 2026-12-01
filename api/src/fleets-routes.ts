@@ -381,7 +381,7 @@ async function publishSnapshot(deps: FleetDeps, fleetId: string): Promise<Respon
     await dropUnreferenced(bucket, stub, deviceId, fleetId, [packKey, manifestKey, ...extraKeys]);
     return Response.json(
       { ok: false, error: result.error ?? "the head did not move", ...(typeof result.code === "string" ? { code: result.code } : {}), ...(result.chunks === false ? { chunks: false, members: result.members } : {}) },
-      { status: moved.status },
+      { status: moved.status, ...(moved.headers.get("retry-after") ? { headers: { "retry-after": moved.headers.get("retry-after")! } } : {}) },
     );
   }
   return Response.json({ ok: true, head: result.head, seq, manifestKey });

@@ -132,8 +132,10 @@ describe("who may ask", () => {
     const shapes: Array<[() => Response, number, string, string | null]> = [
       [() => Response.json({ error: "unauthorized" }, { status: 401 }), 401, "unauthorized", null],
       [() => Response.json({ error: "rate limited", retryAfterMs: 30_000 }, { status: 429, headers: { "retry-after": "30" } }), 429, "rate-limited", "30"],
-      [() => Response.json({ error: "the gateway has no pepper" }, { status: 503, headers: { "retry-after": "5" } }), 503, "unavailable", "5"],
+      [() => Response.json({ error: "TOKEN_PEPPER is not set" }, { status: 503, headers: { "retry-after": "5" } }), 503, "pepper-missing", "5"],
       [() => Response.json({ error: "locked", code: "device-locked" }, { status: 403 }), 403, "device-locked", null],
+      [() => Response.json({ error: "forbidden" }, { status: 403 }), 403, "forbidden", null],
+      [() => Response.json({ error: "gone" }, { status: 410 }), 410, "error", null],
     ];
     for (const [refusal, status, code, retry] of shapes) {
       const device = await gateway({ roster: g.roster, refusal, devices: [] });

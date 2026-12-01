@@ -2663,7 +2663,9 @@ export class FleetDO implements DurableObject {
         written = await this.bucket().put(key, JSON.stringify(next), etag ? { onlyIf: { etagMatches: etag } } : { onlyIf: { etagDoesNotMatch: "*" } });
       } catch {
         await this.endStoring(token);
-        return Response.json({ error: "head write refused" }, { status: 409 });
+        // Not a refusal: the store did not say, and the write may or may not have landed. A 409 is the object saying no, which a publisher takes
+        // as final; this is for it to settle by asking what the head is.
+        return Response.json({ error: "the head could not be written: ask what it is and try again", code: "head-write-failed" }, { status: 503, headers: { "retry-after": "5" } });
       }
       // A failed conditional write returns null rather than throwing: that is the
       // CAS losing the race, not an error.

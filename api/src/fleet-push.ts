@@ -60,8 +60,11 @@ function fail(status: number, code: string, error: string, extra: Record<string,
   return Response.json({ error, code, ...extra }, { status, headers: { "cache-control": "no-store", ...headers } });
 }
 
-/** The code a refusal that came from elsewhere is given when it names none, by its status. */
-const codeOfStatus = (status: number): string => (status === 401 ? "unauthorized" : status === 403 ? "forbidden" : status === 429 ? "rate-limited" : status === 503 ? "unavailable" : "error");
+/**
+ * The code a refusal that came from elsewhere is given when it names none, by its status. The only 503 the credential check gives is the one for a
+ * gateway with no token pepper (`pepperMissingResponse`).
+ */
+const codeOfStatus = (status: number): string => (status === 401 ? "unauthorized" : status === 403 ? "forbidden" : status === 429 ? "rate-limited" : status === 503 ? "pepper-missing" : "error");
 
 /**
  * A refusal that came from elsewhere (the credential check, which answers `{error}` and no code), made one of ours: JSON with a string `code`,

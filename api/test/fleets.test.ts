@@ -1174,7 +1174,7 @@ describe("a member that goes while its publish is in flight, or is re-keyed", ()
       while (gates.length < 2) await new Promise((r) => setTimeout(r, 1));
       expect(Object.keys(state.data.get("storing") as object)).toHaveLength(2);
       gates[1]!();
-      expect((await again).status).toBe(409); // ends first
+      expect((await again).status).toBe(503); // ends first (the store failed: not a refusal, so not a 409)
       // The first is still writing its head: what it names is still not offered for deletion.
       expect(Object.keys(state.data.get("storing") as object)).toHaveLength(1);
       const asked = await call(doInstance, "/unreferenced", { caller: "device", device: "dev-owner", body: { keys: [pack] } });
