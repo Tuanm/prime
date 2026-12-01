@@ -33,7 +33,7 @@ import { commandOf, isFleetAgentProcess } from "./fleet-agent-lock.ts";
 import { acquireStarting, claimSuccessor, clearSuccessor, isSuccessorProcess, mayAskAgainToStop, takeHandoverEnv, readSuccessor, registerSuccessor, requestStop, stopSuccessor, stopWaitingSuccessor as stopWaiting, watchForStop } from "./fleet-agent-handover.ts";
 import { FAILING_MAX_MS, FleetEvents, roundSleepMs, type FleetEvent } from "./fleet-events.ts";
 import { EmptyTreeRefusedError, NotSealedError, NotSealedYetError, dropPreviousKey, loadOrCreateKeyPair, loadOrCreateSignKey, manifestIdOf, previousKeyPair, publish, PublishPostponed, rosterOf, withChain, type MemberPaths } from "./fleet-agent.ts";
-import { keyFingerprintOf, proveKeyChange, type KeyProof } from "./fleet-crypto.ts";
+import { keyFingerprintOf, proveKeyChange, LedgerFullError, type KeyProof, type PushEntry } from "./fleet-crypto.ts";
 import { TamperedSnapshotError, forgetRosterAnswers } from "./fleet-trust.ts";
 import { forkBlocking, lookAtWitness, postHeld, witnessUrlOf, WITNESS_CHECK_MS, WITNESS_POST_MIN_MS, WITNESS_READ_MIN_MS, type Held } from "./fleet-witness.ts";
 import {
@@ -56,6 +56,7 @@ import { cacheLimitMb, collectStore, storeBytes } from "./fleet-store.ts";
 import { IgnoreFilter } from "./fleet-ignore.ts";
 import { FAILING_ROUNDS, clearPublishFailure, readPublishNotes, recordHeadroom, recordKept, recordPublishFailure, type KeptNote, type PublishNotes } from "./fleet-publish-notes.ts";
 import { MAX_STAGED_PATHS, NestedRepoCache, SETTLE_QUIET_MS, settle, snapshot, stampTree } from "./fleet-sync.ts";
+import { capsOfSpace, Mutex, observeTaken, startPushChannel, type PushChannel } from "./fleet-push-host.ts";
 import { PublishFencedError, SnapshotTooBigError, capsBody, fetchMemberKeys, fetchRole, fetchRoster, noteInline, plainText, releaseLease, reportApplied, type FleetCredentials } from "./fleet-transport.ts";
 import { detectRuntime, spaceContainerRunning, type RuntimeInfo } from "./spaces.ts";
 import { readRosterRefusal, type RosterRefusal } from "./fleet-refusal.ts";
@@ -1606,6 +1607,14 @@ export interface SpaceLoop {
   primary: boolean;
   /** What the space's tool server is told of its place and of who may call it as the fleet (see fleet-callers.ts). */
   callersWriter?: FleetCallersWriter;
+  /** The channel to the space for fleet pushes (see fleet-push-host.ts), when the space has one. */
+  push?: PushChannel;
+  /** A round, a catch-up and the write and publish of a push do not interleave: each runs holding this. */
+  exclusive?: Mutex;
+  /** Told of each snapshot this member published outside a round (a push): what a checkpoint says it holds. */
+  onPublished?: (result: { seq: number; manifestKey: string }) => void;
+  /** Told of each snapshot taken into the store (the push engine's catch-up goes through the same notice as a round's). */
+  noteTaken?: (p: { seq: number; manifestHash?: string; pushes?: PushEntry[] | null | undefined }) => void;
   /** When it last took a place in the fleet. */
   lastBootstrap: number;
   /** How long the fleet says a place lasts, from the last bootstrap. */
@@ -1755,6 +1764,14 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
 
   watchWitness(loop, report);
 
+  // A push that wrote files and was not settled (a crash, a publish in doubt) is looked at before anything else is done with the work tree: the round
+  // that follows is the one that publishes it, or the files are put back. A space whose journal cannot be settled holds its rounds.
+  const held = await loop.push?.engine.beforeRound();
+  if (held) {
+    report("push: rounds are held (" + held.detail + ")");
+    return;
+  }
+
   // Take a place in the fleet. The lease is short-lived, so a member that has
   // not spoken for a while has to take it again before it may write.
   // Taking a place renews the lease, and that is a write. It is done often
@@ -1866,7 +1883,9 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
     // part of it too: a member that lost its key cannot open what was sealed
     // for the old one.
     const roster = rosterOf(members);
-    if (state.tree !== undefined && snap.tree === state.tree && roster === (state.roster ?? "")) {
+    // Written pushes wait to be listed in the ledger by a publish: a tree that did not change is published for them.
+    const pushRefs = loop.push?.engine.writtenRefs() ?? [];
+    if (state.tree !== undefined && snap.tree === state.tree && roster === (state.roster ?? "") && pushRefs.length === 0) {
       // Nothing is unpublished: a tree that is back to what the fleet holds (the big directories gone) ends a block.
       notePublished(loop);
       return;
@@ -1904,6 +1923,7 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
           }
         : {}),
         ...(giveUp !== undefined ? { giveUp } : {}),
+        ...(pushRefs.length > 0 ? { push: pushRefs } : {}),
       }),
     );
     // A publish that could not find out what it needs (a request that did not answer, twice) was not made, and what was
@@ -1920,6 +1940,7 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
       } else {
         // A publish that failed for another reason says nothing of the wait that was going on: it does not count towards the limit.
         loop.postponed = undefined;
+        if (err instanceof LedgerFullError) loop.push?.engine.noteRoundLedgerFull(err, pushRefs);
       }
       throw err;
     });
@@ -1937,6 +1958,8 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
       // a member that joined in between is then still seen as new next round.
       roster: result.roster,
       sinceWhole: result.sinceWhole,
+      // What the member knows of the push ledger after this snapshot: its own entries are in it.
+      pushLedger: result.pushLedger,
       tree: snap.tree,
     };
     const publishedAt = Date.now();
@@ -1961,6 +1984,8 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
     if (result.manifestKey !== "") noteHeld(loop, result.seq, manifestIdOf(result.manifestKey));
     notePublished(loop);
     if (result.treeSize) logLines(loop, recordHeadroom(paths.keyFile, result.treeSize));
+    // The pushes this publish listed are in the fleet: their journals are settled and the callers can be told.
+    if (pushRefs.length > 0) await loop.push?.engine.afterRoundPublish(result, pushRefs);
     report("published " + result.seq + (result.full && result.fullBecause !== "no base" ? " (whole tree: " + (result.fullBecause ?? "no reason given") + ")" : ""));
     return;
   }
@@ -1993,7 +2018,7 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
         takePlace: () => takePlace(loop),
         catchUp: async () => {
           const now = readFleetState(loop.configPath, fleet, loop.name);
-          await prefetch(creds, fleet, paths, now, keep, undefined, (p) => (p.manifestHash !== undefined ? noteHeld(loop, p.seq, p.manifestHash) : undefined));
+          await prefetch(creds, fleet, paths, now, keep, undefined, (p) => noteTaken(loop, p));
           const done = await applyReady(creds, fleet, paths, readFleetState(loop.configPath, fleet, loop.name), keep, { report: true });
           if (done?.kept) {
             report("kept " + done.kept.moved + " locally changed path(s) aside in " + done.kept.to);
@@ -2055,7 +2080,7 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
     loop.knownHeadManifest && loop.knownHeadSeq !== undefined && loop.knownHeadSeq > positions(fetchedState).fetched.seq
       ? { seq: loop.knownHeadSeq, manifestKey: loop.knownHeadManifest }
       : undefined;
-  const got = await prefetch(creds, fleet, paths, fetchedState, keep, hint, (p) => (p.manifestHash !== undefined ? noteHeld(loop, p.seq, p.manifestHash) : undefined));
+  const got = await prefetch(creds, fleet, paths, fetchedState, keep, hint, (p) => noteTaken(loop, p));
   loop.timing.pull = Date.now() - pullBegan;
   if (got.evicted > 0) report("snapshots the catch-up needed were let go by the gateway meanwhile (" + got.evicted + " times): it was planned again");
   if (got.steps > 0) {
@@ -2115,7 +2140,7 @@ interface BootstrapResult {
 }
 
 /** Take a place in the fleet, without the CLI's machinery. */
-async function bootstrapHere(creds: FleetCredentials, fleet: string, pubkey?: string, label?: string, keyProof?: KeyProof, spub?: string): Promise<BootstrapResult> {
+async function bootstrapHere(creds: FleetCredentials, fleet: string, pubkey?: string, label?: string, keyProof?: KeyProof, spub?: string, caps?: readonly string[]): Promise<BootstrapResult> {
   const res = await fetch(creds.gateway + "/fleets/" + encodeURIComponent(fleet) + "/bootstrap", {
     method: "POST",
     headers: { "content-type": "application/json", "x-prime-device": creds.deviceId, "x-device-token": creds.deviceToken },
@@ -2124,7 +2149,7 @@ async function bootstrapHere(creds: FleetCredentials, fleet: string, pubkey?: st
     // was renamed - or an identity another space took over - reads correctly
     // in the operator's list.
     // A key other than the one the fleet holds is taken only on the old key's proof, or the operator's say-so.
-    body: JSON.stringify({ ...(pubkey ? { pubkey } : {}), ...(spub ? { spub } : {}), ...(keyProof ? { keyProof } : {}), ...(label ? { label } : {}), seals: true, ...capsBody() }),
+    body: JSON.stringify({ ...(pubkey ? { pubkey } : {}), ...(spub ? { spub } : {}), ...(keyProof ? { keyProof } : {}), ...(label ? { label } : {}), seals: true, ...capsBody(caps) }),
     // Asking for the place is how the lease is renewed: a request that hangs for
     // a minute would outlast the lease, so it is cut short (and asked again).
     signal: AbortSignal.timeout(Math.min(creds.timeoutMs ?? PLACE_TIMEOUT_MS, PLACE_TIMEOUT_MS)),
@@ -2289,6 +2314,12 @@ export function watchWitness(loop: SpaceLoop, report: (what: string) => void): v
 }
 
 /** This member published or took in snapshot `seq` (whose manifest has the hash `manifestHash`): its checkpoint is posted, as the pace allows. */
+/** A snapshot was taken into the store: what it holds is noted (a checkpoint says it) and so is the push ledger it lists. */
+function noteTaken(loop: SpaceLoop, p: { seq: number; manifestHash?: string; pushes?: PushEntry[] | null | undefined }): void {
+  if (p.manifestHash !== undefined) noteHeld(loop, p.seq, p.manifestHash);
+  observeTaken(loop, p);
+}
+
 export function noteHeld(loop: SpaceLoop, seq: number, manifestHash: string): void {
   // The newest call is the newest snapshot even when its sequence is lower: a fleet that was started again (a new incarnation) begins at 1.
   loop.held = { seq, manifestHash };
@@ -2395,7 +2426,7 @@ async function takePlace(loop: SpaceLoop): Promise<PlaceAnswer> {
       // On the gateway's clock when it says what it is (a proof is good for ten minutes), else on this machine's.
       if (role?.keyProofKey) proof = proveKeyChange(before.privateKey, role.keyProofKey, keys.publicKey, loop.fleet, loop.creds.deviceId, role.serverTimeMs !== undefined ? role.serverTimeMs + (Date.now() - fetchedAt) : Date.now());
     }
-    const placed = await bootstrapHere(creds, loop.fleet, keys.publicKey, loop.name, proof, loadOrCreateSignKey(loop.paths.keyFile).publicKey).catch((err: unknown) => {
+    const placed = await bootstrapHere(creds, loop.fleet, keys.publicKey, loop.name, proof, loadOrCreateSignKey(loop.paths.keyFile).publicKey, capsOfSpace(loop)).catch((err: unknown) => {
       // The request did not get an answer: what an earlier refusal asked for is history.
       loop.refusedForMs = undefined;
       throw err;
@@ -2762,6 +2793,11 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
         write(spacesSeen);
       },
     });
+    loop.exclusive = new Mutex();
+    loop.noteTaken = (p) => noteTaken(loop, p);
+    loop.onPublished = (r) => {
+      if (r.manifestKey !== "") noteHeld(loop, r.seq, manifestIdOf(r.manifestKey));
+    };
     loops.set(name, loop);
     // The heartbeat runs on its own clock, not as a step of the round: a round
     // that spends a minute pulling a large pack would otherwise let the place
@@ -2791,6 +2827,14 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
     loop.events.start();
     // This also reads the roster again every ten minutes, so that a member with nothing to do still looks (the late-claim rule goes by the last time it did), with its own keys checked.
     const stopCallers = startFleetCallers(loop, (text) => process.stderr.write("prime: fleet " + fleet + ": " + name + ": " + text + "\n"));
+    // A space of a fleet that can take a push: its inbox is served and its outbox kept (see fleet-push-host.ts).
+    if (space.secret_dir) {
+      try {
+        loop.push = startPushChannel(loop, "push1");
+      } catch (err) {
+        logAgent("space " + name + ": push is off (" + (err instanceof Error ? err.message : String(err)) + ")");
+      }
+    }
     const watcher = watchTree(
       work,
       (eventType, filename) => {
@@ -2822,7 +2866,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
           lastError = undefined;
         };
         loop.publishTried = false;
-        await round(loop, options, say);
+        await (loop.exclusive ? loop.exclusive.run(() => round(loop, options, say)) : round(loop, options, say));
         await maybeCollect(loop, say).catch(() => undefined);
         loop.failures = 0;
         timing = loop.timing;
@@ -2852,6 +2896,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
     if (beat) clearTimeout(beat);
     if (loop.holdTimer) clearTimeout(loop.holdTimer);
     stopCallers();
+    loop.push?.stop();
     loop.events.stop();
   };
 

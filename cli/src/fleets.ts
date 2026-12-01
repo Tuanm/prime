@@ -2027,6 +2027,11 @@ export function mergeFleetState(disk: FleetMemberState, next: FleetMemberState):
       else (out as Record<string, unknown>)[key] = disk[key];
     }
   }
+  // The push ledger is the newest one seen, and a loss it latched stays latched: a writer that read the state before another recorded a ledger does not put its older one back.
+  if (disk.pushLedger !== undefined) {
+    const mine = out.pushLedger;
+    if (mine === undefined || disk.pushLedger.seq > mine.seq || (disk.pushLedger.seq === mine.seq && disk.pushLedger.brokenAt !== undefined && mine.brokenAt === undefined)) out.pushLedger = disk.pushLedger;
+  }
   const floor = Math.max(out.fetchedSeq ?? 0, out.seq ?? 0);
   if ((disk.fetchedSeq ?? 0) > floor) {
     for (const key of ["fetchedSeq", "fetchedCommit", "fetchedTree", "fetchedRoster"] as const) {
