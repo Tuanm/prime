@@ -341,6 +341,8 @@ OPTIONS FROM THE CONFIG
       callers: "/path/callers.json"
       caller-state: "/path/caller-auth"
       activity-log: "/path/activity.jsonl"
+      push-in: "/run/prime-state/push-in"    # a fleet space: where jobs for the host's agent are written
+      push-out: "/run/prime/push-out"        # and where its answers are read from
 
   Values from the config never appear on a command line (ps).
 
