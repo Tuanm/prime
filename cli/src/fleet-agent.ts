@@ -890,8 +890,8 @@ export async function publish(
     full: wantFull,
     // The snapshot this one follows is the head's, whoever published it: the
     // gateway only accepts a publish on top of the head, so this link is always
-    // the one a member that was away can walk back along.
-    ...(head ? { parentManifest: head.manifestKey, parentSeq: head.seq } : {}),
+    // the one a member that was away can walk back along. An empty fleet's head (snapshot 0, no manifest) is nothing to follow: no link.
+    ...(head && head.seq > 0 ? { parentManifest: head.manifestKey, parentSeq: head.seq } : {}),
     senderPublicKey: sealed.senderPublicKey,
     ...(sealed.epk !== undefined ? { epk: sealed.epk } : {}),
     wrapped: sealed.wrapped,

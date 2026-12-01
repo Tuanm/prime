@@ -245,3 +245,32 @@ describe("publishing and pulling", () => {
     }
   });
 });
+
+describe("the first publish on a new fleet", () => {
+  test("★ names no snapshot to follow when the gateway reports the empty head, and goes through", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fleet-first-"));
+    const gateway = new FakeGateway();
+    // What a real gateway answers for a fleet with nothing in it: snapshot 0 and no manifest.
+    gateway.head = { seq: 0, manifestKey: "", manifestHash: "", epoch: 0 };
+    try {
+      const paths: MemberPaths = { work: join(root, "work"), gitDir: join(root, "meta"), keyFile: join(root, "member.key") };
+      mkdirSync(paths.work, { recursive: true });
+      writeFileSync(join(paths.work, "hello.txt"), "first");
+      useFakeGateway(gateway);
+      const { loadOrCreateKeyPair } = await import("../src/fleet-agent");
+      gateway.seed("acme-device", loadOrCreateKeyPair(paths.keyFile).publicKey);
+
+      const published = await publish(credsFor(gateway, "acme-device"), "acme", paths, null);
+      expect(published.seq).toBe(1);
+      const stored = [...gateway.payloads.entries()].filter(([k]) => k.includes("/manifests/"));
+      expect(stored.length).toBe(1);
+      const manifest = JSON.parse(stored[0]![1].toString("utf8")) as Record<string, unknown>;
+      expect(manifest.seq).toBe(1);
+      expect("parentManifest" in manifest).toBe(false);
+      expect("parentSeq" in manifest).toBe(false);
+    } finally {
+      (globalThis as { __restoreFetch?: () => void }).__restoreFetch?.();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
