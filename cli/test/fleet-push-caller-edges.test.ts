@@ -57,6 +57,26 @@ describe("an answer that cannot be believed after the apply was sent", () => {
     expect(err.code).toBe("unauthenticated");
     expect(err.pushId).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(resumeIds(c)).toEqual([err.pushId!]);
+    // a step that may have been done is not called harmless
+    expect(err.hint).toContain("the step may have been done");
+    expect(err.hint).not.toContain("Nothing was acted on");
+  });
+
+  test("the hint of an answer that cannot be believed says nothing was acted on for a question that only reads, and that a step may have been done for any other", async () => {
+    const tamper = (target: string) => (op: string, sc: Record<string, unknown>) => {
+      if (op !== target || !sc.answer) return sc;
+      const a = String(sc.answer);
+      const at = a.length - 10;
+      return { ...sc, answer: a.slice(0, at) + (a[at] === "A" ? "B" : "A") + a.slice(at + 1) };
+    };
+    for (const [op, harmless] of [["hello", true], ["plan", false]] as const) {
+      const { c } = await setup();
+      c.caller.meddle.answer = tamper(op);
+      const err = (await pushToFleet(c.deps, { src: c.src("hint-" + op, { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+      expect(err.code).toBe("unauthenticated");
+      expect(err.hint?.includes("Nothing was acted on")).toBe(harmless);
+      expect(err.hint?.includes("the step may have been done")).toBe(!harmless);
+    }
   });
 
   test("before the apply was sent, a push that cannot go on leaves nothing to resume", async () => {

@@ -74,8 +74,9 @@ export interface PushCallResult {
 }
 
 /** What to tell of an answer that could not be believed: a question that only reads acted on nothing, any other step may have been done. */
-function unverifiedHint(op: PushOp): string {
-  return op === "hello" || op === "status"
+function unverifiedHint(op: PushOp, applySent: boolean): string {
+  // (a status asked after the apply was sent is about a push that may be done)
+  return op === "hello" || (op === "status" && !applySent)
     ? "Nothing was acted on. The gateway may have changed the answer; the push stopped."
     : "The gateway may have changed the answer, and the step may have been done: look at what is in the fleet before you push again (the push can be resumed with --resume).";
 }
@@ -707,7 +708,7 @@ export class PushRun {
     const status = typeof sc.status === "string" ? sc.status : "";
     const clear = { status, seq: typeof sc.seq === "number" ? sc.seq : null, code: typeof sc.code === "string" ? sc.code : null };
     const bad = (why: string): never => {
-      throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: ${why}`, unverifiedHint(op));
+      throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: ${why}`, unverifiedHint(op, this.applySent));
     };
     if (status === "") bad("it has no status");
     if (sc.pushId !== undefined && sc.pushId !== this.pushId) bad("it is for another push");
@@ -731,7 +732,7 @@ export class PushRun {
       const body = opened.answer as AnswerBody as Record<string, unknown>;
       return { status, code: clear.code, seq: clear.seq, body, member: r.member, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), signed: true };
     } catch (err) {
-      if (err instanceof AnswerError) throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: ${err.message}`, unverifiedHint(op));
+      if (err instanceof AnswerError) throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: ${err.message}`, unverifiedHint(op, this.applySent));
       throw err;
     }
   }
