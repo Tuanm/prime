@@ -172,87 +172,29 @@ jobs:
           done
           exit 1
 
-  cli:
-    name: prime CLI (typecheck, unit, end-to-end)
-    needs: changes
-    if: needs.changes.outputs.cli == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
-
-      - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: api/package-lock.json
-
-      - name: Cache bun
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('cli/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
-      # The end-to-end suite boots a local wrangler api, so the api's
-      # dependencies must be installed even though the CLI itself has none.
-      - name: Install api dependencies
-        working-directory: api
-        run: npm ci
-
-      # A malformed ${{ }} is still valid YAML, so only GitHub's parser rejects
-      # it - catch it here instead of in a red workflow run.
-      - name: Validate workflow files
-        run: bun scripts/check-workflows.ts
-
-      - name: Install CLI dependencies
-        working-directory: cli
-        run: bun install --frozen-lockfile
-
-      - name: Typecheck
-        working-directory: cli
-        run: bun run typecheck
-
-      - name: Unit tests
-        working-directory: cli
-        run: bun test
-
-      - name: End-to-end tests
-        working-directory: cli
-        run: bun test/e2e.ts
-
-  # The same CLI suites on Windows, x64 and Arm: the release ships .exe builds
-  # for both, so they must actually run there - not just cross-compile.
-  cli-windows:
-    name: prime CLI on ${{ matrix.os }}
+  # The CLI unit tests, split across jobs: one 'bun test' over every file took
+  # 18 to 26 minutes on Windows. --shard hands each job a slice of the files,
+  # balanced by the per-file durations in cli/test/timings.json, so the slices
+  # take about the same time and together run every file exactly once. After
+  # adding or reshaping test files, refresh the durations with
+  #   cd cli && bun test --timings=test/timings.json
+  # (an unlisted file is still run, just placed without a known weight).
+  cli-unit:
+    name: prime CLI unit ${{ matrix.os }} (${{ matrix.shard }}/${{ matrix.os == 'ubuntu-latest' && 2 || 5 }})
     needs: changes
     if: needs.changes.outputs.cli == 'true'
     runs-on: ${{ matrix.os }}
-    # The suite takes 17 to 18 minutes on the Arm runner (it was 13 to 15 when the limit was set), so 20 cancelled runs that had not failed.
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
-      fail-fast: true
+      # A red shard must not hide the others: each one reports its own failures.
+      fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            node-arch: x64
-            e2e: true
-          # workerd (wrangler's local runtime, used by the end-to-end gateway)
-          # has no Windows Arm build, so Node runs as x64 under Windows'
-          # emulation there. Bun - and so the CLI under test - stays native Arm.
-          # The wrangler e2e is skipped (it is the slow part and is
-          # architecture-independent JavaScript); unit tests and a native binary
-          # still run.
-          - os: windows-11-arm
-            node-arch: x64
-            e2e: false
+        os: [ubuntu-latest, windows-latest, windows-11-arm]
+        shard: [1, 2, 3, 4, 5]
+        exclude:
+          - { os: ubuntu-latest, shard: 3 }
+          - { os: ubuntu-latest, shard: 4 }
+          - { os: ubuntu-latest, shard: 5 }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -266,7 +208,7 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
-          architecture: ${{ matrix.node-arch }}
+          architecture: x64
           cache: npm
           cache-dependency-path: api/package-lock.json
 
@@ -285,20 +227,82 @@ jobs:
         working-directory: cli
         run: bun install --frozen-lockfile
 
+      - name: Unit tests (shard ${{ matrix.shard }})
+        working-directory: cli
+        run: bun test --shard=${{ matrix.shard }}/${{ matrix.os == 'ubuntu-latest' && 2 || 5 }} --timings=test/timings.json
+
+  # Everything in the CLI that is not a unit test, once per OS: typecheck, the
+  # end-to-end suite and the native binary. The release ships .exe builds for
+  # Windows x64 and Arm, so they must actually run there - not just cross-compile.
+  cli-checks:
+    name: prime CLI checks on ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.outputs.cli == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            e2e: true
+          - os: windows-latest
+            e2e: true
+          # workerd (wrangler's local runtime, used by the end-to-end gateway)
+          # has no Windows Arm build, so Node runs as x64 under Windows'
+          # emulation there. Bun - and so the CLI under test - stays native Arm.
+          # The wrangler e2e is skipped (it is the slow part and is
+          # architecture-independent JavaScript); a native binary still runs.
+          - os: windows-11-arm
+            e2e: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          architecture: x64
+          cache: npm
+          cache-dependency-path: api/package-lock.json
+
+      - name: Cache bun
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('cli/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install gateway dependencies
+        working-directory: api
+        run: npm ci
+
+      - name: Install CLI dependencies
+        working-directory: cli
+        run: bun install --frozen-lockfile
+
+      # A malformed ${{ }} is still valid YAML, so only GitHub's parser rejects
+      # it - catch it here instead of in a red workflow run.
+      - name: Validate workflow files
+        if: runner.os == 'Linux'
+        run: bun scripts/check-workflows.ts
+
       - name: Typecheck
         working-directory: cli
         run: bun run typecheck
-
-      - name: Unit tests
-        working-directory: cli
-        run: bun test
 
       - name: End-to-end tests
         if: matrix.e2e
         working-directory: cli
         run: bun test/e2e.ts
 
-      # The release ships this platform's .exe from a cross-compile on Linux;
+      # The release ships this platform's build from a cross-compile on Linux;
       # build it natively too and make sure it starts and serves.
       - name: Build and smoke-test the native binary
         working-directory: cli
@@ -399,3 +403,19 @@ jobs:
         run: |
           set -euo pipefail
           bun src/code-mcp.ts --help | head -1
+
+  # One required check for the whole workflow: the shard matrix has many job
+  # names, and a skipped job (nothing relevant changed) must not read as red.
+  ci-result:
+    name: CI result
+    needs: [changes, test, browser, cli-unit, cli-checks, cli-service, device-server]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job that ran passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          case " $RESULTS " in *" failure "*|*" cancelled "*) exit 1 ;; esac
