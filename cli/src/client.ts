@@ -58,6 +58,29 @@ export type HandshakeMode = "auto" | "always" | "never";
 export interface CallOptions {
   handshake?: HandshakeMode;
   timeoutMs?: number;
+  /**
+   * For a call to a fleet whose answer is acted on (push): the reply must be certified by the member the call was signed for, that is, signed
+   * with a reply key that a live, non-viewer member of the pinned owner's roster certified. Without it a fleet's reply is only checked for a good
+   * signature. `fresh` reads the roster again for the check. A reply that is not certified is refused: `UnauthenticatedReplyError`.
+   */
+  requireCertified?: { fresh: boolean };
+}
+
+/** What a call returns when its caller needs more than the result: the call's nonce and the member it was signed for. */
+export interface DetailedResult {
+  result: unknown;
+  /** The nonce of the signature of the call that was answered. */
+  nonce: string | undefined;
+  /** The member of the fleet the call was signed for (and so the one whose answer this is), when the call named one. */
+  member: string | undefined;
+}
+
+/** A reply that `requireCertified` refused: no member of the owner's roster vouches for it. */
+export class UnauthenticatedReplyError extends CliError {
+  constructor(message: string, hint?: string) {
+    super(message, hint);
+    this.name = "UnauthenticatedReplyError";
+  }
 }
 
 export interface CallTrace {
@@ -248,7 +271,22 @@ export class GatewayClient {
 
   /** Raw JSON-RPC call. Returns the `result`; throws McpError on a JSON-RPC error. */
   async rpc(method: string, params?: unknown, opts: CallOptions = {}): Promise<unknown> {
-    if (this.isLocal) return this.localRpc(method, params, opts);
+    return (await this.rpcDetailed(method, params, opts)).result;
+  }
+
+  /** Forget which member answered (the primary moved, or an answer said it is not the primary): the next call asks again. */
+  resetMember(): void {
+    this.forgetMember();
+  }
+
+  /** `callTool`, with the nonce of the call's signature and the member it was signed for (what a caller that opens a sealed answer needs). */
+  async callToolDetailed(name: string, args: unknown, opts: CallOptions = {}): Promise<DetailedResult> {
+    return this.withHandshake(() => this.rpcDetailed("tools/call", { name, arguments: args ?? {} }, opts), opts.handshake);
+  }
+
+  /** `rpc`, with the nonce of the call's signature and the member it was signed for. */
+  async rpcDetailed(method: string, params?: unknown, opts: CallOptions = {}): Promise<DetailedResult> {
+    if (this.isLocal) return { result: await this.localRpc(method, params, opts), nonce: undefined, member: undefined };
     const timeoutMs = opts.timeoutMs ?? this.target.timeoutMs;
     const isNotification = method.startsWith("notifications/");
     const body = JSON.stringify({
@@ -281,7 +319,7 @@ export class GatewayClient {
       }
       this.lastMs = Math.round(performance.now() - started);
 
-      if (response.status === 204) return undefined; // notification acknowledged
+      if (response.status === 204) return { result: undefined, nonce: undefined, member: undefined }; // notification acknowledged
       const text = await response.text();
 
       if (!response.ok) {
@@ -293,8 +331,9 @@ export class GatewayClient {
         continue;
       }
       this.checkReply(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text);
+      if (opts.requireCertified) await this.requireCertified(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text, member, opts.requireCertified.fresh);
       try {
-        return this.parseBody(response.status, text);
+        return { result: this.parseBody(response.status, text), nonce: parseCallSig(headers[CALL_SIG_HEADER] ?? "")?.nonce, member };
       } catch (err) {
         if (err instanceof McpError && err.code === CALLER_REFUSED_CODE) {
           // Refused: the member that was named may not be the one the fleet sends calls to any more, so the next call asks again.
@@ -314,6 +353,30 @@ export class GatewayClient {
         }
         throw err;
       }
+    }
+  }
+
+  /**
+   * The reply of a fleet's member that an answer is taken from: it must be certified (see `CallOptions.requireCertified`). A gateway that
+   * relays the call can sign a reply of its own, and a pooled target's reply is otherwise only checked for a good signature.
+   */
+  private async requireCertified(callSig: string | undefined, requestBody: string, replySig: string | null, text: string, member: string | undefined, fresh: boolean): Promise<void> {
+    const fleet = this.target.fleet ?? (this.target.fleetBuddy ? this.target.deviceId : undefined);
+    if (fleet === undefined) throw new CliError("an answer that needs the member's certificate was asked of something that is not a fleet");
+    if (member === undefined) {
+      throw new UnauthenticatedReplyError(
+        `the fleet ${fleet} did not say which member runs the call, so its answer cannot be checked`,
+        "The member that holds the lease runs a prime that is too old for push: prime update on that machine.",
+      );
+    }
+    const nonce = parseCallSig(callSig ?? "")?.nonce;
+    if (replySig === null || nonce === undefined || !(await this.authority().certifiedBy(replySig, nonce, requestBody, text, member, { fresh }))) {
+      throw new UnauthenticatedReplyError(
+        `unauthenticated answer from ${member}: no member of the owner's roster vouches for it, so the gateway may have made it`,
+        this.authority().pinned()
+          ? `Nothing was acted on. Check that ${member} runs a current prime (prime update on it), and that its roster is the owner's.`
+          : `The owner of ${fleet} is not pinned on this machine: prime fleets roster pin-caller ${fleet} --owner <fingerprint>`,
+      );
     }
   }
 
