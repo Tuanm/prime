@@ -12,10 +12,10 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
+import { constants as fsConstants, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstat, open, readdir, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join, posix, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, sep } from "node:path";
 
 import { globToRegExp, secretContentReason, secretPathReason, SCAN_MAX_BYTES, isAllowed } from "./fleet-secrets.ts";
 import { checkLinkSet, checkLinkTarget, checkRelPath, isDotGitAlias, toWirePath, wireModeOf, type WireMode } from "./push/paths.ts";
@@ -49,6 +49,12 @@ export interface Collected {
   skipped: SkippedPath[];
   /** How many paths `--exclude` dropped. */
   excluded: number;
+  /**
+   * The paths (source-relative, no trailing slash; "" is the whole source) that this machine left out of the push for any reason but being empty:
+   * excluded, ignored, secret, too big, special, outside links, nested repositories, unreadable. A mirror must not delete what is at or under one of
+   * them on the fleet: leaving a path out says nothing about whether it is wanted there.
+   */
+  protectedPaths: string[];
   /** Things to tell the person once (git is missing, and so on). */
   notes: string[];
 }
@@ -66,6 +72,8 @@ export class CollectError extends Error {
 export interface CollectOptions {
   /** The real path of the source (the caller has already resolved it against the push roots). */
   src: string;
+  /** The directory a read must stay inside (a single file source: its directory). Default: `src`. */
+  root?: string;
   exclude?: readonly string[];
   allowSecret?: readonly string[];
   /** The most a single file may be (bigger ones are skipped as `too big`). */
@@ -150,19 +158,63 @@ async function candidates(dirAbs: string, dirRel: string, platform: NodeJS.Platf
   return { list, unreadable: false };
 }
 
-/** Read and hash a file; for one small enough to look for secrets in, the text is checked too. The size it had must be the size it has. */
-async function readAndHash(abs: string, size: number, scan: boolean): Promise<{ sha256: string; secret: string | null }> {
-  if (scan) {
-    const buf = readFileSync(abs);
-    if (buf.length !== size) throw new CollectError("changed", `${abs}: it changed while it was read`);
-    const sha256 = createHash("sha256").update(buf).digest("hex");
-    // A file with a NUL in it is binary: its text is not looked at.
-    const secret = buf.includes(0) ? null : secretContentReason(buf.toString("utf8"));
-    return { sha256, secret };
-  }
-  const hash = createHash("sha256");
-  const handle = await open(abs, "r");
+/**
+ * Open a file of the source for reading, and only if it is still what the walk saw: the directory it is in must (still) be inside the source once its
+ * links are resolved, the last name must not be a link (`O_NOFOLLOW`), and what was opened must be a regular file. A name that was swapped for a link
+ * between the walk and the read (to `~/.ssh`, say) is refused here instead of being read.
+ */
+async function openWithin(root: string, abs: string): Promise<FileHandle> {
+  const inside = (): void => {
+    let dir: string;
+    let top: string;
+    try {
+      dir = realpathSync.native(dirname(abs));
+      top = realpathSync.native(root);
+    } catch {
+      throw new CollectError("changed", `${abs}: it changed while it was read`);
+    }
+    if (!within(dir, top)) throw new CollectError("changed", `${abs}: it changed while it was read (a link was put in its place)`);
+  };
+  inside();
+  let handle: FileHandle;
   try {
+    handle = await open(abs, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") throw new CollectError("changed", `${abs}: it changed while it was read (a link was put in its place)`);
+    throw err;
+  }
+  try {
+    inside();
+    if (!(await handle.stat()).isFile()) throw new CollectError("changed", `${abs}: it changed while it was read`);
+  } catch (err) {
+    await handle.close();
+    throw err;
+  }
+  return handle;
+}
+
+/** Read and hash a file; for one small enough to look for secrets in, the text is checked too. The size it had must be the size it has. */
+async function readAndHash(root: string, abs: string, size: number, scan: boolean): Promise<{ sha256: string; secret: string | null }> {
+  const handle = await openWithin(root, abs);
+  try {
+    if (scan) {
+      const buf = Buffer.allocUnsafe(size);
+      let got = 0;
+      while (got < size) {
+        const { bytesRead } = await handle.read(buf, got, size - got, got);
+        if (bytesRead === 0) break;
+        got += bytesRead;
+      }
+      // One more byte than it had means it grew.
+      const extra = await handle.read(Buffer.allocUnsafe(1), 0, 1, size);
+      if (got !== size || extra.bytesRead !== 0) throw new CollectError("changed", `${abs}: it changed while it was read`);
+      const sha256 = createHash("sha256").update(buf).digest("hex");
+      // A file with a NUL in it is binary: its text is not looked at.
+      const secret = buf.includes(0) ? null : secretContentReason(buf.toString("utf8"));
+      return { sha256, secret };
+    }
+    const hash = createHash("sha256");
     const block = Buffer.allocUnsafe(1024 * 1024);
     let total = 0;
     for (;;) {
@@ -172,10 +224,10 @@ async function readAndHash(abs: string, size: number, scan: boolean): Promise<{ 
       hash.update(block.subarray(0, bytesRead));
     }
     if (total !== size) throw new CollectError("changed", `${abs}: it changed while it was read`);
+    return { sha256: hash.digest("hex"), secret: null };
   } finally {
     await handle.close();
   }
-  return { sha256: hash.digest("hex"), secret: null };
 }
 
 /** The ignore rules of a source tree, asked of git against an empty repository of its own: the source need not be a repository. */
@@ -221,12 +273,52 @@ export function gitIgnoreAsker(): { ask: (root: string, paths: string[]) => Prom
   };
 }
 
+/**
+ * Which of these paths (source-relative, as a mirror would delete them) the rules of this push keep out: `--exclude` (a path, or a directory above it) and the
+ * source's own ignore rules. A path that is not in the source at all is still protected by a rule that names it, as `rsync --delete` does.
+ */
+export async function protectedByRules(opts: { src: string; exclude?: readonly string[]; paths: readonly string[]; ignored?: CollectOptions["ignored"] }): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (opts.paths.length === 0) return out;
+  const isExcluded = excludeMatcher(opts.exclude ?? []);
+  const rest: string[] = [];
+  for (const path of opts.paths) {
+    let hit = isExcluded(path, false);
+    for (let slash = path.indexOf("/"); !hit && slash >= 0; slash = path.indexOf("/", slash + 1)) hit = isExcluded(path.slice(0, slash), true);
+    if (hit) out.add(path);
+    else rest.push(path);
+  }
+  if (rest.length > 0) {
+    const asker = opts.ignored === undefined ? gitIgnoreAsker() : undefined;
+    try {
+      const ignored = await (opts.ignored ?? ((root, paths) => asker!.ask(root, paths)))(opts.src, rest);
+      for (const p of ignored ?? []) out.add(p);
+    } finally {
+      asker?.close();
+    }
+  }
+  return out;
+}
+
 /** Walk the source and apply the filters. */
+/** What was left out, as paths to protect from a mirror: every skipped path but the empty directories (a directory that is empty here is empty there too). */
+function protectedOf(skipped: readonly SkippedPath[], leftOut: readonly string[]): string[] {
+  const paths = new Set<string>(leftOut);
+  for (const s of skipped) {
+    if (s.reason === "empty-dir") continue;
+    const p = s.path.replace(/\/+$/, "");
+    paths.add(p === "." ? "" : p);
+  }
+  return [...paths].sort();
+}
+
 export async function collect(opts: CollectOptions): Promise<Collected> {
   const platform = opts.platform ?? process.platform;
+  let readRoot = opts.root ?? opts.src;
   const skipped: SkippedPath[] = [];
   const notes: string[] = [];
   let excluded = 0;
+  const leftOut: string[] = [];
   const isExcluded = excludeMatcher(opts.exclude ?? []);
   const allow = opts.allowSecret ?? [];
   let asker: ReturnType<typeof gitIgnoreAsker> | undefined;
@@ -244,7 +336,10 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
     let seen = 0;
 
     const consider = async (c: Candidate): Promise<"kept" | "dir" | "dropped"> => {
-      if (c.name === ".git") return "dropped";
+      if (c.name === ".git") {
+        leftOut.push(c.rel);
+        return "dropped";
+      }
       const valid = checkRelPath(c.rel);
       if (!valid.ok) {
         skipped.push({ path: c.rel + (c.isDir ? "/" : ""), reason: isDotGitAlias(c.name) ? "invalid path: a .git name" : "invalid path: " + valid.reason });
@@ -256,6 +351,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
       }
       if (isExcluded(c.rel, c.isDir)) {
         excluded++;
+        leftOut.push(c.rel);
         return "dropped";
       }
       if (c.isDir) return "dir";
@@ -302,27 +398,30 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
       }
       let sha256 = opts.statCache?.lookup(c.abs, c.size, c.mtimeMs);
       if (sha256 === undefined) {
-        const read = await readAndHash(c.abs, c.size, c.size <= SCAN_MAX_BYTES && !isAllowed(c.rel, allow));
+        const read = await readAndHash(readRoot, c.abs, c.size, c.size <= SCAN_MAX_BYTES && !isAllowed(c.rel, allow));
         if (read.secret !== null) {
           skipped.push({ path: c.rel, reason: "secret: " + read.secret });
           return "dropped";
         }
         sha256 = read.sha256;
-        opts.statCache?.record(c.abs, c.size, c.mtimeMs, sha256);
+        // A hash is kept only for a file that was looked at as a secret would be: one that `--allow-secret` let through unscanned would otherwise
+        // pass the next push, made without the option, on the strength of its stat.
+        if (!isAllowed(c.rel, allow)) opts.statCache?.record(c.abs, c.size, c.mtimeMs, sha256);
       }
       entries.push({ path: c.rel, abs: c.abs, kind: "f", mode: wireModeOf(c.mode, platform), size: c.size, sha256, target: null, mtimeMs: c.mtimeMs });
       return "kept";
     };
 
     if (rootStat.isFile()) {
+      if (opts.root === undefined) readRoot = dirname(opts.src);
       const name = basename(opts.src);
       const c: Candidate = { rel: toWirePath(name, platform === "win32" ? "\\" : sep), abs: opts.src, name, isDir: false, isLink: false, isFile: true, size: rootStat.size, mode: rootStat.mode, mtimeMs: rootStat.mtimeMs };
       await consider(c);
-      return { srcKind: "file", entries, skipped, excluded, notes };
+      return { srcKind: "file", entries, skipped, excluded, protectedPaths: protectedOf(skipped, leftOut), notes };
     }
     if (!rootStat.isDirectory()) {
       skipped.push({ path: basename(opts.src), reason: "special file" });
-      return { srcKind: "file", entries, skipped, excluded, notes };
+      return { srcKind: "file", entries, skipped, excluded, protectedPaths: protectedOf(skipped, leftOut), notes };
     }
 
     // The directories, level by level: one question to git per level, not one per directory.
@@ -390,7 +489,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
 
     entries.sort((a, b) => comparePaths(a.path, b.path));
     skipped.sort((a, b) => comparePaths(a.path, b.path));
-    return { srcKind: "dir", entries, skipped, excluded, notes };
+    return { srcKind: "dir", entries, skipped, excluded, protectedPaths: protectedOf(skipped, leftOut), notes };
   } finally {
     asker?.close();
   }

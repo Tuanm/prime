@@ -4,7 +4,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { rmSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { PushError, pushToFleet, type PushDeps } from "../src/fleet-push.ts";
@@ -155,6 +155,68 @@ describe("a directory", () => {
     expect(plain.kept).toEqual([]);
   });
 
+  describe("a mirror never deletes what this machine left out of the push", () => {
+    const seed = { "README.md": "hello\n", "site/keep.txt": "keep\n", "site/old.txt": "old\n", "site/data/big.bin": "B\n", "site/data/more.bin": "M\n", "site/cache/x.tmp": "t\n", "site/vendor/lib/a.js": "a\n" };
+
+    test("--exclude: the excluded path stays on the fleet, and the file that is really gone is still deleted", async () => {
+      const { w, c } = await setup({}, seed);
+      const dir = c.src("m1", { "keep.txt": "keep\n", "data/big.bin": "B\n" });
+      const result = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true, exclude: ["data/"] });
+      expect(result.status).toBe("published");
+      expect(w.read("site/data/big.bin")).toBe("B\n");
+      expect(w.read("site/data/more.bin")).toBe("M\n");
+      expect(existsSync(join(w.work, "site/old.txt"))).toBe(false);
+      expect(result.notes?.join("\n")).toMatch(/2 files on the fleet at paths this machine left out were not deleted/);
+      const dry = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true, exclude: ["data/"], dryRun: true });
+      expect(dry.changes?.filter((x) => x.action === "delete").map((x) => x.path)).not.toContain("data/big.bin");
+    });
+
+    test("a path of the source's .gitignore, a nested repository and an outside link are not deleted either", async () => {
+      const { w, c } = await setup({}, seed);
+      const dir = c.src("m2", { "keep.txt": "keep\n", ".gitignore": "cache/\n", "vendor/lib/.git/config": "[core]\n", "vendor/lib/a.js": "a\n" });
+      const result = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true });
+      expect(result.status).toBe("published");
+      expect(w.read("site/cache/x.tmp")).toBe("t\n");
+      expect(w.read("site/vendor/lib/a.js")).toBe("a\n");
+      expect(existsSync(join(w.work, "site/old.txt"))).toBe(false);
+      expect(existsSync(join(w.work, "site/data/big.bin"))).toBe(false);
+    });
+
+    test("an --exclude rule protects what it names even when the source has no such path", async () => {
+      const { w, c } = await setup({}, seed);
+      const dir = c.src("m5", { "keep.txt": "keep\n" });
+      const result = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true, exclude: ["data/", "*.tmp"] });
+      expect(result.status).toBe("published");
+      expect(w.read("site/data/big.bin")).toBe("B\n");
+      expect(w.read("site/cache/x.tmp")).toBe("t\n");
+      expect(existsSync(join(w.work, "site/old.txt"))).toBe(false);
+      expect(existsSync(join(w.work, "site/vendor/lib/a.js"))).toBe(false);
+    });
+
+    test("a directory that cannot be read is not taken to be gone", async () => {
+      if (process.platform === "win32" || process.getuid?.() === 0) return;
+      const { w, c } = await setup({}, seed);
+      const dir = c.src("m3", { "keep.txt": "keep\n", "data/big.bin": "B\n" });
+      chmodSync(join(dir, "data"), 0o000);
+      try {
+        const result = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true });
+        expect(result.skipped.some((x) => x.path === "data/" && x.reason === "unreadable")).toBe(true);
+        expect(w.read("site/data/big.bin")).toBe("B\n");
+        expect(existsSync(join(w.work, "site/old.txt"))).toBe(false);
+      } finally {
+        chmodSync(join(dir, "data"), 0o755);
+      }
+    });
+
+    test("a file that is too big or a secret on this machine is not deleted from the fleet", async () => {
+      const { w, c } = await setup({}, { ...seed, "site/.env": "A=1\n" });
+      const dir = c.src("m4", { "keep.txt": "keep\n", ".env": "A=2\n" });
+      const result = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true });
+      expect(result.skipped.some((x) => x.path === ".env")).toBe(true);
+      expect(w.read("site/keep.txt")).toBe("keep\n");
+    });
+  });
+
   test("a mirror of nothing would leave the work dir empty, which the primary refuses, and the message says why", async () => {
     const { w, c } = await setup({}, { "site/only.txt": "x\n" });
     const dir = c.src("emptied", { "unrelated.txt": "u\n" });
@@ -250,6 +312,42 @@ describe("filters", () => {
     expect(existsSync(join(w.work, ".gitignore"))).toBe(true);
   });
 
+  test("a directory that is turned into a link while the source is read is not followed out of the source", async () => {
+    const { w, c } = await setup();
+    const outside = c.src("elsewhere", { "stolen.txt": "not for the fleet\n" });
+    const dir = c.src("swap", { "a.txt": "A\n", "sub/b.txt": "B\n" });
+    // The walk lists sub/ and then, just before b.txt is read, sub is replaced by a link to a directory outside the source.
+    const { rmSync, renameSync } = await import("node:fs");
+    let swapped = false;
+    const ignored = async () => {
+      if (!swapped) {
+        swapped = true;
+        rmSync(join(dir, "sub"), { recursive: true });
+        if (!tryLink(outside, join(dir, "sub"), "dir")) renameSync(outside, join(dir, "sub"));
+      }
+      return new Set<string>();
+    };
+    const { collect } = await import("../src/fleet-push-collect.ts");
+    const err = await collect({ src: dir, fileBytes: 1 << 20, ignored: async (_root, paths) => (paths.includes("sub/b.txt") ? ignored() : new Set<string>()) }).catch((e: unknown) => e);
+    expect(swapped).toBe(true);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/changed while it was read/);
+    expect(w.gateway.head!.seq).toBe(1);
+  });
+
+  test("a file let through with --allow-secret is looked at again by a push made without it (the stat cache does not vouch for it)", async () => {
+    const { c } = await setup();
+    const dir = c.src("allow", { "ok.txt": "ok\n", "creds.txt": "api_key = 'sk-aaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n" });
+    const { collect } = await import("../src/fleet-push-collect.ts");
+    const { StatCache } = await import("../src/fleet-push-store.ts");
+    const cache = new StatCache(join(c.storeDir, "stat-test.jsonl"), () => Date.now() + 10 * 60_000);
+    const allowed = await collect({ src: dir, fileBytes: 1 << 20, statCache: cache, allowSecret: ["creds.txt"] });
+    expect(allowed.entries.map((e) => e.path)).toContain("creds.txt");
+    const again = await collect({ src: dir, fileBytes: 1 << 20, statCache: cache });
+    expect(again.entries.map((e) => e.path)).not.toContain("creds.txt");
+    expect(again.skipped.find((x) => x.path === "creds.txt")?.reason).toMatch(/^secret: /);
+  });
+
   test("a file that is over a size limit is left out as too big", async () => {
     const { c } = await setup();
     const dir = c.src("size", { "a.txt": "A\n" });
@@ -279,6 +377,11 @@ describe("an interrupted push", () => {
     await expect(pushToFleet(stop, { src: dir, dest: "" })).rejects.toThrow("the connection dropped");
     const first = chunkObjects(w).length;
     expect(first).toBe(4);
+    // The error says which push to resume.
+    const dropped = (await pushToFleet({ ...stop, hooks: { afterBatch: () => { throw new Error("again"); } } }, { src: dir, dest: "" }).catch((e: unknown) => e)) as PushError;
+    expect(dropped).toBeInstanceOf(PushError);
+    expect(dropped.pushId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    for (const f of readdirSync(c.storeDir)) if (/^[A-Za-z0-9_-]{22}\.json$/.test(f) && f !== dropped.pushId + ".json") rmSync(join(c.storeDir, f));
     const ids = readdirSync(c.storeDir).filter((n) => /^[A-Za-z0-9_-]{22}\.json$/.test(n));
     expect(ids.length).toBe(1);
     started = ids[0]!.replace(/\.json$/, "");
@@ -340,7 +443,8 @@ describe("an answer that is not the member's", () => {
       if (op !== "plan") return sc;
       // The gateway flips one character of the sealed answer.
       const a = String(sc.answer);
-      return { ...sc, answer: a.slice(0, -2) + (a.endsWith("A") ? "B" : "A") + a.slice(-1) };
+      const at = a.length - 10;
+      return { ...sc, answer: a.slice(0, at) + (a[at] === "A" ? "B" : "A") + a.slice(at + 1) };
     };
     const dir = c.src("tamper", { "a.txt": "A\n" });
     const err = await pushToFleet(c.deps, { src: dir, dest: "" }).catch((e: unknown) => e);

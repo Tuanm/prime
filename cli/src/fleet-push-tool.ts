@@ -202,8 +202,9 @@ function done(fleet: string, r: PushResult): ToolResult {
 
 function toolError(fleet: string, err: unknown): ToolResult {
   if (err instanceof PushError) {
-    const text = err.hint ? `${err.message}\n${err.hint}` : err.message;
-    return { content: [{ type: "text", text: `prime serve: ${fleet}: push: ${text}` }], structuredContent: { ok: false, code: err.code, error: err.message, ...(err.hint ? { hint: err.hint } : {}) }, isError: true };
+    const again = err.pushId ? `\nThe push can be carried on: call push with {"resume":"${err.pushId}"}.` : "";
+    const text = (err.hint ? `${err.message}\n${err.hint}` : err.message) + again;
+    return { content: [{ type: "text", text: `prime serve: ${fleet}: push: ${text}` }], structuredContent: { ok: false, code: err.code, error: err.message, ...(err.hint ? { hint: err.hint } : {}), ...(err.pushId ? { pushId: err.pushId } : {}) }, isError: true };
   }
   const message = err instanceof Error ? err.message : String(err);
   return { content: [{ type: "text", text: `prime serve: ${fleet}: push: ${message}` }], structuredContent: { ok: false, code: "error", error: message }, isError: true };

@@ -102,6 +102,21 @@ describe("the push tool", () => {
     expect(w.read("a.txt")).toBe("A\n");
   });
 
+  test("a push that was cut short names its id, and resuming it is judged by the push roots again", async () => {
+    const { root, tool, c } = await world({ hooks: { afterBatch: () => { throw new Error("the connection dropped"); } } });
+    writeFileSync(join(root, "a.txt"), "A\n");
+    const cut = await tool.call("acme", { src: "a.txt", dest: "" });
+    expect(cut.isError).toBe(true);
+    const id = cut.structuredContent!.pushId as string;
+    expect(id).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(cut.content[0]!.text).toContain(`{"resume":"${id}"}`);
+    // A tool of another server, whose roots are elsewhere, is given that id: the source in the resume file is outside its roots.
+    const elsewhere = new PushTool({ roots: [join(root, "no-home")], cwd: root, home: join(root, "no-home"), note: () => {}, open: async (_f, io) => ({ ...c.deps, resolveSrc: io.resolveSrc }) });
+    const refused = await elsewhere.call("acme", { resume: id });
+    expect(refused.isError).toBe(true);
+    expect(refused.structuredContent).toMatchObject({ ok: false, code: "outside-push-root" });
+  });
+
   test("a failure is a tool error that says what to do", async () => {
     const { root, tool, c } = await world();
     writeFileSync(join(root, "a.txt"), "A\n");

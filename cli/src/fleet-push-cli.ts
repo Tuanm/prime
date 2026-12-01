@@ -226,6 +226,7 @@ export async function fleetsPush(ctx: Ctx): Promise<void> {
     else ctx.out(renderResult(fleet, result));
   } catch (err) {
     if (err instanceof PushError && err.code === "unauthenticated") ctx.note(yellow("the push stopped: " + err.message));
+    if (err instanceof PushError && err.pushId) ctx.note(`the push ${err.pushId} can be carried on: prime fleets push ${fleet} --resume ${err.pushId}`);
     throw cliErrorOf(err);
   }
 }

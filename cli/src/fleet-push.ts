@@ -21,7 +21,7 @@ import { basename } from "node:path";
 
 import type { CallerKey } from "./caller-key.ts";
 import { PushError, asPushError, describeHeld, describeRefusal, retryableGateway } from "./fleet-push-messages.ts";
-import { collect, type Collected, type LocalEntry, type SkippedPath } from "./fleet-push-collect.ts";
+import { collect, protectedByRules, type Collected, type LocalEntry, type SkippedPath } from "./fleet-push-collect.ts";
 import {
   ObjectCache,
   StatCache,
@@ -315,7 +315,9 @@ export class PushRun {
         removeResume(deps.storeDir, resumed.pushId);
         throw new PushError("expired", `push ${req.resume} is from an earlier incarnation of the fleet`, "Run the push again.");
       }
-      src = resumed.src;
+      // The source is judged again by the rules of the surface that resumes it (the push roots of `prime serve`, the sensitive places): a resume file is
+      // not a way around them. A push that is only waited for reads nothing, so its source is not asked about.
+      src = resumed.phase === "applying" ? resumed.src : deps.resolveSrc(resumed.src);
       destTyped = resumed.dest;
       if (req.src !== undefined && req.src !== "" && deps.resolveSrc(req.src) !== src) throw new PushError("usage", `push ${req.resume} was of ${src}, not of ${req.src}`);
       this.req.delete = resumed.options.delete;
@@ -365,6 +367,7 @@ export class PushRun {
       // What ended for good (a refusal, a conflict, a file that changed) leaves nothing to resume. What was cut short (the network, the primary
       // moving, a failure nobody expected) keeps its file, so that `--resume` carries on from where it stopped.
       if (err instanceof PushError && !RESUMABLE.has(err.code)) removeResume(deps.storeDir, this.pushId);
+      else if (this.pushId !== "" && readResume(deps.storeDir, this.pushId) !== undefined) e.pushId = this.pushId;
       throw e;
     } finally {
       try {
@@ -469,7 +472,8 @@ export class PushRun {
     }
 
     // 4. what the primary said.
-    const sorted = this.sortOut(planned.plan, planned.answer, entries, collected);
+    const byRule = req.delete === true ? await protectedByRules({ src: srcReal, exclude: req.exclude ?? [], paths: planned.answer.deletes.map(([p]) => p) }) : new Set<string>();
+    const sorted = this.sortOut(planned.plan, planned.answer, entries, collected, byRule);
     this.bytesTotal = sorted.send.reduce((n, e) => n + e.entry.size, 0);
     const summary = this.summaryOf(sorted, collected, planned.answer.dest.kind);
     if (req.dryRun) {
@@ -747,7 +751,8 @@ export class PushRun {
     answer: PlanAnswer,
     entries: LocalEntry[],
     collected: Collected,
-  ): { send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: string[]; keptMore: number; unchanged: number; skipped: SkippedPath[]; conflicts: string[] } {
+    byRule: ReadonlySet<string>,
+  ): { send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: string[]; keptMore: number; protectedDeletes: number; unchanged: number; skipped: SkippedPath[]; conflicts: string[] } {
     const force = this.req.force === true;
     const send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }> = [];
     const skipped: SkippedPath[] = [...collected.skipped];
@@ -794,18 +799,26 @@ export class PushRun {
       );
     }
     let deletes: ManifestDelete[] = [];
+    let protectedDeletes = 0;
     if (this.req.delete === true) {
-      deletes = answer.deletes.map(([path, sha]) => ({ path, ifMatch: force ? null : sha })).sort((a, b) => comparePaths(a.path, b.path));
+      // The primary says what is tracked under dest and is not in the plan; the plan holds only what this machine sent. A path this machine left out
+      // (excluded, ignored, unreadable, too big ...) is not "gone from the source", so it is not deleted: the signed manifest names the deletes, and
+      // these are not among them.
+      const guarded = collected.protectedPaths;
+      const isProtected = (path: string): boolean => byRule.has(path) || guarded.some((g) => g === "" || path === g || path.startsWith(g + "/"));
+      const wanted = answer.deletes.filter(([path]) => !isProtected(path));
+      protectedDeletes = answer.deletes.length - wanted.length;
+      deletes = wanted.map(([path, sha]) => ({ path, ifMatch: force ? null : sha })).sort((a, b) => comparePaths(a.path, b.path));
     }
     // What a mirror leaves alone because the fleet does not track it (the primary says so; it is not a decision of this machine).
     const keptPrefix = plan.dest === "" ? "" : plan.dest + "/";
     const kept = this.req.delete === true ? (answer.kept ?? []).map(([path]) => keptPrefix + path) : [];
     const keptMore = this.req.delete === true ? (answer.keptMore ?? 0) : 0;
-    return { send, deletes, kept, keptMore, unchanged, skipped, conflicts };
+    return { send, deletes, kept, keptMore, protectedDeletes, unchanged, skipped, conflicts };
   }
 
   private summaryOf(
-    sorted: { send: Array<{ entry: LocalEntry; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: string[]; keptMore: number; unchanged: number; skipped: SkippedPath[] },
+    sorted: { send: Array<{ entry: LocalEntry; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: string[]; keptMore: number; protectedDeletes: number; unchanged: number; skipped: SkippedPath[] },
     collected: Collected,
     _destKind: unknown,
   ): { files: PushResult["files"]; skipped: SkippedPath[]; kept?: string[]; keptMore?: number; changes: NonNullable<PushResult["changes"]>; bytes: { total: number; changedPlain: number }; notes: string[] } {
@@ -827,7 +840,10 @@ export class PushRun {
       ...(sorted.keptMore > 0 ? { keptMore: sorted.keptMore } : {}),
       changes,
       bytes: { total: collected.entries.reduce((n, e) => n + e.size, 0), changedPlain: sorted.send.reduce((n, s) => n + s.entry.size, 0) },
-      notes: [...collected.notes],
+      notes: [
+        ...collected.notes,
+        ...(sorted.protectedDeletes > 0 ? [`${sorted.protectedDeletes} file${sorted.protectedDeletes === 1 ? "" : "s"} on the fleet at paths this machine left out were not deleted by --delete`] : []),
+      ],
     };
   }
 

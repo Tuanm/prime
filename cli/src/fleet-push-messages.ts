@@ -15,6 +15,9 @@ export class PushError extends Error {
     super(message);
     this.name = "PushError";
   }
+
+  /** Set when the push can be carried on (it was cut short, or the primary holds it): the id to resume it with. */
+  pushId?: string;
 }
 
 const list = (v: unknown, max = 8): string => {
