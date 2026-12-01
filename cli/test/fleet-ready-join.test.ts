@@ -14,6 +14,7 @@ import { FleetTrust, forgetRosterAnswers } from "../src/fleet-trust";
 import { generateOwnerKey, normalizeFingerprint, ownerFingerprint, verifyChain } from "../src/fleet-roster";
 import { noteRosterRefusal } from "../src/fleet-refusal";
 import { clearPublishFailure, recordHeadroom, recordKept, recordPublishFailure } from "../src/fleet-publish-notes";
+import { writePushBlock } from "../src/fleet-push-block";
 import { useAgentReadiness } from "../src/spaces";
 import type { ReadyAgentDeps } from "../src/fleet-daemon";
 import { usePrompts } from "../src/prompt";
@@ -400,6 +401,40 @@ describe("a publish that is blocked is said by `prime fleets status`", () => {
     await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
     expect(said()).not.toContain("PUBLISH BLOCKED");
     expect(said()).toContain("TREE NEAR THE CAP");
+  });
+});
+
+describe("a push that holds a space is said by `prime fleets status`", () => {
+  test("★ the reason, the push, and the command that clears it; nothing when it is over; and as data", async () => {
+    const { fleet, code } = await fleetWithInvite();
+    const { m, keyFile } = memberMachine(fleet);
+    useAgentReadiness(manager().deps);
+    await join_(m, code);
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    expect(said()).not.toContain("PUSH HELD");
+    const pushId = "q".repeat(22);
+    writePushBlock(keyFile, { reason: "host-write-anomaly", detail: "a directory was swapped for a link", pushId });
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    expect(said()).toContain("PUSH HELD");
+    expect(said()).toContain("host-write-anomaly");
+    expect(said()).toContain("prime fleets push " + fleet + " --clear " + pushId + " --space s1");
+    const ctx = ctxOf(m, "status", [fleet], { space: "s1" });
+    (ctx as { json: boolean }).json = true;
+    const printed: string[] = [];
+    const write = process.stdout.write;
+    process.stdout.write = ((t: string) => void printed.push(String(t))) as never;
+    try {
+      await fleetsStatus(ctx);
+    } finally {
+      process.stdout.write = write;
+    }
+    expect(JSON.parse(printed.join("\n")).pushHeld).toMatchObject({ space: "s1", reason: "host-write-anomaly", pushId });
+    writePushBlock(keyFile, undefined);
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    expect(said()).not.toContain("PUSH HELD");
   });
 });
 

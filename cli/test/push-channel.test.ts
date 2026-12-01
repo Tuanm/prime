@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -77,6 +77,28 @@ describe("the inbox of a space", () => {
     const scan = scanInbox(state);
     expect(scan.jobs).toEqual([]);
     expect(scan.skipped[0]?.reason).toContain("not a regular file");
+  });
+
+  test.skipIf(process.platform === "win32")("an inbox that the space swaps for a link while it is read stops the scan, and nothing outside it is removed", () => {
+    const { state, dir } = inbox();
+    writeFileSync(join(dir, `${PID}.status.1.json`), jobText());
+    writeFileSync(join(dir, `${PID}.status.2.json`), jobText());
+    const outside = mkdtempSync(join(tmpdir(), "push-outside-"));
+    const decoy = join(outside, `${PID}.status.2.json`);
+    writeFileSync(decoy, "not the agent's to remove");
+    let first = true;
+    const scan = scanInbox(state, {
+      beforeOpen: () => {
+        if (!first) return;
+        first = false;
+        renameSync(dir, dir + ".real");
+        symlinkSync(outside, dir);
+      },
+    });
+    expect(scan.jobs).toEqual([]);
+    expect(scan.skipped.some((s) => s.reason.includes("replaced"))).toBe(true);
+    expect(existsSync(decoy)).toBe(true);
+    rmSync(outside, { recursive: true, force: true });
   });
 
   test("an oversize file and a bad name are not taken as jobs", () => {

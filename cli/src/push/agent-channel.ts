@@ -91,6 +91,8 @@ export interface ScanOptions {
   /** The user the agent runs as; a job owned by another is skipped. undefined: not checked (Windows). */
   uid?: number | undefined;
   max?: number;
+  /** Tests: called with each job's name before it is opened (a space that acts at that moment). */
+  beforeOpen?: (name: string) => void;
 }
 
 const O_NONBLOCK = (constants as Record<string, number>).O_NONBLOCK ?? 0;
@@ -173,6 +175,7 @@ export function scanInbox(stateDir: string, options: ScanOptions = {}): InboxSca
       refuse("too large");
       continue;
     }
+    options.beforeOpen?.(name);
     if (!inboxIsStill()) break;
     let fd: number;
     try {
