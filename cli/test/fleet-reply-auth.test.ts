@@ -78,7 +78,7 @@ describe("the certificate", () => {
 });
 
 /** A fleet member's space: its secret dir (with the file the agent writes), its tool server's auth, and the member's signing key. */
-function memberSpace(id: string, caller: { publicKeyB64: string }, options: { primary: boolean; sign?: OwnerKey }) {
+function memberSpace(id: string, caller: { publicKeyB64: string }, options: { primary: boolean; sign?: OwnerKey; cold?: "unwarmed" | "warmed" }) {
   const root = scratch();
   const secretDir = join(root, "secret");
   mkdirSync(secretDir, { recursive: true });
@@ -88,8 +88,8 @@ function memberSpace(id: string, caller: { publicKeyB64: string }, options: { pr
   const sign = options.sign ?? generateOwnerKey();
   const keyFile = join(root, "member-key.json");
   writeFileSync(keyFile, JSON.stringify({ publicKey: "x", privateKey: "y", sign: { publicKey: sign.publicKey, privateKey: sign.privateKeyPem } }), { mode: 0o600 });
-  // the space has made its reply key (it does at its first signed reply)
-  loadOrCreateCallerKey(replyKeyFileOf(secretDir));
+  // the space has made its reply key (it did at its first signed reply, before it was made to at start); a cold one has not
+  if (options.cold === undefined) loadOrCreateCallerKey(replyKeyFileOf(secretDir));
   const writer = new FleetCallersWriter(join(secretDir, "fleet-callers.json"), "acme");
   writer.setRoster({ open: true });
   const loop = { fleet: "acme", creds: { deviceId: id }, paths: { keyFile }, space: { secret_dir: secretDir }, primary: options.primary } as never;
@@ -105,7 +105,14 @@ function memberSpace(id: string, caller: { publicKeyB64: string }, options: { pr
   const parsed = JSON.parse(readFileSync(file, "utf8"));
   writeFileSync(file, JSON.stringify({ ...parsed, roster: "signed", primarySince: Date.now() - 120_000, callers: [{ pub: caller.publicKeyB64, label: "x", addedAt: "" }] }));
   const auth = new CallerAuth({ mode: "enforce", deviceId: id, callersFile: join(secretDir, "callers.json"), stateDir });
-  return { id, secretDir, stateDir, sign, auth, writer, keyFile, loop };
+  if (options.cold === "warmed") {
+    // a space that makes its key at start: the agent's next tick certifies it
+    auth.warmReplyKey();
+    write();
+    const again = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...again, roster: "signed", primarySince: Date.now() - 120_000, callers: [{ pub: caller.publicKeyB64, label: "x", addedAt: "" }] }));
+  }
+  return { id, secretDir, stateDir, sign, auth, writer, keyFile, loop, write, file };
 }
 
 describe("where the reply key is", () => {
@@ -379,12 +386,12 @@ describe("a call that is refused is made again once, and only when a member of t
   const owner = generateOwnerKey();
   const fp = ownerFingerprint(owner.publicKey);
 
-  function fleet(options: { signReplies?: boolean } = {}) {
+  function fleet(options: { signReplies?: boolean; cold?: "unwarmed" | "warmed" } = {}) {
     const clientPath = join(scratch(), "client.pem");
     const signer = new CallSigner({ path: clientPath });
     const callerKey = { publicKeyB64: signer.callerKey()!.publicKeyB64 };
-    const a = memberSpace("member-a", callerKey, { primary: false });
-    const b = memberSpace("member-b", callerKey, { primary: true });
+    const a = memberSpace("member-a", callerKey, { primary: false, ...(options.cold ? { cold: options.cold } : {}) });
+    const b = memberSpace("member-b", callerKey, { primary: true, ...(options.cold ? { cold: options.cold } : {}) });
     const members = [a, b];
     const entries = chainOf(owner, members.map((m) => ({ device: m.id, spub: m.sign.publicKey })));
     const st = { current: 0, ran: [] as string[], calls: 0, forge: false, rosterReads: [] as Array<Record<string, string | null>> };
@@ -428,7 +435,7 @@ describe("a call that is refused is made again once, and only when a member of t
       process.env.PRIME_FLEET_OWNERS = pin ? pins : join(scratch(), "none.json");
       return new GatewayClient({ deviceId: "acme", gateway, fleetBuddy: true, deviceToken: "buddy-token", timeoutMs: 5000 } as never, { signer, notice: (t) => said.push(t) });
     };
-    return { st, client, said, a, b, stop: () => {
+    return { st, client, said, a, b, gateway, callerKey: callerKey.publicKeyB64, stop: () => {
         if (saved === undefined) delete process.env.PRIME_FLEET_OWNERS;
         else process.env.PRIME_FLEET_OWNERS = saved;
         void server.stop(true);
@@ -515,6 +522,69 @@ describe("a call that is refused is made again once, and only when a member of t
     } finally {
       good.stop();
     }
+  });
+
+  test("a space whose reply key was made inside its first reply answers that one without a certificate: the caller says it is starting (no-certificate), and the same call a tick later is accepted", async () => {
+    const { UnauthenticatedReplyError } = await import("../src/client.ts");
+    const f = fleet({ cold: "unwarmed" });
+    try {
+      f.st.current = 1;
+      const c = f.client();
+      const err = (await c.callToolDetailed("bash", { command: "id" }, { requireCertified: { fresh: false } }).catch((e: unknown) => e)) as InstanceType<typeof UnauthenticatedReplyError>;
+      expect(err).toBeInstanceOf(UnauthenticatedReplyError);
+      expect(err.reason).toBe("no-certificate");
+      expect(err.message).toContain("member-b answered without a certificate");
+      expect(err.message).not.toContain("vouches");
+      // the agent's tick certifies the key that now exists
+      f.b.write();
+      const file = JSON.parse(readFileSync(f.b.file, "utf8"));
+      writeFileSync(f.b.file, JSON.stringify({ ...file, roster: "signed", primarySince: Date.now() - 120_000, callers: [{ pub: f.callerKey, label: "x", addedAt: "" }] }));
+      const r = await c.callToolDetailed("bash", { command: "id" }, { requireCertified: { fresh: false } });
+      expect(r.member).toBe("member-b");
+    } finally {
+      f.stop();
+    }
+  });
+
+  test("a space that makes its reply key at start has a certificate on its first reply after one tick of its agent", async () => {
+    const f = fleet({ cold: "warmed" });
+    try {
+      f.st.current = 1;
+      expect(existsSync(replyKeyFileOf(f.b.secretDir))).toBe(true);
+      const r = await f.client().callToolDetailed("bash", { command: "id" }, { requireCertified: { fresh: false } });
+      expect(r.member).toBe("member-b");
+    } finally {
+      f.stop();
+    }
+  });
+
+  test("a reply with a certificate no member vouches for, or with no signature at all, is not-vouched (final), whatever the member is doing", async () => {
+    const { UnauthenticatedReplyError } = await import("../src/client.ts");
+    const forged = fleet();
+    try {
+      forged.st.current = 1;
+      forged.st.forge = true;
+      const err = (await forged.client().callToolDetailed("bash", { command: "id" }, { requireCertified: { fresh: false } }).catch((e: unknown) => e)) as InstanceType<typeof UnauthenticatedReplyError>;
+      expect(err.reason).toBe("not-vouched");
+    } finally {
+      forged.stop();
+    }
+    const unsigned = fleet({ signReplies: false });
+    try {
+      unsigned.st.current = 1;
+      const err = (await unsigned.client().callToolDetailed("bash", { command: "id" }, { requireCertified: { fresh: false } }).catch((e: unknown) => e)) as InstanceType<typeof UnauthenticatedReplyError>;
+      expect(err.reason).toBe("not-vouched");
+    } finally {
+      unsigned.stop();
+    }
+  });
+
+  test("the reason a space gives for refusing a call is shown next to the missing certificate, and only as plain text", async () => {
+    const { refusalReasonOf } = await import("../src/client.ts");
+    expect(refusalReasonOf(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32001, message: "m", data: { reason: "unknown-key" } } }))).toBe("unknown-key");
+    expect(refusalReasonOf(JSON.stringify({ error: { data: { reason: "x\u001b[31m<script>" } } }))).toBe("x31mscript");
+    expect(refusalReasonOf("not json")).toBeUndefined();
+    expect(refusalReasonOf(JSON.stringify({ result: {} }))).toBeUndefined();
   });
 
   test("requireCertified: a reply the gateway signed with a key of its own and a copied certificate is refused", async () => {

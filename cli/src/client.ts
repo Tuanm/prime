@@ -11,7 +11,7 @@ import {
   OfflineError,
   TimeoutError,
 } from "./errors.ts";
-import { REPLY_SIG_HEADER, verifyReplySig } from "./caller-auth.ts";
+import { REPLY_SIG_HEADER, replyCertOf, verifyReplySig } from "./caller-auth.ts";
 import { FleetAuthority } from "./fleet-reply-trust.ts";
 import { CALLER_REFUSED_CODE, CALL_SIG_HEADER, type CallSigner, FLEET_PROBE_TOOL, methodNeedsSignature, parseCallSig } from "./caller-key.ts";
 import { checkDeviceKey, deviceKeyLabel, pinnedDeviceKey } from "./device-pins.ts";
@@ -77,8 +77,14 @@ export interface DetailedResult {
 
 /** A reply that `requireCertified` refused: no member of the owner's roster vouches for it. */
 export class UnauthenticatedReplyError extends CliError {
-  constructor(message: string, hint?: string) {
+  /**
+   * `no-certificate`: the member's space answered with no certificate (its reply key was not certified yet: it is starting), which a moment cures;
+   * `not-vouched`: the reply has one that no member of the owner's roster stands behind, which nothing cures.
+   */
+  readonly reason: "no-certificate" | "not-vouched" | "unspecified";
+  constructor(message: string, hint?: string, reason: "no-certificate" | "not-vouched" | "unspecified" = "unspecified") {
     super(message, hint);
+    this.reason = reason;
     this.name = "UnauthenticatedReplyError";
   }
 }
@@ -87,6 +93,16 @@ export interface CallTrace {
   /** Wall-clock time for the last HTTP round trip, in milliseconds. */
   ms: number;
   method: string;
+}
+
+/** The reason a space gives for refusing a call (`error.data.reason` of its JSON-RPC answer), if the text is one. */
+export function refusalReasonOf(text: string): string | undefined {
+  try {
+    const reason = (JSON.parse(text) as { error?: { data?: { reason?: unknown } } }).error?.data?.reason;
+    return typeof reason === "string" ? reason.replace(/[^\w .:-]/g, "").slice(0, 60) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** How long the answer "this member is the one" is used for a call, and how long "this device does not say" is remembered. */
@@ -370,12 +386,23 @@ export class GatewayClient {
       );
     }
     const nonce = parseCallSig(callSig ?? "")?.nonce;
+    if (replySig !== null && replyCertOf(replySig) === undefined && nonce !== undefined) {
+      // A reply that carries no certificate at all is not a forged one: the space made its reply key a moment ago and its member's agent has not certified it yet, or
+      // the space refused the call before it could be (the reason it gave is shown).
+      const said = refusalReasonOf(text);
+      throw new UnauthenticatedReplyError(
+        `${member} answered without a certificate: its space is not certified yet (it may still be starting)${said ? `; it says: ${said}` : ""}`,
+        "Wait a few seconds and run it again. Nothing was acted on.",
+        "no-certificate",
+      );
+    }
     if (replySig === null || nonce === undefined || !(await this.authority().certifiedBy(replySig, nonce, requestBody, text, member, { fresh }))) {
       throw new UnauthenticatedReplyError(
         `unauthenticated answer from ${member}: no member of the owner's roster vouches for it, so the gateway may have made it`,
         this.authority().pinned()
           ? `Nothing was acted on. Check that ${member} runs a current prime (prime update on it), and that its roster is the owner's.`
           : `The owner of ${fleet} is not pinned on this machine: prime fleets roster pin-caller ${fleet} --owner <fingerprint>`,
+        "not-vouched",
       );
     }
   }

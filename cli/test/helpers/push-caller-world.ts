@@ -21,7 +21,7 @@ export interface Meddle {
   /** Change what the engine answered before the caller sees it (the gateway's hand). */
   answer?: (op: string, structured: Record<string, unknown>) => Record<string, unknown>;
   /** Say that the reply is not certified by the member. */
-  uncertified?: (op: string) => boolean;
+  uncertified?: (op: string) => boolean | "no-certificate";
   /** Make the call fail. */
   fail?: (op: string, args: Record<string, unknown>) => Error | undefined;
 }
@@ -48,7 +48,9 @@ export class InProcessCaller implements PushCaller {
     const callerSig = signCall(this.w.callerKey, fleetMemberTarget(FLEET, MEMBER), raw);
     const nonce = parseCallSig(callerSig)!.nonce;
     await this.w.engine.handleJob({ v: 1, op: op as never, raw, callerSig, at: Date.now() }, "test");
-    if (this.meddle.uncertified?.(op)) throw new UnauthenticatedReplyError(`unauthenticated answer from ${MEMBER}: no member of the owner's roster vouches for it`);
+    const uncertified = this.meddle.uncertified?.(op);
+    if (uncertified === "no-certificate") throw new UnauthenticatedReplyError(`${MEMBER} answered without a certificate: its space is not certified yet (it may still be starting)`, undefined, "no-certificate");
+    if (uncertified) throw new UnauthenticatedReplyError(`unauthenticated answer from ${MEMBER}: no member of the owner's roster vouches for it`, undefined, "not-vouched");
     const pushId = String(args.pushId);
     const out = this.w.outAnswer(pushId);
     let structured: Record<string, unknown>;

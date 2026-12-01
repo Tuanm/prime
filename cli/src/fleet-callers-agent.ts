@@ -12,7 +12,7 @@ import { readKeyPair } from "./fleet-keyfile.ts";
 import { clearRosterRefusal, noteRosterRefusal } from "./fleet-refusal.ts";
 import { readControlledFile } from "./safe-file.ts";
 import { REPLY_CERT_RENEW_MS, REPLY_CERT_TTL_MS, parseReplyCert, publicKeyOfPem, signReplyCert } from "./fleet-reply-cert.ts";
-import { type FleetCallersFile, FLEET_CALLERS_FILE, FLEET_CALLERS_RENEW_MS, FLEET_ROSTER_KEEP_MS, FLEET_ROSTER_REFRESH_MS, FLEET_CALLERS_VERSION, callersOfRoster, replyKeyFileOf } from "./fleet-callers.ts";
+import { type FleetCallersFile, FLEET_CALLERS_FILE, FLEET_CALLERS_RENEW_MS, FLEET_ROSTER_KEEP_MS, FLEET_ROSTER_REFRESH_MS, FLEET_CALLERS_VERSION, callersOfRoster, readFleetCallers, replyKeyFileOf } from "./fleet-callers.ts";
 import type { FleetCredentials } from "./fleet-transport.ts";
 import { FleetTrust, RosterRefusedError, ownKeysOf, type OwnKeys } from "./fleet-trust.ts";
 import type { VerifiedRoster } from "./fleet-roster.ts";
@@ -41,7 +41,27 @@ export class FleetCallersWriter {
     private readonly fleet: string,
     private readonly log: (text: string) => void = () => undefined,
     private readonly now: () => number = Date.now,
-  ) {}
+  ) {
+    this.seedFromFile();
+  }
+
+  /**
+   * A new agent (a restart) knows nothing of the roster until it has read it, which it does only once its space is the primary. The file the last agent
+   * wrote is the last word of a verified roster: its list is kept (not the claim that the space is the primary, which is the lease's), so a call that comes
+   * before the first read is refused for what it is (not the primary yet), not as a key nobody knows, and is certified like every refusal of a fleet call.
+   */
+  private seedFromFile(): void {
+    try {
+      const prev = readFleetCallers(this.file).file;
+      const at = this.now();
+      if (!prev || prev.fleet !== this.fleet || prev.roster !== "signed" || prev.callers.length === 0) return;
+      if (prev.writtenAt > at || at - prev.writtenAt >= FLEET_ROSTER_KEEP_MS) return;
+      this.lastRoster = { roster: "signed", callers: prev.callers };
+      this.rosterAt = prev.writtenAt;
+    } catch {
+      // not a file to seed from: the cold state it is
+    }
+  }
 
   /** Record what the roster says now (a verified chain, an open roster, or why it was refused). */
   setRoster(v: VerifiedRoster | { open: true } | { refused: string }): void {
@@ -133,6 +153,8 @@ export class FleetCallersWriter {
 
 /** How often the agent looks at a space's place in the fleet and writes what the space reads. */
 export const FLEET_CALLERS_TICK_MS = 5_000;
+/** The same while the space has no certificate for its reply key. */
+export const FLEET_CALLERS_FAST_TICK_MS = 1_000;
 
 /** What `refreshFleetCallers` needs of a space's loop. */
 export interface CallersLoop {
@@ -278,12 +300,22 @@ export const FLEET_ROSTER_RECHECK_MS = 10 * 60_000;
  */
 export function startFleetCallers(loop: CallersLoop, log: (text: string) => void = () => undefined, tickMs = FLEET_CALLERS_TICK_MS, recheckMs = FLEET_ROSTER_RECHECK_MS): () => void {
   let busy = false;
-  const timer = setInterval(() => {
-    if (busy) return;
-    busy = true;
-    void refreshFleetCallers(loop, log).finally(() => void (busy = false));
-  }, tickMs);
-  timer.unref?.();
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // While the space has no certificate (it has just started, and has not made its reply key, or the agent has not certified it yet) the file is looked at every
+  // second, so that the first calls to a new space are not answered without one for the whole of a tick.
+  const arm = (): void => {
+    if (stopped) return;
+    timer = setTimeout(() => {
+      if (busy) return arm();
+      busy = true;
+      void refreshFleetCallers(loop, log).finally(() => {
+        busy = false;
+        arm();
+      });
+    }, loop.callersWriter?.currentReplyCert() === undefined ? Math.min(tickMs, FLEET_CALLERS_FAST_TICK_MS) : tickMs);
+    timer.unref?.();
+  };
   let rechecking = false;
   const recheck = setInterval(() => {
     if (rechecking) return;
@@ -291,9 +323,14 @@ export function startFleetCallers(loop: CallersLoop, log: (text: string) => void
     void recheckRoster(loop, log).finally(() => void (rechecking = false));
   }, recheckMs);
   recheck.unref?.();
-  void refreshFleetCallers(loop, log);
+  busy = true;
+  void refreshFleetCallers(loop, log).finally(() => {
+    busy = false;
+    arm();
+  });
   return () => {
-    clearInterval(timer);
+    stopped = true;
+    if (timer) clearTimeout(timer);
     clearInterval(recheck);
     loop.callersWriter?.update(false);
   };

@@ -618,6 +618,21 @@ export class CallerAuth {
     return c && c.key === replyKey && c.until > this.now() + 60_000 ? c.cert : undefined;
   }
 
+  /**
+   * Make the reply key now (at start), so that it is there for the member's agent to certify before the first call: a key made inside the first reply is
+   * answered with no certificate, and a caller takes that for a reply nobody vouches for. Said once if it cannot be made (replies are then unsigned).
+   */
+  warmReplyKey(): void {
+    try {
+      this.replyKey ??= loadOrCreateCallerKey(join(this.stateDir, "device-ed25519.pem"));
+    } catch (err) {
+      if (!this.replyFailureSaid) {
+        this.replyFailureSaid = true;
+        this.opts.log?.(`caller-auth: replies are not signed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
   /** Sign a reply so the caller knows this device (and not the gateway) answered. undefined if the key cannot be had. */
   replySig(call: ReplyBinding, responseText: string): string | undefined {
     try {

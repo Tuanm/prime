@@ -6224,6 +6224,7 @@ if (gatewayDomain) {
     log: (text) => console.error(`[${deviceId}] ${text}`),
   });
   console.error(`[${deviceId}] ${callerAuth.describeMode()}`);
+  if (callerAuthMode !== "off") callerAuth.warmReplyKey();
   // A space of a fleet is given where its host's agent reads jobs and writes answers (see push-inbox-writer.ts).
   const pushDirs: PushChannelDirs | undefined =
     typeof args["push-in"] === "string" && args["push-in"] && typeof args["push-out"] === "string" && args["push-out"]

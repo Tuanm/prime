@@ -177,6 +177,8 @@ const WAIT_FIRST_MS = 25_000;
 const WAIT_LONG_MS = 110_000;
 const MAX_RESTARTS = 2;
 const MAX_RETRY_AFTER_MS = 60_000;
+/** How often a `hello` that was answered with no certificate is asked again (1.5 s, 3 s and 6 s apart). */
+const HELLO_UNCERTIFIED_RETRIES = 3;
 /** Failures after which the primary is not asked to let a push go: it could not be reached, or what it said is not believed. */
 const NOT_REACHED = new Set(["timeout", "network", "offline", "unauthorized", "unauthenticated", "gateway-error", "rate-limited", "bucket-unavailable", "fleet-unreachable", "paused", "roster-stale", "not-pinned"]);
 /** An answer that is still `pending` after this many calls, or this long, is not waited for any more (the space is not answering). */
@@ -601,6 +603,7 @@ export class PushRun {
     let tries = 0;
     let unavailable = 0;
     let pendings = 0;
+    let uncertified = 0;
     let pendingSince: number | undefined;
     for (;;) {
       await this.prefetching;
@@ -611,7 +614,16 @@ export class PushRun {
         reply = await this.deps.caller.call(args, { timeoutMs: waitMs + CALL_SLACK_MS, fresh: options.fresh === true });
       } catch (err) {
         const e = err as Error & { code?: number; name: string };
-        if (e.name === "UnauthenticatedReplyError") throw new PushError("unauthenticated", e.message, (err as { hint?: string }).hint);
+        if (e.name === "UnauthenticatedReplyError") {
+          // The first question to a space that has only just started is answered before its member's agent has certified the space's reply key; it is read-only,
+          // so it is asked again (a few seconds in all). Nothing else is: a step that may have run is not sent again for want of a certificate.
+          if (op === "hello" && (err as { reason?: string }).reason === "no-certificate" && ++uncertified <= HELLO_UNCERTIFIED_RETRIES) {
+            this.note(`${this.member ?? "the primary"} is still starting: asking again`);
+            await this.sleep(1500 * 2 ** (uncertified - 1));
+            continue;
+          }
+          throw new PushError("unauthenticated", e.message, (err as { hint?: string }).hint);
+        }
         if (e.name === "TimeoutError") {
           this.waitMs = Math.min(this.waitMs, WAIT_FIRST_MS);
           if (++tries <= 5) continue;
