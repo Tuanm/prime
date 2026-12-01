@@ -75,7 +75,7 @@ describe("an answer that cannot be believed after the apply was sent", () => {
 });
 
 describe("a push the primary holds, or is publishing", () => {
-  test("held: not published, and the tool and the error name the id to resume with", async () => {
+  test("held: not published, and the error names the id to resume with", async () => {
     const { w, c } = await setup();
     c.deps.caller = signedAs(w, c, "status", { status: "held", code: "unresolved" });
     const dir = c.src("held", { "a.txt": "A\n" });
@@ -84,9 +84,13 @@ describe("a push the primary holds, or is publishing", () => {
     expect(err.message).toMatch(/not published: dev-a is holding it/);
     expect(err.pushId).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(resumeIds(c)).toEqual([err.pushId!]);
-    const tool = toolFor(c, [realpathSync(c.srcRoot)]);
-    const again = c.src("held2", { "b.txt": "B\n" });
-    const r = await tool.call(FLEET, { src: again, dest: "", wait_s: 60 });
+  });
+
+  test("held, through the tool: the result names the id to resume with", async () => {
+    const { w, c } = await setup();
+    c.deps.caller = signedAs(w, c, "status", { status: "held", code: "unresolved" });
+    const tool = toolFor(c, [realpathSync.native(c.srcRoot)]);
+    const r = await tool.call(FLEET, { src: c.src("held2", { "b.txt": "B\n" }), dest: "", wait_s: 60 });
     expect(r.isError).toBe(true);
     const id = r.structuredContent!.pushId as string;
     expect(id).toMatch(/^[A-Za-z0-9_-]{22}$/);
@@ -115,7 +119,7 @@ describe("the tool of prime serve and a push that was started elsewhere", () => 
     await pushToFleet({ ...c.deps, hooks: { afterApplySent: () => { throw new PushError("network", "cut"); } } }, { src: outside, dest: "" }).catch(() => undefined);
     const [id] = resumeIds(c);
     expect(id).toMatch(/^[A-Za-z0-9_-]{22}$/);
-    const tool = toolFor(c, [realpathSync(root)], { caller: signedAs(w, c, "apply", { status: "refused", code: "bad-doc" }) });
+    const tool = toolFor(c, [realpathSync.native(root)], { caller: signedAs(w, c, "apply", { status: "refused", code: "bad-doc" }) });
     const r = await tool.call(FLEET, { resume: id, wait_s: 60 });
     expect(r.isError).toBe(true);
     expect(r.structuredContent).toMatchObject({ code: "outside-push-root" });
@@ -128,7 +132,7 @@ describe("the tool of prime serve and a push that was started elsewhere", () => 
     await pushToFleet({ ...c.deps, hooks: { afterBatch: () => { throw new PushError("network", "cut"); } } }, { src: dir, dest: "", allowSecret: ["creds.txt"] }).catch(() => undefined);
     const [id] = resumeIds(c);
     const seen: Array<readonly string[] | undefined> = [];
-    const tool = toolFor(c, [realpathSync(c.srcRoot)], { hooks: undefined });
+    const tool = toolFor(c, [realpathSync.native(c.srcRoot)], { hooks: undefined });
     // Resumed by the tool, the push is made without the option: the file with a secret is left out.
     const r = await tool.call(FLEET, { resume: id, wait_s: 60 });
     void seen;
@@ -141,7 +145,7 @@ describe("the tool of prime serve and a push that was started elsewhere", () => 
     const dir = c.src("slow", { "a.txt": "A\n" });
     writeFileSync(join(dir, "b.txt"), "B\n");
     const slow = { roster: async (f: boolean) => { await new Promise((r) => setTimeout(r, 400)); return c.deps.roster(f); } };
-    const tool = toolFor(c, [realpathSync(c.srcRoot)], slow);
+    const tool = toolFor(c, [realpathSync.native(c.srcRoot)], slow);
     const real = globalThis.setTimeout;
     (globalThis as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => real(fn, ms === 5000 ? 30 : ms, ...rest)) as typeof setTimeout;
     let r;
