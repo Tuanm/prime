@@ -225,7 +225,7 @@ describe("chunk object", () => {
     });
 
     test("the decoder is node:zlib's, never Bun's, which ignores a length limit", async () => {
-      const dir = new URL("../src/push/", import.meta.url).pathname;
+      const dir = join(import.meta.dir, "..", "src", "push");
       for (const file of readdirSync(dir)) {
         const code = readFileSync(join(dir, file), "utf8")
           .split("\n")
