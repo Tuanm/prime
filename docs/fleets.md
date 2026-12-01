@@ -1411,7 +1411,7 @@ and a primary that goes on like that holds changes nobody else has.
   numbers differ. A publish that fails for another reason (the gateway, the witness fork stop, a full disk) is blocked once it has
   failed three rounds in a row, so a hiccup of the network is not. A publish that was postponed, or that lost the lease to another member, is not a failure.
   When one goes through, the log says it was blocked since.
-- *The record.* A per-space `publishBlocked` note (beside the member's key file, `<space>.key.publish.json`) with the reason (`too-big` or
+- *The record.* A per-space `publishBlocked` note (beside the member's key file, `<space>.key.publish.json`) with the reason (`too-big`, `empty` or
   `failing`), `since` (the first failed round since the last good one, even when the record was written later: the member holds unpublished changes from
   then), the last time, the rounds, the size and the cap in stored bytes, whether it was the whole tree or the change, the largest directories, and the hint. A publish
   that goes through (or a tree that is back to what the fleet holds) clears it; a primary that loses the lease clears it too, and logs that what
@@ -1435,8 +1435,11 @@ and a primary that goes on like that holds changes nobody else has.
 holds the member to, and it names the largest directories (by their stored size in the object store). Afterwards the agent reads the
 store's figure for the tree each round (a listing and a batch of object headers, about 0.8 s for 60 000 files) and scales it by what that
 refusal found (the sealed pack over the store's figure: the two differ, by a lot for a tree of near-duplicate files). While the projection is
-still more than 1.1 times the cap the publish is refused there, without building or sealing a pack (`SnapshotTooBigError.sizes.early`); as soon
-as the tree shrinks enough that the projection fits, the pack is built and its size decides.
+still more than 1.1 times the cap the publish is refused there, without building or sealing a pack (`SnapshotTooBigError.sizes.early`). The
+pack is built and sealed again, and decides, as soon as the tree is smaller than it was, or has gained new content (more than 5% of the cap in
+blobs that the refused tree did not hold: the ratio that was learnt is of other content), and in any case every 30 minutes. A publish that goes
+through forgets what the refusal taught. (A tree that is rebuilt with new content every round, a `target/` being compiled, is sealed every
+round for that reason.)
 
 **How to fix it.** A `.gitignore` alone does **not** shrink a tree: a file the snapshot already holds is never ignored, whatever the rules say
 (as for `git add -A`). So:
@@ -1453,7 +1456,7 @@ as the tree shrinks enough that the projection fits, the pack is built and its s
 **A tree that is getting there.** When the whole tree reaches 80% of the cap, the agent warns once per crossing, in the log (`TREE NEAR THE
 CAP`) and in `status` (`treeHeadroom`). At a checkpoint the figure is the sealed whole tree's. Between checkpoints it is *projected*: the last
 whole tree plus what the changes since cost (all sealed sizes, so an upper bound: a file that changes again and again counts every time), and
-is said to be projected. A projection past the cap says the next whole tree will be refused (`TREE PAST THE CAP (projected)`). Where the bytes
+is said to be projected. A projection past the cap says the next whole tree may be refused (`TREE PAST THE CAP (projected; may be refused)`): it is an upper bound. Where the bytes
 are is looked up at most every ten minutes, while the tree is near the cap. The warning is forgotten when the figure falls under 75%, so one
 that hovers at the line is not repeated, and said again at its next crossing. A `MOVED ASIDE` note is shown for seven days.
 
@@ -1461,6 +1464,20 @@ that hovers at the line is not repeated, and said again at its next crossing. A 
 the work the primary holds would then be moved aside into `local-change-<time>` when the primary is next brought up to date. So the primary
 stays the primary and says plainly what it holds. (When another member does take over, the old primary is a replica: its blocked note is cleared, and the move
 aside, when it happens, is the `MOVED ASIDE` line and note above.)
+
+### An empty work dir
+
+A work dir that is empty while the fleet holds files is almost always a mount that is missing (a bind mount that did not come up, a volume
+left behind), and publishing it would delete every file of every replica. **The primary refuses it**: the publish fails with `the work dir is
+empty but the fleet holds N files: is it mounted?`, which is recorded at once as a blocked publish (reason `empty`) and shown by `prime fleets
+status` with the way out. The agent never publishes an empty tree over a fleet that holds files. To really empty the fleet, on the primary:
+
+```bash
+prime fleets sync <fleet> --space <space> --allow-empty   # once; not with --watch
+```
+
+A fleet that holds nothing yet takes an empty work dir, as before. A work dir that holds only files the rules leave out (a `.DS_Store`, a
+log) is refused too, as it always was ("the snapshot produced an empty tree; nothing was added").
 
 ### When a publish does not go through
 

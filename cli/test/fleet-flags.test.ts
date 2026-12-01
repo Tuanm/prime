@@ -25,6 +25,12 @@ describe("the flags of `prime fleets`", () => {
     expect(() => parse("agent", "start", "--watch")).toThrow(/unknown option/);
   });
 
+  test("`sync --allow-empty` is accepted by sync only", () => {
+    expect(bool(parse("sync", "x", "--space", "s", "--allow-empty"), "allow-empty")).toBe(true);
+    expect(bool(parse("sync", "x", "--space", "s"), "allow-empty")).toBe(false);
+    expect(() => parse("invite", "x", "--allow-empty")).toThrow(/unknown option/);
+  });
+
   test("`approve --key` and `remove --key-change` are accepted, each by its own command", () => {
     const approve = parse("approve", "acme", "--member", "dev-1", "--key", "AAAAAAAAAAA=");
     expect(str(approve, "member")).toBe("dev-1");

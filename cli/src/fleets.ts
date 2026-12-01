@@ -1686,6 +1686,8 @@ export async function syncFleetSpace(
   force = false,
   /** Publish the whole tree, not the change (implies `force`): only the primary can. */
   wholeTree = false,
+  /** Publish an empty tree over a fleet that holds files (`--allow-empty`): only the primary publishes. */
+  allowEmpty = false,
 ): Promise<string> {
   const work = space.work_dir;
   if (!work) throw new CliError("the space " + spaceName + " has no work directory yet");
@@ -1710,7 +1712,7 @@ export async function syncFleetSpace(
   // Take a place in the fleet first. The lease is short-lived, so a member
   // that has not spoken for a while has to take it again before it may write.
   const placed = await bootstrap(creds, fleetId);
-  if (wholeTree && !placed.primary) {
+  if ((wholeTree || allowEmpty) && !placed.primary) {
     throw new CliError("this device is not the primary of the fleet " + fleetId + ", and only the primary publishes: run this where the fleet's primary is ('prime fleets status " + fleetId + " --space " + spaceName + "' says which it is)");
   }
   if (placed.primary) {
@@ -1742,7 +1744,7 @@ export async function syncFleetSpace(
       state.seq ?? 0,
       state.memberCount ?? 0,
       state.roster,
-      withChain(state, wholeTree ? { wholeTree: true } : undefined),
+      withChain(state, wholeTree || allowEmpty ? { ...(wholeTree ? { wholeTree: true } : {}), ...(allowEmpty ? { allowEmpty: true } : {}) } : undefined),
     );
     writeFleetState(configPath, fleetId, spaceName, {
       ...state,
@@ -1839,9 +1841,11 @@ export async function fleetsSync(ctx: Ctx): Promise<void> {
 
   const watch = bool(ctx.parsed, "watch");
   const whole = bool(ctx.parsed, "full");
+  const allowEmpty = bool(ctx.parsed, "allow-empty");
+  if (allowEmpty && watch) throw new UsageError("--allow-empty cannot be combined with --watch", "--allow-empty publishes an empty work dir once, on purpose. Run it on its own, then --watch as before.");
   if (whole && watch) throw new UsageError("--full cannot be combined with --watch", "--full publishes the whole tree once. Run it on its own, then --watch as before.");
   if (!watch) {
-    const what = await syncFleetSpace(ctx.configPath, fleetId, spaceName, space, bool(ctx.parsed, "force"), whole);
+    const what = await syncFleetSpace(ctx.configPath, fleetId, spaceName, space, bool(ctx.parsed, "force"), whole, allowEmpty);
     if (ctx.json) {
       printJson({ fleet: fleetId, space: spaceName, result: what });
       return;

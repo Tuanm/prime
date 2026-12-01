@@ -32,7 +32,7 @@ import { writeFileAtomic } from "./atomic-write.ts";
 import { commandOf, isFleetAgentProcess } from "./fleet-agent-lock.ts";
 import { acquireStarting, claimSuccessor, clearSuccessor, isSuccessorProcess, mayAskAgainToStop, takeHandoverEnv, readSuccessor, registerSuccessor, requestStop, stopSuccessor, stopWaitingSuccessor as stopWaiting, watchForStop } from "./fleet-agent-handover.ts";
 import { FAILING_MAX_MS, FleetEvents, roundSleepMs, type FleetEvent } from "./fleet-events.ts";
-import { NotSealedError, NotSealedYetError, dropPreviousKey, loadOrCreateKeyPair, loadOrCreateSignKey, manifestIdOf, previousKeyPair, publish, PublishPostponed, rosterOf, withChain, type MemberPaths } from "./fleet-agent.ts";
+import { EmptyTreeRefusedError, NotSealedError, NotSealedYetError, dropPreviousKey, loadOrCreateKeyPair, loadOrCreateSignKey, manifestIdOf, previousKeyPair, publish, PublishPostponed, rosterOf, withChain, type MemberPaths } from "./fleet-agent.ts";
 import { keyFingerprintOf, proveKeyChange, type KeyProof } from "./fleet-crypto.ts";
 import { TamperedSnapshotError, forgetRosterAnswers } from "./fleet-trust.ts";
 import { forkBlocking, lookAtWitness, postHeld, witnessUrlOf, WITNESS_CHECK_MS, WITNESS_POST_MIN_MS, WITNESS_READ_MIN_MS, type Held } from "./fleet-witness.ts";
@@ -2541,6 +2541,11 @@ export function notePublishFailure(loop: SpaceLoop, err: unknown): void {
         ...(sizes?.top ? { top: sizes.top } : {}),
       }),
     );
+    return;
+  }
+  // An empty work dir over a fleet that holds files is not a hiccup: it is said at once.
+  if (err instanceof EmptyTreeRefusedError) {
+    logLines(loop, recordPublishFailure(loop.paths.keyFile, { reason: "empty", message, ...run }));
     return;
   }
   if (loop.publishFailures >= FAILING_ROUNDS) logLines(loop, recordPublishFailure(loop.paths.keyFile, { reason: "failing", message, ...run }));

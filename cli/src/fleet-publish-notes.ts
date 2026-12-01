@@ -11,8 +11,8 @@ import { writeFileAtomic } from "./atomic-write.ts";
 import { withDirLockSync } from "./dir-lock.ts";
 import { describeDirs, formatBytes, type DirSize } from "./fleet-tree-size.ts";
 
-/** Why a publish does not go through: the work is too big for the fleet, or it fails again and again for another reason. */
-export type BlockReason = "too-big" | "failing";
+/** Why a publish does not go through: the work is too big for the fleet, the work dir is empty over a fleet that holds files, or it fails again and again for another reason. */
+export type BlockReason = "too-big" | "failing" | "empty";
 
 export interface PublishBlocked {
   reason: BlockReason;
@@ -92,7 +92,7 @@ export function readPublishNotes(keyFile: string, now: number = Date.now()): Pub
     const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown> | null;
     const out: PublishNotes = {};
     const b = raw?.blocked as Partial<PublishBlocked> | undefined;
-    if (b && (b.reason === "too-big" || b.reason === "failing") && typeof b.message === "string" && isNumber(b.since) && isNumber(b.lastAt) && typeof b.hint === "string") {
+    if (b && (b.reason === "too-big" || b.reason === "failing" || b.reason === "empty") && typeof b.message === "string" && isNumber(b.since) && isNumber(b.lastAt) && typeof b.hint === "string") {
       out.blocked = {
         reason: b.reason,
         message: b.message,
@@ -171,6 +171,8 @@ export function saysAgain(said: PublishBlocked["said"], key: string, now: number
 export const TOO_BIG_HINT =
   "move or remove the directories named from the work tree (a .gitignore does not drop what the fleet already holds: once the files are gone the next publish deletes them from the fleet), " +
   "then add them to .gitignore (target/, node_modules/, a cache directory) so they do not come back; a file left out as a secret is handled with 'prime fleets secrets'; see \"When the work tree is too big\" in docs/fleets.md";
+export const EMPTY_HINT =
+  "mount the work dir again (or restore its files): an empty work dir is almost always a mount that is missing, and publishing it would delete every file of every replica. To really delete everything, run 'prime fleets sync <fleet> --space <space> --allow-empty' on this member";
 export const FAILING_HINT = "the publish is tried again every round, and this member keeps the lease meanwhile; the error above says what stops it (docs/fleets.md, \"When a publish does not go through\")";
 
 export interface PublishFailure {
@@ -206,7 +208,7 @@ export function recordPublishFailure(keyFile: string, failure: PublishFailure, n
         ...(failure.cap !== undefined ? { cap: failure.cap } : {}),
         ...(failure.whole !== undefined ? { whole: failure.whole } : {}),
         ...(failure.top !== undefined && failure.top.length > 0 ? { top: failure.top } : {}),
-        hint: failure.reason === "too-big" ? TOO_BIG_HINT : FAILING_HINT,
+        hint: failure.reason === "too-big" ? TOO_BIG_HINT : failure.reason === "empty" ? EMPTY_HINT : FAILING_HINT,
         said: say ? { key, at: now, times: had?.said?.key === key ? had.said.times + 1 : 1 } : had!.said!,
       };
       return { notes: { ...notes, blocked }, result: say ? blockedLog(blocked, now) : [] };
@@ -252,7 +254,7 @@ export function blockedLog(b: PublishBlocked, now: number): string[] {
 
 /** The lines `prime fleets status` shows for a blocked publish. */
 export function blockedStatusLines(b: PublishBlocked, now: number): string[] {
-  const head = "PUBLISH BLOCKED since " + new Date(b.since).toISOString() + " (" + ago(now - b.since) + ")" + (sizeWords(b) ? ": " + sizeWords(b) : ": " + (b.reason === "failing" ? "the publish fails every round" : "the snapshot is too big"));
+  const head = "PUBLISH BLOCKED since " + new Date(b.since).toISOString() + " (" + ago(now - b.since) + ")" + (sizeWords(b) ? ": " + sizeWords(b) : ": " + (b.reason === "failing" ? "the publish fails every round" : b.reason === "empty" ? "the work dir is empty and the fleet holds files" : "the snapshot is too big"));
   const lines = [head];
   lines.push("  this primary holds unpublished changes since " + new Date(b.since).toISOString() + ": the fleet and its other members do not have them. It keeps the lease (letting go would hand the fleet to a member without them)");
   if (b.top && b.top.length > 0) {
@@ -300,7 +302,7 @@ function headroomHead(h: HeadroomNote): string {
   const how = h.projected
     ? "projected from the last whole tree and what the changes since cost: " + formatBytes(h.bytes) + " stored, " + pct + "% of the " + formatBytes(h.cap) + " cap (an upper bound: a file that changes again and again counts every time)"
     : "the whole tree is " + formatBytes(h.bytes) + " stored, " + pct + "% of the " + formatBytes(h.cap) + " the fleet takes for one pack";
-  return (h.level === "over" ? "TREE PAST THE CAP" : "TREE NEAR THE CAP") + (h.projected ? " (projected)" : "") + ": " + how;
+  return (h.level === "over" ? "TREE PAST THE CAP" : "TREE NEAR THE CAP") + (h.projected ? (h.level === "over" ? " (projected; may be refused)" : " (projected)") : "") + ": " + how;
 }
 
 const NEXT_WHOLE = "the next whole tree (a checkpoint: when the chain of changes has cost as much as a tree, at the latest after a few dozen snapshots, or when the members change)";

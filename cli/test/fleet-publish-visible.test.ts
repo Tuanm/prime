@@ -6,12 +6,12 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { loadOrCreateKeyPair, publish, type MemberPaths } from "../src/fleet-agent";
+import { EmptyTreeRefusedError, hasLearntRefusal, loadOrCreateKeyPair, publish, RESEAL_MS, type MemberPaths } from "../src/fleet-agent";
 import { notePublishFailure, notePublished, noteNoLongerPrimary, noteKept, type SpaceLoop } from "../src/fleet-daemon";
 import { preserveLocalChange, snapshot } from "../src/fleet-sync";
 import { forgetIncarnationAnswers } from "../src/fleet-trust";
 import { CHUNKS_CAP, PublishFencedError, PublishPostponed, SnapshotTooBigError } from "../src/fleet-transport";
-import { FAILING_ROUNDS, readPublishNotes, recordHeadroom, recordPublishFailure } from "../src/fleet-publish-notes";
+import { FAILING_ROUNDS, blockedStatusLines, readPublishNotes, recordHeadroom, recordPublishFailure } from "../src/fleet-publish-notes";
 import { FakeGateway, credsFor, useFakeGateway } from "./fleet-fake-gateway";
 import { finish as finishReplicaWorld, space, world as replicaWorld } from "./helpers/fleet-replica-world";
 import { applyTestTimeout } from "./setup";
@@ -137,6 +137,45 @@ describe("a tree that is too big", () => {
     expect(w.gateway.payloads.size).toBe(0);
   });
 
+  test("★ content that packs well replaces what was refused: the next round publishes, whatever ratio the refusal learnt", async () => {
+    const w = world(400 * KB, [["notes.md", 2 * KB], ["out/a.rlib", 700 * KB], ["out/b.rlib", 500 * KB]]);
+    await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch(() => undefined);
+    const early = (await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch((e: unknown) => e)) as SnapshotTooBigError;
+    expect(early.sizes!.early).toBe(true);
+    // 40 near-duplicate files: the store weighs them at 2.4 MB (more than what was refused), the pack at about one file.
+    rmSync(join(w.work, "out"), { recursive: true });
+    const body = randomBytes(60 * KB);
+    mkdirSync(join(w.work, "copies"), { recursive: true });
+    for (let i = 0; i < 40; i++) {
+      const copy = Buffer.from(body);
+      copy.writeUInt32BE(i, 0);
+      writeFileSync(join(w.work, "copies", "f" + i + ".bin"), copy);
+    }
+    const done = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    expect(done.seq).toBe(1);
+    expect(done.bytes).toBeLessThan(400 * KB);
+  });
+
+  test("★ a refusal is sealed again after a while, whatever the figures say, and what a refusal taught is forgotten once a publish goes through", async () => {
+    const w = world(400 * KB, [["notes.md", 2 * KB], ["out/a.rlib", 700 * KB], ["out/b.rlib", 500 * KB]]);
+    await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch(() => undefined);
+    expect(hasLearntRefusal(w.primary.gitDir)).toBe(true);
+    const same = (await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch((e: unknown) => e)) as SnapshotTooBigError;
+    expect(same.sizes!.early).toBe(true);
+    const now = Date.now;
+    Date.now = () => now() + RESEAL_MS + 1000;
+    try {
+      const later = (await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch((e: unknown) => e)) as SnapshotTooBigError;
+      expect(later).toBeInstanceOf(SnapshotTooBigError);
+      expect(later.sizes!.early).toBeUndefined();
+    } finally {
+      Date.now = now;
+    }
+    rmSync(join(w.work, "out"), { recursive: true });
+    await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    expect(hasLearntRefusal(w.primary.gitDir)).toBe(false);
+  });
+
   test("★ the agent keeps it as a blocked publish and logs it once: the record has the reason, since, sizes, cap, hint and where the bytes are", async () => {
     const w = world(400 * KB, [["out/debug/app", 450 * KB], ["out/debug/lib", 450 * KB], ["a.txt", 1 * KB]]);
     const err = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch((e: unknown) => e);
@@ -254,7 +293,7 @@ describe("a tree near the cap", () => {
   test("★ a projection past the cap says so as a projection, once", () => {
     const w = world(560 * KB, []);
     const lines = recordHeadroom(w.primary.keyFile, { bytes: 600 * KB, cap: 560 * KB, top: [], projected: true });
-    expect(lines.join("\n")).toContain("TREE PAST THE CAP (projected): projected from the last whole tree and what the changes since cost");
+    expect(lines.join("\n")).toContain("TREE PAST THE CAP (projected; may be refused): projected from the last whole tree and what the changes since cost");
     expect(lines.join("\n")).toContain("will be refused and publishing will stop");
     expect(recordHeadroom(w.primary.keyFile, { bytes: 610 * KB, cap: 560 * KB, top: [], projected: true })).toEqual([]);
   });
@@ -378,5 +417,50 @@ describe("a work tree that holds only what is ignored", () => {
     const w = world(400 * KB, []);
     const snap = await snapshot({ work: w.work, gitDir: w.primary.gitDir, treeOnly: true });
     expect(snap.tree).toBe("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+  });
+});
+
+describe("an empty work dir over a fleet that holds files", () => {
+  test("★ is refused by the publish, with the way out, and is recorded at once as blocked", async () => {
+    const w = world(4000 * KB, [["src/a.txt", 100], ["README.md", 100]]);
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    // The mount is gone: nothing but the empty directory.
+    rmSync(join(w.work, "src"), { recursive: true });
+    rmSync(join(w.work, "README.md"));
+    const err = (await publish(credsFor("primary-device"), "acme", w.primary, first.commit, 1, 1, first.roster, { sinceWhole: first.sinceWhole }).catch((e: unknown) => e)) as EmptyTreeRefusedError;
+    expect(err).toBeInstanceOf(EmptyTreeRefusedError);
+    expect(err.held).toBe(2);
+    expect(err.message).toContain("the work dir is empty but the fleet holds 2 files: is it mounted?");
+    expect(err.message).toContain("prime fleets sync acme --space <space> --allow-empty");
+    expect(w.gateway.head!.seq).toBe(1);
+    const loop = { name: "s1", primary: true, publishTried: true, paths: w.primary } as unknown as SpaceLoop;
+    notePublishFailure(loop, err);
+    const blocked = readPublishNotes(w.primary.keyFile).blocked!;
+    expect(blocked).toMatchObject({ reason: "empty", rounds: 1 });
+    expect(blocked.hint).toContain("--allow-empty");
+    expect(logged.join("")).toContain("PUBLISH BLOCKED");
+    expect(blockedStatusLines(blocked, Date.now())[0]).toContain("the work dir is empty and the fleet holds files");
+    // It is the agent's rule: the agent never passes the flag.
+    const again = await publish(credsFor("primary-device"), "acme", w.primary, first.commit, 1, 1, first.roster, { sinceWhole: first.sinceWhole }).catch((e: unknown) => e);
+    expect(again).toBeInstanceOf(EmptyTreeRefusedError);
+  });
+
+  test("★ `allowEmpty` (prime fleets sync --allow-empty) publishes it on purpose", async () => {
+    const w = world(4000 * KB, [["src/a.txt", 100]]);
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    rmSync(join(w.work, "src"), { recursive: true });
+    const done = await publish(credsFor("primary-device"), "acme", w.primary, first.commit, 1, 1, first.roster, { sinceWhole: first.sinceWhole, allowEmpty: true });
+    expect(done.seq).toBe(2);
+  });
+
+  test("a fleet that holds nothing, or none yet, takes an empty work dir", async () => {
+    const w = world(4000 * KB, []);
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    expect(first.seq).toBe(1);
+    // The base is empty now: an empty tree over it is nothing to refuse.
+    writeFileSync(join(w.work, "x"), "1");
+    rmSync(join(w.work, "x"));
+    const second = await publish(credsFor("primary-device"), "acme", w.primary, first.commit, 1, 1, first.roster, { sinceWhole: first.sinceWhole });
+    expect(second.seq).toBe(2);
   });
 });

@@ -18,10 +18,10 @@ import { generateOwnerKey, liveMembers, mayPublishAt } from "./fleet-roster";
 import type { ActivityPosition } from "./activity-journal";
 import { actorOf, type ActivitySource } from "./fleet-actor";
 import { findSecrets, keptForMeta, keptFrom, keptWasCut, readAllow, removedSecrets, secretGateMode, type SecretHit } from "./fleet-secrets";
-import { applyCommit, findNestedRepos, gitEnv, ingestPack, removedBetween, snapshot, withApplyLock, type NestedRepoCache } from "./fleet-sync";
+import { EMPTY_TREE, applyCommit, findNestedRepos, gitEnv, ingestPack, removedBetween, snapshot, withApplyLock, type NestedRepoCache } from "./fleet-sync";
 import { LEDGER_BROKEN_HOLD_MS, carryPushes, generateEpochKey, generateMemberKeyPair, keyIdOf, observeLedger, openPayload, openSnapshotMeta, pushEntriesFrom, pushLedgerFrom, sealManyForMembers, wrapIdOf, wrappedEntryFor, type ListedPushes, type MemberKeyPair, type MemberSignKey, type PushEntry, type PushLedgerState } from "./fleet-crypto";
 import { HEADROOM_WARN, tooBigMessage } from "./fleet-publish-notes";
-import { measureChange, measureTree, type DirSize } from "./fleet-tree-size";
+import { countFiles, measureChange, measureTree, type DirSize } from "./fleet-tree-size";
 import { epochSettings, epochsToWrapTo, noteEpochTakenIn, tickEpoch } from "./fleet-epoch";
 import { FleetTrust, RosterRefusedError, TamperedSnapshotError, gatewayHasNoIncarnation, noteIncarnationAnswer, metaBindingOf, sealFieldsOf, verifySnapshot } from "./fleet-trust";
 import {
@@ -255,6 +255,11 @@ export interface PublishOptions {
    */
   wholeTree?: boolean;
   /**
+   * Publish an empty tree over a fleet that holds files (`prime fleets sync --allow-empty`). Without it that is refused: an empty work
+   * dir is far more often a mount that is missing than a tree that was emptied on purpose, and it would delete every file of every replica.
+   */
+  allowEmpty?: boolean;
+  /**
    * What this member knows of the fleet's push ledger (`FleetMemberState.pushLedger`): the entries the snapshot this one is built on
    * lists, which this one lists in its sealed metadata too until they expire. A member that has just caught up uses the head's own list.
    */
@@ -374,6 +379,18 @@ const MANIFEST_ALLOWANCE_BYTES = 256 * 1024;
 /** A pack of more than this many bytes is uploaded as pieces whenever every member can read them (the gateway holds one request's body whole). */
 export const STREAM_ABOVE_BYTES = 4 * 1024 * 1024;
 
+/** The work tree is empty and the fleet holds files: nothing is published (see `PublishOptions.allowEmpty`). */
+export class EmptyTreeRefusedError extends Error {
+  constructor(
+    message: string,
+    /** How many files the fleet holds. */
+    readonly held: number,
+  ) {
+    super(message);
+    this.name = "EmptyTreeRefusedError";
+  }
+}
+
 function snapshotTooBig(bytes: number, limit: number, top?: DirSize[], whole?: boolean, early?: true): SnapshotTooBigError {
   return new SnapshotTooBigError(tooBigMessage(bytes, limit, top), { bytes, limit, ...(top && top.length > 0 ? { top } : {}), ...(whole !== undefined ? { whole } : {}), ...(early ? { early } : {}) });
 }
@@ -387,10 +404,22 @@ function snapshotTooBig(bytes: number, limit: number, top?: DirSize[], whole?: b
 interface Refusal {
   estimate: number;
   sealed: number;
+  /** The tree that was refused, and when. */
+  tree: string;
+  at: number;
 }
 const refused = new Map<string, { whole?: Refusal; change?: Refusal }>();
+
+/** Whether a tree of this store has been refused for its size and not published since (for tests). */
+export function hasLearntRefusal(gitDir: string): boolean {
+  return refused.has(gitDir);
+}
 /** A snapshot is refused before its packs are built when its projected sealed size is this many times the cap. */
 export const EARLY_MARGIN = 1.1;
+/** A tree that has gained more than this share of the cap in new content since a refusal is sealed again (the learnt figures are of other content). */
+export const NEW_CONTENT_SHARE = 0.05;
+/** A tree that is refused without being sealed is sealed again at least this often, whatever the figures say. */
+export const RESEAL_MS = 30 * 60_000;
 /** How often the largest directories are looked up for the warning that the tree is near the cap (a lookup reads the whole tree). */
 export const TOP_LOOK_MS = 10 * 60_000;
 const topLooked = new Map<string, number>();
@@ -398,15 +427,23 @@ const topLooked = new Map<string, number>();
 /**
  * Whether this snapshot would be refused again, judged without building it: only after a sealed pack of this store was refused for
  * its size, and by that refusal's own figures. The store's figure for the tree is read now and scaled by what it was then (the sealed
- * pack over the store's figure), so a tree that has shrunk is built and sealed again, and the pack decides.
+ * pack over the store's figure). The pack is built and sealed again, and decides, when
+ *  - the tree is smaller than it was (the figure is below the one at the refusal),
+ *  - it has gained new content (the blobs that are not in the refused tree add more than `NEW_CONTENT_SHARE` of the cap: the ratio
+ *    learnt is of other content, and content that packs well would stay refused for ever),
+ *  - or the refusal is older than `RESEAL_MS`.
  */
-async function projectedRefusal(gitDir: string, tree: string, base: string | null, wantFull: boolean, cap: number): Promise<{ bytes: number; top: DirSize[] } | undefined> {
+async function projectedRefusal(gitDir: string, tree: string, base: string | null, wantFull: boolean, cap: number, now: number): Promise<{ bytes: number; top: DirSize[] } | undefined> {
   const last = refused.get(gitDir)?.[wantFull ? "whole" : "change"];
-  if (last === undefined || last.estimate <= 0) return undefined;
-  const now = wantFull ? await measureTree(gitDir, tree) : base !== null ? await measureChange(gitDir, base, tree) : null;
-  if (now === null) return undefined;
-  const projected = now.bytes * (last.sealed / last.estimate);
-  return projected > cap * EARLY_MARGIN ? { bytes: Math.round(projected), top: now.top } : undefined;
+  if (last === undefined || last.estimate <= 0 || now - last.at >= RESEAL_MS) return undefined;
+  const size = wantFull ? await measureTree(gitDir, tree) : base !== null ? await measureChange(gitDir, base, tree) : null;
+  if (size === null || size.bytes < last.estimate) return undefined;
+  if (tree !== last.tree) {
+    const added = await measureChange(gitDir, last.tree, tree);
+    if (added === null || added.bytes > cap * NEW_CONTENT_SHARE) return undefined;
+  }
+  const projected = size.bytes * (last.sealed / last.estimate);
+  return projected > cap * EARLY_MARGIN ? { bytes: Math.round(projected), top: size.top } : undefined;
 }
 
 /**
@@ -721,6 +758,20 @@ export async function publish(
     }
     if (kept.length > 0) noteSecrets(fleet, kept, true);
   }
+  // An empty work dir over a fleet that holds files is a mount that is missing far more often than a tree emptied on purpose, and publishing it
+  // would delete every file of every replica. Only `prime fleets sync --allow-empty` does that; the agent never does.
+  if (base !== null && options.allowEmpty !== true) {
+    tree ??= (await snapshot({ ...taken, treeOnly: true })).tree;
+    if (tree === EMPTY_TREE) {
+      const held = await countFiles(paths.gitDir, base + "^{tree}");
+      if (held !== null && held > 0) {
+        throw new EmptyTreeRefusedError(
+          "the work dir is empty but the fleet holds " + held + " file" + (held === 1 ? "" : "s") + ": is it mounted? Nothing is published. To really delete everything, run 'prime fleets sync " + fleet + " --space <space> --allow-empty' on this member",
+          held,
+        );
+      }
+    }
+  }
   // What the gateway takes: for one request, and (when every member can read pieces) for a pack in pieces.
   const limit = role?.snapshotLimit;
   const canChunk = members.length > 0 && members.every((m) => m.caps?.includes(CHUNKS_CAP) === true) && role?.chunkedLimit !== undefined;
@@ -729,7 +780,7 @@ export async function publish(
   // store, scaled by what that refusal found, and it is refused here while it has not shrunk (see `projectedRefusal`).
   if (cap !== undefined && refused.has(paths.gitDir)) {
     tree ??= (await snapshot({ ...taken, treeOnly: true })).tree;
-    const again = await projectedRefusal(paths.gitDir, tree, base, wantFull, cap);
+    const again = await projectedRefusal(paths.gitDir, tree, base, wantFull, cap, Date.now());
     if (again !== undefined) throw snapshotTooBig(again.bytes, cap, again.top, wantFull, true);
   }
   const snap = await snapshot({
@@ -761,7 +812,7 @@ export async function publish(
   // the next rounds can tell whether the tree has changed (see `projectedRefusal`).
   const refuse = async (bytes: number, over: number): Promise<never> => {
     const found = wantFull ? await measureTree(paths.gitDir, tree!) : base !== null ? await measureChange(paths.gitDir, base, tree!) : null;
-    if (found !== null && found.bytes > 0) refused.set(paths.gitDir, { ...refused.get(paths.gitDir), [wantFull ? "whole" : "change"]: { estimate: found.bytes, sealed: bytes } });
+    if (found !== null && found.bytes > 0) refused.set(paths.gitDir, { ...refused.get(paths.gitDir), [wantFull ? "whole" : "change"]: { estimate: found.bytes, sealed: bytes, tree: tree!, at: Date.now() } });
     throw snapshotTooBig(bytes, over, found?.top, wantFull);
   };
   if (limit !== undefined) {
