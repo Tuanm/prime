@@ -1656,6 +1656,10 @@ export interface SpaceLoop {
   noteTaken?: (p: { seq: number; manifestHash?: string; pushes?: PushEntry[] | null | undefined }) => void;
   /** When it last took a place in the fleet. */
   lastBootstrap: number;
+  /** The capabilities the fleet was last told this member has (what the last bootstrap that was answered said). */
+  announcedCaps?: string;
+  /** Not before this time is a change of capabilities announced again. */
+  capsRetryAt?: number;
   /** How long the fleet says a place lasts, from the last bootstrap. */
   leaseMs?: number;
   /** Sets the heartbeat's timer again, for a lease that changed (set by the agent that runs the loop). */
@@ -1783,6 +1787,21 @@ function settlePublished(loop: SpaceLoop): FleetMemberState {
   return state;
 }
 
+const CAPS_REANNOUNCE_MS = 15_000;
+
+/**
+ * Whether what this space can say about itself (`push1` above all: podman's answer arrives some time after the first bootstrap, a kill switch is thrown, the
+ * entrypoint is renewed) is no longer what the fleet was told: the place is taken again at once, which says it, whichever way it changed. Not more than every
+ * fifteen seconds, so that a fleet that does not answer is not asked in a tight loop.
+ */
+export function noteCapsDrift(loop: SpaceLoop, now: number = Date.now()): boolean {
+  if (loop.announcedCaps === undefined || now < (loop.capsRetryAt ?? 0)) return false;
+  if (capsOfSpace(loop).join(",") === loop.announcedCaps) return false;
+  loop.capsRetryAt = now + CAPS_REANNOUNCE_MS;
+  loop.lastBootstrap = 0;
+  return true;
+}
+
 /** One round for one space: take a place, then publish or pull. */
 export async function round(loop: SpaceLoop, options: FleetAgentOptions, report: (what: string) => void): Promise<void> {
   const { creds, fleet, paths } = loop;
@@ -1802,6 +1821,7 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
   }
 
   watchWitness(loop, report);
+  noteCapsDrift(loop);
 
   // A push that wrote files and was not settled (a crash, a publish in doubt) is looked at before anything else is done with the work tree: the round
   // that follows is the one that publishes it, or the files are put back. A space whose journal cannot be settled holds its rounds.
@@ -2480,11 +2500,13 @@ async function takePlace(loop: SpaceLoop): Promise<PlaceAnswer> {
     }
     // The first time, podman is asked what its uid map is (once in ten minutes, never at a beat that has to be quick).
     await warmPushCaps(loop);
-    const placed = await bootstrapHere(creds, loop.fleet, keys.publicKey, loop.name, proof, loadOrCreateSignKey(loop.paths.keyFile).publicKey, capsOfSpace(loop)).catch((err: unknown) => {
+    const caps = capsOfSpace(loop);
+    const placed = await bootstrapHere(creds, loop.fleet, keys.publicKey, loop.name, proof, loadOrCreateSignKey(loop.paths.keyFile).publicKey, caps).catch((err: unknown) => {
       // The request did not get an answer: what an earlier refusal asked for is history.
       loop.refusedForMs = undefined;
       throw err;
     });
+    loop.announcedCaps = caps.join(",");
     loop.lastBootstrap = Date.now();
     // The fleet answered with a place (or a wait for one) rather than a refusal, so it holds the key this
     // member has now - on the proof, or because a gateway that predates it asks for none. The old pair is kept
@@ -2636,6 +2658,12 @@ export function notePublishFailure(loop: SpaceLoop, err: unknown): void {
     return;
   }
   if (loop.publishFailures >= FAILING_ROUNDS) logLines(loop, recordPublishFailure(loop.paths.keyFile, { reason: "failing", message, ...run }));
+}
+
+/** What the loop of a space does when a push settles outside a round: a taken place is noted, and a push's publish is a publish of the member. */
+export function attachPushHooks(loop: SpaceLoop): void {
+  loop.noteTaken = (p) => noteTaken(loop, p);
+  loop.onPublished = (r) => notePushPublished(loop, r);
 }
 
 /**
@@ -2860,8 +2888,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
       },
     });
     loop.exclusive = new Mutex();
-    loop.noteTaken = (p) => noteTaken(loop, p);
-    loop.onPublished = (r) => notePushPublished(loop, r);
+    attachPushHooks(loop);
     loops.set(name, loop);
     // The heartbeat runs on its own clock, not as a step of the round: a round
     // that spends a minute pulling a large pack would otherwise let the place

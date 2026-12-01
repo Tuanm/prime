@@ -372,6 +372,8 @@ export function startPushChannel(loop: PushLoop, version: string, options: { env
 }
 
 const PODMAN_INFO_TTL_MS = 10 * 60_000;
+/** A question that failed (podman is still starting, a machine is waking) is asked again after this, not after the ten minutes of a good answer. */
+const PODMAN_RETRY_MS = 30_000;
 const podmanSeen = new WeakMap<object, { at: number; info: unknown }>();
 const podmanAsking = new WeakMap<object, Promise<void>>();
 
@@ -392,8 +394,8 @@ export function warmPushCaps(loop: { space: object; runtime?: RuntimeInfo | unde
   if (running) return running;
   const p = ask()
     .then((info) => void podmanSeen.set(loop.space, { at: Date.now(), info }))
-    // A question that fails does not black out push: the last good answer stays (and is asked again after the TTL, not at once).
-    .catch(() => void podmanSeen.set(loop.space, { at: Date.now(), info: seen?.info }))
+    // A question that fails does not black out push: the last good answer stays (and is asked again soon).
+    .catch(() => void podmanSeen.set(loop.space, { at: Date.now() - (PODMAN_INFO_TTL_MS - PODMAN_RETRY_MS), info: seen?.info }))
     .finally(() => void podmanAsking.delete(loop.space));
   podmanAsking.set(loop.space, p);
   // A stale answer is used meanwhile.

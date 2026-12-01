@@ -120,6 +120,8 @@ interface Session {
   epk: string;
   callerKeyId: string;
   createdAt: number;
+  /** When a call last named this push: a session that has not reached an apply lives only a few minutes after it (`IDLE_SESSION_MS`). */
+  touchedAt: number;
   plan?: Plan;
   planRef?: string;
   manifest?: Manifest;
@@ -138,6 +140,12 @@ interface Session {
 }
 
 const SESSION_MS = 60 * 60_000;
+/**
+ * A session that is not applying (it was only planned or prefetched, was a dry run, was refused, or has published) holds a place for this long after its last
+ * call, which every poll of its status renews. The hour is for a push with an apply in flight; four places held for an hour by pushes that went nowhere
+ * would leave every later push `busy`. (What a published push's re-sent call needs is in the ledger.)
+ */
+const IDLE_SESSION_MS = 3 * 60_000;
 const MAX_SESSIONS = 4;
 const PREFETCH_CAP_BYTES = 2 * 1024 * 1024 * 1024;
 const FREE_MARGIN_BYTES = 64 * 1024 * 1024;
@@ -319,18 +327,34 @@ export class PushEngine {
 
   private session(args: PushCallArgs, call: Admitted, create: boolean): Session | undefined {
     const now = this.env.now();
-    for (const [id, s] of this.sessions) if (now - s.createdAt > SESSION_MS && s.applying === undefined && !s.publishing) this.sessions.delete(id);
+    for (const [id, s] of this.sessions) {
+      if (s.applying !== undefined || s.publishing) continue;
+      if (now - s.createdAt > SESSION_MS || now - s.touchedAt > IDLE_SESSION_MS) this.sessions.delete(id);
+    }
     for (const [id, a] of this.aborts) if (now - a.at > SESSION_MS) this.aborts.delete(id);
     const have = this.sessions.get(args.pushId);
     if (have) {
       if (have.callerKeyId !== call.keyId) return undefined;
       have.epk = args.epk;
+      have.touchedAt = now;
       return have;
     }
     if (!create || this.sessions.size >= MAX_SESSIONS) return undefined;
-    const s: Session = { pushId: args.pushId, epk: args.epk, callerKeyId: call.keyId, createdAt: now, phase: "planned", bytes: 0, publishing: false };
+    const s: Session = { pushId: args.pushId, epk: args.epk, callerKeyId: call.keyId, createdAt: now, touchedAt: now, phase: "planned", bytes: 0, publishing: false };
     this.sessions.set(args.pushId, s);
     return s;
+  }
+
+  /** How long until a place frees up: the soonest a session that is not applying lapses (a minute and a half at most when all are applying). */
+  private busyAnswer(): AnswerBody & { retryAfterMs: number } {
+    const now = this.env.now();
+    let soonest = 90_000;
+    for (const s of this.sessions.values()) {
+      if (s.applying !== undefined || s.publishing) continue;
+      const left = Math.min(SESSION_MS - (now - s.createdAt), IDLE_SESSION_MS - (now - s.touchedAt));
+      soonest = Math.min(soonest, Math.max(left, 1000));
+    }
+    return { status: "refused", code: "busy", retryAfterMs: soonest };
   }
 
   // ---- hello -------------------------------------------------------------------------------------------------------------
@@ -374,7 +398,7 @@ export class PushEngine {
 
   private async plan(call: Admitted, args: PushCallArgs): Promise<void> {
     const s = this.session(args, call, true);
-    if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
+    if (!s) return this.reply(call, args, this.busyAnswer());
     const v = await this.env.roster();
     if (v === null) return this.reply(call, args, { status: "refused", code: "roster-stale" });
     // A held space plans nothing and catches up on nothing: its work tree is left as it is.
@@ -516,7 +540,7 @@ export class PushEngine {
 
   private async prefetch(call: Admitted, args: PushCallArgs): Promise<void> {
     const s = this.session(args, call, true);
-    if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
+    if (!s) return this.reply(call, args, this.busyAnswer());
     const refs = args.refs ?? [];
     if (refs.length > 0 && s.prefetch === undefined) {
       s.phase = "prefetching";
@@ -634,7 +658,7 @@ export class PushEngine {
     const ab = this.aborts.get(args.pushId);
     if (ab !== undefined && call.ts <= ab.ts) return this.reply(call, args, { status: "refused", code: "aborted" });
     const s = this.session(args, call, true);
-    if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
+    if (!s) return this.reply(call, args, this.busyAnswer());
     s.last = undefined;
     // A new run is not the one an earlier abort (that timed out) was for.
     s.aborted = false;

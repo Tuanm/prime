@@ -2,10 +2,11 @@
 // kept, what a round does for a push whose tree did not change, and what a push's publish records.
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { notePushPublished, round } from "../src/fleet-daemon.ts";
+import { notePushPublished, noteCapsDrift, round } from "../src/fleet-daemon.ts";
 import { readPublishNotes } from "../src/fleet-publish-notes.ts";
-import { lastPodmanInfo, warmPushCaps } from "../src/fleet-push-host.ts";
+import { capsOfSpace, lastPodmanInfo, warmPushCaps } from "../src/fleet-push-host.ts";
 import { updateFleetState } from "../src/fleets.ts";
+import { ENTRYPOINT_VERSION } from "../src/spaces.ts";
 import { listJournals } from "../src/push/apply-fs.ts";
 import { PushError, pushToFleet } from "../src/fleet-push.ts";
 import { callerWorld, signedAs } from "./helpers/push-caller-world.ts";
@@ -96,9 +97,10 @@ describe("podman's answer about the uid map", () => {
     await sleep(20);
     expect(seen.length).toBe(afterFirst + 1);
     expect(lastPodmanInfo(loop)).toEqual(good);
-    // The failure did not become "no answer": inside the next time to live nothing is asked.
-    await warmPushCaps(loop, Date.now() + 60_000, ask(new Error("again")));
+    // The failure did not become "no answer": inside the short time before it is asked again nothing is asked, and the good answer is still used.
+    await warmPushCaps(loop, Date.now() + 10_000, ask(new Error("again")));
     expect(seen.length).toBe(afterFirst + 1);
+    expect(lastPodmanInfo(loop)).toEqual(good);
   });
 });
 
@@ -167,5 +169,161 @@ describe("a primary that has another push waiting to be published", () => {
     } finally {
       c.cleanup();
     }
+  });
+});
+
+describe("the places a primary has for pushes", () => {
+  test("a push that was only planned lets its place go after a few minutes, and a busy answer says when one frees up", async () => {
+    let t = Date.now();
+    const w = new PushWorld({ now: () => t });
+    worlds.push(w);
+    await w.firstSnapshot();
+    const planned = [];
+    for (let i = 0; i < 4; i++) {
+      const b = w.build([{ path: `f${i}.txt`, content: "x\n" }]);
+      expect((await w.call("plan", b, inline(b.planDoc)))?.status).toBe("planned");
+      planned.push(b);
+    }
+    const fifth = w.build([{ path: "f5.txt", content: "x\n" }]);
+    const busy = await w.call("plan", fifth, inline(fifth.planDoc));
+    expect(busy).toMatchObject({ status: "refused", code: "busy" });
+    // The outbox keeps the clear retry-after next to the signed answer.
+    const clear = w.outAnswer(fifth.pushId) as { retryAfterMs?: number } | undefined;
+    expect(clear?.retryAfterMs).toBeGreaterThan(0);
+    expect(clear?.retryAfterMs).toBeLessThanOrEqual(3 * 60_000);
+    t += 4 * 60_000;
+    expect((await w.call("plan", fifth, inline(fifth.planDoc)))?.status).toBe("planned");
+  });
+
+  test("a session that is asked about again keeps its place; one that is aborted gives it up at once", async () => {
+    const w = new PushWorld();
+    worlds.push(w);
+    await w.firstSnapshot();
+    const bs = [];
+    for (let i = 0; i < 4; i++) {
+      const b = w.build([{ path: `g${i}.txt`, content: "x\n" }]);
+      await w.call("plan", b, inline(b.planDoc));
+      bs.push(b);
+    }
+    const extra = w.build([{ path: "g9.txt", content: "x\n" }]);
+    expect((await w.call("plan", extra, inline(extra.planDoc)))?.code).toBe("busy");
+    expect((await w.call("abort", bs[0]!, {}))?.status).toBe("aborted");
+    expect((await w.call("plan", extra, inline(extra.planDoc)))?.status).toBe("planned");
+  });
+});
+
+describe("pushes that went nowhere do not use up the primary's places", () => {
+  test("five dry runs, then a real push goes through (each dry run tells the primary to let its place go)", async () => {
+    const w = new PushWorld();
+    worlds.push(w);
+    await w.firstSnapshot();
+    const c = callerWorld(w);
+    try {
+      for (let i = 0; i < 5; i++) {
+        const r = await pushToFleet(c.deps, { src: c.src("dry" + i, { [`d${i}.txt`]: "x\n" }), dest: "", dryRun: true });
+        expect(r.status).toBe("dry-run");
+      }
+      const real = await pushToFleet(c.deps, { src: c.src("real", { "r.txt": "r\n" }), dest: "" });
+      expect(real.status).toBe("published");
+      expect(c.caller.calls.filter((x) => x.op === "abort").length).toBe(5);
+    } finally {
+      c.cleanup();
+    }
+  });
+
+  test("five refused pushes, then a real push goes through", async () => {
+    const w = new PushWorld({}, { files: { "README.md": "hello\n", "thing/inner.txt": "i\n" } });
+    worlds.push(w);
+    await w.firstSnapshot();
+    const c = callerWorld(w);
+    try {
+      for (let i = 0; i < 5; i++) {
+        const err = (await pushToFleet(c.deps, { src: c.src("conflict" + i, { thing: "a file\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+        expect(err.code).toBe("type-conflict");
+      }
+      const real = await pushToFleet(c.deps, { src: c.src("fine", { "ok.txt": "ok\n" }), dest: "" });
+      expect(real.status).toBe("published");
+    } finally {
+      c.cleanup();
+    }
+  });
+
+  test("when every place is taken the caller waits for the time the primary names, and says it if that is not enough", async () => {
+    const w = new PushWorld();
+    worlds.push(w);
+    await w.firstSnapshot();
+    const c = callerWorld(w);
+    try {
+      const slept: number[] = [];
+      c.deps.sleep = async (ms) => void slept.push(ms);
+      c.deps.caller = signedAs(w, c, "plan", { status: "refused", code: "busy", retryAfterMs: 42_000 });
+      const err = (await pushToFleet(c.deps, { src: c.src("busy", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+      expect(err.code).toBe("busy");
+      expect(err.hint).toBe("A place frees up in about 42 seconds: try again then.");
+      expect(slept.filter((ms) => ms === 42_000).length).toBe(5);
+    } finally {
+      c.cleanup();
+    }
+  });
+});
+
+describe("what a member tells the fleet it can do", () => {
+  const podmanLoop = (): never => ({ space: { entrypoint: ENTRYPOINT_VERSION }, runtime: { kind: "podman", bin: "podman" }, lastBootstrap: 123, announcedCaps: undefined }) as never;
+  const good = { host: { security: { rootless: true }, idMappings: { uidmap: [{ container_id: 0, host_id: process.getuid?.() ?? 0, size: 1 }] } } };
+
+  test.skipIf(process.platform !== "linux")("a cold start where podman answers after the first bootstrap announces push1 on the next look, with no restart", async () => {
+    const loop = podmanLoop() as unknown as { space: object; runtime: unknown; lastBootstrap: number; announcedCaps?: string };
+    let release: (v: unknown) => void = () => {};
+    // The first bootstrap says what it knows then (podman has not answered), and the fleet was told no push1.
+    const asking = warmPushCaps(loop as never, Date.now(), () => new Promise((r) => (release = r)));
+    loop.announcedCaps = capsOfSpace(loop as never).join(",");
+    expect(loop.announcedCaps).not.toContain("push1");
+    expect(noteCapsDrift(loop as never)).toBe(false);
+    release(good);
+    await asking;
+    // Podman answered: the place is taken again at once, which says it.
+    expect(noteCapsDrift(loop as never)).toBe(true);
+    expect(loop.lastBootstrap).toBe(0);
+  });
+
+  test.skipIf(process.platform === "win32")("push1 that turns on is announced, and push1 that turns off is withdrawn, each by taking the place again (and not in a tight loop)", () => {
+    const loop = { space: { entrypoint: ENTRYPOINT_VERSION }, runtime: { kind: "apple" }, lastBootstrap: 123 } as unknown as { lastBootstrap: number; announcedCaps?: string; capsRetryAt?: number };
+    process.env.PRIME_FLEET_PUSH = "off";
+    try {
+      loop.announcedCaps = capsOfSpace(loop as never).join(",");
+      expect(loop.announcedCaps).not.toContain("push1");
+      delete process.env.PRIME_FLEET_PUSH;
+      expect(noteCapsDrift(loop as never)).toBe(true);
+      expect(loop.lastBootstrap).toBe(0);
+      loop.announcedCaps = capsOfSpace(loop as never).join(",");
+      expect(loop.announcedCaps).toContain("push1");
+      loop.lastBootstrap = 5;
+      expect(noteCapsDrift(loop as never)).toBe(false);
+      process.env.PRIME_FLEET_PUSH = "off";
+      // inside the pause after the last announcement
+      expect(noteCapsDrift(loop as never, Date.now() + 1)).toBe(false);
+      expect(noteCapsDrift(loop as never, Date.now() + 60_000)).toBe(true);
+      expect(loop.lastBootstrap).toBe(0);
+    } finally {
+      delete process.env.PRIME_FLEET_PUSH;
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("a round takes the place again when what the member can say has changed since the fleet was told", async () => {
+    const w = new PushWorld();
+    worlds.push(w);
+    await w.firstSnapshot();
+    const loop = loopOf(w) as unknown as { announcedCaps?: string; lastBootstrap: number; runtime?: unknown };
+    loop.announcedCaps = "meta2";
+    loop.lastBootstrap = Date.now();
+    await round(loop as never, { heartbeatMs: 60_000, backstopMs: 0, settleMs: 0 }, () => undefined);
+    expect(loop.announcedCaps).toBe(capsOfSpace(loop as never).join(","));
+    expect(loop.announcedCaps).not.toBe("meta2");
+  });
+
+  test("a member that has not announced anything yet is left to its first bootstrap", () => {
+    const loop = podmanLoop() as unknown as { lastBootstrap: number };
+    expect(noteCapsDrift(loop as never)).toBe(false);
+    expect(loop.lastBootstrap).toBe(123);
   });
 });

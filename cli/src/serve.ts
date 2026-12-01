@@ -21,7 +21,7 @@ import { PUSH_TOOL, PUSH_TOOL_NAME, PushTool } from "./fleet-push-tool.ts";
 import { openPushDeps } from "./fleet-push-cli.ts";
 import { pushRoots } from "./fleet-push-roots.ts";
 import { pool } from "./pool.ts";
-import { assertDeviceId } from "./target.ts";
+import { assertDeviceId, type Target } from "./target.ts";
 
 /** MCP tool name rule shared by Claude and Codex. */
 export const TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -405,6 +405,21 @@ export function startHttp(server: AggregateServer, host: string, port: number): 
   });
 }
 
+/**
+ * What the push tool opens for a fleet: a device that is the fleet itself (reached with the fleet's own token) is used as it is, any other is resolved as this
+ * machine's caller; and the tool has no `--allow-secret`, whatever the command line or a resume file once said.
+ */
+export function makePushOpen(
+  ctx: Ctx,
+  targets: ReadonlyMap<string, Target>,
+  open: typeof openPushDeps = openPushDeps,
+): (fleet: string, io: Parameters<typeof openPushDeps>[2]) => ReturnType<typeof openPushDeps> {
+  return (fleet, io) => {
+    const buddy = [...targets.values()].find((t) => t.fleetBuddy === true && t.deviceId === fleet);
+    return open(ctx, fleet, { ...io, allowSecret: false }, buddy);
+  };
+}
+
 /** The roots a push reads from, or nothing (with the reason on stderr once) when this server offers no push tool. */
 function pushSetup(ctx: Ctx, o: { cwd: string; http: boolean; note: (t: string) => void; fleetOf: (id: string) => string | undefined; deviceIds: string[] }): { roots: string[] } | undefined {
   if (!o.deviceIds.some((id) => o.fleetOf(id) !== undefined)) return undefined;
@@ -458,11 +473,7 @@ export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
             tool: new PushTool({
               roots: push.roots,
               cwd: process.cwd(),
-              // A device that is the fleet itself (reached with the fleet's own token) is used as it is; a member of the fleet's callers is resolved as the caller.
-              open: (fleet, io) => {
-                const buddy = [...targets.values()].find((t) => t.fleetBuddy === true && t.deviceId === fleet);
-                return openPushDeps(ctx, fleet, { ...io, allowSecret: false }, buddy);
-              },
+              open: makePushOpen(ctx, targets),
               note,
               progress: (token, p) => server.notify?.({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: token, ...p } }),
             }),

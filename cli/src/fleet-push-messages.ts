@@ -34,8 +34,10 @@ export function describeRefusal(code: string, body: Record<string, unknown>, mem
   switch (code) {
     case "push-unavailable":
       return { message: `the fleet agent on ${member} does not support push, or is not running`, hint: `prime update on ${member}` };
-    case "busy":
-      return { message: `${member} is busy with other pushes`, hint: "Try again in a moment." };
+    case "busy": {
+      const after = typeof body.retryAfterMs === "number" ? Math.ceil(body.retryAfterMs / 1000) : undefined;
+      return { message: `${member} is busy with other pushes`, hint: after !== undefined ? `A place frees up in about ${after < 90 ? after + " seconds" : Math.round(after / 60) + " minutes"}: try again then.` : "Try again in a moment." };
+    }
     case "not-primary":
       return { message: `${member} is not the fleet's primary any more`, hint: "Run the push again." };
     case "expired":
@@ -142,7 +144,7 @@ export function describeGateway(err: PushGatewayError, fleet: string): PushError
       return new PushError(err.code, "push is turned off on this gateway");
     case "members-lack-cap": {
       const members = Array.isArray(detail.members) ? detail.members.filter((m): m is string => typeof m === "string") : [];
-      const named = members.length > 0 ? members.map((m) => `${m} runs a prime without push: upgrade it (prime update on ${m}) or remove it from the fleet`).join("; ") : "a member runs a prime without push: upgrade it or remove it from the fleet";
+      const named = members.length > 0 ? members.map((m) => `${m} does not offer push yet (it may still be starting: wait a minute and run the push again), or it runs a prime without push (prime update on ${m}, or remove it from the fleet)`).join("; ") : "a member does not offer push yet (it may still be starting: wait a minute and run the push again), or it runs a prime without push: upgrade it or remove it from the fleet";
       return new PushError(err.code, named, undefined, { members });
     }
     case "not-a-caller":

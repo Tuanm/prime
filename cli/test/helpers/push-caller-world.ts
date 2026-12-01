@@ -148,7 +148,7 @@ export function signedAs(w: PushWorld, c: CallerWorld, op: string, body: Record<
       const nonce = randomBytes(16).toString("base64url");
       const sealed = sealAnswer({ fleet: FLEET, incarnation: INCARNATION, pushId: String(args.pushId), op: op as never, member: MEMBER, callNonce: nonce }, String(args.epk), body as never, key);
       return {
-        structured: { v: 1, pushId: args.pushId, member: MEMBER, status: body.status, ...(body.seq !== undefined ? { seq: body.seq } : {}), ...(body.code !== undefined ? { code: body.code } : {}), answer: sealed.sealed },
+        structured: { v: 1, pushId: args.pushId, member: MEMBER, status: body.status, ...(body.seq !== undefined ? { seq: body.seq } : {}), ...(body.code !== undefined ? { code: body.code } : {}), ...(body.retryAfterMs !== undefined ? { retryAfterMs: body.retryAfterMs } : {}), answer: sealed.sealed },
         nonce,
         member: MEMBER,
       };

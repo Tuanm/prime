@@ -551,7 +551,7 @@ describe("the gateway", () => {
     gw.fetchImpl = failing(503, { error: "off", code: "push-off" });
     expect(((await pushToFleet(c.deps, { src: dir, dest: "" }).catch((e: unknown) => e)) as PushError).message).toBe("push is turned off on this gateway");
     gw.fetchImpl = failing(409, { error: "x", code: "members-lack-cap", members: ["m3"] });
-    expect(((await pushToFleet(c.deps, { src: dir, dest: "" }).catch((e: unknown) => e)) as PushError).message).toBe("m3 runs a prime without push: upgrade it (prime update on m3) or remove it from the fleet");
+    expect(((await pushToFleet(c.deps, { src: dir, dest: "" }).catch((e: unknown) => e)) as PushError).message).toBe("m3 does not offer push yet (it may still be starting: wait a minute and run the push again), or it runs a prime without push (prime update on m3, or remove it from the fleet)");
     gw.fetchImpl = failing(403, { error: "x", code: "not-a-caller" });
     expect(((await pushToFleet(c.deps, { src: dir, dest: "" }).catch((e: unknown) => e)) as PushError).message).toMatch(/not a live caller of acme/);
   });

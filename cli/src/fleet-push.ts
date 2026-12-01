@@ -176,6 +176,12 @@ const DEFAULT_EXPIRY_MS = LIMITS.defaultExpirySpanMs;
 const WAIT_FIRST_MS = 25_000;
 const WAIT_LONG_MS = 110_000;
 const MAX_RESTARTS = 2;
+const MAX_RETRY_AFTER_MS = 60_000;
+/** Failures after which the primary is not asked to let a push go: it could not be reached, or what it said is not believed. */
+const NOT_REACHED = new Set(["timeout", "network", "offline", "unauthorized", "unauthenticated", "gateway-error", "rate-limited", "bucket-unavailable", "fleet-unreachable", "paused", "roster-stale", "not-pinned"]);
+/** An answer that is still `pending` after this many calls, or this long, is not waited for any more (the space is not answering). */
+const MAX_PENDING_CALLS = 400;
+const MAX_PENDING_MS = 10 * 60_000;
 /** Failures after which a push may be resumed: they say nothing about the push itself. */
 const RESUMABLE = new Set(["timeout", "network", "offline", "unauthorized", "gateway-error", "rate-limited", "bucket-unavailable", "fleet-unreachable", "paused", "error", "held"]);
 
@@ -276,9 +282,12 @@ export class PushRun {
 
   /** Whether an apply was sent for this push: after that, only a verified answer of the primary ends it for good. */
   private applySent = false;
+  /** Whether a call that opens a session on the primary (plan, prefetch) was made for this push. */
+  private sessionOpened = false;
 
   private newIdentity(): void {
     this.applySent = false;
+    this.sessionOpened = false;
     this.pushId = newPushId();
     this.epk = newEpk();
     this.createdAt = this.now();
@@ -369,6 +378,8 @@ export class PushRun {
         try {
           return await this.attempt(src, destTyped);
         } catch (err) {
+          // A push that ends before its apply was sent leaves a session on the primary (which holds one of its few places): it is told to let it go.
+          if (!this.applySent && !(err instanceof PushError && NOT_REACHED.has(err.code))) await this.letGo();
           if (err instanceof Restart && round < MAX_RESTARTS) {
             this.note(`the push starts over under a new id (${err.why})`);
             removeResume(deps.storeDir, this.pushId);
@@ -499,11 +510,13 @@ export class PushRun {
     const summary = this.summaryOf(sorted, collected, planned.answer.dest.kind);
     if (req.dryRun) {
       this.progress("done", "dry run");
+      await this.letGo();
       return this.resultOf(summary, "dry-run", null, "", true);
     }
     if (sorted.send.length === 0 && sorted.deletes.length === 0) {
       this.progress("done", "nothing to push");
       removeResume(deps.storeDir, this.pushId);
+      await this.letGo();
       return this.resultOf(summary, "noop", null, "", false);
     }
 
@@ -527,7 +540,7 @@ export class PushRun {
     if (!head || typeof head.n !== "number" || typeof head.hash !== "string") throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: it names no roster head`);
     await this.requireHead(head.n, head.hash, r.member);
     const caps = Array.isArray(r.body.caps) ? r.body.caps : [];
-    if (!caps.includes("push1")) throw new PushError("push-unavailable", `${r.member} does not advertise push`, `prime update on ${r.member}`);
+    if (!caps.includes("push1")) throw new PushError("push-unavailable", `${r.member} does not offer push yet (it may still be starting: wait a minute and run the push again), or it runs an old prime`, `prime update on ${r.member}`);
     const l = (r.body.limits ?? {}) as Record<string, unknown>;
     const num = (v: unknown, d: number): number => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : d);
     return { limits: { files: num(l.files, LIMITS.entries), bytes: num(l.bytes, LIMITS.bytes), fileBytes: num(l.fileBytes, LIMITS.fileBytes), chunkedLimit: num(l.chunkedLimit, 0) } };
@@ -568,9 +581,11 @@ export class PushRun {
   private fail(r: Verified, op: string): never {
     if (r.status === "refused" || r.code !== null) {
       const code = r.code ?? "refused";
-      const d = describeRefusal(code, r.body, r.member, this.deps.fleet);
+      const d = describeRefusal(code, r.retryAfterMs !== undefined ? { ...r.body, retryAfterMs: r.retryAfterMs } : r.body, r.member, this.deps.fleet);
       const refusal = new PushError(code, d.message, d.hint, r.body);
-      refusal.final = r.status === "refused";
+      // Only a refusal the member's agent signed ends the push for good: what the space says for itself (limits, busy, push-unavailable) is vouched for by
+      // the certificate alone, and may be wrong about a push that was in fact published.
+      refusal.final = r.status === "refused" && r.signed;
       throw refusal;
     }
     throw new PushError("unexpected", `${r.member} answered ${op} with ${r.status}, which this machine does not know what to do with`);
@@ -582,8 +597,11 @@ export class PushRun {
   private async exchange(op: PushOp, extra: Record<string, unknown>, options: { fresh?: boolean; waitMs?: number } = {}): Promise<Verified> {
     // From here on the primary may have the push: what ends it unclearly is not forgotten (its resume file stays).
     if (op === "apply") this.applySent = true;
+    if (op === "plan" || op === "prefetch") this.sessionOpened = true;
     let tries = 0;
     let unavailable = 0;
+    let pendings = 0;
+    let pendingSince: number | undefined;
     for (;;) {
       await this.prefetching;
       const waitMs = op === "abort" ? 0 : (options.waitMs ?? this.waitMs);
@@ -620,12 +638,16 @@ export class PushRun {
       this.member = v.member;
       if (!v.signed) {
         if (v.status === "pending") {
+          pendingSince ??= this.now();
+          if (++pendings > MAX_PENDING_CALLS || this.now() - pendingSince > MAX_PENDING_MS) {
+            throw new PushError("timeout", "the fleet's primary did not answer in time", "Run the push again; it resumes where it stopped.");
+          }
           await this.sleep(200);
           continue;
         }
         if (v.code === "busy") {
           if (++tries <= 5) {
-            await this.sleep(Math.min(1000 * 2 ** (tries - 1), 8000));
+            await this.sleep(v.retryAfterMs !== undefined ? Math.max(1000, v.retryAfterMs) : Math.min(1000 * 2 ** (tries - 1), 8000));
             continue;
           }
         }
@@ -636,6 +658,11 @@ export class PushRun {
           }
         }
         this.fail(v, op);
+      }
+      // Every place of the primary is taken by other pushes: it says when one frees up, and this waits for that (a few times, and never more than a minute at once).
+      if (v.status === "refused" && v.code === "busy" && v.retryAfterMs !== undefined && ++tries <= 5) {
+        await this.sleep(Math.max(1000, v.retryAfterMs));
+        continue;
       }
       if (v.status === "refused" && v.code === "not-primary" && ++tries <= 5) {
         this.deps.caller.resetMember();
@@ -695,7 +722,8 @@ export class PushRun {
         return await fn();
       } catch (err) {
         if (attempt >= max || !retryableGateway(err)) throw err;
-        const after = err instanceof PushGatewayError && err.retryAfterS ? err.retryAfterS * 1000 : 0;
+        // (a gateway's retry-after is honoured, up to a minute: a longer one is not waited out inside a push)
+        const after = err instanceof PushGatewayError && err.retryAfterS ? Math.min(err.retryAfterS * 1000, MAX_RETRY_AFTER_MS) : 0;
         await this.sleep(Math.max(after, 1000 * 2 ** (attempt - 1)));
       }
     }
@@ -1105,10 +1133,16 @@ export class PushRun {
   private async putWithFallback(minted: MintedPut, name: string, body: Buffer, sha256: string, replace: boolean): Promise<"stored" | "present"> {
     const gw = this.deps.gateway;
     let m = this.sticky ? this.streamUrl(minted, name) : minted;
+    let mismatched = false;
     for (let attempt = 0; ; attempt++) {
       try {
         return await this.retry(() => gw.put(m, body, sha256, { timeoutMs: PUT_TIMEOUT_MS, replace }), m.kind === "r2" ? 1 : 5);
       } catch (err) {
+        // The store received other bytes than were sent (a damaged transfer): once more, and then it is the caller's to be told.
+        if (err instanceof PushGatewayError && err.code === "body-mismatch" && !mismatched) {
+          mismatched = true;
+          continue;
+        }
         if (m.kind === "r2") {
           if (err instanceof PushTransportError && ++this.r2Failures >= 2) {
             this.useStream("the object store did not answer");
@@ -1369,6 +1403,17 @@ export class PushRun {
     this.signedDoc = signed;
     this.builtManifest = manifest;
     return signed;
+  }
+
+  /** Tell the primary that this push will not go on, so that the place it holds is free at once (best effort: the primary lets it go by itself after a few minutes). */
+  private async letGo(): Promise<void> {
+    if (!this.sessionOpened) return;
+    this.sessionOpened = false;
+    try {
+      await this.exchange("abort", {});
+    } catch {
+      // not worth failing for
+    }
   }
 
   // ---- abort ------------------------------------------------------------------------------------------------------------------------

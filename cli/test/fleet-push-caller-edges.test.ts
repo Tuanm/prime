@@ -1,15 +1,21 @@
 // What a push does when it ends in an unclear way: an answer that cannot be believed after the apply was sent, a push the primary holds or is publishing,
 // a resume file met by a surface with other rules, and the id a surface is told.
 import { afterEach, describe, expect, test } from "bun:test";
-import { readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
 import { join } from "node:path";
 
+import { openEnvelope } from "../src/push/envelope.ts";
+import { decodePlan } from "../src/push/format.ts";
+import { collect } from "../src/fleet-push-collect.ts";
+import { attachPushHooks } from "../src/fleet-daemon.ts";
+import { readPublishNotes } from "../src/fleet-publish-notes.ts";
+import { makePushOpen } from "../src/serve.ts";
 import { rosterHeadWire } from "../src/fleet-push-apply.ts";
 import { ClientCaller } from "../src/fleet-push-cli.ts";
 import { PushError, abortPush, pushToFleet, type PushDeps } from "../src/fleet-push.ts";
 import { PushTool } from "../src/fleet-push-tool.ts";
-import { callerWorld, signedAs, type CallerWorld } from "./helpers/push-caller-world.ts";
+import { callerWorld, ELSEWHERE, signedAs, tryLink, type CallerWorld } from "./helpers/push-caller-world.ts";
 import { FLEET, PushWorld } from "./helpers/push-world.ts";
 import { applyTestTimeout } from "./setup";
 
@@ -192,7 +198,7 @@ describe("an answer that is signed by the member and still not one to act on", (
     c.deps.caller = signedAs(w, c, "hello", { status: "ready", rosterHead: head(w), caps: [], limits: {} });
     const err = (await pushToFleet(c.deps, { src: c.src("h2", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
     expect(err.code).toBe("push-unavailable");
-    expect(err.message).toMatch(/does not advertise push/);
+    expect(err.message).toMatch(/does not offer push yet/);
   });
 
   test("a plan answer that is signed and not valid for the plan is refused, and nothing is uploaded", async () => {
@@ -243,5 +249,127 @@ describe("an answer that is signed by the member and still not one to act on", (
       expect(text).not.toContain("dev-v");
       void kind;
     }
+  });
+});
+
+describe("an answer only the space vouches for", () => {
+  test("a refusal that the agent did not sign does not end a push that may have been published: its resume file stays", async () => {
+    const { w, c } = await setup();
+    c.caller.meddle.answer = (op, sc) => (op === "status" ? { v: 1, pushId: sc.pushId, member: sc.member, status: "refused", code: "limits" } : sc);
+    const err = (await pushToFleet(c.deps, { src: c.src("unsigned-refusal", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+    expect(err).toBeInstanceOf(PushError);
+    expect(err.final).toBe(false);
+    expect(err.pushId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(resumeIds(c)).toEqual([err.pushId!]);
+    expect(w.gateway.head!.seq).toBe(2); // it was in fact published
+  });
+
+  test("a space that keeps answering pending is not waited for for ever", async () => {
+    let t = Date.now();
+    const { c } = await setup({ now: () => (t += 60_000) });
+    c.caller.meddle.answer = (op, sc) => (op === "hello" ? { v: 1, pushId: sc.pushId, member: sc.member, status: "pending", code: "pending" } : sc);
+    const err = (await pushToFleet(c.deps, { src: c.src("pending", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+    expect(err.code).toBe("timeout");
+  });
+});
+
+describe("the objects go to the store", () => {
+  const putsFailing = (c: CallerWorld, times: number, status: number, body: Record<string, unknown>, headers: Record<string, string> = {}): { slept: number[]; puts: () => number } => {
+    const gw = c.deps.gateway as unknown as { fetchImpl: typeof fetch };
+    const inner = gw.fetchImpl;
+    let puts = 0;
+    const slept: number[] = [];
+    c.deps.sleep = async (ms) => void slept.push(ms);
+    gw.fetchImpl = (async (input: string, init: RequestInit) => {
+      if ((init?.method ?? "GET") === "PUT" && /\/push-obj\/c-/.test(String(input)) && ++puts <= times) return new Response(JSON.stringify(body), { status, headers });
+      return inner(input as never, init as never);
+    }) as typeof fetch;
+    return { slept, puts: () => puts };
+  };
+
+  test("an object that arrived as other bytes is sent once more, and the push goes through; twice is an error", async () => {
+    const once = await setup();
+    putsFailing(once.c, 1, 400, { error: "x", code: "body-mismatch" });
+    const ok = await pushToFleet(once.c.deps, { src: once.c.src("mm1", { "a.txt": "A\n" }), dest: "" });
+    expect(ok.status).toBe("published");
+    const twice = await setup();
+    putsFailing(twice.c, 5, 400, { error: "x", code: "body-mismatch" });
+    const err = (await pushToFleet(twice.c.deps, { src: twice.c.src("mm2", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+    expect(err.code).toBe("body-mismatch");
+  });
+
+  test("a retry-after of the gateway is honoured up to a minute and no longer", async () => {
+    const { c } = await setup();
+    const seen = putsFailing(c, 2, 429, { error: "slow", code: "rate-limited" }, { "retry-after": "3600" });
+    const ok = await pushToFleet(c.deps, { src: c.src("ra", { "a.txt": "A\n" }), dest: "" });
+    expect(ok.status).toBe("published");
+    expect(seen.slept.filter((ms) => ms >= 60_000).length).toBe(2);
+    expect(Math.max(...seen.slept)).toBe(60_000);
+  });
+});
+
+describe("what is left out of a plan, and what is not read", () => {
+  test("the plan says how many paths --exclude dropped", async () => {
+    const { w, c } = await setup();
+    await pushToFleet(c.deps, { src: c.src("ex", { "a.txt": "A\n", "x.log": "x\n", "y.log": "y\n", "build/out.js": "o\n" }), dest: "", exclude: ["*.log", "build/"] });
+    const call = c.caller.calls.find((x) => x.op === "plan")!;
+    const inline = (call.args.doc as { inline: string }).inline;
+    const doc = openEnvelope(Buffer.from(inline, "base64url"), { kind: "plan", fleet: FLEET, incarnation: w.roster.incarnation, pushId: String(call.args.pushId), deviceId: "dev-a", secrets: w.env.keys().xSecrets }).docBytes;
+    expect(decodePlan(doc).excluded).toBe(3);
+  });
+
+  test("a file that is turned into a link to a file outside the source, after the walk looked at it, is not read through the link", async () => {
+    const { c } = await setup();
+    const text = "OUTSIDE CONTENT\n";
+    const outside = c.src("outside", { "outside.txt": text });
+    const dir = c.src("swap-file", { "ok.txt": "x".repeat(text.length), "other.txt": "o\n" });
+    let swapped = false;
+    const err = await collect({
+      src: realpathSync.native(dir),
+      fileBytes: 1 << 20,
+      ignored: async (_root, paths) => {
+        if (!swapped && paths.includes("ok.txt")) {
+          swapped = true;
+          rmSync(join(dir, "ok.txt"));
+          if (!tryLink(join(outside, "outside.txt"), join(dir, "ok.txt"))) rmSync(join(dir, "other.txt"));
+        }
+        return new Set<string>();
+      },
+    }).catch((e: unknown) => e);
+    expect(swapped).toBe(true);
+    if (!(err instanceof Error)) {
+      // a system that cannot make the link (Windows without the right): the file was simply gone
+      expect((err as { entries: Array<{ path: string; sha256: string }> }).entries.every((e) => e.path !== "ok.txt")).toBe(true);
+      return;
+    }
+    expect(err.message).toMatch(/changed while it was read/);
+    void ELSEWHERE;
+  });
+});
+
+describe("the wiring of prime serve and of the agent", () => {
+  test("the push tool is opened with no --allow-secret, and a fleet's own token is used as the target", async () => {
+    const seen: Array<{ fleet: string; io: Record<string, unknown>; target: unknown }> = [];
+    const buddy = { deviceId: "acme", gateway: "http://fake", fleetBuddy: true, timeoutMs: 1 };
+    const open = makePushOpen({} as never, new Map([["acme", buddy as never], ["other", { deviceId: "other", gateway: "http://fake", timeoutMs: 1 } as never]]), (async (_ctx: unknown, fleet: string, io: Record<string, unknown>, target: unknown) => {
+      seen.push({ fleet, io, target });
+      return {} as never;
+    }) as never);
+    await open("acme", { resolveSrc: (x: string) => x } as never);
+    await open("zeta", { resolveSrc: (x: string) => x } as never);
+    expect(seen[0]!.io.allowSecret).toBe(false);
+    expect(seen[0]!.target).toBe(buddy);
+    expect(seen[1]!.io.allowSecret).toBe(false);
+    expect(seen[1]!.target).toBeUndefined();
+  });
+
+  test("the loop of a space notes a push's publish as the member's own", async () => {
+    const { w } = await setup();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const loop: any = { ...w.loop, paths: w.paths, space: { secret_dir: w.secretDir }, timing: {}, push: { engine: w.engine, stop() {} } };
+    attachPushHooks(loop);
+    expect(typeof loop.onPublished).toBe("function");
+    loop.onPublished({ seq: 5, manifestKey: "", treeSize: { bytes: 99, cap: 100, top: [] } });
+    expect(readPublishNotes(w.paths.keyFile).headroom?.level).toBe("near");
   });
 });
