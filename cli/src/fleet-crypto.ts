@@ -290,6 +290,122 @@ export interface SnapshotMeta {
   kept?: unknown;
   /** True when `kept` is not every path that was left out (it was cut, or dropped for size): an apply keeps every removal it cannot account for. */
   keptCut?: boolean;
+  /**
+   * The pushes this snapshot (or an earlier one it carries forward) published, so a change of primary can tell that a push landed (see
+   * `PushEntry`). Written by every publisher that knows of it, as `[]` when there are none; a reader treats it as optional (an older
+   * publisher leaves it out, and an older reader ignores it).
+   */
+  pushes?: PushEntry[];
+}
+
+/** One push in a snapshot's ledger: its id, the sequence of the snapshot it was published in, when it expires, and the first 32 characters of its root hash. */
+export type PushEntry = [pushId: string, seq: number, expiresAt: number, root32: string];
+
+/** The most pushes a ledger lists: about 23 KiB sealed. */
+export const PUSH_LEDGER_MAX = 256;
+/** How long past its expiry an entry is carried on: a publisher whose clock is behind still finds it. */
+export const PUSH_LEDGER_GRACE_MS = 60 * 60 * 1000;
+/** The longest a push may be valid for (its manifest expires at most this long after it was made). */
+export const PUSH_MAX_VALID_MS = 24 * 60 * 60 * 1000;
+/** How long a lost ledger is held against manifests made before the loss was seen: the longest a push is valid, and the grace. */
+export const LEDGER_BROKEN_HOLD_MS = PUSH_MAX_VALID_MS + PUSH_LEDGER_GRACE_MS;
+/** How far past the moment a loss was seen a manifest may have been made by a clock that is ahead, and still be held against. */
+export const LEDGER_BROKEN_SKEW_MS = 10 * 60 * 1000;
+
+/** A ledger too long to be sealed: it is the entries, which are not dropped, that are the reason, and the push that adds one is told so. */
+export class LedgerFullError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LedgerFullError";
+  }
+}
+
+/**
+ * The entries of a ledger read from sealed metadata or a state file: the well-formed ones, or undefined when `value` is not a list at
+ * all (the field is absent, from a publisher that does not write it). A damaged entry is left out, not a reason to refuse the snapshot.
+ */
+export function pushEntriesFrom(value: unknown): PushEntry[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: PushEntry[] = [];
+  for (const raw of value) {
+    if (out.length >= PUSH_LEDGER_MAX) break;
+    if (!Array.isArray(raw) || raw.length !== 4) continue;
+    const [id, seq, exp, root] = raw as unknown[];
+    if (typeof id !== "string" || id === "" || typeof root !== "string") continue;
+    if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) continue;
+    if (typeof exp !== "number" || !Number.isSafeInteger(exp) || exp < 0) continue;
+    out.push([id, seq, exp, root]);
+  }
+  return out;
+}
+
+/**
+ * The ledger of the snapshot after `previous`: the entries that have not been expired for longer than the grace, then the new ones
+ * (an entry already listed keeps the sequence it was first published at). Throws `LedgerFullError` when that is more than
+ * `PUSH_LEDGER_MAX`.
+ */
+export function carryPushes(previous: readonly PushEntry[], added: readonly PushEntry[], now = Date.now()): PushEntry[] {
+  const out: PushEntry[] = [];
+  const seen = new Set<string>();
+  for (const e of [...previous, ...added]) {
+    if (seen.has(e[0])) continue;
+    // Only what is carried on is dropped by age: a push being added now is listed whatever it says.
+    if (e[2] + PUSH_LEDGER_GRACE_MS <= now && previous.includes(e)) continue;
+    seen.add(e[0]);
+    out.push(e);
+  }
+  if (out.length > PUSH_LEDGER_MAX) throw new LedgerFullError("the fleet's push ledger holds " + out.length + " pushes, and a snapshot lists at most " + PUSH_LEDGER_MAX + ": wait for some to expire");
+  return out;
+}
+
+/**
+ * What a member knows of the fleet's ledger: the entries the newest snapshot it has seen listed (`seq` is that snapshot's), and when
+ * it last saw entries that had not expired go missing from a snapshot (`brokenAt`: a publisher that does not carry the ledger held
+ * the lease, so a push that landed may not be found).
+ */
+export interface PushLedgerState {
+  seq: number;
+  pushes: PushEntry[];
+  brokenAt?: number;
+}
+
+/** Whether `value` (read from a state file) is a ledger that can be believed. */
+export function pushLedgerFrom(value: unknown): PushLedgerState | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const v = value as Record<string, unknown>;
+  if (typeof v.seq !== "number" || !Number.isSafeInteger(v.seq) || v.seq < 0) return undefined;
+  const pushes = pushEntriesFrom(v.pushes);
+  if (pushes === undefined) return undefined;
+  const broken = typeof v.brokenAt === "number" && Number.isSafeInteger(v.brokenAt) && v.brokenAt >= 0 ? v.brokenAt : undefined;
+  return { seq: v.seq, pushes, ...(broken !== undefined ? { brokenAt: broken } : {}) };
+}
+
+/**
+ * The member's ledger after it has seen the snapshot `seq`, whose sealed metadata lists `metaPushes` (anything that is not a list:
+ * the field is absent). Called for each snapshot a member takes in at its tip, and by a publisher for the one it builds on.
+ *
+ * The ledger is lost only when entries that have NOT expired, and that the member knew, are missing from the snapshot. An empty or
+ * expired ledger loses nothing, so an older publisher that held the lease over `[]` is no harm, and a rolling upgrade or downgrade
+ * does not latch. A snapshot at or before the one already seen says nothing new.
+ */
+export function observeLedger(previous: PushLedgerState | undefined, seq: number, metaPushes: unknown, now = Date.now()): PushLedgerState {
+  const listed = pushEntriesFrom(metaPushes) ?? [];
+  if (previous !== undefined && seq <= previous.seq) return previous;
+  const lost = previous?.pushes.some((e) => e[2] > now && !listed.some((l) => l[0] === e[0])) === true;
+  const held = previous?.brokenAt !== undefined && now - previous.brokenAt < LEDGER_BROKEN_HOLD_MS ? previous.brokenAt : undefined;
+  const brokenAt = lost ? now : held;
+  return { seq, pushes: listed, ...(brokenAt !== undefined ? { brokenAt } : {}) };
+}
+
+/**
+ * Whether a push manifest made at `createdAt` is refused as `ledger-broken`: the ledger was lost, and the manifest is of before
+ * the loss was seen (a push that landed in the lost ledger can only be one of those). The latch clears by itself after
+ * `LEDGER_BROKEN_HOLD_MS`, the longest a push in the lost ledger could be replayed.
+ */
+export function ledgerRefuses(state: PushLedgerState | undefined, createdAt: number, now = Date.now()): boolean {
+  if (state?.brokenAt === undefined) return false;
+  if (now - state.brokenAt >= LEDGER_BROKEN_HOLD_MS) return false;
+  return createdAt <= state.brokenAt + LEDGER_BROKEN_SKEW_MS;
 }
 
 /**
@@ -343,6 +459,9 @@ function fitMeta(meta: SnapshotMeta): Buffer {
     const { [drop]: _dropped, ...rest } = meta;
     meta = (drop === "kept" ? { ...rest, keptCut: true } : rest) as SnapshotMeta;
     bytes = Buffer.from(JSON.stringify(meta), "utf8");
+  }
+  if (bytes.length > META_MAX_BYTES && (meta.pushes?.length ?? 0) > 0) {
+    throw new LedgerFullError("the snapshot's sealed metadata is " + bytes.length + " bytes with its push ledger, and a member reads at most " + META_MAX_BYTES);
   }
   if (bytes.length > META_MAX_BYTES) throw new Error("the snapshot's sealed metadata is " + bytes.length + " bytes, and a member reads at most " + META_MAX_BYTES);
   return bytes;

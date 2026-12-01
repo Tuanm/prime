@@ -19,12 +19,16 @@ import type { ActivityPosition } from "./activity-journal";
 import { actorOf, type ActivitySource } from "./fleet-actor";
 import { findSecrets, keptForMeta, keptFrom, keptWasCut, readAllow, removedSecrets, secretGateMode, type SecretHit } from "./fleet-secrets";
 import { applyCommit, findNestedRepos, gitEnv, ingestPack, removedBetween, snapshot, withApplyLock, type NestedRepoCache } from "./fleet-sync";
-import { generateEpochKey, generateMemberKeyPair, keyIdOf, openPayload, sealManyForMembers, wrapIdOf, wrappedEntryFor, type MemberKeyPair, type MemberSignKey } from "./fleet-crypto";
+import { carryPushes, generateEpochKey, generateMemberKeyPair, keyIdOf, observeLedger, openPayload, pushEntriesFrom, sealManyForMembers, wrapIdOf, wrappedEntryFor, type MemberKeyPair, type MemberSignKey, type PushEntry, type PushLedgerState } from "./fleet-crypto";
 import { epochSettings, epochsToWrapTo, noteEpochTakenIn, tickEpoch } from "./fleet-epoch";
 import { FleetTrust, RosterRefusedError, TamperedSnapshotError, gatewayHasNoIncarnation, noteIncarnationAnswer, metaBindingOf, sealFieldsOf, verifySnapshot } from "./fleet-trust";
 import {
   HashMismatchError,
   PayloadGoneError,
+  PublishAmbiguousError,
+  PublishFencedError,
+  PublishPostponed,
+  SnapshotTooBigError,
   isDoubt,
   type IndexEntry,
   fetchHead,
@@ -248,6 +252,23 @@ export interface PublishOptions {
    * the head (it is behind a link that cannot be walked) starts from this one.
    */
   wholeTree?: boolean;
+  /**
+   * What this member knows of the fleet's push ledger (`FleetMemberState.pushLedger`): the entries the snapshot this one is built on
+   * lists, which this one lists in its sealed metadata too until they expire. A member that has just caught up uses the head's own list.
+   */
+  pushLedger?: PushLedgerState;
+  /**
+   * Pushes to list in this snapshot, besides the ones carried on: one that this publish completes, or (until it is finalised) one whose
+   * files an earlier publish left for this one to carry. Each is listed at this snapshot's sequence unless it is listed already.
+   */
+  push?: PushRef | readonly PushRef[];
+}
+
+/** A push to list in a snapshot's ledger: its id, when it expires, and the first 32 characters of its root hash. */
+export interface PushRef {
+  id: string;
+  exp: number;
+  root: string;
 }
 
 const warnedUnrostered = new Set<string>();
@@ -335,6 +356,8 @@ export interface PublishResult {
   fullBecause?: string;
   /** How the chain of deltas stands now, for the next publish; absent when it could not be told (the next publish counts by sequence). */
   sinceWhole?: SinceWhole;
+  /** What the member knows of the push ledger after this snapshot (the entries it lists, and a loss seen on the way): for the next publish's `pushLedger`. */
+  pushLedger: PushLedgerState;
 }
 
 /** What a snapshot's manifest and framing add to its pack, at most, for the check against the gateway's limit. */
@@ -342,6 +365,10 @@ const MANIFEST_ALLOWANCE_BYTES = 256 * 1024;
 
 /** A pack of more than this many bytes is uploaded as pieces whenever every member can read them (the gateway holds one request's body whole). */
 export const STREAM_ABOVE_BYTES = 4 * 1024 * 1024;
+
+function snapshotTooBig(bytes: number, limit: number): SnapshotTooBigError {
+  return new SnapshotTooBigError(snapshotTooBigMessage(bytes, limit), { bytes, limit });
+}
 
 function snapshotTooBigMessage(bytes: number, limit: number): string {
   const mb = (n: number): number => Math.ceil(n / (1024 * 1024));
@@ -418,8 +445,11 @@ export interface SinceWhole {
 }
 
 /** What a member's recorded state adds to the options of its next publish: how the chain stood after the last one. */
-export function withChain(state: { sinceWhole?: SinceWhole }, options?: PublishOptions): PublishOptions {
-  return state.sinceWhole ? { ...options, sinceWhole: state.sinceWhole } : (options ?? {});
+export function withChain(state: { sinceWhole?: SinceWhole; pushLedger?: PushLedgerState }, options?: PublishOptions): PublishOptions {
+  const out: PublishOptions = { ...options };
+  if (state.sinceWhole) out.sinceWhole = state.sinceWhole;
+  if (state.pushLedger) out.pushLedger = state.pushLedger;
+  return out;
 }
 
 /** Whether `value` (read from a state file) is a chain that can be believed. */
@@ -457,17 +487,8 @@ export function chainWantsWhole(chain: SinceWhole, policy = checkpointPolicy): b
 /** How long a request that failed waits before it is asked once more. */
 const RETRY_PAUSE_MS = 200;
 
-/**
- * A publish that was not made because something it needs to know could not be found out (a request that did not get an
- * answer), and that is better left for the next round than made on a guess: the guess would be a whole tree, or a snapshot
- * that leaves out what the next one needs. Nothing was written to the fleet; the changes stay pending.
- */
-export class PublishPostponed extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "PublishPostponed";
-  }
-}
+// The typed publish errors are in fleet-transport.ts; this one is named here as it always was.
+export { PublishPostponed };
 
 /**
  * The head's manifest, for the question whether it is sealed the way a delta needs. A request that did not get an answer
@@ -515,6 +536,8 @@ export async function publish(
   const known = options.known;
   const treeUnchanged: Promise<boolean> = known && known.base === base ? known.unchanged().catch(() => false) : Promise.resolve(false);
   let caughtUp = false;
+  // What the head's sealed metadata lists, when this member has just caught up to it (that is the ledger to carry on, whatever it knew).
+  let caughtLedger: { seq: number; pushes: PushEntry[] | undefined } | undefined;
   // Which fleet of this name it is, for the seal: asked of a gateway that has not lately been found not to say. A gateway that
   // does not say leaves it out (and is known not to); one that did not ANSWER leaves it unknown, which is not the same.
   const asksRole = !gatewayHasNoIncarnation(creds, fleet);
@@ -551,6 +574,7 @@ export async function publish(
     // What this snapshot is built on is the state it has just caught up to,
     // not the one the caller's state file remembered from before.
     base = caught.commit;
+    caughtLedger = { seq: caught.seq, pushes: caught.pushes };
   }
 
   const seq = (head?.seq ?? 0) + 1;
@@ -676,10 +700,10 @@ export async function publish(
   const canChunk = members.length > 0 && members.every((m) => m.caps?.includes(CHUNKS_CAP) === true) && role?.chunkedLimit !== undefined;
   if (limit !== undefined) {
     const biggest = Math.max(...sealed.ciphertexts.map((c) => c.length)) + MANIFEST_ALLOWANCE_BYTES;
-    if (biggest > limit && !canChunk) throw new Error(snapshotTooBigMessage(biggest, limit));
+    if (biggest > limit && !canChunk) throw snapshotTooBig(biggest, limit);
     if (canChunk) {
       const chunkedLimit = role!.chunkedLimit!;
-      if (biggest - MANIFEST_ALLOWANCE_BYTES > chunkedLimit) throw new Error(snapshotTooBigMessage(biggest - MANIFEST_ALLOWANCE_BYTES, chunkedLimit));
+      if (biggest - MANIFEST_ALLOWANCE_BYTES > chunkedLimit) throw snapshotTooBig(biggest - MANIFEST_ALLOWANCE_BYTES, chunkedLimit);
       chunkBytes = Math.min(CHUNK_BYTES, role!.chunkLimit ?? CHUNK_BYTES);
       // A pack in one request is held whole by the gateway's Worker, which shares its memory with every other request: once every
       // member can read pieces, a pack of more than `STREAM_ABOVE_BYTES` goes up as pieces, each streamed (see `putPayload`), however small the limit of one request is.
@@ -703,7 +727,7 @@ export async function publish(
     let again = await fetchHead(creds, fleet).catch(() => null);
     if (again === null) again = await fetchHead(creds, fleet).catch(() => null);
     if (again !== null && again.seq !== (head?.seq ?? 0)) {
-      throw new Error("the fleet head moved while publishing: another member won");
+      throw new PublishFencedError("the fleet head moved while publishing: another member won");
     }
     // The hash the seal binds is the one computed here, of the bytes that were sealed: what the
     // gateway says it stored them under is only believed if it is the same.
@@ -727,10 +751,20 @@ export async function publish(
       // The head was not looked at again (that is done before a change pack goes up): it is, before a long upload.
       let again = await fetchHead(creds, fleet).catch(() => null);
       if (again === null) again = await fetchHead(creds, fleet).catch(() => null);
-      if (again !== null && again.seq !== (head?.seq ?? 0)) throw new Error("the fleet head moved while publishing: another member won");
+      if (again !== null && again.seq !== (head?.seq ?? 0)) throw new PublishFencedError("the fleet head moved while publishing: another member won");
     }
     mainPieces = await putChunks(creds, fleet, main, chunkBytes);
   }
+
+  // The push ledger this snapshot lists: what the snapshot it is built on listed (the head's own, when this member has just caught up
+  // to it; what it knew otherwise) that has not expired for long, and the pushes this publish adds. Always sealed, as `[]` when empty.
+  const builtAt = Date.now();
+  const knownLedger = caughtLedger !== undefined ? observeLedger(options.pushLedger, caughtLedger.seq, caughtLedger.pushes, builtAt) : options.pushLedger;
+  const pushes = carryPushes(
+    (caughtLedger !== undefined ? caughtLedger.pushes : undefined) ?? options.pushLedger?.pushes ?? [],
+    pushRefsOf(options.push).map((r): PushEntry => [r.id, seq, r.exp, r.root]),
+    builtAt,
+  );
 
   const manifest: FleetManifest = {
     fleet,
@@ -770,6 +804,7 @@ export async function publish(
     roster: manifest.roster,
     ...(kept.length > 0 ? { kept: keptForMeta(kept.map((h) => h.path)), ...(keptWasCut(kept.map((h) => h.path)) ? { keptCut: true } : {}) } : {}),
     actor: provenance.actor,
+    pushes,
   });
   if (hideMeta) {
     manifest.tipCommit = "";
@@ -780,7 +815,7 @@ export async function publish(
   // in the same call. One round trip instead of six.
   // (A pack that went up in pieces is not in the frame: the manifest names the pieces.)
   const frame = mainPieces ? Buffer.alloc(0) : main;
-  let moved = await putSnapshot(creds, fleet, manifest, frame);
+  let moved = await sendSnapshot(creds, fleet, manifest, frame);
   if (!moved.ok && /catch up first/.test(moved.error ?? "") && (head?.seq ?? 0) <= appliedSeq) {
     // The fleet says this member has not applied the head, which it holds: the
     // report that said so was lost. Say it again, and publish once more.
@@ -792,22 +827,27 @@ export async function publish(
       else await putPayload(creds, fleet, "packs", sealed.ciphertexts[1]);
     }
     if (mainPieces) await putChunks(creds, fleet, main, chunkBytes);
-    moved = await putSnapshot(creds, fleet, manifest, frame);
+    moved = await sendSnapshot(creds, fleet, manifest, frame);
   }
   // A piece the gateway does not have (it was swept, or stored at another size): pieces are stored under their own hashes, so they are sent
   // again and the manifest once more.
   if (!moved.ok && moved.status === 409 && moved.missing !== undefined && (mainPieces !== undefined || sendInPieces[1])) {
     if (sealed.ciphertexts[1] && sendInPieces[1]) await putChunks(creds, fleet, sealed.ciphertexts[1], chunkBytes);
     if (mainPieces) await putChunks(creds, fleet, main, chunkBytes);
-    moved = await putSnapshot(creds, fleet, manifest, frame);
+    moved = await sendSnapshot(creds, fleet, manifest, frame);
   }
   if (!moved.ok && moved.status === 409 && moved.chunks === false) {
-    throw new Error("a member of the fleet cannot read a snapshot in pieces yet, so this one (" + main.length + " bytes) cannot be published: " + (moved.error ?? "the gateway refused it"));
+    throw new SnapshotTooBigError("a member of the fleet cannot read a snapshot in pieces yet, so this one (" + main.length + " bytes) cannot be published: " + (moved.error ?? "the gateway refused it"));
   }
   // Too big for the gateway to take: the head did not move, and nobody won; the gateway says what to do.
-  if (!moved.ok && moved.status === 413) throw new Error(moved.error ?? "the snapshot is too big for the gateway");
+  if (!moved.ok && moved.status === 413) throw new SnapshotTooBigError(moved.error ?? "the snapshot is too big for the gateway", limit !== undefined ? { bytes: main.length, limit } : undefined);
   if (!moved.ok) {
-    throw new Error("the fleet head moved while publishing: " + (moved.error ?? "another member won"));
+    const said = "the fleet head moved while publishing: " + (moved.error ?? "another member won");
+    // The gateway failed after the snapshot was sent: whether the head moved to it is not known. A 409 is its answer that nothing was
+    // taken: a lease lost, a head that moved, a member that has not caught up. Any other refusal stays what it was.
+    if (moved.status !== undefined && moved.status >= 500) throw new PublishAmbiguousError(said);
+    if (moved.status === 409) throw new PublishFencedError(said);
+    throw new Error(said);
   }
   // A fleet that records the publisher as applied at once needs no report; an
   // older one does, and a report that cannot get through is made good the next
@@ -835,6 +875,7 @@ export async function publish(
     ...(provenance.position ? { activity: provenance.position } : {}),
     roster,
     manifestKey: moved.manifestKey ?? "",
+    pushLedger: { seq, pushes, ...(knownLedger?.brokenAt !== undefined ? { brokenAt: knownLedger.brokenAt } : {}) },
     full: wantFull,
     ...(wantFull
       ? { fullBecause: noBase ? "no base" : asked ? "asked for" : membershipChanged ? "the members changed (" + (lastRoster ?? String(lastMemberCount)) + " -> " + roster + ")" : checkpoint ? "a checkpoint (" + (chain === null ? "by sequence: " + seq + " every " + checkpointPolicy.fallbackModulo + ", policy " + JSON.stringify(checkpointPolicy) : "the chain has " + chain.count + " after the last whole tree, " + chain.chainBytes + " bytes against its " + chain.wholeBytes + ", at least " + checkpointPolicy.minSinceWhole + " and at most " + checkpointPolicy.maxSinceWhole) + ")" : "the head: " + headUnsealedWhy }
@@ -852,6 +893,23 @@ export async function publish(
           }
         : {}),
   };
+}
+
+/**
+ * `putSnapshot`, with a request that got no answer (the network, a time limit) as what it is for a publish: the snapshot was sent
+ * and what became of it is not known. The message is the request's own.
+ */
+async function sendSnapshot(creds: FleetCredentials, fleet: string, manifest: FleetManifest, frame: Buffer): ReturnType<typeof putSnapshot> {
+  try {
+    return await putSnapshot(creds, fleet, manifest, frame);
+  } catch (err) {
+    throw new PublishAmbiguousError(err instanceof Error ? err.message : String(err), { cause: err });
+  }
+}
+
+function pushRefsOf(push: PublishOptions["push"]): readonly PushRef[] {
+  if (push === undefined) return [];
+  return Array.isArray(push) ? push : [push as PushRef];
 }
 
 /**
@@ -887,6 +945,8 @@ export interface PullResult {
   tree?: string;
   /** Who that snapshot was sealed for, when it says. */
   roster?: string;
+  /** What that snapshot's sealed metadata lists as pushes (see `PushEntry`); absent when it has no metadata, or the call did not apply it. */
+  pushes?: PushEntry[];
 }
 
 /** One snapshot to take on the way to the head, and which of its packs to take. */
@@ -1257,7 +1317,7 @@ async function downloadStep(
   trust?: FleetTrust,
   /** The pack, when it is already being downloaded. */
   ahead?: Promise<Buffer>,
-): Promise<{ plain: Buffer; manifest: FleetManifest }> {
+): Promise<{ plain: Buffer; manifest: FleetManifest; pushes?: PushEntry[] }> {
   const sealed = await (ahead ?? fetchPack(creds, fleet, step));
   // The gateway cannot open this: the snapshot key was sealed for us.
   const m = step.manifest;
@@ -1283,7 +1343,9 @@ async function downloadStep(
   // What it says of the commit, tree and roster is read from its sealed metadata when it has any, and that is
   // what the caller goes on with.
   const checked = await verifySnapshot(creds, fleet, m, sealed, m.delta !== undefined && step.packKey === m.delta.packKey, opened, trust);
-  return { plain: opened.plain, manifest: checked };
+  // The pushes its publisher listed: read from the metadata that was just checked (opened again, a few hundred bytes), as a list or not at all.
+  const pushes = typeof m.meta === "string" ? pushEntriesFrom(opened.openMeta(metaBindingOf(m, m.packHash, m.delta?.packHash ?? null), m.meta)?.pushes) : undefined;
+  return { plain: opened.plain, manifest: checked, ...(pushes !== undefined ? { pushes } : {}) };
 }
 
 /** The fleet has no route from what a member holds to its head (no whole tree to start from). */
@@ -1318,6 +1380,8 @@ export interface AppliedStep {
   tree: string;
   /** Who the snapshot was sealed for, when it says. */
   roster?: string;
+  /** What its sealed metadata lists as pushes (see `PushEntry`): for `observeLedger`. */
+  pushes?: PushEntry[];
 }
 
 /** A snapshot a member holds: its sequence, the commit that names it and its tree. */
@@ -1329,6 +1393,8 @@ export interface Position {
   roster?: string;
   /** The hash its manifest was fetched under, when the position was made by taking it in (what a member's checkpoint says). */
   manifestHash?: string;
+  /** What its sealed metadata lists as pushes (see `PushEntry`), when the position was made by taking it in. */
+  pushes?: PushEntry[];
 }
 
 // How many packs are downloaded at the same time while earlier ones are taken in.
@@ -1441,7 +1507,7 @@ async function ingestRoute(
   from: Position,
   onFetched?: (fetched: Position) => void | Promise<void>,
 ): Promise<Position> {
-  const downloads: Array<Promise<{ plain: Buffer; manifest: FleetManifest }> | undefined> = [];
+  const downloads: Array<Promise<{ plain: Buffer; manifest: FleetManifest; pushes?: PushEntry[] }> | undefined> = [];
   const trust = FleetTrust.forMember(paths.keyFile);
   const start = (i: number): void => {
     if (i < plan.chain.length && downloads[i] === undefined) {
@@ -1456,7 +1522,7 @@ async function ingestRoute(
 
   let fetched = from;
   for (const [i, step] of plan.chain.entries()) {
-    const { plain: pack, manifest: m } = await downloads[i]!;
+    const { plain: pack, manifest: m, pushes } = await downloads[i]!;
     downloads[i] = undefined; // let the bytes go
     start(i + DOWNLOADS_AT_ONCE);
     // From here the step is the snapshot as it was opened (a failure later on is routed around from what was kept).
@@ -1478,7 +1544,7 @@ async function ingestRoute(
     bookkeeping(() => noteEpochTakenIn(paths.keyFile, wrappedEntryFor(m.wrapped, creds.deviceId, m.incarnation)?.epoch));
     if (i === plan.chain.length - 1) writeKeptNote(paths.gitDir, m.tipCommit, m.kept ?? [], m.keptCut === true);
     const taken = manifestHashOf(m);
-    fetched = { seq: m.seq, commit: m.tipCommit, tree: m.tree, ...(m.roster !== undefined ? { roster: m.roster } : {}), ...(taken !== undefined ? { manifestHash: taken } : {}) };
+    fetched = { seq: m.seq, commit: m.tipCommit, tree: m.tree, ...(m.roster !== undefined ? { roster: m.roster } : {}), ...(taken !== undefined ? { manifestHash: taken } : {}), ...(pushes !== undefined ? { pushes } : {}) };
     await onFetched?.(fetched);
   }
   return fetched;
@@ -1610,7 +1676,7 @@ export async function pull(
     return { seq: got.head.seq, commit: "", applied: false, upToDate: true };
   }
   const tip = got.fetched;
-  const step: AppliedStep = { seq: tip.seq, commit: tip.commit!, tree: tip.tree ?? "", ...(tip.roster !== undefined ? { roster: tip.roster } : {}) };
+  const step: AppliedStep = { seq: tip.seq, commit: tip.commit!, tree: tip.tree ?? "", ...(tip.roster !== undefined ? { roster: tip.roster } : {}), ...(tip.pushes !== undefined ? { pushes: tip.pushes } : {}) };
   const done = await applyAndRecord(paths, applied, tip, () => onStep?.(step));
   if (!done.wrote) {
     // Another writer has the work tree at this snapshot or a newer one already: that is where it is.
@@ -1626,6 +1692,7 @@ export async function pull(
     upToDate: false,
     ...(tip.tree ? { tree: tip.tree } : {}),
     ...(tip.roster !== undefined ? { roster: tip.roster } : {}),
+    ...(tip.pushes !== undefined ? { pushes: tip.pushes } : {}),
   };
 }
 

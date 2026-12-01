@@ -26,7 +26,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { loadOrCreateKeyPair, loadOrCreateSignKey, manifestIdOf, mapLimit, previousKeyPair, pull, publish, rosterOf, rotateKeyPair, withChain, type MemberPaths, type Position, type SinceWhole } from "./fleet-agent.ts";
 import { positions } from "./fleet-replica.ts";
-import { keyFingerprintOf, keyIdOf as sealingKeyIdOf, openSnapshotMeta } from "./fleet-crypto.ts";
+import { keyFingerprintOf, keyIdOf as sealingKeyIdOf, openSnapshotMeta, type PushLedgerState } from "./fleet-crypto.ts";
 import { actorFrom, type SnapshotActor } from "./fleet-actor.ts";
 import { FleetTrust, metaBindingOf } from "./fleet-trust.ts";
 import { lookAtWitness, normalizeWitnessUrl, readWitnessState, updateWitnessState, witnessUrlOf } from "./fleet-witness.ts";
@@ -1891,6 +1891,11 @@ export interface FleetMemberState {
   tree?: string;
   /** How the chain of deltas since the last whole tree stood after the last publish (see `SinceWhole`). */
   sinceWhole?: SinceWhole;
+  /**
+   * The fleet's push ledger as of the newest snapshot this member has taken in or published (see `PushLedgerState`): the pushes it
+   * lists, carried into the next publish's sealed metadata, and when a loss of them was last seen (`ledger-broken`).
+   */
+  pushLedger?: PushLedgerState;
   /**
    * A replica that fetches ahead keeps what it has downloaded but not written out:
    * the newest snapshot in its store. Never behind `seq`; see fleet-replica.ts.

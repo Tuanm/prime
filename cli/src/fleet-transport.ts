@@ -192,6 +192,71 @@ export function isDoubt(err: unknown): boolean {
   return true;
 }
 
+/** How a publish that did not produce a snapshot ended, as far as the publisher can tell (see `PublishError`). */
+export type PublishOutcome = "fenced" | "too-big" | "postponed" | "ambiguous";
+
+/**
+ * A publish that ended in one of the ways a caller acts on differently. Each is an `Error` with the message the untyped
+ * error had, so a caller that only reads messages or catches `Error` sees what it always did.
+ */
+export abstract class PublishError extends Error {
+  abstract readonly outcome: PublishOutcome;
+}
+
+/**
+ * A publish that was not made because something it needs to know could not be found out (a request that did not get an
+ * answer), and that is better left for the next round than made on a guess: the guess would be a whole tree, or a snapshot
+ * that leaves out what the next one needs. Nothing was written to the fleet; the changes stay pending.
+ */
+export class PublishPostponed extends PublishError {
+  readonly outcome = "postponed" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "PublishPostponed";
+  }
+}
+
+/**
+ * The fleet definitely refused the snapshot, or the head was seen to have moved before it was sent: another member holds
+ * the lease or has published, so nothing of this publish landed and the head is not this member's.
+ */
+export class PublishFencedError extends PublishError {
+  readonly outcome = "fenced" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "PublishFencedError";
+  }
+}
+
+/** The snapshot is too big for the gateway (or for the members that must read it): a refusal that asking again does not change. */
+export class SnapshotTooBigError extends PublishError {
+  readonly outcome = "too-big" as const;
+  constructor(
+    message: string,
+    /** The size that was refused and the most that is taken, when they are known. */
+    readonly sizes?: { bytes: number; limit: number },
+  ) {
+    super(message);
+    this.name = "SnapshotTooBigError";
+  }
+}
+
+/**
+ * The snapshot was sent, and what became of it is not known: the request did not get an answer (the network, a time limit)
+ * or the gateway failed after it was sent (5xx). The head may or may not have moved to it: look at the head before
+ * deciding anything.
+ */
+export class PublishAmbiguousError extends PublishError {
+  readonly outcome = "ambiguous" as const;
+  constructor(
+    message: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "PublishAmbiguousError";
+  }
+}
+
 /** A payload the gateway no longer has (a snapshot it let go while it was being fetched). */
 export class PayloadGoneError extends FleetTransportError {
   constructor() {
