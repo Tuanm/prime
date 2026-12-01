@@ -168,6 +168,24 @@ export class IgnoreFilter {
     });
   }
 
+  /**
+   * Which of these paths (relative to the work tree) git calls ignored, asked of git in the snapshot's own environment, and answered or an
+   * error: a path git cannot decide on, a question that is not answered in time, or a closed filter all throw, where `isIgnored` says "not
+   * ignored". For a push's plan, whose verdict is acted on (an ignored path is not sent) and not only a hint to a watcher.
+   */
+  async checkIgnored(paths: readonly string[]): Promise<Map<string, boolean>> {
+    const out = new Map<string, boolean>();
+    if (paths.length === 0) return out;
+    if (this.closed) throw new Error("the ignore filter is closed");
+    await this.resolveRules();
+    const verdicts = await this.check([...new Set(paths)]);
+    for (const [path, verdict] of verdicts) {
+      if (verdict === null) throw new Error("git cannot say whether " + JSON.stringify(path) + " is ignored");
+      out.set(path, verdict);
+    }
+    return out;
+  }
+
   private normal(filename: string): string {
     return (sep === "/" ? filename : filename.split(sep).join("/")).replace(/^\.\//, "");
   }

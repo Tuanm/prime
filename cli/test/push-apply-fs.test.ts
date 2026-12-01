@@ -41,8 +41,8 @@ function itemFor(w: ReturnType<typeof world>, n: number, rel: string, content: s
   return { rel, kind: "f", newSha256: entry.sha256, target: null, mode: 0o644, backup: old.kind === "absent" ? null : "b" + n, staged: staged.name, old: old.kind === "absent" ? null : old.id!, stagedId: staged.id };
 }
 
-function journalOf(w: ReturnType<typeof world>, items: JournalItem[]): Journal {
-  return { v: 1, pushId: PID, phase: "writing", exp: Date.now() + 3600_000, root: "ab".repeat(16), publisher: "pub", docs: [], items: orderItems(items), startedAt: Date.now() };
+function journalOf(_w: ReturnType<typeof world>, items: JournalItem[]): Journal {
+  return { v: 1, pushId: PID, phase: "writing", exp: Date.now() + 3600_000, root: "ab".repeat(16), publisher: "pub", builtOn: 0, docs: [], items: orderItems(items), startedAt: Date.now() };
 }
 
 describe("staging and writing a push", () => {

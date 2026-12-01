@@ -1,0 +1,1066 @@
+// The host agent's side of `push` (design §2.9): it answers a space's `prime.fleet-push` jobs, applies a verified manifest to the work tree under a
+// journal, and publishes the result as one snapshot with the push's id in the ledger.
+//
+// The agent is the member: it holds the member keys, the git store and `publish()`, so the space's tool server only hands it signed jobs. Nothing a job
+// says is believed because of who wrote it (see push/agent-channel.ts); every answer is signed with the member's signing key and sealed to the push's
+// own key, so neither the space nor the gateway can forge or read it.
+//
+// Order (design §2.9.3): lease and catch-up, then the ledger by the pushId of the SIGNED call arguments, and only then the document, so that a re-sent
+// `apply` after a change of primary, when the documents may have been deleted, still answers `published`.
+
+import { createHash } from "node:crypto";
+import { createPrivateKey, type KeyObject } from "node:crypto";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+import type { CallerEntry } from "./caller-key.ts";
+import { callersOfRoster } from "./fleet-callers.ts";
+import { keyIdOf, ledgerRefuses, LedgerFullError, carryPushes, PUSH_LEDGER_GRACE_MS, PUSH_LEDGER_MAX, type PushEntry, type PushLedgerState } from "./fleet-crypto.ts";
+import type { PushRef, PublishResult } from "./fleet-agent.ts";
+import { liveMembers, type VerifiedRoster } from "./fleet-roster.ts";
+import { PublishAmbiguousError, PublishFencedError, PublishPostponed, SnapshotTooBigError, type FleetHead } from "./fleet-transport.ts";
+import { sealAnswer, type AnswerBinding, type AnswerBody } from "./push/answer.ts";
+import { type Admitted, type PushAdmission, type PushCallArgs, type PushJob, Outbox, pushCallArgs } from "./push/agent-channel.ts";
+import {
+  HostWriteAnomaly,
+  PushConflict,
+  freeBytes,
+  joinDest,
+  listJournals,
+  lookAt,
+  matches,
+  orderItems,
+  purgePush,
+  pushDir,
+  readJournal,
+  rollbackItems,
+  sameFilesystem,
+  stageFile,
+  stageLink,
+  writeItems,
+  writeJournal,
+  type Journal,
+  type JournalItem,
+} from "./push/apply-fs.ts";
+import { decodeChunk } from "./push/chunk.ts";
+import { DOC_OBJECT_MAX, EnvelopeError, openEnvelope } from "./push/envelope.ts";
+import {
+  FormatError,
+  LIMITS,
+  decodePlan,
+  openManifestDoc,
+  sha256Hex,
+  wholeFits,
+  projectedWholeBytes,
+  type Manifest,
+  type Plan,
+  type Verdict,
+} from "./push/format.ts";
+import { PushGatewayError, type PushGateway } from "./push/gateway.ts";
+import { checkRelPath, fileModeFor, findFoldCollisions } from "./push/paths.ts";
+
+export const PUSH_CAP_NAME = "push1";
+
+/** What a member's agent offers the push engine: everything it touches outside its own directories. */
+export interface PushEnv {
+  fleet: string;
+  /** The member's device id: what calls are signed for. */
+  member: string;
+  work: string;
+  gitDir: string;
+  secretDir: string;
+  now(): number;
+  log(text: string): void;
+  /** The member's keys: X25519 secrets (current first, then the previous pair), the public half of the current one (base64) and the signing key. */
+  keys(): { xSecrets: Uint8Array[]; xpub: string; sign: KeyObject };
+  /** The roster this agent verified itself; null for a fleet whose roster is not signed. */
+  roster(): Promise<VerifiedRoster | null>;
+  incarnation(): Promise<string | undefined>;
+  isPrimary(): boolean;
+  /** Serialises what writes the member's store and the work tree: a round, a catch-up, the write and publish of a push. */
+  exclusive<T>(fn: () => Promise<T>): Promise<T>;
+  /** Bring the member to the fleet's head (pull, report applied, observe the ledger of each snapshot taken in). Returns the head's sequence. */
+  catchUp(): Promise<number>;
+  /** The ledger this member recorded (`FleetMemberState.pushLedger`). */
+  recordedLedger(): PushLedgerState | undefined;
+  /** The head's own list of pushes: `undefined` when it cannot be opened (never `null` for that). `sender` is the head manifest's senderPublicKey. */
+  headLedger(): Promise<{ seq: number; pushes: PushEntry[] | null | undefined; sender?: string }>;
+  fetchHead(): Promise<FleetHead>;
+  /** The key that published snapshot `seq` (its manifest's senderPublicKey), found by walking back from the head; undefined when it cannot be told. */
+  publisherOf(seq: number): Promise<string | undefined>;
+  /** `publish()` with this member's recorded state, and the bookkeeping a round publish does (recorded position and ledger). */
+  publish(refs: PushRef[]): Promise<PublishResult>;
+  gateway(): PushGateway;
+  /** A strict look at git's ignore rules: a path it cannot decide is an error. Paths are relative to the work tree. */
+  checkIgnored(paths: string[]): Promise<Map<string, boolean>>;
+  nestedRepos(): string[];
+  /** Why a path looks like a secret (the fleet's allow list applied), or null. */
+  secretReason(path: string): string | null;
+  /** The tree of the work tree as it is now (a `treeOnly` snapshot). */
+  treeNow(): Promise<string>;
+  treePaths(tree: string): Promise<Set<string>>;
+  /** Paths in `tree` that look like secrets (the fleet's allow list applied). */
+  secretsIn(tree: string): Promise<string[]>;
+  /** The files the last applied snapshot tracks under a work-relative directory (`""` for all). */
+  trackedUnder(dir: string): Promise<string[]>;
+  limits(): Promise<{ lastWholeBytes: number; chunkedLimit: number }>;
+  foldsCase(): boolean;
+  /** Tests: a hook between the steps of an apply. */
+  hooks?: { afterStage?: () => void; afterWrite?: () => void; beforeItem?: (item: JournalItem) => void };
+}
+
+interface Session {
+  pushId: string;
+  epk: string;
+  callerKeyId: string;
+  createdAt: number;
+  plan?: Plan;
+  planRef?: string;
+  manifest?: Manifest;
+  manifestRef?: string;
+  /** The final answer of a push that was published (idempotent re-sends). */
+  published?: { seq: number; root32: string };
+  applying?: Promise<void>;
+  phase: string;
+  bytes: number;
+  publishing: boolean;
+  /** Why the apply ended, when it did not publish: a re-sent apply starts again. */
+  last?: { status: string; code?: string; extra?: Record<string, unknown> };
+  prefetch?: Promise<void>;
+}
+
+const SESSION_MS = 60 * 60_000;
+const MAX_SESSIONS = 4;
+const PREFETCH_CAP_BYTES = 2 * 1024 * 1024 * 1024;
+const DOWNLOADS_AT_ONCE = 6;
+const CALL_TIMEOUT_MS = 60_000;
+const MIN_WAIT_MS = 500;
+
+/** A blocked state of the space: rounds do not run while it lasts (design §2.9.3 step 13, §2.9.5 rule 7). */
+export interface PushBlock {
+  reason: "unresolved" | "host-write-anomaly" | "ledger-full" | "journal-unreadable";
+  detail: string;
+  pushId?: string;
+}
+
+function x25519Secret(pem: string): Buffer {
+  return Buffer.from(createPrivateKey(pem).export({ format: "jwk" }).d!, "base64url");
+}
+export { x25519Secret };
+
+export function entryOf(pushId: string, ledger: readonly PushEntry[]): PushEntry | undefined {
+  return ledger.find((e) => e[0] === pushId);
+}
+
+const liveEntries = (entries: readonly PushEntry[], now: number): number => entries.filter((e) => e[2] + PUSH_LEDGER_GRACE_MS > now).length;
+
+export class PushEngine {
+  private readonly sessions = new Map<string, Session>();
+  private blockedBy: PushBlock | undefined;
+  private recovered = false;
+  readonly outbox: Outbox;
+  private readonly callers: () => Promise<CallerEntry[] | undefined>;
+
+  constructor(
+    private readonly env: PushEnv,
+    private readonly admission: PushAdmission,
+    options: { outbox?: Outbox } = {},
+  ) {
+    this.outbox = options.outbox ?? new Outbox(env.secretDir, () => env.now());
+    this.callers = async () => {
+      const v = await env.roster();
+      return v === null ? undefined : callersOfRoster(v);
+    };
+  }
+
+  /** Why this space's rounds are held, if they are. */
+  blocked(): PushBlock | undefined {
+    return this.blockedBy;
+  }
+
+  // ---- jobs --------------------------------------------------------------------------------------------------------------
+
+  /** Handle one job from the space's inbox. A job that is not a valid call by a caller of the roster is dropped without an answer. */
+  async handleJob(job: PushJob, name = ""): Promise<void> {
+    let callers: CallerEntry[] | undefined;
+    try {
+      callers = await this.callers();
+    } catch (err) {
+      this.env.log(`push: the roster could not be read; job ${name} dropped (${errText(err)})`);
+      return;
+    }
+    if (callers === undefined) {
+      this.env.log(`push: the roster is not signed; job ${name} dropped`);
+      return;
+    }
+    const admitted = this.admission.admit(job, callers);
+    if (!admitted.ok) {
+      this.env.log(`push: job ${name} refused (${admitted.failure}: a caller signature that is not valid for this member, now)`);
+      return;
+    }
+    const args = pushCallArgs(admitted.call.request);
+    if (!args) {
+      this.env.log(`push: job ${name} is not a push call`);
+      return;
+    }
+    try {
+      await this.dispatch(admitted.call, args);
+    } catch (err) {
+      this.env.log(`push: ${args.op} ${args.pushId}: ${errText(err)}`);
+      await this.reply(admitted.call, args, { status: "refused", code: "internal" }).catch(() => undefined);
+    }
+  }
+
+  private async reply(call: Admitted, args: PushCallArgs, body: AnswerBody & { retryAfterMs?: number }): Promise<void> {
+    const incarnation = (await this.env.incarnation()) ?? "";
+    const binding: AnswerBinding = { fleet: this.env.fleet, incarnation, pushId: args.pushId, op: args.op, member: this.env.member, callNonce: call.nonce };
+    const full: AnswerBody = { v: 1, pushId: args.pushId, member: this.env.member, ...body };
+    const sealed = sealAnswer(binding, args.epk, full, this.env.keys().sign);
+    this.outbox.answer(args.pushId, {
+      nonce: call.nonce,
+      op: args.op,
+      status: full.status,
+      seq: full.seq ?? null,
+      code: full.code ?? null,
+      ...(body.retryAfterMs !== undefined ? { retryAfterMs: body.retryAfterMs } : {}),
+      answer: sealed.sealed,
+    });
+  }
+
+  private async dispatch(call: Admitted, args: PushCallArgs): Promise<void> {
+    if (!this.env.isPrimary()) return this.reply(call, args, { status: "refused", code: "not-primary" });
+    switch (args.op) {
+      case "hello":
+        return this.hello(call, args);
+      case "plan":
+        return this.plan(call, args);
+      case "prefetch":
+        return this.prefetch(call, args);
+      case "apply":
+        return this.apply(call, args);
+      case "status":
+        return this.status(call, args);
+      case "abort":
+        return this.abort(call, args);
+    }
+  }
+
+  private session(args: PushCallArgs, call: Admitted, create: boolean): Session | undefined {
+    const now = this.env.now();
+    for (const [id, s] of this.sessions) if (now - s.createdAt > SESSION_MS && s.applying === undefined && !s.publishing) this.sessions.delete(id);
+    const have = this.sessions.get(args.pushId);
+    if (have) {
+      if (have.callerKeyId !== call.keyId) return undefined;
+      have.epk = args.epk;
+      return have;
+    }
+    if (!create || this.sessions.size >= MAX_SESSIONS) return undefined;
+    const s: Session = { pushId: args.pushId, epk: args.epk, callerKeyId: call.keyId, createdAt: now, phase: "planned", bytes: 0, publishing: false };
+    this.sessions.set(args.pushId, s);
+    return s;
+  }
+
+  // ---- hello -------------------------------------------------------------------------------------------------------------
+
+  private async hello(call: Admitted, args: PushCallArgs): Promise<void> {
+    const v = await this.env.roster();
+    if (v === null) return this.reply(call, args, { status: "refused", code: "roster-stale" });
+    const { chunkedLimit } = await this.env.limits().catch(() => ({ chunkedLimit: 0 }));
+    const ledger = this.env.recordedLedger();
+    await this.reply(call, args, {
+      status: "ready",
+      rosterHead: { n: v.head.n, hash: v.head.hash },
+      headSeq: ledger?.seq ?? 0,
+      caps: [PUSH_CAP_NAME],
+      limits: { files: LIMITS.entries, bytes: LIMITS.bytes, fileBytes: LIMITS.fileBytes, chunkedLimit },
+    });
+  }
+
+  // ---- plan --------------------------------------------------------------------------------------------------------------
+
+  /** The document of a call: inline, or fetched by reference (its hash and size checked). */
+  private async docBytes(args: PushCallArgs): Promise<Buffer> {
+    const doc = args.doc;
+    if (!doc) throw new FormatError("bad-doc", "the call carries no document");
+    if ("inline" in doc) return Buffer.from(doc.inline, "base64url");
+    if (doc.bytes > DOC_OBJECT_MAX) throw new FormatError("bad-doc", "the document is too large");
+    const gw = this.env.gateway();
+    const minted = await gw.urls(args.pushId, [{ op: "get", name: doc.ref }], { timeoutMs: CALL_TIMEOUT_MS });
+    const item = minted.items[0];
+    if (!item || item.present === true || item.method !== "GET") throw new FormatError("bad-doc", "the gateway gave no way to read the document");
+    const body = await gw.get(item, DOC_OBJECT_MAX, { timeoutMs: CALL_TIMEOUT_MS });
+    if (body.length !== doc.bytes || sha256Hex(body) !== doc.sha256) throw new FormatError("bad-doc", "the document is not the one that was named");
+    return body;
+  }
+
+  private async openDoc(kind: "plan" | "manifest", args: PushCallArgs): Promise<Buffer> {
+    const incarnation = (await this.env.incarnation()) ?? "";
+    const bytes = await this.docBytes(args);
+    return openEnvelope(bytes, { kind, fleet: this.env.fleet, incarnation, pushId: args.pushId, deviceId: this.env.member, secrets: this.env.keys().xSecrets }).docBytes;
+  }
+
+  private async plan(call: Admitted, args: PushCallArgs): Promise<void> {
+    const s = this.session(args, call, true);
+    if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
+    const v = await this.env.roster();
+    if (v === null) return this.reply(call, args, { status: "refused", code: "roster-stale" });
+    await this.env.exclusive(() => this.env.catchUp());
+    let plan: Plan;
+    try {
+      plan = decodePlan(await this.openDoc("plan", args));
+    } catch (err) {
+      return this.reply(call, args, docRefusal(err));
+    }
+    const incarnation = (await this.env.incarnation()) ?? "";
+    if (plan.fleet !== this.env.fleet || plan.incarnation !== incarnation || plan.pushId !== args.pushId || plan.epk !== args.epk) return this.reply(call, args, { status: "refused", code: "wrong-fleet" });
+    if (keyIdOfSpub(plan.callerSpub) !== call.keyId) return this.reply(call, args, { status: "refused", code: "not-a-caller" });
+    s.plan = plan;
+    if (args.doc && "ref" in args.doc) s.planRef = args.doc.ref;
+    let result;
+    try {
+      result = await this.verdicts(plan);
+    } catch (err) {
+      this.env.log(`push: plan ${args.pushId}: ${errText(err)}`);
+      return this.reply(call, args, { status: "retry", code: "ignore-unavailable", retryAfterMs: 2000 });
+    }
+    const { limits, whole } = result;
+    const ledger = this.ledgerFree(await this.currentLedger());
+    const answer = {
+      v: 1,
+      rosterHead: { n: v.head.n, hash: v.head.hash },
+      headSeq: this.env.recordedLedger()?.seq ?? 0,
+      dest: { kind: result.destKind },
+      verdicts: result.verdicts,
+      deletes: result.deletes,
+      projected: { wholeBytes: whole, limit: limits.chunkedLimit, ok: wholeFits(whole, limits.chunkedLimit) },
+      limits: { files: LIMITS.entries, bytes: LIMITS.bytes, fileBytes: LIMITS.fileBytes },
+      ledgerFree: ledger,
+    };
+    if (!answer.projected.ok) return this.reply(call, args, { ...answer, status: "refused", code: "snapshot-too-big" });
+    if (ledger <= 0) return this.reply(call, args, { ...answer, status: "refused", code: "ledger-full" });
+    await this.reply(call, args, { ...answer, status: "planned" });
+  }
+
+  /** Verdict per plan entry, the deletes, the destination, and the projected whole-tree size. */
+  private async verdicts(plan: Plan): Promise<{ verdicts: Array<[number, Verdict, string | null]>; deletes: Array<[string, string]>; destKind: "dir" | "file" | null; whole: number; limits: { lastWholeBytes: number; chunkedLimit: number } }> {
+    const work = this.env.work;
+    const rel = (p: string): string => joinDest(plan.dest, p);
+    const nested = this.env.nestedRepos();
+    const inNested = (p: string): boolean => nested.some((n) => p === n || p.startsWith(n + "/"));
+    const folded = this.env.foldsCase() ? new Set(findFoldCollisions(plan.entries.map((e) => rel(e.path))).flat()) : new Set<string>();
+    const candidates = plan.entries.map((e) => rel(e.path)).filter((p) => !inNested(p) && this.env.secretReason(p) === null && !folded.has(p));
+    const ignored = candidates.length > 0 ? await this.env.checkIgnored(candidates) : new Map<string, boolean>();
+    const out: Array<[number, Verdict, string | null]> = [];
+    let newBytes = 0;
+    plan.entries.forEach((e, i) => {
+      const path = rel(e.path);
+      let verdict: Verdict;
+      let current: string | null = null;
+      if (!checkRelPath(path).ok || folded.has(path)) verdict = "invalid";
+      else if (inNested(path)) verdict = "nested-repo";
+      else if (this.env.secretReason(path) !== null) verdict = "secret";
+      else if (ignored.get(path) === true) verdict = "ignored";
+      else {
+        const now = lookAt(join(work, ...path.split("/")));
+        const sameKind = (e.kind === "f" && now.kind === "file") || (e.kind === "l" && now.kind === "link") || (e.kind === "d" && now.kind === "dir");
+        if (now.kind === "absent") verdict = "new";
+        else if (!sameKind) verdict = "type-conflict";
+        else if (e.kind === "d") verdict = "same";
+        else {
+          current = now.sha256 ?? null;
+          verdict = now.sha256 === e.sha256 ? "same" : "changed";
+        }
+      }
+      if (verdict === "new" || verdict === "changed") newBytes += e.size;
+      out.push([i, verdict, current]);
+    });
+    const deletes: Array<[string, string]> = [];
+    if (plan.delete) {
+      const entryPaths = plan.entries.map((e) => e.path);
+      const tracked = await this.env.trackedUnder(plan.dest);
+      const prefix = plan.dest === "" ? "" : plan.dest + "/";
+      for (const full of tracked) {
+        if (!full.startsWith(prefix)) continue;
+        const local = full.slice(prefix.length);
+        if (local === "" || !checkRelPath(local).ok) continue;
+        if (entryPaths.some((p) => p === local || p.startsWith(local + "/") || local.startsWith(p + "/"))) continue;
+        const now = lookAt(join(work, ...full.split("/")));
+        if ((now.kind === "file" || now.kind === "link") && now.sha256) deletes.push([local, now.sha256]);
+      }
+      deletes.sort((a, b) => Buffer.compare(Buffer.from(a[0]), Buffer.from(b[0])));
+    }
+    const destAbs = plan.dest === "" ? work : join(work, ...plan.dest.split("/"));
+    const d = lookAt(destAbs);
+    const destKind = d.kind === "dir" ? "dir" : d.kind === "absent" ? null : "file";
+    const limits = await this.env.limits();
+    return { verdicts: out, deletes, destKind, whole: projectedWholeBytes(limits.lastWholeBytes, newBytes), limits };
+  }
+
+  // ---- ledger ----------------------------------------------------------------------------------------------------------
+
+  /** The ledger as it stands at the head: the head's own list, or what this member recorded for exactly that sequence. undefined: not known. */
+  private async currentLedger(): Promise<{ seq: number; pushes: PushEntry[] } | undefined> {
+    const head = await this.env.headLedger();
+    if (Array.isArray(head.pushes)) return { seq: head.seq, pushes: head.pushes };
+    if (head.pushes === null) return { seq: head.seq, pushes: [] };
+    const own = this.env.recordedLedger();
+    return own !== undefined && own.seq === head.seq ? { seq: own.seq, pushes: own.pushes } : undefined;
+  }
+
+  private ledgerFree(ledger: { pushes: PushEntry[] } | undefined): number {
+    return PUSH_LEDGER_MAX - liveEntries(ledger?.pushes ?? [], this.env.now());
+  }
+
+  // ---- prefetch --------------------------------------------------------------------------------------------------------
+
+  private async prefetch(call: Admitted, args: PushCallArgs): Promise<void> {
+    const s = this.session(args, call, true);
+    if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
+    const refs = args.refs ?? [];
+    if (refs.length > 0 && s.prefetch === undefined) {
+      s.phase = "prefetching";
+      s.prefetch = this.fetchChunks(s, refs.map(([name, sha, len]) => ({ name, sha256: sha, len }))).then(
+        () => undefined,
+        (err) => this.env.log(`push: prefetch ${args.pushId}: ${errText(err)}`),
+      ).finally(() => {
+        s.prefetch = undefined;
+      });
+    }
+    await this.reply(call, args, { status: "accepted", phase: s.phase, bytes: s.bytes });
+  }
+
+  private chunkFile(pushId: string, objectId: string): string {
+    return join(pushDir(this.env.gitDir, pushId), "c", objectId);
+  }
+
+  /** Download chunk objects into the host-only staging directory, four to eight at a time; each is checked against its hash and length. Returns the names that could not be had. */
+  private async fetchChunks(s: Session, wanted: Array<{ name: string; sha256: string; len: number }>): Promise<{ missing: string[]; corrupt: string[] }> {
+    const gw = this.env.gateway();
+    const dir = join(pushDir(this.env.gitDir, s.pushId), "c");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const missing: string[] = [];
+    const corrupt: string[] = [];
+    const todo = wanted.filter((w) => {
+      const f = join(dir, w.name.slice(2));
+      try {
+        if (statSync(f).size === w.len && sha256Hex(readFileSync(f)) === w.sha256) return false;
+      } catch {
+        // not staged yet
+      }
+      return true;
+    });
+    let used = 0;
+    for (let i = 0; i < todo.length; i += DOWNLOADS_AT_ONCE) {
+      const group = todo.slice(i, i + DOWNLOADS_AT_ONCE);
+      const minted = await gw.urls(s.pushId, group.map((w) => ({ op: "get" as const, name: w.name })), { timeoutMs: CALL_TIMEOUT_MS });
+      await Promise.all(
+        group.map(async (w, k) => {
+          const item = minted.items[k];
+          if (!item || item.present === true || item.method !== "GET") {
+            missing.push(w.name);
+            return;
+          }
+          let body: Buffer;
+          try {
+            body = await gw.get(item, w.len, { timeoutMs: CALL_TIMEOUT_MS });
+          } catch (err) {
+            if (err instanceof PushGatewayError && err.status === 404 && err.coded) missing.push(w.name);
+            else if (err instanceof PushGatewayError && err.code === "too-big") corrupt.push(w.name);
+            else throw err;
+            return;
+          }
+          if (body.length !== w.len || sha256Hex(body) !== w.sha256) {
+            corrupt.push(w.name);
+            return;
+          }
+          used += body.length;
+          if (used > PREFETCH_CAP_BYTES) throw new PushConflict("no-space", "more than the staging cap of 2 GiB is wanted");
+          const tmp = join(dir, w.name.slice(2) + ".part");
+          writeFileSync(tmp, body, { mode: 0o600 });
+          renameSync(tmp, join(dir, w.name.slice(2)));
+          s.bytes += body.length;
+        }),
+      );
+    }
+    return { missing, corrupt };
+  }
+
+  // ---- apply -----------------------------------------------------------------------------------------------------------
+
+  private async apply(call: Admitted, args: PushCallArgs): Promise<void> {
+    const have = this.sessions.get(args.pushId);
+    if (have?.callerKeyId !== undefined && have.callerKeyId !== call.keyId) return this.reply(call, args, { status: "refused", code: "not-a-caller" });
+    // A push that is being applied, or was published, is answered from what is known.
+    if (have?.published) return this.reply(call, args, { status: "published", seq: have.published.seq, root32: have.published.root32 });
+    if (have?.applying) return this.reply(call, args, { status: "running", phase: have.phase, bytes: have.bytes });
+    // Step 1 and 2: lease, catch up, then the ledger by the pushId of the signed arguments.
+    await this.env.exclusive(() => this.env.catchUp());
+    const hit = await this.ledgerAnswer(args.pushId);
+    if (hit) return this.reply(call, args, hit);
+    const s = this.session(args, call, true);
+    if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
+    s.last = undefined;
+    s.phase = "accepted";
+    s.applying = this.runApply(s, args).catch((err) => this.env.log(`push: apply ${args.pushId}: ${errText(err)}`)).finally(() => {
+      s.applying = undefined;
+    });
+    await this.reply(call, args, { status: "accepted", phase: s.phase, bytes: s.bytes });
+  }
+
+  /** `published` (with seq and root32) for a push the ledger lists, `replayed` for one that has expired, undefined for a miss (or `retry` when the ledger cannot be read). */
+  private async ledgerAnswer(pushId: string): Promise<AnswerBody | undefined> {
+    const ledger = await this.currentLedger();
+    if (ledger === undefined) return { status: "retry", code: "ledger-unknown", retryAfterMs: 2000 };
+    const e = entryOf(pushId, ledger.pushes);
+    if (!e) return undefined;
+    if (e[2] <= this.env.now()) return { status: "refused", code: "replayed" };
+    return { status: "published", seq: e[1], root32: e[3] };
+  }
+
+  private async status(call: Admitted, args: PushCallArgs): Promise<void> {
+    const s = this.sessions.get(args.pushId);
+    if (s && s.callerKeyId !== call.keyId) return this.reply(call, args, { status: "refused", code: "not-a-caller" });
+    if (s?.applying) {
+      const waitMs = Math.max(MIN_WAIT_MS, (args.waitMs ?? 0) - 2000);
+      await Promise.race([s.applying, new Promise((r) => setTimeout(r, waitMs))]);
+    }
+    const now = this.sessions.get(args.pushId);
+    if (now?.published) return this.reply(call, args, { status: "published", seq: now.published.seq, root32: now.published.root32 });
+    if (now?.applying) return this.reply(call, args, { status: "running", phase: now.phase, bytes: now.bytes, ...(this.blockedBy?.reason === "ledger-full" ? { code: "ledger-full" } : {}) });
+    const journal = readJournal(this.env.gitDir, args.pushId);
+    if (journal?.phase === "written") {
+      return this.reply(call, args, { status: "running", phase: "publishing", bytes: 0, ...(this.blockedBy?.reason === "ledger-full" ? { code: "ledger-full" } : {}), ...(this.blockedBy?.reason === "unresolved" ? { code: "unresolved" } : {}) });
+    }
+    if (journal?.phase === "anomaly") return this.reply(call, args, { status: "refused", code: "host-write-anomaly" });
+    if (now?.last && now.last.status !== "published") return this.reply(call, args, { status: now.last.status, ...(now.last.code ? { code: now.last.code } : {}), ...(now.last.extra ?? {}) });
+    // Step 1 and 2 for a push this agent knows nothing of: catch up before saying anything.
+    await this.env.exclusive(() => this.env.catchUp());
+    const hit = await this.ledgerAnswer(args.pushId);
+    if (hit) return this.reply(call, args, hit);
+    await this.reply(call, args, { status: "unknown" });
+  }
+
+  private async abort(call: Admitted, args: PushCallArgs): Promise<void> {
+    const s = this.sessions.get(args.pushId);
+    if (s && s.callerKeyId !== call.keyId) return this.reply(call, args, { status: "refused", code: "not-a-caller" });
+    if (s?.publishing) return this.reply(call, args, { status: "running", phase: "publishing", bytes: s.bytes });
+    const settled = await this.env.exclusive(async (): Promise<AnswerBody | undefined> => {
+      const journal = readJournal(this.env.gitDir, args.pushId);
+      if (journal?.phase === "anomaly") return { status: "refused", code: "host-write-anomaly" };
+      if (journal?.phase === "written") {
+        const outcome = await this.resolveJournal(journal);
+        if (outcome === "published") return { status: "published", seq: journal.seq ?? null, root32: journal.root };
+        if (outcome === "unresolved") return { status: "running", phase: "publishing", bytes: 0, code: "unresolved" };
+        // The head shows it was not published (or it was still waiting to be): the files are put back at the caller's request.
+        if (outcome === "pending") await this.rollback(journal);
+      }
+      this.sessions.delete(args.pushId);
+      purgePush(this.env.gitDir, args.pushId, { journal: journal === undefined });
+      return undefined;
+    });
+    if (settled) return this.reply(call, args, settled);
+    await this.reply(call, args, { status: "aborted" });
+  }
+
+  /** Steps 3 to 13 for one push. Ends in a final state of the session: published, or why not. */
+  private async runApply(s: Session, args: PushCallArgs): Promise<void> {
+    const fail = async (status: string, code: string, extra?: Record<string, unknown>): Promise<void> => {
+      s.last = { status, code, ...(extra ? { extra } : {}) };
+      s.phase = "failed";
+    };
+    // 3. Open.
+    s.phase = "opening";
+    let manifest: Manifest;
+    try {
+      const opened = openManifestDoc(await this.openDoc("manifest", args));
+      manifest = opened.manifest;
+    } catch (err) {
+      const r = docRefusal(err);
+      return fail(r.status, r.code!);
+    }
+    // 4. Authenticate.
+    const v = await this.env.roster();
+    if (v === null) return fail("refused", "roster-stale");
+    const incarnation = (await this.env.incarnation()) ?? "";
+    const now = this.env.now();
+    if (manifest.fleet !== this.env.fleet || manifest.incarnation !== incarnation) return fail("refused", "wrong-fleet");
+    if (manifest.pushId !== args.pushId) return fail("refused", "bad-doc");
+    if (keyIdOfSpub(manifest.callerSpub) !== s.callerKeyId || !callersOfRoster(v).some((c) => c.keyId === s.callerKeyId)) return fail("refused", "not-a-caller");
+    if (now >= manifest.expiresAt) return fail("refused", "expired");
+    const live = liveMembers(v).filter((t) => t.role !== "viewer");
+    const rosterHead = { n: v.head.n, hash: v.head.hash };
+    const recipients = (await this.recipientsOf(args)) ?? [];
+    for (const r of recipients) {
+      if (!live.some((t) => t.device === r.deviceId && t.xpub !== null && keyIdOf(t.xpub) === r.keyId)) return fail("refused", "roster-stale", { rosterHead });
+    }
+    if (!recipients.some((r) => r.deviceId === this.env.member)) return fail("refused", "not-wrapped-for-me");
+    if (ledgerRefuses(this.env.recordedLedger(), manifest.createdAt, now)) return fail("refused", "ledger-broken");
+    s.manifest = manifest;
+    if (args.doc && "ref" in args.doc) s.manifestRef = args.doc.ref;
+    // 5. Validate: limits, the projected whole tree, and room in the ledger (before anything is downloaded or written).
+    const wherever = [...manifest.entries.map((e) => joinDest(manifest.dest, e.path)), ...manifest.deletes.map((d) => joinDest(manifest.dest, d.path))];
+    const nested = this.env.nestedRepos();
+    if (wherever.some((p) => nested.some((n) => p === n || p.startsWith(n + "/")))) return fail("refused", "invalid-path");
+    if (this.env.foldsCase() && findFoldCollisions(wherever).length > 0) return fail("refused", "invalid-path");
+    const newBytes = manifest.entries.reduce((n, e) => n + (e.kind === "f" ? e.size : 0), 0);
+    const limits = await this.env.limits();
+    if (!wholeFits(projectedWholeBytes(limits.lastWholeBytes, newBytes), limits.chunkedLimit)) return fail("refused", "snapshot-too-big", { projected: { wholeBytes: projectedWholeBytes(limits.lastWholeBytes, newBytes), limit: limits.chunkedLimit } });
+    const ledger = await this.currentLedger();
+    if (ledger === undefined) return fail("retry", "ledger-unknown", { retryAfterMs: 2000 });
+    const ref = refOf(manifest);
+    try {
+      carryPushes(ledger.pushes, [[ref.id, ledger.seq + 1, ref.exp, ref.root]], now);
+    } catch (err) {
+      if (err instanceof LedgerFullError) return fail("refused", "ledger-full");
+      return fail("refused", "internal");
+    }
+    // 6. Download what is not staged, and check it.
+    s.phase = "downloading";
+    const needed = manifest.chunks.map((c) => ({ name: "c-" + c.objectId, sha256: c.cipherSha256, len: c.cipherLen }));
+    let got: { missing: string[]; corrupt: string[] };
+    try {
+      got = await this.fetchChunks(s, needed);
+    } catch (err) {
+      if (err instanceof PushConflict) return fail("refused", err.code);
+      this.env.log(`push: download ${args.pushId}: ${errText(err)}`);
+      return fail("retry", "download-failed", { retryAfterMs: 3000 });
+    }
+    if (got.missing.length > 0) return fail("refused", "chunk-missing", { names: got.missing });
+    if (got.corrupt.length > 0) return fail("refused", "chunk-corrupt", { names: got.corrupt });
+    // 7. Stage into the host-only directory.
+    s.phase = "staging";
+    const crossFs = !sameFilesystem(this.env.gitDir, this.env.work);
+    const total = manifest.entries.reduce((n, e) => n + e.size, 0);
+    const free = freeBytes(this.env.gitDir);
+    if (free !== undefined && free < 2 * total) return fail("refused", "no-space");
+    let staged: Array<{ entry: Manifest["entries"][number]; name: string; id: { dev: number; ino: number } }>;
+    try {
+      staged = this.stage(s.pushId, manifest);
+    } catch (err) {
+      if (err instanceof PushConflict) return fail("refused", err.code === "conflict" ? "chunk-corrupt" : err.code);
+      if (err instanceof Error && /chunk/.test(err.message)) return fail("refused", "chunk-corrupt");
+      throw err;
+    }
+    this.env.hooks?.afterStage?.();
+    // 8 to 13 are one step of the member's life: a round, a catch-up and this do not interleave.
+    await this.env.exclusive(() => this.commit(s, manifest, staged, crossFs, fail));
+  }
+
+  private async recipientsOf(args: PushCallArgs): Promise<Array<{ deviceId: string; keyId: string }> | undefined> {
+    try {
+      const incarnation = (await this.env.incarnation()) ?? "";
+      return openEnvelope(await this.docBytes(args), { kind: "manifest", fleet: this.env.fleet, incarnation, pushId: args.pushId, deviceId: this.env.member, secrets: this.env.keys().xSecrets }).recipients;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private stage(pushId: string, manifest: Manifest): Array<{ entry: Manifest["entries"][number]; name: string; id: { dev: number; ino: number } }> {
+    const cache = new Map<number, Buffer>();
+    const chunk = (index: number): Buffer => {
+      const hit = cache.get(index);
+      if (hit) return hit;
+      const row = manifest.chunks[index]!;
+      const plain = decodeChunk({
+        object: readFileSync(this.chunkFile(pushId, row.objectId)),
+        objectId: row.objectId,
+        codec: row.codec,
+        chunkKey: Buffer.from(row.chunkKey, "base64url"),
+        plainLen: row.plainLen,
+        plainSha256: row.plainSha256,
+        cipherSha256: row.cipherSha256,
+      });
+      cache.clear();
+      cache.set(index, plain);
+      return plain;
+    };
+    const out: Array<{ entry: Manifest["entries"][number]; name: string; id: { dev: number; ino: number } }> = [];
+    manifest.entries.forEach((entry, n) => {
+      const st = entry.kind === "f" ? stageFile(this.env.gitDir, pushId, n, entry, chunk) : stageLink(this.env.gitDir, pushId, n, entry.target!);
+      out.push({ entry, name: st.name, id: st.id });
+    });
+    return out;
+  }
+
+  /** Steps 8 to 13, under the exclusive lock of the member. */
+  private async commit(
+    s: Session,
+    manifest: Manifest,
+    staged: Array<{ entry: Manifest["entries"][number]; name: string; id: { dev: number; ino: number } }>,
+    crossFs: boolean,
+    fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>,
+  ): Promise<void> {
+    const { work, gitDir } = this.env;
+    // The lease is the member's to hold when files are written: a member that has lost it writes nothing.
+    if (!this.env.isPrimary()) return fail("refused", "not-primary");
+    s.phase = "checking";
+    // The head may have moved while chunks came down: the member catches up again before it looks at the files (the pull takes the apply lock itself).
+    const builtOn = await this.env.catchUp();
+    // 8. If-match, hashing now, and what is there is recorded.
+    const items: JournalItem[] = [];
+    const conflicts: string[] = [];
+    let backups = 0;
+    for (const { entry, name, id } of staged) {
+      const rel = joinDest(manifest.dest, entry.path);
+      const now = lookAt(join(work, ...rel.split("/")));
+      if (!matches(now, entry.ifMatch)) {
+        conflicts.push(entry.path);
+        continue;
+      }
+      if ((now.kind === "dir" || now.kind === "other") && !manifest.force) {
+        conflicts.push(entry.path);
+        continue;
+      }
+      items.push({
+        rel,
+        kind: entry.kind,
+        newSha256: entry.kind === "f" ? entry.sha256 : sha256Hex(entry.target!),
+        target: entry.target,
+        mode: entry.kind === "f" ? fileModeFor(entry.mode, now.kind === "file" ? now.mode : undefined) : null,
+        backup: now.kind === "absent" ? null : "b" + backups++,
+        staged: name,
+        old: now.kind === "absent" ? null : now.id!,
+        stagedId: id,
+        ...(now.kind === "dir" ? { oldWasDir: true } : {}),
+      });
+    }
+    for (const d of manifest.deletes) {
+      const rel = joinDest(manifest.dest, d.path);
+      const now = lookAt(join(work, ...rel.split("/")));
+      if (now.kind === "absent") {
+        if (d.ifMatch === "" || d.ifMatch === null) continue;
+        conflicts.push(d.path);
+        continue;
+      }
+      if (!matches(now, d.ifMatch) || now.kind === "dir" || now.kind === "other") {
+        conflicts.push(d.path);
+        continue;
+      }
+      items.push({ rel, kind: "x", newSha256: null, target: null, mode: null, backup: "b" + backups++, staged: null, old: now.id!, stagedId: null });
+    }
+    if (conflicts.length > 0) {
+      purgePush(gitDir, s.pushId);
+      return fail("refused", "conflict", { paths: conflicts.slice(0, 200) });
+    }
+    const pre = await this.env.treeNow();
+    const prePaths = await this.env.treePaths(pre);
+    const ref = refOf(manifest);
+    const journal: Journal = {
+      v: 1,
+      pushId: s.pushId,
+      phase: "writing",
+      exp: ref.exp,
+      root: ref.root,
+      publisher: this.env.keys().xpub,
+      builtOn,
+      docs: [s.manifestRef, s.planRef].filter((d): d is string => d !== undefined),
+      items: orderItems(items),
+      startedAt: this.env.now(),
+    };
+    // The ledger has room for this push, checked again before the first byte is written.
+    const ledger = await this.currentLedger();
+    try {
+      carryPushes(ledger?.pushes ?? [], [[ref.id, (ledger?.seq ?? 0) + 1, ref.exp, ref.root]], this.env.now());
+    } catch (err) {
+      purgePush(gitDir, s.pushId);
+      return fail("refused", err instanceof LedgerFullError ? "ledger-full" : "internal");
+    }
+    // 9. Journal (fsynced), then 10. write.
+    writeJournal(gitDir, journal);
+    s.phase = "writing";
+    try {
+      writeItems({ work, gitDir, journal, crossFs, ...(this.env.hooks?.beforeItem ? { beforeItem: this.env.hooks.beforeItem } : {}) });
+      fsyncDirs(work, journal.items);
+    } catch (err) {
+      if (err instanceof HostWriteAnomaly) {
+        journal.phase = "anomaly";
+        journal.note = err.message;
+        writeJournal(gitDir, journal);
+        this.blockedBy = { reason: "host-write-anomaly", detail: err.message, pushId: s.pushId };
+        this.env.log(`push: ${s.pushId}: host write anomaly: ${err.message}; nothing was purged and rounds are held`);
+        return fail("refused", "host-write-anomaly");
+      }
+      await this.rollback(journal);
+      if (err instanceof PushConflict) return fail("refused", err.code === "conflict" ? "invalid-path" : err.code);
+      if (err instanceof Error && (err as { code?: string }).code === "ENOSPC") return fail("refused", "no-space");
+      return fail("refused", err instanceof Error && /outside|escape|resolves/.test(err.message) ? "invalid-path" : "internal");
+    }
+    journal.phase = "written";
+    writeJournal(gitDir, journal);
+    this.env.hooks?.afterWrite?.();
+    // 11. The replication check: what the snapshot will hold is what was pushed.
+    s.phase = "checking-tree";
+    const problem = await this.replicationProblem(manifest, journal, pre, prePaths);
+    if (problem) {
+      await this.rollback(journal);
+      return fail("refused", problem.code, { paths: problem.paths.slice(0, 200) });
+    }
+    // 12. Publish.
+    s.phase = "publishing";
+    await this.publishPush(s, journal, fail);
+  }
+
+  private async replicationProblem(manifest: Manifest, journal: Journal, preTree: string, prePaths: Set<string>): Promise<{ code: string; paths: string[] } | undefined> {
+    const tree = await this.env.treeNow();
+    const paths = await this.env.treePaths(tree);
+    const written = journal.items.filter((i) => i.kind !== "x").map((i) => i.rel);
+    const missing = written.filter((p) => !paths.has(p));
+    if (missing.length > 0) return { code: "ignored-after-write", paths: missing };
+    const secret = new Set(await this.env.secretsIn(tree));
+    const hit = written.filter((p) => secret.has(p));
+    if (hit.length > 0) return { code: "secret-kept", paths: hit };
+    const kept = journal.items.filter((i) => i.kind === "x").map((i) => i.rel).filter((p) => paths.has(p));
+    if (kept.length > 0) return { code: "ignored-after-write", paths: kept };
+    // Paths outside the push that were in the tree before, still exist on disk, and are not in the tree now: newly ignored (a pushed .gitignore).
+    const touched = new Set(journal.items.map((i) => i.rel));
+    const left: string[] = [];
+    for (const p of prePaths) {
+      if (paths.has(p) || touched.has(p)) continue;
+      if (existsPath(this.env.work, p)) left.push(p);
+    }
+    void preTree;
+    void manifest;
+    if (left.length > 0) return { code: "tree-changed-outside-push", paths: left };
+    return undefined;
+  }
+
+  // ---- publishing and what comes of it ----------------------------------------------------------------------------------
+
+  /** Refs of every journal waiting to be published: they ride on every publish of the space until one lands. */
+  writtenRefs(): PushRef[] {
+    return listJournals(this.env.gitDir).journals.filter((j) => j.phase === "written").map((j) => ({ id: j.pushId, exp: j.exp, root: j.root }));
+  }
+
+  private async publishPush(s: Session, journal: Journal, fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>): Promise<void> {
+    s.publishing = true;
+    try {
+      const refs = this.writtenRefs();
+      let result: PublishResult;
+      try {
+        result = await this.env.publish(refs);
+      } catch (err) {
+        return await this.afterFailedPublish(s, journal, err, fail);
+      }
+      await this.finalize(journal, result.seq, s);
+    } finally {
+      s.publishing = false;
+    }
+  }
+
+  private async afterFailedPublish(s: Session, journal: Journal, err: unknown, fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>): Promise<void> {
+    if (err instanceof PublishPostponed) {
+      // Transient: the files stay written, and the next round (or this one's retry) publishes them. No rollback.
+      s.last = { status: "running", code: "postponed" };
+      this.env.log(`push: ${s.pushId}: the publish was left for the next round (${err.message})`);
+      return;
+    }
+    if (err instanceof PublishFencedError) {
+      await this.rollback(journal);
+      return fail("retry", "fenced");
+    }
+    if (err instanceof SnapshotTooBigError) {
+      await this.rollback(journal);
+      return fail("refused", "snapshot-too-big", err.sizes ? { projected: { wholeBytes: err.sizes.bytes, limit: err.sizes.limit } } : undefined);
+    }
+    if (err instanceof LedgerFullError) {
+      this.blockedBy = { reason: "ledger-full", detail: err.message, pushId: s.pushId };
+      s.last = { status: "running", code: "ledger-full" };
+      return;
+    }
+    // Ambiguous (a transport error, a timeout, a 5xx including head-write-failed), or anything unnamed: resolve it, never roll back blind.
+    this.env.log(`push: ${s.pushId}: the publish ended in doubt (${err instanceof PublishAmbiguousError ? err.message : errText(err)}); resolving`);
+    const outcome = await this.resolveJournal(journal);
+    if (outcome === "published") return;
+    if (outcome === "rolled-back") return fail("retry", "head-moved");
+    if (outcome === "unresolved") {
+      s.last = { status: "running", code: "unresolved" };
+      return;
+    }
+    // The head has not moved: the publish did not land. It is tried again, once, here (and by the next round if that fails too).
+    try {
+      const again = await this.env.publish(this.writtenRefs());
+      await this.finalize(journal, again.seq, s);
+    } catch (second) {
+      if (second instanceof PublishFencedError) {
+        await this.rollback(journal);
+        return fail("retry", "fenced");
+      }
+      s.last = { status: "running", code: "postponed" };
+    }
+  }
+
+  /** The push is in the fleet: the journal is settled, staging and backups go, and the documents are deleted. */
+  private async finalize(journal: Journal, seq: number, s?: Session): Promise<void> {
+    const { gitDir } = this.env;
+    purgePush(gitDir, journal.pushId, { journal: true });
+    if (this.blockedBy?.pushId === journal.pushId) this.blockedBy = undefined;
+    if (s) {
+      s.published = { seq, root32: journal.root };
+      s.phase = "published";
+    }
+    if (journal.docs.length > 0) {
+      await this.env.gateway().del(journal.docs.slice(0, 16), { timeoutMs: CALL_TIMEOUT_MS }).catch((err) => this.env.log(`push: the documents of ${journal.pushId} were not deleted (${errText(err)}); the bucket's lifecycle will`));
+    }
+  }
+
+  private async rollback(journal: Journal): Promise<void> {
+    const { gitDir, work } = this.env;
+    const result = rollbackItems(gitDir, work, journal);
+    if (result.kept.length > 0) this.env.log(`push: ${journal.pushId}: left ${result.kept.length} path(s) that were changed after the push wrote them`);
+    journal.phase = "rolled-back";
+    writeJournal(gitDir, journal);
+    purgePush(gitDir, journal.pushId, { journal: true });
+  }
+
+  /**
+   * Where a `written` journal stands (design §2.9.3 step 12, ambiguous row, and step 13): the head is asked, and its ledger.
+   *  - published: the head's ledger lists the push at a sequence this member published: finalized;
+   *  - rolled-back: the head moved without it (or another member published the entry): the files are put back;
+   *  - pending: the head has not moved past the one the push was built on: it did not land, the publish is tried again;
+   *  - unresolved: it cannot be told (the fleet cannot be reached, the metadata cannot be opened): the journal stays, rounds are held.
+   */
+  async resolveJournal(journal: Journal): Promise<"published" | "rolled-back" | "pending" | "unresolved"> {
+    let head: Awaited<ReturnType<PushEnv["headLedger"]>>;
+    try {
+      head = await this.env.headLedger();
+    } catch (err) {
+      this.blockedBy = { reason: "unresolved", detail: errText(err), pushId: journal.pushId };
+      return "unresolved";
+    }
+    const entry = Array.isArray(head.pushes) ? entryOf(journal.pushId, head.pushes) : undefined;
+    if (entry) {
+      const sender = await this.env.publisherOf(entry[1]).catch(() => undefined);
+      if (sender === undefined) {
+        this.blockedBy = { reason: "unresolved", detail: "who published snapshot " + entry[1] + " cannot be told", pushId: journal.pushId };
+        return "unresolved";
+      }
+      if (sender === journal.publisher) {
+        journal.phase = "published";
+        journal.seq = entry[1];
+        await this.finalize(journal, entry[1], this.sessions.get(journal.pushId));
+        return "published";
+      }
+      // Another member published it: replication delivers the files, ours are put back.
+      await this.rollback(journal);
+      return "rolled-back";
+    }
+    if (head.pushes === undefined) {
+      this.blockedBy = { reason: "unresolved", detail: "the head's ledger cannot be opened", pushId: journal.pushId };
+      return "unresolved";
+    }
+    // The head's list does not have it. Moved past what the push was built on, or not?
+    if (head.seq > journal.builtOn) {
+      await this.rollback(journal);
+      return "rolled-back";
+    }
+    if (this.blockedBy?.pushId === journal.pushId && this.blockedBy.reason === "unresolved") this.blockedBy = undefined;
+    return "pending";
+  }
+
+  // ---- the rounds ----------------------------------------------------------------------------------------------------------
+
+  /** At the agent's start: every journal is looked at, and a space with one that is not resolved holds its rounds. */
+  async recover(): Promise<void> {
+    this.recovered = true;
+    await this.env.exclusive(() => this.beforeRound());
+  }
+
+  /**
+   * Called at the start of every round of the space, whatever it is. Resolves the journals: `writing` is rolled back, `written` is resolved (or kept, its
+   * entry riding the next publish), `published` and `rolled-back` are purged. Returns why the round must not run, if it must not.
+   */
+  async beforeRound(): Promise<PushBlock | undefined> {
+    if (!this.recovered) this.recovered = true;
+    const { journals, unreadable } = listJournals(this.env.gitDir);
+    if (unreadable.length > 0) {
+      this.blockedBy = { reason: "journal-unreadable", detail: "the journal of push " + unreadable[0] + " cannot be read", pushId: unreadable[0]! };
+      return this.blockedBy;
+    }
+    let block: PushBlock | undefined;
+    for (const journal of journals) {
+      if (this.sessions.get(journal.pushId)?.publishing) continue;
+      if (journal.phase === "anomaly") {
+        block = { reason: "host-write-anomaly", detail: journal.note ?? "a host write anomaly", pushId: journal.pushId };
+        continue;
+      }
+      if (journal.phase === "published" || journal.phase === "rolled-back") {
+        purgePush(this.env.gitDir, journal.pushId, { journal: true });
+        continue;
+      }
+      if (journal.phase === "writing") {
+        await this.rollback(journal);
+        continue;
+      }
+      const outcome = await this.resolveJournal(journal);
+      if (outcome === "unresolved") block = this.blockedBy;
+    }
+    if (block === undefined && (this.blockedBy?.reason === "unresolved" || this.blockedBy?.reason === "journal-unreadable" || this.blockedBy?.reason === "host-write-anomaly")) this.blockedBy = undefined;
+    if (block === undefined && this.blockedBy?.reason === "ledger-full" && !listJournals(this.env.gitDir).journals.some((j) => j.pushId === this.blockedBy!.pushId && j.phase === "written")) this.blockedBy = undefined;
+    return block ?? this.blockedBy;
+  }
+
+  /** A round publish that carried the refs of written journals has landed at `seq`: they are in the fleet. */
+  async afterRoundPublish(result: Pick<PublishResult, "seq">, refs: readonly PushRef[]): Promise<void> {
+    for (const ref of refs) {
+      const journal = readJournal(this.env.gitDir, ref.id);
+      if (!journal || journal.phase !== "written") continue;
+      journal.phase = "published";
+      journal.seq = result.seq;
+      await this.finalize(journal, result.seq, this.sessions.get(ref.id));
+    }
+  }
+
+  /** A round publish that carried written entries and was refused because the ledger is full: the pushed files stay, the space holds its rounds. */
+  noteRoundLedgerFull(err: LedgerFullError, refs: readonly PushRef[]): void {
+    this.blockedBy = { reason: "ledger-full", detail: err.message, ...(refs[0] ? { pushId: refs[0].id } : {}) };
+  }
+}
+
+// ---- small helpers -------------------------------------------------------------------------------------------------------------
+
+function refOf(m: Manifest): PushRef {
+  return { id: m.pushId, exp: m.expiresAt, root: m.rootHash.slice(0, 32) };
+}
+
+function keyIdOfSpub(spubB64u: string): string {
+  return createHash("sha256").update(Buffer.from(spubB64u, "base64url")).digest().subarray(0, 16).toString("base64url").slice(0, 22);
+}
+
+function errText(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, 300);
+}
+
+function docRefusal(err: unknown): AnswerBody & { code: string } {
+  if (err instanceof EnvelopeError) return { status: "refused", code: err.code === "not-wrapped-for-me" ? "not-wrapped-for-me" : "bad-doc" };
+  if (err instanceof FormatError) return { status: "refused", code: err.code === "bad-signature" ? "bad-signature" : "bad-doc" };
+  if (err instanceof PushGatewayError) return { status: "refused", code: err.status === 404 ? "chunk-missing" : "bad-doc" };
+  return { status: "refused", code: "bad-doc" };
+}
+
+function existsPath(work: string, rel: string): boolean {
+  try {
+    lstatSync(join(work, ...rel.split("/")));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Flush the directories a push touched, so the renames are on disk before the journal says `written`. */
+function fsyncDirs(work: string, items: readonly JournalItem[]): void {
+  const dirs = new Set<string>();
+  for (const i of items) dirs.add(dirname(join(work, ...i.rel.split("/"))));
+  for (const d of dirs) {
+    try {
+      const fd = openSync(d, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      // A platform that cannot flush a directory (Windows) relies on the journal's own flush.
+    }
+  }
+}
+

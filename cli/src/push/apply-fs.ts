@@ -46,6 +46,8 @@ export interface Journal {
   root: string;
   /** The member's own X25519 public key (base64): the identity a snapshot's `senderPublicKey` is compared with when a crash is resolved. */
   publisher: string;
+  /** The head's sequence the files were written on top of: a head past it that does not list the push has moved without it. */
+  builtOn: number;
   /** The `d-` documents to delete once the push is published. */
   docs: string[];
   items: JournalItem[];
