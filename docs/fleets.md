@@ -1028,6 +1028,20 @@ prime fleets push acme ./site site --delete --dry-run   # what a mirror would do
 - Never read, anywhere: `~/.prime`, `~/.ssh`, `~/.gnupg`. `PRIME_FLEET_PUSH=off` turns push off
   on this machine.
 
+When a push is refused it says why and what to do. The usual ones:
+
+| Message | Meaning |
+|---|---|
+| push is turned off on this gateway | the operator has not turned push on (`FLEET_PUSH` in the gateway's settings) |
+| `<member>` does not offer push yet (it may still be starting) | a member of the fleet runs a prime without push, or has only just started: wait a minute, or `prime update` on it |
+| the gateway does not support push yet | an older gateway: ask its operator to deploy a release with push |
+| this machine's caller key is not a caller of `<fleet>` | the owner adds it: `prime fleets roster add-caller` (or an invite with `--caller`) |
+| a viewer of the fleet cannot push | a viewer's key is read-only |
+| `<member>`'s record of recent pushes was lost | pushes made just before are refused until it clears (within a day) |
+| `<member>` is busy with other pushes | all of the primary's places are taken; the message says when one frees up |
+| outside the push roots / in a sensitive directory | the source must be under the directory `prime serve` was started in, or a `--push-root` |
+| unauthenticated answer | an answer that the member's key does not vouch for is never believed; a member that has only just started is asked again, and anything else stops the push |
+
 `prime serve acme` (or `prime serve fleet:acme`, next to any devices) serves the fleet's own tools as `<fleet>__<tool>`
 and also offers the same as the tool `<fleet>__push` (`src`, `dest`, `delete`, `dry_run`,
 `exclude`, `force`, `resume`, `wait_s`). It reads from the machine that runs `prime serve`, and only inside the
