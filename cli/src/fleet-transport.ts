@@ -259,12 +259,15 @@ export class SnapshotTooBigError extends PublishError {
  */
 export class PublishAmbiguousError extends PublishError {
   readonly outcome = "ambiguous" as const;
+  /** How long the gateway asked to wait before trying again (`retry-after`), when it said. */
+  readonly retryAfterMs: number | undefined;
   constructor(
     message: string,
-    options?: { cause?: unknown },
+    options?: { cause?: unknown; retryAfterMs?: number },
   ) {
-    super(message, options);
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "PublishAmbiguousError";
+    this.retryAfterMs = options?.retryAfterMs;
   }
 }
 
@@ -633,7 +636,7 @@ export async function putSnapshot(
   fleet: string,
   manifest: FleetManifest,
   pack: Buffer,
-): Promise<{ ok: boolean; seq?: number; manifestKey?: string; error?: string; status?: number; missing?: string[]; chunks?: false }> {
+): Promise<{ ok: boolean; seq?: number; manifestKey?: string; error?: string; status?: number; missing?: string[]; chunks?: false; retryAfterMs?: number }> {
   const manifestBytes = Buffer.from(JSON.stringify(manifest), "utf8");
   const header = Buffer.alloc(4);
   header.writeUInt32BE(manifestBytes.length, 0);
@@ -649,7 +652,9 @@ export async function putSnapshot(
   if (!res.ok) {
     // A gateway that takes pieces says which of them it does not have (a refused publish took them with it), and when a member cannot read them.
     const missing = Array.isArray(result.missing) ? result.missing.filter((h): h is string => typeof h === "string" && /^[0-9a-f]{64}$/.test(h)) : [];
-    return { ok: false, error: result.error ?? ("status " + res.status), status: res.status, ...(missing.length > 0 ? { missing } : {}), ...(result.chunks === false ? { chunks: false as const } : {}) };
+    // What the gateway asked for with `retry-after` (seconds), for a failure that may be tried again.
+    const wait = Number(res.headers.get("retry-after"));
+    return { ok: false, error: result.error ?? ("status " + res.status), status: res.status, ...(missing.length > 0 ? { missing } : {}), ...(result.chunks === false ? { chunks: false as const } : {}), ...(Number.isFinite(wait) && wait > 0 ? { retryAfterMs: Math.round(wait * 1000) } : {}) };
   }
   return { ok: true, seq: result.seq, manifestKey: result.manifestKey };
 }

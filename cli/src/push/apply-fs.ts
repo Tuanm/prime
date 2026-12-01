@@ -9,14 +9,18 @@
 //   <gitDir>/push/<pushId>/b/<n>        what a write moved out of the way
 
 import { createHash, randomBytes } from "node:crypto";
-import { constants, chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, statfsSync, symlinkSync, unlinkSync, writeSync } from "node:fs";
+import { constants, chmodSync, closeSync, copyFileSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, statfsSync, symlinkSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 
 import { writeFileAtomic } from "../atomic-write.ts";
 import { sha256Hex, type ManifestEntry } from "./format.ts";
-import { ensureDirChain, verifyDirChain } from "./paths.ts";
+import { PathError, ensureDirChain, inspectDirChain, verifyDirChain, type DirIdentity } from "./paths.ts";
 
-export type Phase = "writing" | "written" | "published" | "rolled-back" | "anomaly";
+/**
+ * `rolling-back` is written before the first undo: a journal in it is one whose rollback was started and may not have ended, so recovery runs the
+ * rollback again (it is safe to repeat) and never takes the push for one that is waiting to be published.
+ */
+export type Phase = "writing" | "written" | "rolling-back" | "published" | "rolled-back" | "anomaly";
 
 /** One path a push changes. `rel` is relative to the work tree (the push's `dest` joined on). */
 export interface JournalItem {
@@ -212,8 +216,21 @@ export function lookAt(abs: string): Existing {
   if (st.isDirectory()) return { kind: "dir", id };
   if (!st.isFile()) return { kind: "other", id };
   const hash = createHash("sha256");
-  const fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // O_NONBLOCK: a file the space swapped for a named pipe between the lstat and the open must not hang the agent (the open of a pipe with no writer
+  // never returns otherwise); what was opened is looked at again with fstat and must be the regular file the lstat saw.
+  let fd: number;
   try {
+    fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    // Gone, or turned into a link, between the lstat and the open: it is not the file that was looked at.
+    if (code === "ENOENT" || code === "ENOTDIR") return { kind: "absent" };
+    if (code === "ELOOP" || code === "ENXIO") return { kind: "other", id };
+    throw err;
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || Number(opened.dev) !== id.dev || Number(opened.ino) !== id.ino) return { kind: "other", id };
     const buf = Buffer.alloc(1024 * 1024);
     for (;;) {
       const n = readSync(fd, buf, 0, buf.length, null);
@@ -243,6 +260,9 @@ export interface WriteContext {
   crossFs: boolean;
   /** Called before each item (tests make the space move a directory here). */
   beforeItem?: (item: JournalItem) => void;
+  /** Called immediately before the parent chain is looked at for the rename of an item, and immediately after the rename (tests make the space swap a parent here). */
+  beforeRename?: (item: JournalItem) => void;
+  afterRename?: (item: JournalItem) => void;
 }
 
 const abs = (work: string, rel: string): string => join(work, ...rel.split("/"));
@@ -273,8 +293,11 @@ export function writeItems(ctx: WriteContext): void {
     ctx.beforeItem?.(item);
     const target = abs(work, item.rel);
     if (item.kind === "x") {
-      verifyDirChain(work, item.rel);
+      ctx.beforeRename?.(item);
+      const chainX = verifyDirChain(work, item.rel);
       moveAside(ctx, item, target);
+      ctx.afterRename?.(item);
+      checkChainAfter(work, item, chainX);
       continue;
     }
     const chain = ensureDirChain(work, item.rel);
@@ -302,10 +325,14 @@ export function writeItems(ctx: WriteContext): void {
     }
     if (item.kind === "f" && !ctx.crossFs) chmodSync(staged, item.mode ?? 0o644);
     // Immediately before the rename: the whole chain again, identity included.
+    ctx.beforeRename?.(item);
     verifyDirChain(work, item.rel, chain);
     moveAside(ctx, item, target);
     verifyDirChain(work, item.rel, chain);
     renameSync(source, target);
+    ctx.afterRename?.(item);
+    // And after it: a parent swapped for a link in the moment between the check and the rename puts the right inode in the wrong place.
+    checkChainAfter(work, item, chain);
     // After it: the target must be the staged inode (a temp has its own, taken now).
     const now = lookAt(target);
     const expected = ctx.crossFs ? undefined : item.stagedId;
@@ -325,6 +352,16 @@ export function writeItems(ctx: WriteContext): void {
   }
 }
 
+/** The parent chain after a rename: the very directories that were checked before it. Anything else means the file may have gone somewhere else. */
+function checkChainAfter(work: string, item: JournalItem, chain: readonly DirIdentity[]): void {
+  try {
+    verifyDirChain(work, item.rel, chain);
+  } catch (err) {
+    if (err instanceof PathError) throw new HostWriteAnomaly(`${item.rel}: a parent directory was replaced during the rename (${err.message})`);
+    throw err;
+  }
+}
+
 /** Move what is at the target (if anything) into b/, and check the inode that went there is the one recorded. */
 function moveAside(ctx: WriteContext, item: JournalItem, target: string): void {
   const now = lookAt(target);
@@ -335,9 +372,17 @@ function moveAside(ctx: WriteContext, item: JournalItem, target: string): void {
   if (item.old === null || !sameId(now.id, item.old)) throw new HostWriteAnomaly(`${item.rel} is not the file that was checked: it was replaced since`);
   if (item.backup === null) throw new HostWriteAnomaly(`${item.rel} exists and has no backup recorded`);
   const to = backupPath(ctx.gitDir, ctx.journal.pushId, item.backup);
-  if (ctx.crossFs && now.kind === "file") {
-    copyFileSync(target, to, constants.COPYFILE_EXCL);
-    if (lookAt(to).sha256 !== now.sha256) throw new HostWriteAnomaly(`${item.rel}: the backup is not a copy of what was there`);
+  if (ctx.crossFs) {
+    // The backup is on another file system: it is a copy, and a rename never crosses. A directory cannot be copied this way and is refused.
+    if (now.kind === "file") {
+      copyFileSync(target, to, constants.COPYFILE_EXCL);
+      if (lookAt(to).sha256 !== now.sha256) throw new HostWriteAnomaly(`${item.rel}: the backup is not a copy of what was there`);
+    } else if (now.kind === "link") {
+      symlinkSync(readlinkSync(target), to);
+      if (lookAt(to).sha256 !== now.sha256) throw new HostWriteAnomaly(`${item.rel}: the backup is not a copy of what was there`);
+    } else {
+      throw new PushConflict("conflict", `${item.rel} is a directory, which cannot be kept aside across file systems`, [item.rel]);
+    }
     if (item.kind === "x") unlinkSync(target);
     return;
   }
@@ -348,18 +393,96 @@ function moveAside(ctx: WriteContext, item: JournalItem, target: string): void {
 
 // ---- rollback --------------------------------------------------------------------------------------
 
+export interface RollbackOptions {
+  /** The backups are on another file system than the work tree: they are put back by copy and rename, never by a rename across devices. */
+  crossFs?: boolean;
+  /** Tests: called after the parents of an item were looked at, before it is touched. */
+  beforeItem?: (item: JournalItem) => void;
+}
+
+/** Put a backup back at `target`, replacing what is there. The parent chain is looked at again right before the rename. */
+function restoreBackup(backup: string, target: string, verify: () => void, crossFs: boolean, replacing: boolean): void {
+  verify();
+  const st = lstatSync(backup);
+  if (st.isDirectory()) {
+    // A directory that was moved aside is put back by rename on the same device; what the push put in its place is removed first.
+    if (replacing) unlinkSync(target);
+    renameSync(backup, target);
+    return;
+  }
+  if (!crossFs) {
+    try {
+      renameSync(backup, target);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
+    }
+  }
+  // Another device: a temp of a random name is made O_EXCL in the verified directory, then renamed over the target (which is replaced in one step).
+  const temp = join(dirname(target), ".prime-push-" + randomBytes(8).toString("hex"));
+  if (st.isSymbolicLink()) {
+    symlinkSync(readlinkSync(backup), temp);
+  } else {
+    const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, st.mode & 0o777);
+    try {
+      const content = readFileSync(backup);
+      let at = 0;
+      while (at < content.length) at += writeSync(fd, content, at, content.length - at);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  }
+  try {
+    verify();
+    renameSync(temp, target);
+  } catch (err) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // gone
+    }
+    throw err;
+  }
+}
+
 /**
  * Undo a push from whatever state it stopped in, item by item in reverse. A file this push wrote is removed or put back only if it still has
  * the content this push gave it: anything else at that path is somebody's later work and is left alone. A deletion is undone only if the path
  * is still empty. Safe to run again after a crash in the middle of it.
+ *
+ * The work tree is the space's: before anything is removed or renamed for an item, every parent directory is looked at (not a link, inside the real
+ * work tree) and looked at again right before the operation. A parent that is a link or is gone while a backup waits throws `HostWriteAnomaly`
+ * and nothing more is touched: the space has pointed the host somewhere else, and an operator decides.
  */
-export function rollbackItems(gitDir: string, work: string, journal: Journal): { restored: number; kept: string[] } {
+export function rollbackItems(gitDir: string, work: string, journal: Journal, options: RollbackOptions = {}): { restored: number; kept: string[] } {
   let restored = 0;
   const kept: string[] = [];
+  const crossFs = options.crossFs === true;
   for (const item of [...journal.items].reverse()) {
     const target = abs(work, item.rel);
     const backup = item.backup !== null ? backupPath(gitDir, journal.pushId, item.backup) : undefined;
     const hasBackup = backup !== undefined && existsSync(backup);
+    let parents: { chain: DirIdentity[]; missing: number };
+    try {
+      parents = inspectDirChain(work, item.rel);
+    } catch (err) {
+      if (err instanceof PathError) throw new HostWriteAnomaly(`${item.rel}: not undone, a parent directory is not a directory of the work tree any more (${err.message})`);
+      throw err;
+    }
+    if (parents.missing > 0) {
+      if (hasBackup) throw new HostWriteAnomaly(`${item.rel}: not undone, a parent directory is gone and the original is kept aside`);
+      continue;
+    }
+    const verify = (): void => {
+      try {
+        verifyDirChain(work, item.rel, parents.chain);
+      } catch (err) {
+        if (err instanceof PathError) throw new HostWriteAnomaly(`${item.rel}: not undone, a parent directory was replaced meanwhile (${err.message})`);
+        throw err;
+      }
+    };
+    options.beforeItem?.(item);
     let now: Existing;
     try {
       now = lookAt(target);
@@ -367,9 +490,11 @@ export function rollbackItems(gitDir: string, work: string, journal: Journal): {
       kept.push(item.rel);
       continue;
     }
+    // The original, untouched (the write had not reached this item): there is nothing to undo.
+    if (item.old !== null && sameId(now.id, item.old)) continue;
     if (item.kind === "x") {
       if (hasBackup && now.kind === "absent") {
-        renameSync(backup!, target);
+        restoreBackup(backup!, target, verify, crossFs, false);
         restored++;
       }
       continue;
@@ -378,13 +503,18 @@ export function rollbackItems(gitDir: string, work: string, journal: Journal): {
     if (!ours) {
       // Nothing of ours is there: either it was not written yet (put back what was moved aside, if it was), or somebody has changed it since.
       if (now.kind === "absent" && hasBackup) {
-        renameSync(backup!, target);
+        restoreBackup(backup!, target, verify, crossFs, false);
         restored++;
       } else if (now.kind !== "absent" && hasBackup) kept.push(item.rel);
       continue;
     }
-    unlinkSync(target);
-    if (hasBackup) renameSync(backup!, target);
+    if (hasBackup) {
+      // The original replaces what was written in one step: there is no moment at which the path holds neither.
+      restoreBackup(backup!, target, verify, crossFs, true);
+    } else {
+      verify();
+      unlinkSync(target);
+    }
     restored++;
   }
   return { restored, kept };

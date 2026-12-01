@@ -954,7 +954,7 @@ export async function publish(
     const said = "the fleet head moved while publishing: " + (moved.error ?? "another member won");
     // The gateway failed after the snapshot was sent: whether the head moved to it is not known. A 409 is its answer that nothing was
     // taken: a lease lost, a head that moved, a member that has not caught up. Any other refusal stays what it was.
-    if (moved.status !== undefined && moved.status >= 500) throw new PublishAmbiguousError(said);
+    if (moved.status !== undefined && moved.status >= 500) throw new PublishAmbiguousError(said, moved.retryAfterMs !== undefined ? { retryAfterMs: moved.retryAfterMs } : undefined);
     if (moved.status === 409) throw new PublishFencedError(said);
     throw new Error(said);
   }
