@@ -425,7 +425,7 @@ describe("a push that is held, and what an operator can do", () => {
 
   test("a space held for ten minutes gives up its place, and asks for it again when the hold is over", async () => {
     const reports: string[] = [];
-    const loop = { primary: false, claim: false, creds: { gateway: "http://fake", deviceId: "d", deviceToken: "t" }, fleet: "acme" } as unknown as SpaceLoop;
+    const loop = { primary: false, claim: false, creds: { gateway: "http://fake", deviceId: "d", deviceToken: "t" }, fleet: "acme", name: "s", paths: { keyFile: join(tmpdir(), "no-such-member", "key.json") } } as unknown as SpaceLoop;
     const held = { reason: "host-write-anomaly", detail: "x" };
     const t0 = 1_000_000;
     await holdForPush(loop, held, (m) => reports.push(m), t0);
