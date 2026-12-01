@@ -290,6 +290,10 @@ single MCP server, for MCP clients:
   codex mcp add gateway -- prime serve
   prime serve --port 7800        then point a client at http://127.0.0.1:7800/mcp
 
+A fleet is named fleet:<fleet> (or by its bare id when no configured device has
+that name and this machine is a member or a caller of it): its tools are served
+as <fleet>__<tool>, with <fleet>__push answered here.
+
 Tool names are <device>__<tool> (characters outside [a-zA-Z0-9_-] become "_",
 collisions and over-long names get a short stable hash suffix), and each
 description starts with [<device-id>]. Calls are routed to the device and its

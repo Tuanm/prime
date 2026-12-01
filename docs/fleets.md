@@ -1028,7 +1028,8 @@ prime fleets push acme ./site site --delete --dry-run   # what a mirror would do
 - Never read, anywhere: `~/.prime`, `~/.ssh`, `~/.gnupg`. `PRIME_FLEET_PUSH=off` turns push off
   on this machine.
 
-`prime serve` offers the same as the tool `<fleet>__push` (`src`, `dest`, `delete`, `dry_run`,
+`prime serve acme` (or `prime serve fleet:acme`, next to any devices) serves the fleet's own tools as `<fleet>__<tool>`
+and also offers the same as the tool `<fleet>__push` (`src`, `dest`, `delete`, `dry_run`,
 `exclude`, `force`, `resume`, `wait_s`). It reads from the machine that runs `prime serve`, and only inside the
 **push roots**: the directory it was started in, or each `--push-root <dir>`. When it was started in
 `/`, in `$HOME` or in a parent of it, or with `--port`, there is no tool until `--push-root` is given.

@@ -15,13 +15,13 @@
 import { bool, num, str, strList } from "./args.ts";
 import { CALLER_REFUSED_CODE, CallSigner, callerRefusedHint } from "./caller-key.ts";
 import { GatewayClient } from "./client.ts";
-import { type Ctx, overridesFrom, targetFor } from "./context.ts";
+import { type Ctx, fleetTargetFor, overridesFrom, targetFor } from "./context.ts";
 import { McpError, UsageError } from "./errors.ts";
 import { PUSH_TOOL, PUSH_TOOL_NAME, PushTool } from "./fleet-push-tool.ts";
 import { openPushDeps } from "./fleet-push-cli.ts";
 import { pushRoots } from "./fleet-push-roots.ts";
 import { pool } from "./pool.ts";
-import { assertDeviceId, type Target } from "./target.ts";
+import { FLEET_PREFIX, assertDeviceId, isFleetRef, type Target, type TargetOverrides } from "./target.ts";
 
 /** MCP tool name rule shared by Claude and Codex. */
 export const TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -63,6 +63,11 @@ function shortHash(text: string): string {
   return new Bun.CryptoHasher("sha256").update(text).digest("hex").slice(0, 6);
 }
 
+/** What a tool name and a description call a target: a device by its id, a fleet (`fleet:<id>`) by the fleet's id. */
+function labelOf(ref: string): string {
+  return isFleetRef(ref) ? ref.slice(FLEET_PREFIX.length) : ref;
+}
+
 /**
  * Deterministic, collision-free tool names: "<device>__<tool>", sanitized.
  *
@@ -73,7 +78,7 @@ function shortHash(text: string): string {
  * (only a genuine collision with it can).
  */
 export function namespaceTools(items: DeviceTool[]): ExposedTool[] {
-  const bases = items.map((item) => `${sanitizeName(item.deviceId)}${SEPARATOR}${sanitizeName(item.tool.name)}`);
+  const bases = items.map((item) => `${sanitizeName(labelOf(item.deviceId))}${SEPARATOR}${sanitizeName(item.tool.name)}`);
   const counts = new Map<string, number>();
   for (const base of bases) counts.set(base, (counts.get(base) ?? 0) + 1);
 
@@ -101,7 +106,7 @@ export function namespaceTools(items: DeviceTool[]): ExposedTool[] {
       definition: {
         ...item.tool,
         name,
-        description: description ? `[${item.deviceId}] ${description}` : `[${item.deviceId}] ${item.tool.name}`,
+        description: description ? `[${labelOf(item.deviceId)}] ${description}` : `[${labelOf(item.deviceId)}] ${item.tool.name}`,
         inputSchema:
           item.tool.inputSchema && typeof item.tool.inputSchema === "object" ? item.tool.inputSchema : { type: "object", properties: {} },
       },
@@ -415,7 +420,9 @@ export function makePushOpen(
   open: typeof openPushDeps = openPushDeps,
 ): (fleet: string, io: Parameters<typeof openPushDeps>[2]) => ReturnType<typeof openPushDeps> {
   return (fleet, io) => {
-    const buddy = [...targets.values()].find((t) => t.fleetBuddy === true && t.deviceId === fleet);
+    // A fleet named on the command line was resolved at the start (its caller device is known): that is used, not asked for again.
+    const named = targets.get(FLEET_PREFIX + fleet);
+    const buddy = named ?? [...targets.values()].find((t) => t.fleetBuddy === true && t.deviceId === fleet);
     return open(ctx, fleet, { ...io, allowSecret: false }, buddy);
   };
 }
@@ -431,9 +438,44 @@ function pushSetup(ctx: Ctx, o: { cwd: string; http: boolean; note: (t: string) 
   return { roots: roots.roots };
 }
 
+/**
+ * The targets `prime serve` aggregates, by the name each is served under: a device by its id, a fleet by `fleet:<id>` (named so, or named as the bare fleet id
+ * when no configured device has that name and this machine is a member or a caller of that fleet). A name that is neither is refused with the way to say it.
+ */
+export async function serveTargets(ctx: Ctx, names: readonly string[], overrides: TargetOverrides): Promise<Map<string, Target>> {
+  const targets = new Map<string, Target>();
+  for (const given of names) {
+    let ref = given;
+    if (!isFleetRef(given) && ctx.config.devices[given] === undefined) {
+      // Not a device of this config: a fleet, if the fleet knows this machine.
+      try {
+        targets.set(FLEET_PREFIX + given, await fleetTargetFor(ctx, given, overrides));
+        continue;
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        throw new UsageError(`"${given}" is not a configured device; for a fleet use ${FLEET_PREFIX}${given}`, `Not a fleet this machine can call either (${why}).`);
+      }
+    }
+    if (isFleetRef(given)) targets.set(ref, await fleetTargetFor(ctx, given.slice(FLEET_PREFIX.length), overrides));
+    else {
+      ref = assertDeviceId(given);
+      targets.set(ref, targetFor(ctx, ref, overrides));
+    }
+  }
+  return targets;
+}
+
+/** The fleet a served name is: a `fleet:<id>` name, or a device that is the fleet itself (reached with the fleet's own token). */
+export function fleetOfTargets(targets: ReadonlyMap<string, Target>): (id: string) => string | undefined {
+  return (id) => {
+    if (isFleetRef(id)) return id.slice(FLEET_PREFIX.length);
+    const t = targets.get(id);
+    return t && (t.fleet || t.fleetBuddy) ? (t.fleet ?? t.deviceId) : undefined;
+  };
+}
+
 export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
   const positionals = ctx.parsed.positionals.slice(1);
-  const deviceIds = positionals.length > 0 ? positionals.map(assertDeviceId) : Object.keys(ctx.config.devices).sort();
   const overrides = overridesFrom(ctx.parsed);
   const port = num(ctx.parsed, "port");
   const hostFlag = str(ctx.parsed, "host");
@@ -453,12 +495,10 @@ export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
   const note = (text: string) => ctx.note(text);
 
   // Resolve every target up front so a broken config fails loudly at start.
-  const targets = new Map(deviceIds.map((id) => [id, targetFor(ctx, id, overrides)]));
+  const targets = await serveTargets(ctx, positionals.length > 0 ? positionals : Object.keys(ctx.config.devices).sort(), overrides);
+  const deviceIds = [...targets.keys()].sort();
   const signer = new CallSigner({ warn: note });
-  const fleetOf = (id: string): string | undefined => {
-    const t = targets.get(id);
-    return t && (t.fleet || t.fleetBuddy) ? (t.fleet ?? t.deviceId) : undefined;
-  };
+  const fleetOf = fleetOfTargets(targets);
   const push = pushSetup(ctx, { cwd: process.cwd(), http: !stdio, note, fleetOf, deviceIds });
   const server: AggregateServer = new AggregateServer({
     deviceIds,

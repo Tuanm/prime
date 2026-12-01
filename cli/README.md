@@ -125,6 +125,7 @@ A failing call never stops its siblings. Every result is printed and the command
 prime serve                    # reads and writes on stdin and stdout
 prime serve --port 7800        # http://127.0.0.1:7800/mcp
 claude mcp add gateway -- prime serve
+prime serve fleet:acme         # a fleet: its tools as acme__<tool>, and acme__push
 ```
 
 Tool names are the buddy and the tool joined by two underscores, like `laptop__snapshot`, and they stay the same whatever else is online. A buddy that is offline is skipped with a note and picked up when it comes back.
