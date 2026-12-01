@@ -260,9 +260,44 @@ describe("pushes that went nowhere do not use up the primary's places", () => {
       const err = (await pushToFleet(c.deps, { src: c.src("busy", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
       expect(err.code).toBe("busy");
       expect(err.hint).toBe("A place frees up in about 42 seconds: try again then.");
-      expect(slept.filter((ms) => ms === 42_000).length).toBe(5);
+      // the whole wait is bounded (two minutes): two of 42 s, and the third would pass it
+      expect(slept).toEqual([42_000, 42_000]);
     } finally {
       c.cleanup();
+    }
+  });
+});
+
+describe("the places of a primary that are in use", () => {
+  async function plannedSessions() {
+    let t = Date.now();
+    const w = new PushWorld({ now: () => t });
+    worlds.push(w);
+    await w.firstSnapshot();
+    const b = w.build([{ path: "k.txt", content: "k\n" }]);
+    expect((await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } }))?.status).toBe("planned");
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const sessions = (w.engine as any).sessions as Map<string, Record<string, unknown>>;
+    const other = async (name: string) => {
+      const o = w.build([{ path: name, content: "o\n" }]);
+      await w.call("plan", o, { doc: { inline: o.planDoc.toString("base64url") } });
+      return o;
+    };
+    return { w, b, sessions, other, later: (ms: number) => void (t += ms) };
+  }
+
+  test("an idle session is let go after the idle time, and the same session with a manifest in flight, a publish or a download is not", async () => {
+    for (const busy of ["applying", "publishing", "prefetch"] as const) {
+      const { b, sessions, other, later } = await plannedSessions();
+      const s = sessions.get(b.pushId)!;
+      s[busy] = busy === "publishing" ? true : new Promise(() => undefined);
+      later(10 * 60_000);
+      await other("o1.txt");
+      expect(sessions.has(b.pushId)).toBe(true);
+      s[busy] = busy === "publishing" ? false : undefined;
+      later(10 * 60_000);
+      await other("o2.txt");
+      expect(sessions.has(b.pushId)).toBe(false);
     }
   });
 });
@@ -325,5 +360,24 @@ describe("what a member tells the fleet it can do", () => {
     const loop = podmanLoop() as unknown as { lastBootstrap: number };
     expect(noteCapsDrift(loop as never)).toBe(false);
     expect(loop.lastBootstrap).toBe(123);
+  });
+});
+
+describe("what a caller waits for a primary with no free place", () => {
+  test("a retry-after that nobody signed is cut to a minute, and the waits add up to no more than two minutes", async () => {
+    const w = new PushWorld();
+    worlds.push(w);
+    await w.firstSnapshot();
+    const c = callerWorld(w);
+    try {
+      const slept: number[] = [];
+      c.deps.sleep = async (ms) => void slept.push(ms);
+      c.caller.meddle.answer = (op, sc) => (op === "plan" ? { v: 1, pushId: sc.pushId, member: sc.member, status: "refused", code: "busy", retryAfterMs: 10 * 60_000 } : sc);
+      const err = (await pushToFleet(c.deps, { src: c.src("busy-unsigned", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+      expect(err.code).toBe("busy");
+      expect(slept).toEqual([60_000, 60_000]);
+    } finally {
+      c.cleanup();
+    }
   });
 });

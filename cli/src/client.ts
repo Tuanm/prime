@@ -63,7 +63,7 @@ export interface CallOptions {
    * with a reply key that a live, non-viewer member of the pinned owner's roster certified. Without it a fleet's reply is only checked for a good
    * signature. `fresh` reads the roster again for the check. A reply that is not certified is refused: `UnauthenticatedReplyError`.
    */
-  requireCertified?: { fresh: boolean };
+  requireCertified?: { fresh: boolean; /** The call only reads: nothing ran that a repeat could do twice, so an error may say that nothing was acted on. */ readOnly?: boolean };
 }
 
 /** What a call returns when its caller needs more than the result: the call's nonce and the member it was signed for. */
@@ -347,7 +347,7 @@ export class GatewayClient {
         continue;
       }
       this.checkReply(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text);
-      if (opts.requireCertified) await this.requireCertified(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text, member, opts.requireCertified.fresh);
+      if (opts.requireCertified) await this.requireCertified(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text, member, opts.requireCertified.fresh, opts.requireCertified.readOnly === true);
       try {
         return { result: this.parseBody(response.status, text), nonce: parseCallSig(headers[CALL_SIG_HEADER] ?? "")?.nonce, member };
       } catch (err) {
@@ -376,7 +376,7 @@ export class GatewayClient {
    * The reply of a fleet's member that an answer is taken from: it must be certified (see `CallOptions.requireCertified`). A gateway that
    * relays the call can sign a reply of its own, and a pooled target's reply is otherwise only checked for a good signature.
    */
-  private async requireCertified(callSig: string | undefined, requestBody: string, replySig: string | null, text: string, member: string | undefined, fresh: boolean): Promise<void> {
+  private async requireCertified(callSig: string | undefined, requestBody: string, replySig: string | null, text: string, member: string | undefined, fresh: boolean, readOnly = false): Promise<void> {
     const fleet = this.target.fleet ?? (this.target.fleetBuddy ? this.target.deviceId : undefined);
     if (fleet === undefined) throw new CliError("an answer that needs the member's certificate was asked of something that is not a fleet");
     if (member === undefined) {
@@ -392,7 +392,9 @@ export class GatewayClient {
       const said = refusalReasonOf(text);
       throw new UnauthenticatedReplyError(
         `${member} answered without a certificate: its space is not certified yet (it may still be starting)${said ? `; it says: ${said}` : ""}`,
-        "Wait a few seconds and run it again. Nothing was acted on.",
+        readOnly
+          ? "Wait a few seconds and run it again. Nothing was acted on."
+          : "The answer could not be verified, and the call may have run: look at what it does before you run it again.",
         "no-certificate",
       );
     }
@@ -400,7 +402,7 @@ export class GatewayClient {
       throw new UnauthenticatedReplyError(
         `unauthenticated answer from ${member}: no member of the owner's roster vouches for it, so the gateway may have made it`,
         this.authority().pinned()
-          ? `Nothing was acted on. Check that ${member} runs a current prime (prime update on it), and that its roster is the owner's.`
+          ? `${readOnly ? "Nothing was acted on" : "The answer could not be verified, and the call may have run: look at what it does before you run it again"}. Check that ${member} runs a current prime (prime update on it), and that its roster is the owner's.`
           : `The owner of ${fleet} is not pinned on this machine: prime fleets roster pin-caller ${fleet} --owner <fingerprint>`,
         "not-vouched",
       );

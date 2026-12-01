@@ -328,7 +328,8 @@ export class PushEngine {
   private session(args: PushCallArgs, call: Admitted, create: boolean): Session | undefined {
     const now = this.env.now();
     for (const [id, s] of this.sessions) {
-      if (s.applying !== undefined || s.publishing) continue;
+      // An apply, a publish or a download in flight keeps its place whatever the time: its journal and its chunks are bound to it.
+      if (s.applying !== undefined || s.publishing || s.prefetch !== undefined) continue;
       if (now - s.createdAt > SESSION_MS || now - s.touchedAt > IDLE_SESSION_MS) this.sessions.delete(id);
     }
     for (const [id, a] of this.aborts) if (now - a.at > SESSION_MS) this.aborts.delete(id);

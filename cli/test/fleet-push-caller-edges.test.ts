@@ -259,6 +259,9 @@ describe("an answer only the space vouches for", () => {
     const err = (await pushToFleet(c.deps, { src: c.src("unsigned-refusal", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
     expect(err).toBeInstanceOf(PushError);
     expect(err.final).toBe(false);
+    // the apply was sent: the primary is not told to let the push go (it may be publishing it)
+    expect(c.caller.calls.some((x) => x.op === "apply")).toBe(true);
+    expect(c.caller.calls.some((x) => x.op === "abort")).toBe(false);
     expect(err.pushId).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(resumeIds(c)).toEqual([err.pushId!]);
     // it was in fact published (the apply goes on in the primary while the answer that was made up is read: given the time a slow system needs)

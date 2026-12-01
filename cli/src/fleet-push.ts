@@ -73,6 +73,13 @@ export interface PushCallResult {
   member: string;
 }
 
+/** What to tell of an answer that could not be believed: a question that only reads acted on nothing, any other step may have been done. */
+function unverifiedHint(op: PushOp): string {
+  return op === "hello" || op === "status"
+    ? "Nothing was acted on. The gateway may have changed the answer; the push stopped."
+    : "The gateway may have changed the answer, and the step may have been done: look at what is in the fleet before you push again (the push can be resumed with --resume).";
+}
+
 /** The tool call to the fleet's primary. The reply must already be certified by the member (`requireCertified`): this module opens what is inside. */
 export interface PushCaller {
   call(args: Record<string, unknown>, options: { timeoutMs: number; fresh: boolean }): Promise<PushCallResult>;
@@ -177,6 +184,8 @@ const WAIT_FIRST_MS = 25_000;
 const WAIT_LONG_MS = 110_000;
 const MAX_RESTARTS = 2;
 const MAX_RETRY_AFTER_MS = 60_000;
+/** All the waiting for a primary whose places are taken, in one call: two minutes, not five times the longest it may ask for. */
+const MAX_BUSY_WAIT_MS = 2 * 60_000;
 /** How often a `hello` that was answered with no certificate is asked again (1.5 s, 3 s and 6 s apart). */
 const HELLO_UNCERTIFIED_RETRIES = 3;
 /** Failures after which the primary is not asked to let a push go: it could not be reached, or what it said is not believed. */
@@ -603,6 +612,7 @@ export class PushRun {
     let tries = 0;
     let unavailable = 0;
     let pendings = 0;
+    let busyWaited = 0;
     let uncertified = 0;
     let pendingSince: number | undefined;
     for (;;) {
@@ -658,8 +668,11 @@ export class PushRun {
           continue;
         }
         if (v.code === "busy") {
-          if (++tries <= 5) {
-            await this.sleep(v.retryAfterMs !== undefined ? Math.max(1000, v.retryAfterMs) : Math.min(1000 * 2 ** (tries - 1), 8000));
+          const wait = v.retryAfterMs !== undefined ? Math.max(1000, v.retryAfterMs) : Math.min(1000 * 2 ** (tries), 8000);
+          if (tries < 5 && busyWaited + wait <= MAX_BUSY_WAIT_MS) {
+            tries++;
+            busyWaited += wait;
+            await this.sleep(wait);
             continue;
           }
         }
@@ -672,7 +685,9 @@ export class PushRun {
         this.fail(v, op);
       }
       // Every place of the primary is taken by other pushes: it says when one frees up, and this waits for that (a few times, and never more than a minute at once).
-      if (v.status === "refused" && v.code === "busy" && v.retryAfterMs !== undefined && ++tries <= 5) {
+      if (v.status === "refused" && v.code === "busy" && v.retryAfterMs !== undefined && tries < 5 && busyWaited + Math.max(1000, v.retryAfterMs) <= MAX_BUSY_WAIT_MS) {
+        tries++;
+        busyWaited += Math.max(1000, v.retryAfterMs);
         await this.sleep(Math.max(1000, v.retryAfterMs));
         continue;
       }
@@ -692,7 +707,7 @@ export class PushRun {
     const status = typeof sc.status === "string" ? sc.status : "";
     const clear = { status, seq: typeof sc.seq === "number" ? sc.seq : null, code: typeof sc.code === "string" ? sc.code : null };
     const bad = (why: string): never => {
-      throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: ${why}`, "Nothing was acted on. The gateway may have changed the answer; the push stopped.");
+      throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: ${why}`, unverifiedHint(op));
     };
     if (status === "") bad("it has no status");
     if (sc.pushId !== undefined && sc.pushId !== this.pushId) bad("it is for another push");
@@ -716,7 +731,7 @@ export class PushRun {
       const body = opened.answer as AnswerBody as Record<string, unknown>;
       return { status, code: clear.code, seq: clear.seq, body, member: r.member, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), signed: true };
     } catch (err) {
-      if (err instanceof AnswerError) throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: ${err.message}`, "Nothing was acted on. The gateway may have changed the answer; the push stopped.");
+      if (err instanceof AnswerError) throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: ${err.message}`, unverifiedHint(op));
       throw err;
     }
   }

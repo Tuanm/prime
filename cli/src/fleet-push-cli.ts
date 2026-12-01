@@ -33,7 +33,7 @@ export class ClientCaller implements PushCaller {
   constructor(private readonly client: GatewayClient) {}
 
   async call(args: Record<string, unknown>, options: { timeoutMs: number; fresh: boolean }): Promise<PushCallResult> {
-    const detailed = await this.client.callToolDetailed(PUSH_TOOL, args, { timeoutMs: options.timeoutMs, requireCertified: { fresh: options.fresh } });
+    const detailed = await this.client.callToolDetailed(PUSH_TOOL, args, { timeoutMs: options.timeoutMs, requireCertified: { fresh: options.fresh, readOnly: args.op === "hello" || args.op === "status" } });
     const result = detailed.result as { structuredContent?: unknown } | undefined;
     const sc = result?.structuredContent;
     if (typeof sc !== "object" || sc === null || Array.isArray(sc) || detailed.nonce === undefined || detailed.member === undefined) {

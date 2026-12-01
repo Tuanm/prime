@@ -535,6 +535,11 @@ describe("a call that is refused is made again once, and only when a member of t
       expect(err.reason).toBe("no-certificate");
       expect(err.message).toContain("member-b answered without a certificate");
       expect(err.message).not.toContain("vouches");
+      // a call that may have run is not called harmless; one that only reads is
+      expect(err.hint).toContain("the call may have run");
+      expect(err.hint).not.toContain("Nothing was acted on");
+      const read = (await c.callToolDetailed("bash", { command: "id" }, { requireCertified: { fresh: false, readOnly: true } }).catch((e: unknown) => e)) as InstanceType<typeof UnauthenticatedReplyError>;
+      expect(read.hint).toContain("Nothing was acted on");
       // the agent's tick certifies the key that now exists
       f.b.write();
       const file = JSON.parse(readFileSync(f.b.file, "utf8"));
