@@ -2,8 +2,10 @@
 // a resume file met by a surface with other rules, and the id a surface is told.
 import { afterEach, describe, expect, test } from "bun:test";
 import { readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
 import { join } from "node:path";
 
+import { rosterHeadWire } from "../src/fleet-push-apply.ts";
 import { ClientCaller } from "../src/fleet-push-cli.ts";
 import { PushError, abortPush, pushToFleet, type PushDeps } from "../src/fleet-push.ts";
 import { PushTool } from "../src/fleet-push-tool.ts";
@@ -166,5 +168,76 @@ describe("the call to the primary through the client", () => {
       expect(err.code).toBe("push-unavailable");
     }
     expect(await client({ result: { structuredContent: { a: 1 } }, nonce: "n", member: "m" }).call({}, { timeoutMs: 1, fresh: false })).toEqual({ structured: { a: 1 }, nonce: "n", member: "m" });
+  });
+});
+
+describe("an answer that is signed by the member and still not one to act on", () => {
+  const chunkObjects = (w: PushWorld): string[] => [...w.store.objects.keys()].filter((n) => n.startsWith("c-"));
+  const head = (w: PushWorld) => rosterHeadWire(w.roster.head);
+
+  test("a hello that names a roster this machine has not verified is refused before anything is read", async () => {
+    const { w, c } = await setup();
+    c.deps.caller = signedAs(w, c, "hello", { status: "ready", rosterHead: { n: 999, hash: "ab".repeat(32) }, caps: ["push1"], limits: {} });
+    const err = (await pushToFleet(c.deps, { src: c.src("h1", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+    expect(err.code).toBe("roster-stale");
+    expect(chunkObjects(w)).toEqual([]);
+  });
+
+  test("a hello of a member that does not advertise push is refused as such", async () => {
+    const { w, c } = await setup();
+    c.deps.caller = signedAs(w, c, "hello", { status: "ready", rosterHead: head(w), caps: [], limits: {} });
+    const err = (await pushToFleet(c.deps, { src: c.src("h2", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+    expect(err.code).toBe("push-unavailable");
+    expect(err.message).toMatch(/does not advertise push/);
+  });
+
+  test("a plan answer that is signed and not valid for the plan is refused, and nothing is uploaded", async () => {
+    const { w, c } = await setup();
+    // right head, right member, but its verdicts do not cover the plan's entries
+    c.deps.caller = signedAs(w, c, "plan", { status: "planned", v: 1, rosterHead: head(w), headSeq: 1, dest: { kind: null }, verdicts: [], deletes: [], projected: { wholeBytes: 1, limit: 100, ok: true }, limits: { files: 20000, bytes: 1 << 29, fileBytes: 1 << 28 } });
+    const err = (await pushToFleet(c.deps, { src: c.src("p1", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+    expect(err.code).toBe("unauthenticated");
+    expect(chunkObjects(w)).toEqual([]);
+    expect(w.gateway.head!.seq).toBe(1);
+  });
+
+  test("a published answer with no snapshot, or for another content than this push's, or that says nothing of which, is not a success", async () => {
+    const attempt = async (body: Record<string, unknown>): Promise<PushError> => {
+      const { w, c } = await setup();
+      c.deps.caller = signedAs(w, c, "apply", body);
+      return (await pushToFleet(c.deps, { src: c.src("pub", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+    };
+    const noSeq = await attempt({ status: "published", root32: "0".repeat(32) });
+    expect(noSeq.code).toBe("unauthenticated");
+    expect(noSeq.message).toMatch(/published, but with no snapshot/);
+    expect((await attempt({ status: "published", seq: 9, root32: "0".repeat(32) })).code).toBe("pushid-reused");
+    const unsaid = await attempt({ status: "published", seq: 9 });
+    expect(unsaid.code).toBe("unauthenticated");
+    expect(unsaid.message).toMatch(/does not say which push it is for/);
+  });
+
+  test("an answer of a member that the roster lists as a viewer is not believed", async () => {
+    const { w, c } = await setup();
+    c.deps.roster = async () => ({ ...w.roster, tenures: w.roster.tenures.map((t) => (t.device === "dev-a" ? { ...t, role: "viewer" as const } : t)) });
+    const err = (await pushToFleet(c.deps, { src: c.src("v1", { "a.txt": "A\n" }), dest: "" }).catch((e: unknown) => e)) as PushError;
+    expect(err.code).toBe("unauthenticated");
+  });
+
+  test("what is sealed is sealed to the members that are not viewers, and to no viewer", async () => {
+    const { w, c } = await setup();
+    const viewerKey = generateKeyPairSync("x25519").publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64url");
+    const dev = w.roster.tenures.find((t) => t.device === "dev-a")!;
+    c.deps.roster = async () => ({ ...w.roster, tenures: [...w.roster.tenures, { ...dev, device: "dev-v", xpub: viewerKey, role: "viewer" as const }] });
+    await pushToFleet(c.deps, { src: c.src("w1", { "a.txt": "A\n" }), dest: "" });
+    // The documents as they went to the primary (inline in the call: they are small).
+    const putDocs = c.caller.calls.map((x) => (x.args.doc as { inline?: string } | undefined)?.inline).filter((t): t is string => typeof t === "string").map((t) => Buffer.from(t, "base64url"));
+    expect(putDocs.length).toBeGreaterThanOrEqual(2);
+    for (const bytes of putDocs) {
+      const kind = putDocs.indexOf(bytes) === 0 ? "plan" : "manifest";
+      const text = bytes.toString("utf8");
+      expect(text).toContain('"dev-a"');
+      expect(text).not.toContain("dev-v");
+      void kind;
+    }
   });
 });

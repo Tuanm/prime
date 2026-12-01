@@ -134,6 +134,12 @@ export interface PushRequest {
   resume?: string;
 }
 
+/** A file of the fleet that a mirror left alone: `kept-untracked` is a file the fleet does not track (design §2.10). */
+export interface KeptPath {
+  path: string;
+  reason: "kept-untracked";
+}
+
 export interface PushResult {
   ok: true;
   pushId: string;
@@ -144,7 +150,7 @@ export interface PushResult {
   files: { added: number; changed: number; deleted: number; unchanged: number; skipped: number };
   skipped: SkippedPath[];
   /** With `--delete`: the files under dest that the push left alone because the fleet does not track them (dest-prefixed; at most 1000, `keptMore` counts the rest). */
-  kept: string[];
+  kept: KeptPath[];
   keptMore?: number;
   /** With a dry run: what would change (at most 500 rows). */
   changes?: Array<{ path: string; action: "add" | "change" | "delete" }>;
@@ -477,11 +483,11 @@ export class PushRun {
     let entries = this.localEntries(collected, dest.entry);
     this.checkLimits(entries, limits);
     this.progress("plan", `planning ${entries.length} files`);
-    let planned = await this.plan(entries, kind, dest.dest);
+    let planned = await this.plan(entries, kind, dest.dest, collected.excluded);
     // `cp a.txt docs` with `docs/` there: the file goes into the directory, under its own name (one new plan decides).
     if (kind === "file" && dest.alt && planned.answer.verdicts.some(([, v]) => v === "type-conflict")) {
       entries = this.localEntries(collected, basename(srcReal));
-      planned = await this.plan(entries, kind, dest.alt.dest);
+      planned = await this.plan(entries, kind, dest.alt.dest, collected.excluded);
     }
 
     // 4. what the primary said.
@@ -708,7 +714,7 @@ export class PushRun {
     if (total > bytes) throw new PushError("limits", `${mib(total)} is more than a push may hold (${mib(bytes)})`, "Push a smaller directory, or use --exclude.");
   }
 
-  private async plan(entries: LocalEntry[], srcKind: "file" | "dir", dest: string): Promise<{ plan: Plan; answer: PlanAnswer }> {
+  private async plan(entries: LocalEntry[], srcKind: "file" | "dir", dest: string, excluded: number): Promise<{ plan: Plan; answer: PlanAnswer }> {
     const planEntries: PlanEntry[] = entries.map((e) => ({ path: e.path, kind: e.kind, mode: e.mode, size: e.size, sha256: e.sha256 }));
     const plan: Plan = {
       fleet: this.deps.fleet,
@@ -722,7 +728,7 @@ export class PushRun {
       delete: this.req.delete === true,
       force: this.req.force === true,
       entries: planEntries,
-      excluded: 0,
+      excluded,
     };
     let envelope = sealEnvelope({ kind: "plan", fleet: plan.fleet, incarnation: plan.incarnation, pushId: this.pushId, recipients: this.recipients(), docBytes: encodePlan(plan) });
     for (let attempt = 0; ; attempt++) {
@@ -769,7 +775,7 @@ export class PushRun {
     entries: LocalEntry[],
     collected: Collected,
     byRule: ReadonlySet<string>,
-  ): { send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: string[]; keptMore: number; protectedDeletes: number; unchanged: number; skipped: SkippedPath[]; conflicts: string[] } {
+  ): { send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: KeptPath[]; keptMore: number; protectedDeletes: number; unchanged: number; skipped: SkippedPath[]; conflicts: string[] } {
     const force = this.req.force === true;
     const send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }> = [];
     const skipped: SkippedPath[] = [...collected.skipped];
@@ -829,16 +835,16 @@ export class PushRun {
     }
     // What a mirror leaves alone because the fleet does not track it (the primary says so; it is not a decision of this machine).
     const keptPrefix = plan.dest === "" ? "" : plan.dest + "/";
-    const kept = this.req.delete === true ? (answer.kept ?? []).map(([path]) => keptPrefix + path) : [];
+    const kept: KeptPath[] = this.req.delete === true ? (answer.kept ?? []).map(([path, reason]) => ({ path: keptPrefix + path, reason })) : [];
     const keptMore = this.req.delete === true ? (answer.keptMore ?? 0) : 0;
     return { send, deletes, kept, keptMore, protectedDeletes, unchanged, skipped, conflicts };
   }
 
   private summaryOf(
-    sorted: { send: Array<{ entry: LocalEntry; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: string[]; keptMore: number; protectedDeletes: number; unchanged: number; skipped: SkippedPath[] },
+    sorted: { send: Array<{ entry: LocalEntry; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: KeptPath[]; keptMore: number; protectedDeletes: number; unchanged: number; skipped: SkippedPath[] },
     collected: Collected,
     _destKind: unknown,
-  ): { files: PushResult["files"]; skipped: SkippedPath[]; kept?: string[]; keptMore?: number; changes: NonNullable<PushResult["changes"]>; bytes: { total: number; changedPlain: number }; notes: string[] } {
+  ): { files: PushResult["files"]; skipped: SkippedPath[]; kept?: KeptPath[]; keptMore?: number; changes: NonNullable<PushResult["changes"]>; bytes: { total: number; changedPlain: number }; notes: string[] } {
     void _destKind;
     const changes: NonNullable<PushResult["changes"]> = [
       ...sorted.send.map((s) => ({ path: s.entry.path, action: s.action })),
@@ -1234,8 +1240,13 @@ export class PushRun {
         case "published":
         case "noop": {
           if (r.seq === null) throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: published, but with no snapshot`);
+          // The id of a push is bound to its content by the ledger: an answer that does not say which content it is for cannot be told from one for
+          // another push that used the same id, so it is not taken as this push's success.
           const root32 = r.body.root32;
-          if (typeof root32 === "string" && rootHash !== "" && root32 !== rootHash.slice(0, 32)) throw new Restart("pushid-reused");
+          if (rootHash !== "") {
+            if (typeof root32 !== "string") throw new PushError("unauthenticated", `unauthenticated answer from ${r.member}: published, but it does not say which push it is for`);
+            if (root32 !== rootHash.slice(0, 32)) throw new Restart("pushid-reused");
+          }
           this.progress("done", `published as snapshot ${r.seq}`);
           removeResume(this.deps.storeDir, this.pushId);
           return this.resultOf(summary, r.status === "noop" ? "noop" : "published", r.seq, rootHash, false, live?.built.manifest.chunks.length);

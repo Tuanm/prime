@@ -129,7 +129,7 @@ describe("a result and an error as the command line shows them", () => {
   });
 
   test("a mirror says what it left alone because the fleet does not track it", () => {
-    const text = renderResult("acme", result({ kept: ["site/cache.bin", "site/local.txt"], keptMore: 3 }));
+    const text = renderResult("acme", result({ kept: [{ path: "site/cache.bin", reason: "kept-untracked" }, { path: "site/local.txt", reason: "kept-untracked" }], keptMore: 3 }));
     expect(text).toContain("kept, because the fleet does not track them (a mirror removes only what it tracks): 5");
     expect(text).toContain("    site/cache.bin");
     expect(text).toContain("and 3 more");

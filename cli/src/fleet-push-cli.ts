@@ -174,7 +174,7 @@ export function renderResult(fleet: string, r: PushResult): string {
   if (r.kept.length > 0) {
     const more = r.keptMore ?? 0;
     lines.push(dim(`  kept, because the fleet does not track them (a mirror removes only what it tracks): ${r.kept.length + more}`));
-    for (const k of r.kept.slice(0, 20)) lines.push(`    ${k}`);
+    for (const k of r.kept.slice(0, 20)) lines.push(`    ${k.path}`);
     if (r.kept.length > 20 || more > 0) lines.push(dim(`    ... and ${r.kept.length - Math.min(20, r.kept.length) + more} more${more > 0 ? "" : " (--json lists all)"}`));
   }
   for (const n of r.notes ?? []) lines.push(yellow("  " + n));

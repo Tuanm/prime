@@ -143,11 +143,11 @@ describe("a directory", () => {
     writeFileSync(join(w.work, "site", "local-only.txt"), "mine\n");
     const dir = c.src("kept", { "keep.txt": "keep\n" });
     const dry = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true, dryRun: true });
-    expect(dry.kept).toEqual(["site/local-only.txt"]);
+    expect(dry.kept).toEqual([{ path: "site/local-only.txt", reason: "kept-untracked" }]);
     expect(dry.changes).toEqual([{ path: "old.txt", action: "delete" }]);
     const result = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true });
     expect(result.status).toBe("published");
-    expect(result.kept).toEqual(["site/local-only.txt"]);
+    expect(result.kept).toEqual([{ path: "site/local-only.txt", reason: "kept-untracked" }]);
     expect(existsSync(join(w.work, "site/old.txt"))).toBe(false);
     expect(w.read("site/local-only.txt")).toBe("mine\n");
     // Without --delete nothing is kept, because nothing is removed.
@@ -362,7 +362,7 @@ describe("filters", () => {
         if (!swapped) {
           swapped = true;
           rmSync(join(dir, "b.txt"));
-          if (Bun.spawnSync(["mkfifo", join(dir, "b.txt")]).exitCode !== 0) throw new Error("mkfifo");
+          if (Bun.spawnSync(["mkfifo", join(dir, "b.txt")], { timeout: 10_000 }).exitCode !== 0) throw new Error("mkfifo");
         }
         return new Set<string>();
       },
