@@ -61,6 +61,8 @@ export interface PushIo {
   /** The real path a source resolves to (the push-root rules of the surface), or a `PushError`. */
   resolveSrc: (src: string) => string;
   onProgress?: (p: PushProgress) => void;
+  /** False for the surface that has no `--allow-secret` (the tool of `prime serve`). */
+  allowSecret?: boolean;
   note?: (text: string) => void;
 }
 
@@ -115,6 +117,7 @@ export async function openPushDeps(ctx: Ctx, fleetRef: string, io: PushIo, targe
     },
     storeDir: pushHome(),
     resolveSrc: io.resolveSrc,
+    ...(io.allowSecret === false ? { allowSecret: false } : {}),
     sensitive: [...sensitive],
     ...(io.onProgress ? { onProgress: io.onProgress } : {}),
     note,
@@ -122,21 +125,27 @@ export async function openPushDeps(ctx: Ctx, fleetRef: string, io: PushIo, targe
   };
 }
 
-/** A `PushError` as the CLI's own error kinds, so that the exit code says what kind of failure it was. */
+/** A `PushError` as the CLI's own error kinds, so that the exit code says what kind of failure it was. With `--json` the error also carries `code` and `pushId`. */
 export function cliErrorOf(err: unknown): unknown {
   if (!(err instanceof PushError)) return err;
+  let out: Error;
   switch (err.code) {
     case "usage":
-      return new UsageError(err.message, err.hint);
+      out = new UsageError(err.message, err.hint);
+      break;
     case "unauthorized":
-      return new AuthError(err.message, err.hint);
+      out = new AuthError(err.message, err.hint);
+      break;
     case "offline":
-      return new OfflineError(err.message, err.hint);
+      out = new OfflineError(err.message, err.hint);
+      break;
     case "timeout":
-      return new TimeoutError(err.message, err.hint);
+      out = new TimeoutError(err.message, err.hint);
+      break;
     default:
-      return new CliError(err.message, err.hint);
+      out = new CliError(err.message, err.hint);
   }
+  return Object.assign(out, { jsonFields: { code: err.code, ...(err.pushId ? { pushId: err.pushId } : {}) } });
 }
 
 const mib = (n: number): string => (n >= 1024 * 1024 ? (n / (1024 * 1024)).toFixed(1) + " MiB" : n >= 1024 ? (n / 1024).toFixed(0) + " KiB" : n + " B");
@@ -190,7 +199,12 @@ export async function fleetsPush(ctx: Ctx): Promise<void> {
   const cwd = process.cwd();
   let last = 0;
   let lastPhase = "";
+  let announced = "";
   const progress = (pr: PushProgress): void => {
+    if (pr.pushId !== announced) {
+      announced = pr.pushId;
+      ctx.note(dim(`push ${pr.pushId}`));
+    }
     const now = Date.now();
     if (pr.phase === lastPhase && now - last < 2000) return;
     lastPhase = pr.phase;
@@ -209,7 +223,10 @@ export async function fleetsPush(ctx: Ctx): Promise<void> {
     if (abort !== undefined) {
       const done = await abortPush(deps, abort);
       if (ctx.json) printJson({ ok: true, ...done });
-      else ctx.out(done.status === "published" ? `push ${abort} had been published already (snapshot ${done.seq})` : `push ${abort} aborted`);
+      else if (done.status === "published") ctx.out(`push ${abort} had been published already (snapshot ${done.seq})`);
+      else if (done.status === "running") ctx.out(yellow(`push ${abort} could not be stopped: ${done.member} has written it and is publishing it`) + dim(`  (prime fleets push ${fleet} --resume ${abort} waits for it)`));
+      else if (done.status === "held") ctx.out(yellow(`push ${abort} could not be stopped: ${done.member} holds it`) + dim(`  (see prime fleets status ${fleet})`));
+      else ctx.out(`push ${abort} aborted`);
       return;
     }
     const result = await pushToFleet(deps, {

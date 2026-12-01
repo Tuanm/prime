@@ -492,4 +492,42 @@ describe("a call that is refused is made again once, and only when a member of t
       f.stop();
     }
   });
+
+  // ---- a caller that must have the reply certified (push): the guard in the client, end to end ----
+  test("requireCertified: a reply the member did not sign is refused; a certified one carries member and nonce", async () => {
+    const { UnauthenticatedReplyError } = await import("../src/client.ts");
+    const bad = fleet({ signReplies: false });
+    try {
+      bad.st.current = 1;
+      const c = bad.client();
+      const err = await c.callToolDetailed("bash", { command: "id" }, { requireCertified: { fresh: false } }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UnauthenticatedReplyError);
+    } finally {
+      bad.stop();
+    }
+    const good = fleet();
+    try {
+      good.st.current = 1;
+      const c = good.client();
+      const r = await c.callToolDetailed("bash", { command: "id" }, { requireCertified: { fresh: false } });
+      expect(r.member).toBe("member-b");
+      expect(typeof r.nonce).toBe("string");
+    } finally {
+      good.stop();
+    }
+  });
+
+  test("requireCertified: a reply the gateway signed with a key of its own and a copied certificate is refused", async () => {
+    const { UnauthenticatedReplyError } = await import("../src/client.ts");
+    const f = fleet();
+    try {
+      f.st.current = 1;
+      f.st.forge = true;
+      const c = f.client();
+      const err = await c.callToolDetailed("bash", { command: "id" }, { requireCertified: { fresh: false } }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UnauthenticatedReplyError);
+    } finally {
+      f.stop();
+    }
+  });
 });

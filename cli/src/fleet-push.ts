@@ -114,6 +114,8 @@ export interface PushDeps {
   hooks?: { afterBatch?: (batch: number) => void | Promise<void>; afterApplySent?: () => void | Promise<void> };
   /** `PRIME_PUSH_TRANSPORT` (`worker` sends through the gateway's own route whatever it offers). */
   transport?: string;
+  /** False for a surface that has no `--allow-secret` (default true). */
+  allowSecret?: boolean;
   /** Real paths that are never read from, wherever they turn up below a source. */
   sensitive?: readonly string[];
   /** Replaced in tests: how many chunk objects go to the store between two looks at what it already has (default 64). */
@@ -266,7 +268,11 @@ export class PushRun {
 
   // ---- identity and resume --------------------------------------------------------------------------------------------------
 
+  /** Whether an apply was sent for this push: after that, only a verified answer of the primary ends it for good. */
+  private applySent = false;
+
   private newIdentity(): void {
+    this.applySent = false;
     this.pushId = newPushId();
     this.epk = newEpk();
     this.createdAt = this.now();
@@ -296,6 +302,8 @@ export class PushRun {
 
   async run(): Promise<PushResult> {
     const { deps, req } = this;
+    // The id is known from the first moment (a surface that gives up waiting early can still say which push to resume).
+    this.progress("scan", "starting");
     this.roster = await deps.roster(false);
     this.checkCaller();
     pruneResumes(deps.storeDir, this.now());
@@ -323,7 +331,8 @@ export class PushRun {
       this.req.delete = resumed.options.delete;
       this.req.force = resumed.options.force;
       this.req.exclude = resumed.options.exclude;
-      this.req.allowSecret = resumed.options.allowSecret;
+      // `--allow-secret` is the command line's: a surface that has no such option (the tool of `prime serve`) does not take it from a resume file.
+      this.req.allowSecret = deps.allowSecret === false ? [] : resumed.options.allowSecret;
       this.pushId = resumed.pushId;
       this.epk = { secret: Buffer.from(resumed.epkSecret, "base64url"), publicB64u: resumed.epkPublic };
       this.createdAt = resumed.createdAt;
@@ -346,6 +355,8 @@ export class PushRun {
         } catch (err) {
           if (!(err instanceof PushError) || !["bad-doc", "chunk-missing", "chunk-corrupt", "not-wrapped-for-me"].includes(err.code)) throw err;
           this.note("the documents of the interrupted push are gone: sending them again");
+          // The source is read again from here on: it is judged by the rules of this surface first, as a push that starts is.
+          src = deps.resolveSrc(resumed.src);
         }
       }
       for (let round = 0; ; round++) {
@@ -366,7 +377,9 @@ export class PushRun {
       const e = asPushError(err, deps.fleet);
       // What ended for good (a refusal, a conflict, a file that changed) leaves nothing to resume. What was cut short (the network, the primary
       // moving, a failure nobody expected) keeps its file, so that `--resume` carries on from where it stopped.
-      if (err instanceof PushError && !RESUMABLE.has(err.code)) removeResume(deps.storeDir, this.pushId);
+      // After the apply was sent, only a verified answer that ends the push (a refusal, an abort) forgets it: a forged or unreadable answer says nothing
+      // about whether the primary applied it, so --resume and --abort must still know the push.
+      if (err instanceof PushError && !RESUMABLE.has(err.code) && (err.final || !this.applySent)) removeResume(deps.storeDir, this.pushId);
       else if (this.pushId !== "" && readResume(deps.storeDir, this.pushId) !== undefined) e.pushId = this.pushId;
       throw e;
     } finally {
@@ -548,7 +561,9 @@ export class PushRun {
     if (r.status === "refused" || r.code !== null) {
       const code = r.code ?? "refused";
       const d = describeRefusal(code, r.body, r.member, this.deps.fleet);
-      throw new PushError(code, d.message, d.hint, r.body);
+      const refusal = new PushError(code, d.message, d.hint, r.body);
+      refusal.final = r.status === "refused";
+      throw refusal;
     }
     throw new PushError("unexpected", `${r.member} answered ${op} with ${r.status}, which this machine does not know what to do with`);
   }
@@ -557,6 +572,8 @@ export class PushRun {
 
   /** Make one call and verify its answer. `pending`, `busy`, a primary that moved and a relay that timed out are tried again, a few times. */
   private async exchange(op: PushOp, extra: Record<string, unknown>, options: { fresh?: boolean; waitMs?: number } = {}): Promise<Verified> {
+    // From here on the primary may have the push: what ends it unclearly is not forgotten (its resume file stays).
+    if (op === "apply") this.applySent = true;
     let tries = 0;
     let unavailable = 0;
     for (;;) {
@@ -1242,8 +1259,11 @@ export class PushRun {
           r = await this.exchange("apply", { doc: current });
           continue;
         }
-        case "aborted":
-          throw new PushError("aborted", "the push was aborted");
+        case "aborted": {
+          const aborted = new PushError("aborted", "the push was aborted");
+          aborted.final = true;
+          throw aborted;
+        }
         case "held": {
           // The primary has written the push and cannot say yet whether a snapshot holds it: it is not published, and the primary holds it.
           const code = r.code ?? "held";
@@ -1356,6 +1376,10 @@ export class PushRun {
     if (r.status === "published") {
       removeResume(deps.storeDir, pushId);
       return { pushId, status: "published", seq: r.seq, member: r.member };
+    }
+    if (r.status === "running" || r.status === "accepted" || r.status === "held") {
+      // Too late to stop it: the primary has written it and is publishing (or holding) it. It is not forgotten here.
+      return { pushId, status: r.status === "held" ? "held" : "running", seq: null, member: r.member };
     }
     if (r.status !== "aborted") this.fail(r, "abort");
     removeResume(deps.storeDir, pushId);

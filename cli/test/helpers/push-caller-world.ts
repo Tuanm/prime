@@ -2,15 +2,18 @@
 // the engine as the space would hand it, the answer is read from the outbox as the space's long-poll reads it, and the objects go through the world's
 // fake object store. What is not real is only the relay and the reply certificate, which `certified` stands in for.
 
+import { createPrivateKey, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+import { loadOrCreateSignKey } from "../../src/fleet-agent.ts";
+import { sealAnswer } from "../../src/push/answer.ts";
 import { fleetMemberTarget, parseCallSig, signCall } from "../../src/caller-key.ts";
 import { UnauthenticatedReplyError } from "../../src/client.ts";
 import { type PushCaller, type PushCallResult, type PushDeps } from "../../src/fleet-push.ts";
 import { PushGateway } from "../../src/push/gateway.ts";
-import { FLEET, MEMBER, PushWorld } from "./push-world.ts";
+import { FLEET, INCARNATION, MEMBER, PushWorld } from "./push-world.ts";
 
 export const GW = "http://fake";
 
@@ -133,3 +136,22 @@ export function tryLink(target: string, path: string, kind: "file" | "dir" = "fi
 
 /** A path that exists on every machine and is in no push root. */
 export const ELSEWHERE = process.execPath;
+
+/** A caller whose answers to `op` are genuinely signed by the member's agent key, saying `body`; every other op goes to the real engine. */
+export function signedAs(w: PushWorld, c: CallerWorld, op: string, body: Record<string, unknown>): PushCaller {
+  const inner = c.caller;
+  const key = createPrivateKey(loadOrCreateSignKey(w.paths.keyFile).privateKey);
+  return {
+    resetMember: () => undefined,
+    async call(args) {
+      if (args.op !== op) return inner.call(args);
+      const nonce = randomBytes(16).toString("base64url");
+      const sealed = sealAnswer({ fleet: FLEET, incarnation: INCARNATION, pushId: String(args.pushId), op: op as never, member: MEMBER, callNonce: nonce }, String(args.epk), body as never, key);
+      return {
+        structured: { v: 1, pushId: args.pushId, member: MEMBER, status: body.status, ...(body.seq !== undefined ? { seq: body.seq } : {}), ...(body.code !== undefined ? { code: body.code } : {}), answer: sealed.sealed },
+        nonce,
+        member: MEMBER,
+      };
+    },
+  };
+}

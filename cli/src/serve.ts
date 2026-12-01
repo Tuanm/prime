@@ -458,7 +458,7 @@ export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
             tool: new PushTool({
               roots: push.roots,
               cwd: process.cwd(),
-              open: (fleet, io) => openPushDeps(ctx, fleet, io),
+              open: (fleet, io) => openPushDeps(ctx, fleet, { ...io, allowSecret: false }),
               note,
               progress: (token, p) => server.notify?.({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: token, ...p } }),
             }),

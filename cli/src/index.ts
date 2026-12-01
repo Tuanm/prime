@@ -617,7 +617,8 @@ function reportError(err: unknown, jsonWanted: boolean): void {
   const message = err instanceof Error ? err.message : String(err);
   const hint = hintOf(err);
   if (jsonWanted) {
-    process.stdout.write(`${JSON.stringify({ error: { message, ...(hint ? { hint } : {}), exit_code: code } }, null, 2)}\n`);
+    const extra = (err as { jsonFields?: Record<string, unknown> } | null)?.jsonFields;
+    process.stdout.write(`${JSON.stringify({ error: { message, ...(hint ? { hint } : {}), ...(extra ?? {}), exit_code: code } }, null, 2)}\n`);
   } else {
     process.stderr.write(`${red("prime:")} ${message}\n`);
     if (hint) process.stderr.write(`${dim(`  ${hint}`)}\n`);

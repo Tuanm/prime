@@ -178,7 +178,7 @@ async function openWithin(root: string, abs: string): Promise<FileHandle> {
   inside();
   let handle: FileHandle;
   try {
-    handle = await open(abs, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    handle = await open(abs, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ELOOP") throw new CollectError("changed", `${abs}: it changed while it was read (a link was put in its place)`);

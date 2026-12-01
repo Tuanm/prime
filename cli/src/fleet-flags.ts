@@ -29,7 +29,7 @@ const FLEET_PUSH_FLAGS: FlagSpec[] = [
   flag("exclude", "string", "Leave out the paths that match this glob (a glob without a slash matches at any depth)", { placeholder: "<glob>", repeatable: true }),
   flag("allow-secret", "string", "Send a file that looks like a secret, if its path matches this glob", { placeholder: "<glob>", repeatable: true }),
   flag("force", "boolean", "Overwrite files that changed on the fleet since the plan, and replace a directory with a file"),
-  flag("resume", "string", "Carry on with a push that was cut short (its id is printed when it starts)", { placeholder: "<pushId>" }),
+  flag("resume", "string", "Carry on with a push that was cut short (its id is printed to stderr when a push starts, and again when one is cut short)", { placeholder: "<pushId>" }),
   flag("abort", "string", "Give up a push that was cut short, and forget what was sent for it", { placeholder: "<pushId>" }),
   flag("clear", "string", "On the host of a held member: run the held push's rollback again, with all its checks (no source or destination)", { placeholder: "<pushId>" }),
   flag("discard", "boolean", "With --clear: remove only the journal and keep the backups (their directory is printed)"),

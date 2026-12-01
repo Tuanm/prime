@@ -76,6 +76,12 @@ describe("prime fleets push", () => {
     expect(bad.err).toContain('invalid push id "nope"');
   });
 
+  test("with --json an error carries its code, next to the message and the exit code", async () => {
+    const r = await prime(["fleets", "push", "acme", "nope", "x", "--json"]);
+    expect(r.code).toBe(1);
+    expect(JSON.parse(r.out)).toEqual({ error: { message: "nope does not exist", code: "not-found", exit_code: 1 } });
+  });
+
   test("is off with PRIME_FLEET_PUSH=off", async () => {
     const r = await prime(["fleets", "push", "acme", "a.txt", "x"], { PRIME_FLEET_PUSH: "off" });
     expect(r.code).toBe(1);
@@ -142,6 +148,9 @@ describe("a result and an error as the command line shows them", () => {
     expect(other).toBeInstanceOf(CliError);
     expect(other.message).toBe("files changed");
     expect(other.hint).toBe("--force");
+    const withId = new PushError("held", "held", undefined, undefined);
+    withId.pushId = "p".repeat(22);
+    expect((cliErrorOf(withId) as { jsonFields: unknown }).jsonFields).toEqual({ code: "held", pushId: "p".repeat(22) });
     const plain = new Error("x");
     expect(cliErrorOf(plain)).toBe(plain);
   });

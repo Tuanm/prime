@@ -348,6 +348,31 @@ describe("filters", () => {
     expect(again.skipped.find((x) => x.path === "creds.txt")?.reason).toMatch(/^secret: /);
   });
 
+  test("a file that is turned into a pipe after the walk looked at it does not hang the push", async () => {
+    if (process.platform === "win32") return;
+    const { c } = await setup();
+    const dir = c.src("fifo", { "a.txt": "A\n", "b.txt": "B\n" });
+    const { collect } = await import("../src/fleet-push-collect.ts");
+    const { rmSync } = await import("node:fs");
+    let swapped = false;
+    const run = collect({
+      src: dir,
+      fileBytes: 1 << 20,
+      ignored: async () => {
+        if (!swapped) {
+          swapped = true;
+          rmSync(join(dir, "b.txt"));
+          if (Bun.spawnSync(["mkfifo", join(dir, "b.txt")]).exitCode !== 0) throw new Error("mkfifo");
+        }
+        return new Set<string>();
+      },
+    }).catch((e: unknown) => e);
+    const outcome = await Promise.race([run, new Promise((r) => setTimeout(() => r("hung"), 5000))]);
+    expect(outcome).not.toBe("hung");
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toMatch(/changed while it was read/);
+  });
+
   test("a file that is over a size limit is left out as too big", async () => {
     const { c } = await setup();
     const dir = c.src("size", { "a.txt": "A\n" });

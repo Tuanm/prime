@@ -18,6 +18,8 @@ export class PushError extends Error {
 
   /** Set when the push can be carried on (it was cut short, or the primary holds it): the id to resume it with. */
   pushId?: string;
+  /** Set when a verified answer of the primary ended the push for good (a refusal, an abort): nothing is left to resume. */
+  final = false;
 }
 
 const list = (v: unknown, max = 8): string => {
