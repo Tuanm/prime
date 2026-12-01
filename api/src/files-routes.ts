@@ -766,7 +766,7 @@ export async function budgetAdmit(env: Env, bytes: number, classA: number): Prom
 }
 
 /** Give reserved bytes back when an upload does not become a stored file. */
-async function budgetRelease(env: Env, bytes: number): Promise<void> {
+export async function budgetRelease(env: Env, bytes: number): Promise<void> {
   if (bytes <= 0) return;
   try {
     const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));

@@ -41,11 +41,11 @@ export function newKey(): Key {
 const sha256hex = (data: string | Uint8Array): string => createHash("sha256").update(data).digest("hex");
 export { sha256hex };
 
-/** The header a client sends: the call signature's format, for the target `push:<fleet>` unless another is given. */
-export function pushSig(key: Key, body: string, over: { target?: string; ts?: number; nonce?: string; digestOf?: string } = {}): string {
+/** The header a client sends: the call signature's format, for the target `push:<fleet>/<route>` unless another is given. */
+export function pushSig(key: Key, body: string, over: { route?: string; target?: string; ts?: number; nonce?: string; digestOf?: string } = {}): string {
   const ts = String(over.ts ?? Date.now());
   const nonce = over.nonce ?? randomBytes(16).toString("base64url");
-  const target = over.target ?? "push:acme";
+  const target = over.target ?? "push:acme/" + (over.route ?? "urls");
   const message = `prime-call-v1\n${target}\n${ts}\n${nonce}\n${sha256hex(over.digestOf ?? body)}`;
   return ["v1", key.keyId, ts, nonce, key.sign(message)].join(".");
 }
@@ -239,6 +239,8 @@ export interface GatewayOptions {
   /** What the registry answers to a budget request. */
   budget?: { status: number; body: Record<string, unknown> };
   tokenOk?: boolean;
+  /** What the credential check answers to a device it refuses, when it is not the plain text of the tests: as the gateway does. */
+  refusal?: () => Response;
   roster?: Roster;
   bucket?: FakeBucket;
 }
@@ -247,6 +249,8 @@ export interface Gateway {
   roster: Roster;
   bucket: FakeBucket;
   budgetAsks: Array<{ bytes: number; classA: number }>;
+  /** The bytes given back to the budget. */
+  budgetReleases: number[];
   objectCalls: string[];
   paused: { value: boolean };
   /** One request through the gateway's fleet routes. */
@@ -274,6 +278,7 @@ export async function gateway(opts: GatewayOptions = {}): Promise<Gateway> {
   const roster = opts.roster ?? (await rosterFleet());
   const bucket = opts.bucket ?? fakeBucket();
   const budgetAsks: Array<{ bytes: number; classA: number }> = [];
+  const budgetReleases: number[] = [];
   const objectCalls: string[] = [];
   const paused = { value: opts.paused === true };
   const devices = new Set(opts.devices ?? ["m1", "m2", "v1", "laptop", "stranger"]);
@@ -300,6 +305,7 @@ export async function gateway(opts: GatewayOptions = {}): Promise<Gateway> {
             const b = opts.budget;
             return b ? Response.json(b.body, { status: b.status }) : Response.json({ ok: true });
           }
+          if (url.pathname === "/budget/release") budgetReleases.push(JSON.parse(String(init?.body)).bytes);
           return Response.json({ ok: true });
         },
       }),
@@ -310,6 +316,7 @@ export async function gateway(opts: GatewayOptions = {}): Promise<Gateway> {
     roster,
     bucket,
     budgetAsks,
+    budgetReleases,
     objectCalls,
     paused,
     async send(path, o = {}) {
@@ -323,15 +330,15 @@ export async function gateway(opts: GatewayOptions = {}): Promise<Gateway> {
       const length = o.contentLength === undefined ? own : o.contentLength;
       if (length !== null && headers["content-length"] === undefined) headers["content-length"] = String(length);
       if (o.sigHeader !== undefined) headers["x-prime-push-sig"] = o.sigHeader;
-      else if (o.key) headers["x-prime-push-sig"] = pushSig(o.key, o.signed ?? text, o.sigOver);
+      else if (o.key) headers["x-prime-push-sig"] = pushSig(o.key, o.signed ?? text, { route: routeOf(path, method), ...o.sigOver });
       const request = new Request(url, { method, headers, body: o.body === undefined || o.body === null ? undefined : (o.body as never) });
       const res = await handleFleetRoutes({
         request,
         env,
         url,
         cfg: {} as never,
-        authorizeDevice: async (id) => (devices.has(id) ? { ok: true as const } : { ok: false as const, response: new Response("no", { status: 401 }) }),
-        authorizeFleetToken: async () => (opts.tokenOk === false ? { ok: false as const, response: new Response("no", { status: 401 }) } : { ok: true as const }),
+        authorizeDevice: async (id) => (devices.has(id) ? { ok: true as const } : { ok: false as const, response: opts.refusal ? opts.refusal() : new Response("no", { status: 401 }) }),
+        authorizeFleetToken: async () => (opts.tokenOk === false ? { ok: false as const, response: opts.refusal ? opts.refusal() : new Response("no", { status: 401 }) } : { ok: true as const }),
         fleetPaused: async () => paused.value,
         unauthorized: () => new Response(null, { status: 401 }),
       });
@@ -339,6 +346,14 @@ export async function gateway(opts: GatewayOptions = {}): Promise<Gateway> {
       return res;
     },
   };
+}
+
+/** The route a request is for, as a signature names it. */
+function routeOf(path: string, method: string): string {
+  if (path.includes("/push-urls")) return "urls";
+  if (path.includes("/push-missing")) return "missing";
+  if (path.includes("/push-del")) return "del";
+  return method === "GET" ? "obj-get" : "obj-put";
 }
 
 /** The JSON of a response; an error must be JSON, so a response that is not is a failure of the test. */

@@ -9,7 +9,8 @@
 //   push-del      a member takes the documents of a finished push away
 //
 // Every route is proved twice. The transport proves a device (its credential) or the fleet itself (its own token). The request is then signed
-// with a key the owner-signed roster lists: a caller's, or a member's signing key. The fleet's object says which key that is and whether it is live
+// with a key the owner-signed roster lists: a caller's, or a member's signing key, for the target push:<fleet>/<route> (so that what was signed
+// for one route is refused at another). The fleet's object says which key that is and whether it is live
 // (`/push-auth`); this file checks the signature, the clock, the rate and what the key may do. Nothing is stored, and no body is read, for a
 // request that has not passed.
 //
@@ -20,7 +21,7 @@ import type { Env } from "./config";
 import { num } from "./config";
 import type { FleetDeps } from "./fleets-routes";
 import { markSeen } from "./fleets-routes";
-import { budgetAdmit } from "./files-routes";
+import { budgetAdmit, budgetRelease } from "./files-routes";
 import { readBounded } from "./body";
 import { RateLimiter } from "./rate-limit";
 import { countFleetR2 } from "./usage";
@@ -59,10 +60,25 @@ function fail(status: number, code: string, error: string, extra: Record<string,
   return Response.json({ error, code, ...extra }, { status, headers: { "cache-control": "no-store", ...headers } });
 }
 
-/** A refusal that came from elsewhere (the credential check), as JSON: what is not already is replaced by one that says the same. */
-function asJson(res: Response, code: string, error: string): Response {
-  if ((res.headers.get("content-type") ?? "").includes("application/json")) return res;
-  return fail(res.status >= 400 ? res.status : 401, code, error);
+/** The code a refusal that came from elsewhere is given when it names none, by its status. */
+const codeOfStatus = (status: number): string => (status === 401 ? "unauthorized" : status === 403 ? "forbidden" : status === 429 ? "rate-limited" : status === 503 ? "unavailable" : "error");
+
+/**
+ * A refusal that came from elsewhere (the credential check, which answers `{error}` and no code), made one of ours: JSON with a string `code`,
+ * the status and the `retry-after` it had. What is not JSON is replaced by JSON that says the same.
+ */
+async function coded(res: Response): Promise<Response> {
+  const status = res.status >= 400 ? res.status : 401;
+  const retry = res.headers.get("retry-after");
+  const headers: Record<string, string> = retry ? { "retry-after": retry } : {};
+  let detail: Record<string, unknown> | null = null;
+  if ((res.headers.get("content-type") ?? "").includes("application/json")) {
+    const parsed: unknown = await res.clone().json().catch(() => null);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) detail = parsed as Record<string, unknown>;
+  }
+  if (detail && typeof detail.code === "string") return res;
+  const { error, code: _code, ...rest } = detail ?? {};
+  return fail(status, codeOfStatus(status), typeof error === "string" ? error : status === 401 ? "unauthorized" : "the request was refused", rest, headers);
 }
 
 const pausedAnswer = (): Response =>
@@ -139,11 +155,11 @@ async function transportOf(deps: FleetDeps, fleetId: string): Promise<Transport 
   if (claimed === fleetId) {
     if (!deps.authorizeFleetToken) return fail(401, "unauthorized", "unauthorized");
     const proved = await deps.authorizeFleetToken(fleetId);
-    if (!proved.ok) return asJson(proved.response, "unauthorized", "unauthorized");
+    if (!proved.ok) return coded(proved.response);
     return { via: "fleet", device: "" };
   }
   const verdict = await deps.authorizeDevice(claimed);
-  if (!verdict.ok) return asJson(verdict.response, "unauthorized", "unauthorized");
+  if (!verdict.ok) return coded(verdict.response);
   // The device is alive: it just proved it (a device that only ever talks to the fleet would otherwise be collected as unused).
   await markSeen(deps.env, claimed);
   return { via: "device", device: claimed };
@@ -170,9 +186,12 @@ export function parsePushSig(header: string | null): ParsedSig | null {
   return { keyId, ts: Number(tsText), tsText, nonce, sig };
 }
 
-/** What a push signature is made over: the call signature's message, for the target `push:<fleet>` (which no call can have). */
-export function pushSigMessage(fleetId: string, ts: string, nonce: string, bodySha256Hex: string): Uint8Array {
-  return new TextEncoder().encode(`prime-call-v1\npush:${fleetId}\n${ts}\n${nonce}\n${bodySha256Hex}`);
+/** The routes a push signature is made for: each is signed for its own, so what was signed for one is refused at another. */
+export type PushRoute = "urls" | "missing" | "del" | "obj-put" | "obj-get";
+
+/** What a push signature is made over: the call signature's message, for the target `push:<fleet>/<route>` (which no call can have). */
+export function pushSigMessage(fleetId: string, route: PushRoute, ts: string, nonce: string, bodySha256Hex: string): Uint8Array {
+  return new TextEncoder().encode(`prime-call-v1\npush:${fleetId}/${route}\n${ts}\n${nonce}\n${bodySha256Hex}`);
 }
 
 const limiters = new Map<string, RateLimiter>();
@@ -198,10 +217,11 @@ interface Proved {
 }
 
 /**
- * The second proof. `sigBody` is what the signature covers: the body as it was sent, or what the route names (see each route).
+ * The second proof. `route` is the one the request hit, which the signature must have been made for. `sigBody` is what it covers: the body as it
+ * was sent, or what the route names (see each route).
  * Answers the refusal, or who signed.
  */
-async function proveSignature(deps: FleetDeps, fleetId: string, t: Transport, sigBody: string | Uint8Array): Promise<Proved | Response> {
+async function proveSignature(deps: FleetDeps, fleetId: string, route: PushRoute, t: Transport, sigBody: string | Uint8Array): Promise<Proved | Response> {
   const parsed = parsePushSig(deps.request.headers.get(PUSH_SIG_HEADER));
   if (!parsed) return fail(403, "bad-push-sig", "the request carries no valid " + PUSH_SIG_HEADER);
   if (Math.abs(Date.now() - parsed.ts) > SKEW_MS) return fail(403, "bad-push-sig", "the signature is more than five minutes from the gateway's clock");
@@ -221,7 +241,7 @@ async function proveSignature(deps: FleetDeps, fleetId: string, t: Transport, si
     return fail(403, "not-a-caller", "this key is not a caller or a member of the fleet's signed roster");
   }
   const digest = await sha256Hex(typeof sigBody === "string" ? new TextEncoder().encode(sigBody) : sigBody);
-  if (!(await verifyBytes(pushSigMessage(fleetId, parsed.tsText, parsed.nonce, digest), parsed.sig, verdict.spub))) {
+  if (!(await verifyBytes(pushSigMessage(fleetId, route, parsed.tsText, parsed.nonce, digest), parsed.sig, verdict.spub))) {
     return fail(403, "bad-push-sig", "the signature does not verify");
   }
   // A device other than the one that holds the key is not let use it, though the key is good.
@@ -350,7 +370,7 @@ function checkNames(raw: unknown, max: number, only?: "c" | "d"): string[] | Res
 async function pushMissing(deps: FleetDeps, fleetId: string, t: Transport, config: PushConfig, bucket: R2Bucket): Promise<Response> {
   const body = await readJson(deps, 64 * 1024);
   if (body instanceof Response) return body;
-  const proved = await proveSignature(deps, fleetId, t, body.text);
+  const proved = await proveSignature(deps, fleetId, "missing", t, body.text);
   if (proved instanceof Response) return proved;
   const gated = capGate(proved.lacking);
   if (gated) return gated;
@@ -401,6 +421,14 @@ function checkItems(raw: unknown): Item[] | Response {
   return items;
 }
 
+/** The account's storage budget, asked for these bytes and writes: null to go on, or the 507 (code `budget`) to answer. */
+async function admit(env: Env, bytes: number, writes: number): Promise<Response | null> {
+  const refused = await budgetAdmit(env, bytes, writes);
+  if (!refused) return null;
+  const detail = (await refused.json().catch(() => ({}))) as Record<string, unknown>;
+  return fail(refused.status, "budget", typeof detail.error === "string" ? detail.error : "the gateway's storage budget is spent", detail);
+}
+
 const base64 = (hex: string): string => {
   let bin = "";
   for (let i = 0; i < hex.length; i += 2) bin += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
@@ -410,7 +438,7 @@ const base64 = (hex: string): string => {
 async function pushUrls(deps: FleetDeps, fleetId: string, t: Transport, config: PushConfig, bucket: R2Bucket): Promise<Response> {
   const body = await readJson(deps, 256 * 1024);
   if (body instanceof Response) return body;
-  const proved = await proveSignature(deps, fleetId, t, body.text);
+  const proved = await proveSignature(deps, fleetId, "urls", t, body.text);
   if (proved instanceof Response) return proved;
   const gated = capGate(proved.lacking);
   if (gated) return gated;
@@ -432,13 +460,12 @@ async function pushUrls(deps: FleetDeps, fleetId: string, t: Transport, config: 
   } catch {
     return bucketUnavailable();
   }
+  // Presigned, the bytes go to the store without passing here, so this is where they are admitted. Through the Worker each PUT is admitted
+  // for its own bytes by push-obj (which a caller may reach without asking for a URL), so they are not counted here as well.
   const minted = puts.filter((i) => found.get(i.name) !== "fresh" || i.replace);
-  if (minted.length > 0) {
-    const refused = await budgetAdmit(deps.env, minted.reduce((n, i) => n + i.bytes, 0), minted.length);
-    if (refused) {
-      const detail = (await refused.json().catch(() => ({}))) as Record<string, unknown>;
-      return fail(refused.status, "budget", typeof detail.error === "string" ? detail.error : "the gateway's storage budget is spent", detail);
-    }
+  if (config.presign && minted.length > 0) {
+    const refused = await admit(deps.env, minted.reduce((n, i) => n + i.bytes, 0), minted.length);
+    if (refused) return refused;
   }
 
   const origin = deps.url.origin;
@@ -481,7 +508,7 @@ async function pushUrls(deps: FleetDeps, fleetId: string, t: Transport, config: 
 async function pushDel(deps: FleetDeps, fleetId: string, t: Transport, bucket: R2Bucket): Promise<Response> {
   const body = await readJson(deps, 8 * 1024);
   if (body instanceof Response) return body;
-  const proved = await proveSignature(deps, fleetId, t, body.text);
+  const proved = await proveSignature(deps, fleetId, "del", t, body.text);
   if (proved instanceof Response) return proved;
   if (proved.signer.kind !== "member") return fail(403, "not-a-member", "only a member of the fleet may delete documents");
   const asked = parseObject(body.text);
@@ -503,7 +530,7 @@ async function pushObj(deps: FleetDeps, fleetId: string, name: string | undefine
   const key = keyOf(fleetId, name);
 
   if (request.method === "GET") {
-    const proved = await proveSignature(deps, fleetId, t, JSON.stringify({ name }));
+    const proved = await proveSignature(deps, fleetId, "obj-get", t, JSON.stringify({ name }));
     if (proved instanceof Response) return proved;
     if (proved.signer.kind !== "member") return fail(403, "get-not-allowed", "only a member of the fleet may read objects");
     let obj: R2ObjectBody | null;
@@ -527,7 +554,7 @@ async function pushObj(deps: FleetDeps, fleetId: string, name: string | undefine
   const length = Number(lengthText);
   if (length > limitOf(name)) return fail(413, "object-too-big", name[0] === "c" ? "a chunk object is at most 8 MiB and its framing" : "a document is at most 32 MiB", { name, limit: limitOf(name) });
 
-  const proved = await proveSignature(deps, fleetId, t, JSON.stringify({ name, sha256, bytes: length }));
+  const proved = await proveSignature(deps, fleetId, "obj-put", t, JSON.stringify({ name, sha256, bytes: length }));
   if (proved instanceof Response) return proved;
   const gated = capGate(proved.lacking);
   if (gated) return gated;
@@ -546,15 +573,22 @@ async function pushObj(deps: FleetDeps, fleetId: string, name: string | undefine
   const stored = (): Response => Response.json({ v: 1, ok: true, name, bytes: length }, { headers: { "cache-control": "no-store" } });
   const body = request.body;
   if (!body) return badRequest("the object is the body of the request");
+  // Admitted for its own bytes, and given back if nothing is stored: a caller that goes through the Worker needs no URL first.
+  const refused = await admit(deps.env, length, 1);
+  if (refused) return refused;
 
   if (typeof (globalThis as { FixedLengthStream?: unknown }).FixedLengthStream !== "function") {
     // A runtime that cannot give the bucket a stream of a known length (not the Workers one): the body is held, and checked here.
     const read = await readBounded(request, length);
-    if (read instanceof Response || read.byteLength !== length || (await sha256Hex(new Uint8Array(read))) !== sha256) return mismatch();
+    if (read instanceof Response || read.byteLength !== length || (await sha256Hex(new Uint8Array(read))) !== sha256) {
+      await budgetRelease(deps.env, length);
+      return mismatch();
+    }
     try {
       countFleetR2("write");
       await bucket.put(key, read, { sha256, httpMetadata: { contentType: "application/octet-stream" } });
     } catch {
+      await budgetRelease(deps.env, length);
       return bucketUnavailable();
     }
     return stored();
@@ -567,6 +601,7 @@ async function pushObj(deps: FleetDeps, fleetId: string, name: string | undefine
   } catch (error) {
     // A body that is not the object it names, or not as long as it said, or that broke off: the bucket kept nothing of it, and left what was
     // under the name as it was. Anything else the bucket says is its own trouble, to be tried again.
+    await budgetRelease(deps.env, length);
     if (/checksum|sha-?256|digest|too many bytes|fewer bytes|FixedLengthStream/i.test(String(error))) return mismatch();
     return bucketUnavailable();
   }

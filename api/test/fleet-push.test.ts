@@ -102,30 +102,92 @@ describe("who may ask", () => {
   });
 
   test("no signature, a malformed one, an old one and one of the future are 403 bad-push-sig", async () => {
-    const stale = pushSig(key, body, { ts: Date.now() - 6 * 60_000 });
-    const early = pushSig(key, body, { ts: Date.now() + 6 * 60_000 });
+    const stale = pushSig(key, body, { route: "missing", ts: Date.now() - 6 * 60_000 });
+    const early = pushSig(key, body, { route: "missing", ts: Date.now() + 6 * 60_000 });
     for (const sigHeader of [undefined, "", "v1.a.b.c.d", "v2." + stale.slice(3), stale, early]) {
       const res = await missing(sigHeader === undefined ? {} : { sigHeader });
       expect(res.status).toBe(403);
       expect(await json(res)).toMatchObject({ code: "bad-push-sig" });
     }
     // Inside the five minutes either way is fine.
-    expect((await missing({ sigHeader: pushSig(key, body, { ts: Date.now() - 4 * 60_000 }) })).status).toBe(200);
+    expect((await missing({ sigHeader: pushSig(key, body, { route: "missing", ts: Date.now() - 4 * 60_000 }) })).status).toBe(200);
   });
 
   test("a signature over other bytes, another target or by another key is bad-push-sig, and a key that is not the roster's is not-a-caller", async () => {
-    for (const o of [{ signed: body + " " }, { sigOver: { target: "fleet:acme@m1" } }, { sigOver: { target: "push:other" } }]) {
+    for (const o of [{ signed: body + " " }, { sigOver: { target: "fleet:acme@m1" } }, { sigOver: { target: "push:other" } }, { sigOver: { target: "push:acme" } }, { sigOver: { target: "push:acme/" } }]) {
       const res = await missing({ key, ...o });
       expect(res.status).toBe(403);
       expect(await json(res)).toMatchObject({ code: "bad-push-sig" });
     }
     // A key with the id of a roster key but not its secret.
     const forged = newKey();
-    const header = pushSig({ ...forged, keyId: key.keyId }, body);
+    const header = pushSig({ ...forged, keyId: key.keyId }, body, { route: "missing" });
     expect(await json(await missing({ sigHeader: header }))).toMatchObject({ code: "bad-push-sig" });
     const rogue = await missing({ key: g.roster.keys.rogue! });
     expect(rogue.status).toBe(403);
     expect(await json(rogue)).toMatchObject({ code: "not-a-caller" });
+  });
+
+  test("a refusal of the credential check that carries no code (the gateway's own shape) is given one, with its status and retry-after", async () => {
+    const shapes: Array<[() => Response, number, string, string | null]> = [
+      [() => Response.json({ error: "unauthorized" }, { status: 401 }), 401, "unauthorized", null],
+      [() => Response.json({ error: "rate limited", retryAfterMs: 30_000 }, { status: 429, headers: { "retry-after": "30" } }), 429, "rate-limited", "30"],
+      [() => Response.json({ error: "the gateway has no pepper" }, { status: 503, headers: { "retry-after": "5" } }), 503, "unavailable", "5"],
+      [() => Response.json({ error: "locked", code: "device-locked" }, { status: 403 }), 403, "device-locked", null],
+    ];
+    for (const [refusal, status, code, retry] of shapes) {
+      const device = await gateway({ roster: g.roster, refusal, devices: [] });
+      const byDevice = await device.send("/fleets/acme/push-missing", { body, key });
+      expect(byDevice.status).toBe(status);
+      expect(byDevice.headers.get("retry-after")).toBe(retry);
+      expect(await json(byDevice)).toMatchObject({ code });
+      const token = await gateway({ roster: g.roster, refusal, tokenOk: false });
+      const byToken = await token.send("/fleets/acme/push-missing", { body, key, device: "acme" });
+      expect(byToken.status).toBe(status);
+      expect(await json(byToken)).toMatchObject({ code });
+    }
+    // The message of the refusal is kept, and so is what else it said.
+    const kept = await gateway({ roster: g.roster, refusal: () => Response.json({ error: "rate limited", retryAfterMs: 30_000 }, { status: 429, headers: { "retry-after": "30" } }), devices: [] });
+    expect(await (await kept.send("/fleets/acme/push-missing", { body, key })).json()).toEqual({ error: "rate limited", code: "rate-limited", retryAfterMs: 30_000 });
+  });
+
+  test("each route is signed for: what was signed for one route is refused at another, with the same body and key", async () => {
+    const names = JSON.stringify({ v: 1, names: [docName(1)] });
+    const route = (name: string, sigRoute: string, method = "POST", extra: Record<string, unknown> = {}) =>
+      g.send("/fleets/acme/" + name, { method, body: method === "POST" ? names : undefined, key: member, device: "m2", sigOver: { route: sigRoute }, ...extra });
+    // Signed for missing, sent to del: refused, and nothing is deleted.
+    age(docName(1), 0);
+    const crossed = await route("push-del", "missing");
+    expect(crossed.status).toBe(403);
+    expect(await json(crossed)).toMatchObject({ code: "bad-push-sig" });
+    expect(g.bucket.objects.has(keyFor(docName(1)))).toBe(true);
+    // Signed for its own, it goes through.
+    expect((await route("push-del", "del")).status).toBe(200);
+    // The same, the other way round and across the rest.
+    for (const [path, wrong] of [
+      ["push-missing", "del"],
+      ["push-missing", "urls"],
+      ["push-urls", "missing"],
+    ] as const) {
+      const res = await route(path, wrong);
+      expect(res.status).toBe(403);
+      expect(await json(res)).toMatchObject({ code: "bad-push-sig" });
+    }
+    // A read signed for the write of the same name, and the write for the read.
+    age(docName(2), 0, new Uint8Array([1]));
+    const asRead = await g.send("/fleets/acme/push-obj/" + docName(2), { method: "GET", key: member, device: "m2", signed: JSON.stringify({ name: docName(2) }), sigOver: { route: "obj-put" } });
+    expect(await json(asRead)).toMatchObject({ code: "bad-push-sig" });
+    const sha = sha256hex("x");
+    const asWrite = await g.send("/fleets/acme/push-obj/" + docName(3), {
+      method: "PUT",
+      body: "x",
+      key,
+      signed: JSON.stringify({ name: docName(3), sha256: sha, bytes: 1 }),
+      sigOver: { route: "obj-get" },
+      headers: { "x-prime-sha256": sha },
+    });
+    expect(await json(asWrite)).toMatchObject({ code: "bad-push-sig" });
+    expect(g.bucket.objects.has(keyFor(docName(3)))).toBe(false);
   });
 
   test("a caller key taken out of the roster stops working at once", async () => {
@@ -355,23 +417,33 @@ describe("push-urls", () => {
     }
   });
 
-  test("the budget is asked for the bytes and the puts that get a URL, and not for what is present", async () => {
-    age(chunkName(1), 1);
-    await askUrls([put(chunkName(1), 1000), put(chunkName(2), 2000), put(docName(3), 300)]);
-    expect(g.budgetAsks).toEqual([{ bytes: 2300, classA: 2 }]);
-    // Everything present: nothing to spend, nothing asked.
-    g.budgetAsks.length = 0;
-    await askUrls([put(chunkName(1), 1000)]);
-    expect(g.budgetAsks).toEqual([]);
-  });
+  describe("the budget", () => {
+    const HOST = "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
+    const presigned = { PUSH_R2_ACCESS_KEY_ID: "AKID", PUSH_R2_SECRET_ACCESS_KEY: "SECRET", PUSH_R2_ACCOUNT_HOST: HOST };
 
-  test("a spent budget is 507 with the code budget, and no URL is minted", async () => {
-    const gw = await gateway({ roster: g.roster, budget: { status: 507, body: { error: "monthly R2 budget would be exceeded", projected_usd: 5.2 } } });
-    const res = await gw.send("/fleets/acme/push-urls", { body: urls([put(chunkName(1))]), key });
-    expect(res.status).toBe(507);
-    const body = await json(res);
-    expect(body).toMatchObject({ code: "budget", error: "monthly R2 budget would be exceeded", projected_usd: 5.2 });
-    expect(body.items).toBeUndefined();
+    test("presigned, where the bytes do not pass here, it is asked for the bytes and the puts that get a URL, and not for what is present", async () => {
+      const gw = await gateway({ roster: g.roster, bucket: g.bucket, env: presigned });
+      age(chunkName(1), 1);
+      await gw.send("/fleets/acme/push-urls", { body: urls([put(chunkName(1), 1000), put(chunkName(2), 2000), put(docName(3), 300)]), key });
+      expect(gw.budgetAsks).toEqual([{ bytes: 2300, classA: 2 }]);
+      gw.budgetAsks.length = 0;
+      await gw.send("/fleets/acme/push-urls", { body: urls([put(chunkName(1), 1000)]), key });
+      expect(gw.budgetAsks).toEqual([]);
+    });
+
+    test("through the Worker push-urls asks nothing: each push-obj is admitted for its own bytes", async () => {
+      await askUrls([put(chunkName(1), 1000), put(docName(3), 300)]);
+      expect(g.budgetAsks).toEqual([]);
+    });
+
+    test("a spent budget is 507 with the code budget, and no URL is minted (presigned)", async () => {
+      const gw = await gateway({ roster: g.roster, env: presigned, budget: { status: 507, body: { error: "monthly R2 budget would be exceeded", projected_usd: 5.2 } } });
+      const res = await gw.send("/fleets/acme/push-urls", { body: urls([put(chunkName(1))]), key });
+      expect(res.status).toBe(507);
+      const body = await json(res);
+      expect(body).toMatchObject({ code: "budget", error: "monthly R2 budget would be exceeded", projected_usd: 5.2 });
+      expect(body.items).toBeUndefined();
+    });
   });
 
   test("a bucket that cannot say what it holds is 503, not a guess", async () => {
@@ -483,6 +555,49 @@ describe("push-obj", () => {
       expect(await json(res)).toMatchObject({ code: "bad-push-sig" });
     }
     expect(g.bucket.objects.size).toBe(0);
+  });
+
+  describe("the budget", () => {
+    beforeEach(() => installStreamPolyfill());
+
+    test("going straight to push-obj counts against it, for the object's own bytes and one write", async () => {
+      expect((await putObj(chunkName(1))).status).toBe(200);
+      expect(g.budgetAsks).toEqual([{ bytes: bytes.byteLength, classA: 1 }]);
+      expect(g.budgetReleases).toEqual([]);
+    });
+
+    test("push-urls and then push-obj count the object once", async () => {
+      const minted = await json(await g.send("/fleets/acme/push-urls", { body: urls([put(chunkName(1), bytes.byteLength, sha)]), key }));
+      expect(minted.items[0]).toMatchObject({ method: "PUT", headers: { "content-length": String(bytes.byteLength), "x-prime-sha256": sha } });
+      expect(g.budgetAsks).toEqual([]);
+      expect((await putObj(chunkName(1))).status).toBe(200);
+      expect(g.budgetAsks).toEqual([{ bytes: bytes.byteLength, classA: 1 }]);
+    });
+
+    test("a spent budget refuses the PUT with 507 and stores nothing", async () => {
+      const gw = await gateway({ roster: g.roster, budget: { status: 507, body: { error: "monthly R2 budget would be exceeded" } } });
+      const name = chunkName(1);
+      const res = await gw.send("/fleets/acme/push-obj/" + name, {
+        method: "PUT",
+        body: bytes,
+        key,
+        signed: JSON.stringify({ name, sha256: sha, bytes: bytes.byteLength }),
+        headers: { "x-prime-sha256": sha },
+      });
+      expect(res.status).toBe(507);
+      expect(await json(res)).toMatchObject({ code: "budget" });
+      expect(gw.bucket.objects.size).toBe(0);
+    });
+
+    test("an object that is present is not admitted again, and one that was not stored gives its bytes back", async () => {
+      age(chunkName(1), 1);
+      await putObj(chunkName(1));
+      expect(g.budgetAsks).toEqual([]);
+      const mismatched = await putObj(chunkName(2), { body: "some other bytes", sha, signed: JSON.stringify({ name: chunkName(2), sha256: sha, bytes: 16 }) });
+      expect(mismatched.status).toBe(400);
+      expect(g.budgetAsks).toEqual([{ bytes: 16, classA: 1 }]);
+      expect(g.budgetReleases).toEqual([16]);
+    });
   });
 
   test("the header, the length and the size are checked before anything is read or asked", async () => {
