@@ -18,6 +18,7 @@ import { INLINE_PACK_BYTES, MAX_FLEETS_PER_DEVICE, MAX_SNAPSHOT_BYTES, checkChun
 import { countFleetR2 } from "./usage";
 import { readBounded, readBoundedText } from "./body";
 import { fleetBodyMax } from "./fleet-limits";
+import { PUSH_ACTIONS, handleFleetPush } from "./fleet-push";
 import type { Env } from "./config";
 
 // Captured as a general action segment and then checked against an allowlist,
@@ -59,6 +60,10 @@ const ALLOWED_ACTIONS = new Set([
   "claim",
   "claims",
   "owner-device",
+  "push-urls",
+  "push-missing",
+  "push-obj",
+  "push-del",
 ]);
 const READ_ACTIONS = new Set(["members", "pending", "me", "role", "head", "keys", "index", "audit", "roster", "claims"]);
 
@@ -793,6 +798,10 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
   if (actionHead !== undefined && !ALLOWED_ACTIONS.has(actionHead)) {
     return Response.json({ error: "no such fleet action" }, { status: 404 });
   }
+
+  // Push proves its caller by itself (a transport credential and a signature of a roster key, see fleet-push.ts), streams its bodies, and
+  // answers a paused fleet by the head of the action, so it is dispatched before anything reads a body or takes the caller for an operator.
+  if (actionHead !== undefined && PUSH_ACTIONS.has(actionHead)) return await handleFleetPush(deps, fleetId, action!);
 
   const operator = await operatorCredential(cfg, env, request, url);
   if (operator.kind === "refused") return operator.response;

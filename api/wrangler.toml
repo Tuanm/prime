@@ -42,6 +42,13 @@ crons = ["17 3 * * *"]
 binding = "BUCKET"
 bucket_name = "code-mcp-files"
 
+# `push` (fleet push, src/fleet-push.ts): ciphertext only, in a bucket of its own so that a lifecycle can expire it by prefix (chunks under
+# c/ after 7 days, documents under d/ after 2) and the fleet sweep never touches it. It must exist before this is deployed:
+#   wrangler r2 bucket create prime-push
+[[r2_buckets]]
+binding = "PUSH_BUCKET"
+bucket_name = "prime-push"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DeviceDO", "RegistryDO"]
@@ -153,6 +160,14 @@ FILES_MAX_TOTAL_BYTES = "524288000" # 500 MiB per device
 # Hard ceiling on what the gateway may spend on R2 in a calendar month. Uploads
 # that would push the projection past it are refused with 507.
 R2_BUDGET_USD_MONTH = "5"
+
+# Fleet push. Off until every member of a fleet can take part; "on" turns it on. Objects go through the Worker (push-obj) unless the three
+# presign settings are all present: the secrets PUSH_R2_ACCESS_KEY_ID and PUSH_R2_SECRET_ACCESS_KEY (an R2 API token for the bucket alone)
+# and PUSH_R2_ACCOUNT_HOST (<account id>.r2.cloudflarestorage.com).
+FLEET_PUSH = "off"
+PUSH_R2_BUCKET = "prime-push"
+PUSH_URL_TTL_S = "900"
+PUSH_REUSE_MAX_AGE_S = "432000" # 5 days: under the 7 the bucket keeps a chunk
 
 # The lease of a fleet that has none of its own set: how long a place lasts without a renewal (30000 to 180000).
 # A longer lease costs less and fails over more slowly; see docs/fleets.md.

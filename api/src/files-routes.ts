@@ -749,7 +749,7 @@ async function lookupRecord(env: Env, id: string): Promise<{ record: FileRecord 
  * caps still bound it, and failing closed would break uploads for everyone if
  * one Durable Object blinks.
  */
-async function budgetAdmit(env: Env, bytes: number, classA: number): Promise<Response | null> {
+export async function budgetAdmit(env: Env, bytes: number, classA: number): Promise<Response | null> {
   try {
     const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
     const res = await reg.fetch("https://registry/budget/admit", {

@@ -68,7 +68,8 @@ import {
 import { AUDIT_PAGE_MAX, AuditLog, type AuditDetail, actorOf, auditLimits } from "./fleet-audit";
 import { HitMeter, meterStorage, sendUsage } from "./usage";
 import { EPOCH_KEY_MAX_AHEAD_MS, EPOCH_KEY_MIN_INTERVAL_MS, epochKeySigned, parseEpochKey } from "./fleet-epoch";
-import { type ChainState, ROSTER_MAX_ENTRIES, RosterRefusal, type SignedEntry, begin, entryHash, extend, foldTrusted, fleetKeyOf, parseClaimExtra, parseSigned } from "./fleet-roster";
+import { type ChainState, ROSTER_MAX_ENTRIES, RosterRefusal, type SignedEntry, begin, entryHash, extend, foldTrusted, fleetKeyOf, fromB64url, parseClaimExtra, parseSigned, toB64url } from "./fleet-roster";
+import { PUSH_CAP } from "./fleet-push";
 import { type HeldClaim, type HeldInvite, HELD_INVITE_TAG, heldClaimSigned, heldInviteSigned, parseHeldClaim, parseHeldInvite, registerProofHolds } from "./fleet-invite";
 import type { Env } from "./config";
 
@@ -139,6 +140,13 @@ interface Caller {
 }
 
 type Members = Record<string, Member>;
+/** A key that may sign for push: a caller's, or the signing key of the device that holds a place in the roster. */
+interface PushKey {
+  kind: "caller" | "member";
+  spub: string;
+  device?: string;
+  viewer?: boolean;
+}
 /** A member as the roster views show it: its epoch key is for the primary, which reads it in `/keys`, and nobody else needs it. */
 const withoutEpoch = (m: Member): Member => {
   const { epochKey: _epochKey, ...rest } = m;
@@ -1285,6 +1293,7 @@ export class FleetDO implements DurableObject {
     if (path === "/pending" && request.method === "GET") return this.listPending(caller);
     if (path === "/me" && request.method === "GET") return this.me(caller, named);
     if (path === "/role") return this.role(caller);
+    if (path === "/push-auth" && request.method === "POST") return this.pushAuth(caller, body, named);
     if (path === "/primary" && request.method === "GET") return this.primary(caller, request);
     if (path === "/reap" && request.method === "POST") return this.reap(caller);
     if (path === "/meta" && request.method === "POST") return this.setMeta(caller, body);
@@ -2953,6 +2962,7 @@ export class FleetDO implements DurableObject {
   /** The registry is told what changed of the devices of callers after the lock (nothing in it touches the network), one telling at a time. */
   private keepRunning = false;
   private callerKeysMemo?: { stamp: string; keys: Set<string> };
+  private pushKeysMemo?: { stamp: string; keys: Map<string, PushKey[]> };
   private fenceMemo?: Record<string, Fence>;
   /** Publishes that are running, by the device that makes them: a fence waits for them to land. */
   private readonly advancing = new Map<string, Set<Promise<void>>>();
@@ -3213,6 +3223,66 @@ export class FleetDO implements DurableObject {
     if (!keys || keys.length === 0) return false;
     const live = await this.liveCallerKeys(fleetId);
     return keys.some((k) => live.has(k));
+  }
+
+  /**
+   * The keys that may sign for push, by their id (the first 22 characters of base64url(sha256(raw key)), as a call signature names them):
+   * the caller keys of the chain, and the signing key of each device that holds a place in it. Folded once for as long as the chain is the same.
+   */
+  private async pushKeys(fleetId: string): Promise<Map<string, PushKey[]>> {
+    try {
+      const entries = (await this.storage.get<SignedEntry[]>("roster")) ?? [];
+      if (entries.length === 0) return new Map();
+      const stamp = fleetId + ":" + entries.length + ":" + entries[entries.length - 1]!.sig;
+      if (this.pushKeysMemo?.stamp === stamp) return this.pushKeysMemo.keys;
+      const state = await foldTrusted(entries, fleetId, await this.incarnation());
+      const keys = new Map<string, PushKey[]>();
+      const add = async (key: PushKey): Promise<void> => {
+        const raw = fromB64url(key.spub, 32);
+        if (!raw) return;
+        const id = toB64url(new Uint8Array(await crypto.subtle.digest("SHA-256", raw as BufferSource))).slice(0, 22);
+        keys.set(id, [...(keys.get(id) ?? []), key]);
+      };
+      if (state) {
+        for (const tenure of state.live.values()) if (tenure.spub) await add({ kind: "member", spub: tenure.spub, device: tenure.device, viewer: tenure.role === "viewer" });
+        for (const spub of state.callers.keys()) await add({ kind: "caller", spub });
+      }
+      this.pushKeysMemo = { stamp, keys };
+      return keys;
+    } catch {
+      return new Map();
+    }
+  }
+
+  /**
+   * Who a push request's key is, for the Worker, which has verified the transport and checks the signature itself (it is given the key).
+   *
+   * The key is found by its id among the keys the signed roster lists: a caller's, or a live member's. A member's key counts only while the
+   * gateway's own member list holds the device too. The request came by `device` (a credential that names one) or by the fleet's own token
+   * (`fleet`, which names none): a device must be the one the key belongs to, a member's own, or the device that presented a caller's key
+   * when it claimed it. The members that do not say they can do push are named, because the Worker refuses a push while there are any.
+   */
+  private async pushAuth(caller: Caller, body: Record<string, unknown>, fleetId: string): Promise<Response> {
+    if (caller.kind !== "device") return this.deny();
+    const keyId = typeof body.keyId === "string" && /^[A-Za-z0-9_-]{22}$/.test(body.keyId) ? body.keyId : null;
+    if (keyId === null) return Response.json({ error: "keyId is the 22 characters a signature names its key by", code: "bad-request" }, { status: 400 });
+    const via = body.via === "fleet" ? "fleet" : "device";
+    const members = await this.members();
+    const paused = await this.paused();
+    const lacking = Object.values(members)
+      .filter((m) => m.role !== "viewer" && !(m.caps ?? []).includes(PUSH_CAP))
+      .map((m) => m.deviceId)
+      .sort();
+    const candidates = (await this.pushKeys(fleetId)).get(keyId) ?? [];
+    // A key that is a member's and a caller's both is read as the member's: it is the stronger standing, and the chain refuses a key used twice.
+    const hit = candidates.find((k) => k.kind === "member" && members[k.device!] !== undefined) ?? candidates.find((k) => k.kind === "caller");
+    if (!hit) return Response.json({ found: false, paused, lacking });
+    const viewer = hit.kind === "member" && (hit.viewer === true || members[hit.device!]?.role === "viewer");
+    let deviceOk: boolean;
+    if (via === "fleet") deviceOk = true;
+    else if (hit.kind === "member") deviceOk = caller.deviceId === hit.device;
+    else deviceOk = ((await this.callerDevices())[caller.deviceId] ?? []).includes(hit.spub);
+    return Response.json({ found: true, kind: hit.kind, spub: hit.spub, ...(hit.kind === "member" ? { member: hit.device } : {}), viewer, deviceOk, paused, lacking });
   }
 
   /** A refusal of a claim, with the code a joiner reads and what goes with it. */

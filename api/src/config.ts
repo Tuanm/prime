@@ -224,6 +224,19 @@ export interface Env {
   // Object storage for file contents. Optional at the type level so the worker
   // can still be deployed - and /api/files answer 503 - before R2 is enabled.
   BUCKET?: R2Bucket;
+  /** Where `push` keeps its objects: a bucket of its own (chunks under c/, documents under d/), with a lifecycle that expires them. Not the fleet sweep's. */
+  PUSH_BUCKET?: R2Bucket;
+  /** "on" turns push on; anything else (the default) answers 503 push-off. */
+  FLEET_PUSH?: string;
+  /** Presigned URLs need all of the key pair and the account's endpoint (PUSH_R2_ACCOUNT_HOST, or PUSH_R2_ACCOUNT_ID, which makes it); without them objects go through the Worker. */
+  PUSH_R2_ACCESS_KEY_ID?: string;
+  PUSH_R2_SECRET_ACCESS_KEY?: string;
+  PUSH_R2_ACCOUNT_HOST?: string;
+  PUSH_R2_ACCOUNT_ID?: string;
+  PUSH_R2_BUCKET?: string; // the bucket's name in presigned URLs (default prime-push)
+  PUSH_URL_TTL_S?: string; // how long a minted URL works (default 900)
+  PUSH_REUSE_MAX_AGE_S?: string; // an object older than this is rewritten, not reused (default 432000, under the bucket's 7 days)
+  PUSH_RATE_MAX?: string; // push requests per key per minute (default 120; 0 turns it off)
   // Cloudflare Access in front of /admin. ACCESS_TEAM_DOMAIN is the team
   // domain (e.g. "tuanm.cloudflareaccess.com") and ACCESS_AUD the admin
   // application's AUD tag; ADMIN_ACCESS is enforce (default), warn or off.
