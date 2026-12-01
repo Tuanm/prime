@@ -1,18 +1,19 @@
 // Where a push may read from: the roots of `prime serve`, and the places that no push reads from.
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { PushError } from "../src/fleet-push-messages.ts";
 import { pushRoots, resolveCliSource, resolveToolSource } from "../src/fleet-push-roots.ts";
+import { ELSEWHERE, tryLink } from "./helpers/push-caller-world.ts";
 import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
 
 const dirs: string[] = [];
 function tmp(): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "push-roots-")));
+  const d = realpathSync.native(mkdtempSync(join(tmpdir(), "push-roots-")));
   dirs.push(d);
   return d;
 }
@@ -79,7 +80,7 @@ describe("the source of a push of prime serve", () => {
 
   test("outside the roots, by a path or by `..`, is refused with the roots named", () => {
     const { home, project } = fakeHome();
-    for (const src of ["..", "../..", home, "/etc/hosts"]) {
+    for (const src of ["..", "../..", home, ELSEWHERE]) {
       const err = (() => {
         try {
           resolveToolSource(src, [project], project, home);
@@ -95,7 +96,7 @@ describe("the source of a push of prime serve", () => {
 
   test("a link that points out of the root does not take the push out of it", () => {
     const { home, project } = fakeHome();
-    symlinkSync(join(home, ".ssh"), join(project, "sneaky"));
+    if (!tryLink(join(home, ".ssh"), join(project, "sneaky"), "dir")) return;
     expect(() => resolveToolSource("sneaky", [project], project, home)).toThrow(/outside push root/);
   });
 
@@ -106,8 +107,7 @@ describe("the source of a push of prime serve", () => {
       expect(() => resolveToolSource(join(home, d, "x"), [home], home, home)).toThrow();
     }
     expect(() => resolveToolSource(join(home, ".ssh", "id_ed25519"), [home], home, home)).toThrow(/^sensitive directory/);
-    symlinkSync(join(home, ".ssh"), join(home, "work", "shortcut"));
-    expect(() => resolveToolSource("work/shortcut", [home], home, home)).toThrow(/sensitive directory/);
+    if (tryLink(join(home, ".ssh"), join(home, "work", "shortcut"), "dir")) expect(() => resolveToolSource("work/shortcut", [home], home, home)).toThrow(/sensitive directory/);
   });
 
   test("a source that does not exist is said so", () => {
@@ -127,7 +127,17 @@ describe("the source of the command line", () => {
     const { home } = fakeHome();
     for (const d of [".prime", ".ssh", ".gnupg"]) expect(() => resolveCliSource(join(home, d), "/", home)).toThrow(/sensitive directory/);
     expect(() => resolveCliSource(join(home, ".ssh", "id_ed25519"), "/", home)).toThrow(/sensitive directory/);
-    symlinkSync(join(home, ".gnupg"), join(home, "link"));
-    expect(() => resolveCliSource("link", home, home)).toThrow(/sensitive directory/);
+    if (tryLink(join(home, ".gnupg"), join(home, "link"), "dir")) expect(() => resolveCliSource("link", home, home)).toThrow(/sensitive directory/);
+  });
+});
+
+describe("a machine whose paths do not tell upper from lower case", () => {
+  test("a home that is spelt in another case is still the home, and its keys are still refused", () => {
+    if (process.platform !== "win32" && process.platform !== "darwin") return;
+    const { home, project } = fakeHome();
+    const shouted = home.toUpperCase();
+    expect(() => resolveCliSource(join(home, ".ssh"), "/", shouted)).toThrow(/sensitive directory/);
+    expect(pushRoots({ cwd: home, home: shouted, flags: [], http: false }).off).toMatch(/too broad/);
+    expect(pushRoots({ cwd: project, home: shouted, flags: [], http: false })).toEqual({ roots: [project] });
   });
 });

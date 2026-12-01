@@ -25,9 +25,16 @@ export interface RootOptions {
   disabled?: boolean;
 }
 
+/**
+ * The real path, as the system spells it. On Windows the native call also gives the long form of a short name (`RUNNER~1`) and the case the
+ * directory has on disk, so that two spellings of one place compare equal.
+ */
 function real(p: string): string {
-  return realpathSync(p);
+  return realpathSync.native(p);
 }
+
+/** Paths of a system that does not tell upper from lower case are compared in one case. */
+const foldCase = (p: string): string => (process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p);
 
 /** The roots a push tool reads from, or the reason it is not offered. */
 export function pushRoots(opts: RootOptions): PushRoots {
@@ -47,7 +54,7 @@ export function pushRoots(opts: RootOptions): PushRoots {
   }
   if (opts.http) return { off: "prime serve: push is off: a server on a port has no authentication; pass --push-root <dir> to name where it may read" };
   const cwd = safeReal(opts.cwd);
-  if (!defaultRootAllowed(cwd, home)) return { off: `prime serve: push is off: started in ${cwd}, which is too broad a push root; pass --push-root <dir>` };
+  if (!defaultRootAllowed(foldCase(cwd), foldCase(home))) return { off: `prime serve: push is off: started in ${cwd}, which is too broad a push root; pass --push-root <dir>` };
   return { roots: [cwd] };
 }
 
@@ -63,7 +70,7 @@ function safeReal(p: string): string {
 export function refuseSensitive(realSrc: string, home: string = homedir()): void {
   const homes = new Set([resolve(home), safeReal(home)]);
   for (const h of homes) {
-    if (isSensitive(realSrc, h)) throw new PushError("sensitive-directory", "sensitive directory: a push never reads from ~/.prime, ~/.ssh or ~/.gnupg");
+    if (isSensitive(foldCase(realSrc), foldCase(h))) throw new PushError("sensitive-directory", "sensitive directory: a push never reads from ~/.prime, ~/.ssh or ~/.gnupg");
   }
 }
 
@@ -71,7 +78,14 @@ export function refuseSensitive(realSrc: string, home: string = homedir()): void
 export function resolveToolSource(src: string, roots: readonly string[], cwd: string, home?: string): string {
   let r: string;
   try {
-    r = resolveSource(src, roots, cwd);
+    // The source in the spelling the roots have (real, native), so the comparison of the two is a comparison of names.
+    let given = isAbsolute(src) ? src : resolve(cwd, src);
+    try {
+      given = real(given);
+    } catch {
+      // not there: resolveSource says so
+    }
+    r = resolveSource(given, roots, cwd);
   } catch (err) {
     if (err instanceof PathError && err.code === "escape") {
       throw new PushError("outside-push-root", `outside push root: ${src} is not inside ${roots.length === 1 ? roots[0] : "one of " + roots.join(", ")}`, "prime serve reads only from the directory it started in, or --push-root.");

@@ -111,6 +111,13 @@ export function excludeMatcher(globs: readonly string[]): (rel: string, isDir: b
     });
 }
 
+/** Whether `path` is `dir` or below it; a Windows path is compared without regard to case. */
+function within(path: string, dir: string): boolean {
+  const a = process.platform === "win32" ? path.toLowerCase() : path;
+  const d = process.platform === "win32" ? dir.toLowerCase() : dir;
+  return a === d || a.startsWith(d.endsWith(sep) ? d : d + sep);
+}
+
 async function candidates(dirAbs: string, dirRel: string, platform: NodeJS.Platform): Promise<{ list: Candidate[]; unreadable: boolean }> {
   let names: string[];
   try {
@@ -243,7 +250,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
         skipped.push({ path: c.rel + (c.isDir ? "/" : ""), reason: isDotGitAlias(c.name) ? "invalid path: a .git name" : "invalid path: " + valid.reason });
         return "dropped";
       }
-      if (c.isDir && (opts.sensitive ?? []).some((d) => c.abs === d || c.abs.startsWith(d + sep))) {
+      if (c.isDir && (opts.sensitive ?? []).some((d) => within(c.abs, d))) {
         skipped.push({ path: c.rel + "/", reason: "sensitive directory" });
         return "dropped";
       }

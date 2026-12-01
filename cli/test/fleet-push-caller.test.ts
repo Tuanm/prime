@@ -4,13 +4,13 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { PushError, pushToFleet, type PushDeps } from "../src/fleet-push.ts";
 import { keyFilePath } from "../src/fleet-push-store.ts";
 import { sha256Hex } from "../src/push/format.ts";
-import { callerWorld, GW, type CallerWorld } from "./helpers/push-caller-world.ts";
+import { callerWorld, ELSEWHERE, GW, tryLink, type CallerWorld } from "./helpers/push-caller-world.ts";
 import { FLEET, PushWorld } from "./helpers/push-world.ts";
 import { applyTestTimeout } from "./setup";
 
@@ -91,7 +91,7 @@ describe("a directory", () => {
     const { w, c } = await setup();
     const dir = c.src("tree", { "a.txt": "A\n", "deep/er/b.txt": "B\n", "empty.txt": "", "run.sh": "#!/bin/sh\n" });
     chmodSync(join(dir, "run.sh"), 0o755);
-    symlinkSync("deep/er/b.txt", join(dir, "link"));
+    const linked = tryLink("deep/er/b.txt", join(dir, "link"));
     mkdirSync(join(dir, "hollow"));
     const big = randomBytes(900 * 1024);
     writeFileSync(join(dir, "big.bin"), big);
@@ -100,13 +100,14 @@ describe("a directory", () => {
     expect(w.read("site/a.txt")).toBe("A\n");
     expect(w.read("site/deep/er/b.txt")).toBe("B\n");
     expect(w.read("site/empty.txt")).toBe("");
-    expect(statSync(join(w.work, "site/run.sh")).mode & 0o111).not.toBe(0);
-    expect(lstatSync(join(w.work, "site/link")).isSymbolicLink()).toBe(true);
+    // (a Windows file has no executable bit; the primary here is the one that writes, and it may be on any system)
+    if (process.platform !== "win32") expect(statSync(join(w.work, "site/run.sh")).mode & 0o111).not.toBe(0);
+    if (linked) expect(lstatSync(join(w.work, "site/link")).isSymbolicLink()).toBe(true);
     expect(readFileSync(join(w.work, "site/big.bin")).equals(big)).toBe(true);
     // An empty directory is reported and not created.
     expect(result.skipped).toEqual([{ path: "hollow/", reason: "empty-dir" }]);
     expect(existsSync(join(w.work, "site/hollow"))).toBe(false);
-    expect(result.files.added).toBe(6);
+    expect(result.files.added).toBe(linked ? 6 : 5);
     // The file system holds only what was pushed, and nothing of the push is left on the host.
     expect(existsSync(join(w.gitDir, "push", result.pushId))).toBe(false);
   });
@@ -188,9 +189,8 @@ describe("filters", () => {
       "keys/id_rsa": "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n",
       "note.txt": "api_key = 'sk-aaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n",
     });
-    symlinkSync("/etc/hosts", join(dir, "abs-link"));
-    symlinkSync("../outside", join(dir, "out-link"));
-    symlinkSync("ok.txt", join(dir, "good-link"));
+    const links = [tryLink(ELSEWHERE, join(dir, "abs-link")), tryLink("../outside", join(dir, "out-link")), tryLink("ok.txt", join(dir, "good-link"))];
+    const linked = links.every(Boolean);
     mkdirSync(join(dir, ".git"));
     writeFileSync(join(dir, ".git", "config"), "[core]\n");
     mkdirSync(join(dir, "nested/.git"), { recursive: true });
@@ -202,13 +202,15 @@ describe("filters", () => {
     expect(why[".env"]).toBe("secret: an environment file");
     expect(why["keys/id_rsa"]).toBe("secret: a private key");
     expect(why["note.txt"]).toMatch(/^secret: /);
-    expect(why["abs-link"]).toBe("outside link");
-    expect(why["out-link"]).toBe("outside link");
+    if (linked) {
+      expect(why["abs-link"]).toBe("outside link");
+      expect(why["out-link"]).toBe("outside link");
+    }
     expect(why["nested/"]).toBe("nested repository");
     expect(Object.keys(why).some((k) => k.includes(".git/") || k === ".git")).toBe(false);
     for (const gone of ["ignored", "a.tmp", ".env", "keys", "note.txt", "abs-link", "out-link", "nested", ".git"]) expect(existsSync(join(w.work, gone))).toBe(false);
     expect(w.read("ok.txt")).toBe("ok\n");
-    expect(lstatSync(join(w.work, "good-link")).isSymbolicLink()).toBe(true);
+    if (linked) expect(lstatSync(join(w.work, "good-link")).isSymbolicLink()).toBe(true);
     expect(existsSync(join(w.work, ".gitignore"))).toBe(true);
   });
 

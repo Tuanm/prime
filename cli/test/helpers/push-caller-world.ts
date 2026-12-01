@@ -2,7 +2,7 @@
 // the engine as the space would hand it, the answer is read from the outbox as the space's long-poll reads it, and the objects go through the world's
 // fake object store. What is not real is only the relay and the reply certificate, which `certified` stands in for.
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -114,3 +114,22 @@ export function callerWorld(w: PushWorld, over: Partial<PushDeps> = {}): CallerW
     },
   };
 }
+
+/**
+ * Make a link, or say that this machine cannot (Windows without developer mode or elevation refuses a file link). A link to a directory is a
+ * junction there: it needs no privilege, and a real path resolves through it the same way.
+ */
+export function tryLink(target: string, path: string, kind: "file" | "dir" = "file"): boolean {
+  try {
+    if (process.platform === "win32") symlinkSync(target, path, kind === "dir" ? "junction" : "file");
+    else symlinkSync(target, path);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "EACCES" || code === "ENOSYS" || code === "UNKNOWN") return false;
+    throw err;
+  }
+}
+
+/** A path that exists on every machine and is in no push root. */
+export const ELSEWHERE = process.execPath;

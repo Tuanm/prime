@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 async function prime(args: string[], env: Record<string, string> = {}): Promise<{ code: number; out: string; err: string; home: string }> {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "push-cli-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "push-cli-")));
   dirs.push(home);
   for (const d of [".ssh", ".prime", ".gnupg"]) mkdirSync(join(home, d));
   writeFileSync(join(home, ".ssh", "id"), "k");

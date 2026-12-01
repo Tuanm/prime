@@ -9,7 +9,7 @@ import type { GatewayClient } from "../src/client.ts";
 import { PushTool, PUSH_TOOL } from "../src/fleet-push-tool.ts";
 import type { PushDeps } from "../src/fleet-push.ts";
 import { AggregateServer } from "../src/serve.ts";
-import { callerWorld, type CallerWorld } from "./helpers/push-caller-world.ts";
+import { callerWorld, ELSEWHERE, type CallerWorld } from "./helpers/push-caller-world.ts";
 import { PushWorld } from "./helpers/push-world.ts";
 import { applyTestTimeout } from "./setup";
 
@@ -24,7 +24,7 @@ async function world(over: Partial<PushDeps> = {}): Promise<{ w: PushWorld; c: C
   const w = new PushWorld();
   await w.firstSnapshot();
   const c = callerWorld(w, over);
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "push-tool-")));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "push-tool-")));
   cleanups.push(() => {
     c.cleanup();
     w.close();
@@ -58,7 +58,7 @@ describe("the push tool", () => {
     const { c, root, tool } = await world();
     mkdirSync(join(root, "no-home", ".ssh"), { recursive: true });
     writeFileSync(join(root, "no-home", ".ssh", "id"), "k");
-    for (const [src, code] of [["..", "outside-push-root"], ["/etc/hosts", "outside-push-root"], ["nope", "not-found"]] as const) {
+    for (const [src, code] of [["..", "outside-push-root"], [ELSEWHERE, "outside-push-root"], ["nope", "not-found"]] as const) {
       const r = await tool.call("acme", { src, dest: "x" });
       expect(r.isError).toBe(true);
       expect(r.structuredContent).toMatchObject({ ok: false, code });
@@ -144,7 +144,7 @@ describe("prime serve with a fleet", () => {
     expect(listed.find((t) => t.name === "plain__push")!.description).toBe("[plain] push");
     await server.handle({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     expect(notes.filter((n) => n.includes("acme has a tool called push")).length).toBe(1);
-    const refused = (await server.handle({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "acme__push", arguments: { src: "/etc/hosts", dest: "x" } } })) as any;
+    const refused = (await server.handle({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "acme__push", arguments: { src: ELSEWHERE, dest: "x" } } })) as any;
     expect(refused.result.isError).toBe(true);
     expect(refused.result.content[0].text).toMatch(/outside push root/);
     await server.handle({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "plain__push", arguments: {} } });
