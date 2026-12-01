@@ -378,7 +378,8 @@ async function publishSnapshot(deps: FleetDeps, fleetId: string): Promise<Respon
     // before this request, still leaves objects behind.)
     // (A member that is told to catch up stores the change pack again before it sends the manifest
     // that names it: what it sent for a refused publish is not kept for one that may not come.)
-    await dropUnreferenced(bucket, stub, deviceId, fleetId, [packKey, manifestKey, ...extraKeys]);
+    // Unless the head write is in doubt: the store failed on it, and it may have landed, in which case the head names these objects.
+    if (moved.status < 500 && result.code !== "head-write-failed") await dropUnreferenced(bucket, stub, deviceId, fleetId, [packKey, manifestKey, ...extraKeys]);
     return Response.json(
       { ok: false, error: result.error ?? "the head did not move", ...(typeof result.code === "string" ? { code: result.code } : {}), ...(result.chunks === false ? { chunks: false, members: result.members } : {}) },
       { status: moved.status, ...(moved.headers.get("retry-after") ? { headers: { "retry-after": moved.headers.get("retry-after")! } } : {}) },
@@ -791,7 +792,7 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
 
   const fleetId = match[1]!;
   const action = match[2];
-  if (!validFleetId(fleetId)) return Response.json({ error: "invalid fleet id" }, { status: 400 });
+  if (!validFleetId(fleetId)) return Response.json({ error: "invalid fleet id", code: "invalid-id" }, { status: 400 });
   // A payload action carries an id after it, so the allowlist is checked on
   // the first segment only.
   const actionHead = action === undefined ? undefined : action.split("/")[0];

@@ -64,10 +64,10 @@ class Chain {
     readonly incarnation: string,
     readonly owner: Key = newKey(),
   ) {}
-  make(op: string, f: { device?: string; xpub?: string; spub?: string; role?: string; seqAt?: number; extra?: string } = {}): Signed {
+  make(op: string, f: { device?: string; xpub?: string; spub?: string; role?: string; seqAt?: number; extra?: string } = {}, by: Key = this.owner): Signed {
     const last = this.entries[this.entries.length - 1];
     const entry = ["prime-roster-v1", this.fleet, this.incarnation, this.entries.length, last ? hashOf(last) : null, Date.now(), op, f.device ?? null, f.xpub ?? null, f.spub ?? null, f.role ?? null, f.seqAt ?? null, f.extra ?? null];
-    return { entry, sig: this.owner.sign(JSON.stringify(entry)) };
+    return { entry, sig: by.sign(JSON.stringify(entry)) };
   }
   accept(s: Signed): void {
     this.entries.push(s);
@@ -133,8 +133,8 @@ export interface Roster {
   chain: Chain;
   keys: Record<string, Key>;
   /** Put an entry on the chain, as the owner's machine does. */
-  post(s: Signed): Promise<number>;
-  entry(op: string, f?: Parameters<Chain["make"]>[1]): Signed;
+  post(s: Signed, device?: string, caller?: "admin" | "device"): Promise<number>;
+  entry(op: string, f?: Parameters<Chain["make"]>[1], by?: Key): Signed;
   setCaps(device: string, caps: string[]): void;
 }
 
@@ -156,8 +156,8 @@ export async function rosterFleet(): Promise<Roster> {
   }
   const incarnation = (await callObject(w, "/roster", "operator", "admin", {}, "GET")).json.incarnation as string;
   const chain = new Chain("acme", incarnation);
-  const post = async (s: Signed): Promise<number> => {
-    const res = await callObject(w, "/roster", "operator", "admin", s as never);
+  const post = async (s: Signed, device = "operator", caller: "admin" | "device" = "admin"): Promise<number> => {
+    const res = await callObject(w, "/roster", device, caller, s as never);
     if (res.status === 200) chain.accept(s);
     return res.status;
   };
@@ -174,7 +174,7 @@ export async function rosterFleet(): Promise<Roster> {
     chain,
     keys,
     post,
-    entry: (op, f) => chain.make(op, f),
+    entry: (op, f, by) => chain.make(op, f, by),
     setCaps(device, caps) {
       const members = w.data.get("members") as Record<string, { caps?: string[] }>;
       members[device]!.caps = caps;

@@ -43,8 +43,11 @@ binding = "BUCKET"
 bucket_name = "code-mcp-files"
 
 # `push` (fleet push, src/fleet-push.ts): ciphertext only, in a bucket of its own so that a lifecycle can expire it by prefix (chunks under
-# c/ after 7 days, documents under d/ after 2) and the fleet sweep never touches it. It must exist before this is deployed:
+# c/ after 7 days, documents under d/ after 2) and the fleet sweep never touches it. Create it, and its lifecycle rules, before this is
+# deployed (a deploy that finds no such bucket may make one with no rules, and nothing would then expire):
 #   wrangler r2 bucket create prime-push
+#   wrangler r2 bucket lifecycle add prime-push chunks-7d c/ --expire-days 7
+#   wrangler r2 bucket lifecycle add prime-push docs-2d d/ --expire-days 2
 [[r2_buckets]]
 binding = "PUSH_BUCKET"
 bucket_name = "prime-push"

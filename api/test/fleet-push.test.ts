@@ -203,6 +203,35 @@ describe("who may ask", () => {
     expect(await json(await missing({ key: member, device: "laptop" }))).toMatchObject({ code: "not-a-caller" });
   });
 
+  test("a member that was removed from the roster is refused with its old key, on every route, and the members that stay are not", async () => {
+    const m2Body = JSON.stringify({ v: 1, names: [docName(1)] });
+    const m2 = (path: string) => g.send("/fleets/acme/" + path, { body: m2Body, key: member, device: "m2" });
+    expect((await m2("push-missing")).status).toBe(200);
+    const { callObject } = await import("./push-world");
+    const fence = await callObject(g.roster.w, "/remove-fence", "operator", "admin", { deviceId: "m2" });
+    expect(fence.status).toBe(200);
+    expect(await g.roster.post(g.roster.entry("remove", { device: "m2", seqAt: fence.json.seqAt }))).toBe(200);
+    for (const path of ["push-missing", "push-urls", "push-del"]) {
+      const res = await m2(path);
+      expect(res.status).toBe(403);
+      expect(await json(res)).toMatchObject({ code: "not-a-caller" });
+    }
+    const read = await g.send("/fleets/acme/push-obj/" + docName(1), { method: "GET", key: member, device: "m2", signed: JSON.stringify({ name: docName(1) }) });
+    expect(await json(read)).toMatchObject({ code: "not-a-caller" });
+    expect((await g.send("/fleets/acme/push-missing", { body: m2Body, key: g.roster.keys.m1!, device: "m1" })).status).toBe(200);
+  });
+
+  test("a member whose signing key was rotated is refused with the old key, and let in with the new", async () => {
+    const next = newKey();
+    expect(await g.roster.post(g.roster.entry("rotate-self", { device: "m2", spub: next.pub, seqAt: 0 }, member), "m2", "device")).toBe(200);
+    const body = JSON.stringify({ v: 1, names: [docName(1)] });
+    const old = await g.send("/fleets/acme/push-missing", { body, key: member, device: "m2" });
+    expect(old.status).toBe(403);
+    expect(await json(old)).toMatchObject({ code: "not-a-caller" });
+    expect((await g.send("/fleets/acme/push-missing", { body, key: next, device: "m2" })).status).toBe(200);
+    expect((await g.send("/fleets/acme/push-del", { body, key: next, device: "m2" })).status).toBe(200);
+  });
+
   test("a viewer is refused, with its own key on its own device", async () => {
     const res = await missing({ key: g.roster.keys.v1!, device: "v1" });
     expect(res.status).toBe(403);

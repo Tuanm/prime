@@ -21,6 +21,11 @@ bindings = [
 binding = "BUCKET"
 bucket_name = "code-mcp-files"
 
+# fleet push (src/fleet-push.ts): its own bucket, simulated on disk like the one above.
+[[r2_buckets]]
+binding = "PUSH_BUCKET"
+bucket_name = "prime-push"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DeviceDO", "RegistryDO"]

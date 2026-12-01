@@ -239,6 +239,7 @@ async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
  */
 export function resetRegistryCache(): void {
   mapCache = null;
+  usageCache = null;
   offlineAt.clear();
 }
 
@@ -971,7 +972,7 @@ export default {
     if (!url.pathname.startsWith("/admin")) {
       const blockKey = ipBlockKey(clientIp(request));
       if (blockKey && (await effectiveBlockedSet(env)).has(blockKey)) {
-        return Response.json({ error: "blocked" }, { status: 403, headers: { "cache-control": "no-store" } });
+        return Response.json({ error: "blocked", code: "blocked" }, { status: 403, headers: { "cache-control": "no-store" } });
       }
     }
 
@@ -1137,6 +1138,7 @@ export default {
         return Response.json(
           {
             error: "the gateway's monthly fleet budget is spent",
+            code: "payment-required",
             spent_usd: budget.spentUsd,
             budget_usd: budget.budgetUsd,
             hint: "raise FLEET_MONTHLY_BUDGET_USD, or wait for the month to turn over",

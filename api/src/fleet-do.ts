@@ -2754,14 +2754,15 @@ export class FleetDO implements DurableObject {
       // What was uploaded and not yet named by a snapshot is kept for a day (a snapshot in pieces is uploaded over hours). A member
       // asking about what its own refused publish stored is not held to this: it is the one that uploaded them.
       for (const hash of Object.keys(await this.uploads())) kept.add("fleets/" + fleetId + "/packs/" + hash);
-      // What the head names is kept whatever this object remembers: the head is in the bucket, and losing the
-      // object's own record of it must not make the snapshot everyone is on look like an orphan. When it cannot
-      // be read the answer is an error, so that nothing is deleted on a guess.
-      try {
-        for (const key of await this.headKeys(fleetId)) kept.add(key);
-      } catch {
-        return Response.json({ error: "the head could not be read" }, { status: 503 });
-      }
+    }
+    // What the head names is kept whatever this object remembers, and whoever asks: the head is in the bucket, and losing the
+    // object's own record of it must not make the snapshot everyone is on look like an orphan, nor may a publish whose head write
+    // landed and then failed (so that its objects are no longer being stored, and no refusal was given) be made one. When the head
+    // cannot be read the answer is an error, so that nothing is deleted on a guess.
+    try {
+      for (const key of await this.headKeys(fleetId)) kept.add(key);
+    } catch {
+      return Response.json({ error: "the head could not be read" }, { status: 503 });
     }
     return Response.json({ ...(gateway ? { exists: true } : {}), keys: asked.filter((k) => !kept.has(k)) });
   }
