@@ -861,19 +861,23 @@ describe("the second publish, after the wait", () => {
 
   test("is not made when a round has published the push meanwhile", async () => {
     const w = await world();
-    const h = await ambiguous(w, 500, (r) => r);
+    // A wait long enough for a slow machine to do the round's part before it ends.
+    const wait = 3000;
+    const h = await ambiguous(w, wait, (r) => r);
     const b = w.build([{ path: "a.txt", content: "a\n" }]);
     await w.call("plan", b, inline(b.planDoc));
     await w.call("apply", b, inline(b.manifestDoc));
     while (h.calls() === 0) await sleep(10);
+    const first = Date.now();
     // A round carries the written journal's entry with its own publish, which settles the journal.
     const refs = w.engine.writtenRefs();
     const result = await h.real(refs);
     await w.engine.afterRoundPublish(result, refs);
-    await sleep(700);
+    expect(Date.now() - first).toBeLessThan(wait);
+    await sleep(Math.max(0, first + wait + 400 - Date.now()));
     expect(h.calls()).toBe(1);
     expect((await w.settle(b))?.status).toBe("published");
-  });
+  }, 20_000);
 
   test("keeps the push from being settled by a round while it waits", async () => {
     const w = await world();
