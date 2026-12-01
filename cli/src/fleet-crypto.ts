@@ -324,7 +324,13 @@ export class LedgerFullError extends Error {
 const PUSH_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const PUSH_ROOT_RE = /^[0-9a-f]{32}$/;
 
-/** Why `entry` is not a ledger entry a reader accepts, or undefined when it is: shape, id and root as a push makes them, an expiry no push is given. */
+/**
+ * Why `entry` is not a ledger entry a reader accepts, or undefined when it is: shape, id and root as a push makes them, an expiry no push is given.
+ *
+ * The expiry bound is judged by the reader's own clock, with `LEDGER_BROKEN_SKEW_MS` to spare: members' clocks must be within ten minutes of
+ * each other. A member whose clock is further behind than that leaves out entries a correct publisher wrote (a push valid for a full day),
+ * and the members that then see its snapshot take the loss for a lost ledger (a refusal that clears by itself).
+ */
 export function pushEntryProblem(entry: unknown, now = Date.now()): string | undefined {
   if (!Array.isArray(entry) || entry.length !== 4) return "not a list of four";
   const [id, seq, exp, root] = entry as unknown[];
@@ -336,13 +342,16 @@ export function pushEntryProblem(entry: unknown, now = Date.now()): string | und
   return undefined;
 }
 
-let noted = "";
+/** What has been said already (each distinct count and reason once), a few at most so that ledgers that differ do not each print every round. */
+const notedDrops = new Set<string>();
+const NOTED_DROPS_MAX = 16;
 
 /** Say once, on stderr, that entries were left out of a ledger (one that is malformed would otherwise go unseen). */
 function noteDroppedPushes(count: number, why: string): void {
   const said = count + ":" + why;
-  if (noted === said) return;
-  noted = said;
+  if (notedDrops.has(said)) return;
+  if (notedDrops.size >= NOTED_DROPS_MAX) notedDrops.clear();
+  notedDrops.add(said);
   process.stderr.write("prime: push ledger: left out " + count + " entr" + (count === 1 ? "y" : "ies") + " that " + (count === 1 ? "is" : "are") + " not valid (" + why + ")\n");
 }
 

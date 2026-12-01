@@ -87,6 +87,24 @@ describe("the push ledger of a snapshot", () => {
     expect(written.join("")).toContain("left out 2 entries");
   });
 
+  test("ledgers that differ in what is wrong with them are each said once, not again every time they alternate", () => {
+    const written: string[] = [];
+    const real = process.stderr.write.bind(process.stderr);
+    (process.stderr as { write: unknown }).write = (chunk: string): boolean => {
+      written.push(String(chunk));
+      return true;
+    };
+    try {
+      for (let i = 0; i < 4; i++) {
+        pushEntriesFrom([["alt-one", 1, 2, ROOT]]);
+        pushEntriesFrom([[pid("alt-two"), 1, 2, "nothex"]]);
+      }
+    } finally {
+      (process.stderr as { write: unknown }).write = real;
+    }
+    expect(written.filter((w) => w.includes("push ledger")).length).toBe(2);
+  });
+
   test("a push that is added must be one a reader accepts", () => {
     const now = 1_000_000_000;
     expect(() => carryPushes([], [["", 1, now + HOUR, ROOT]], now)).toThrow("cannot be listed");
@@ -551,20 +569,18 @@ describe("publishing the ledger", () => {
   });
 
   test("a recorded ledger that is malformed is not believed, and never throws in a round's publish", async () => {
-    const w = world();
-    try {
-      const push = ref("sound", Date.now() + 5 * HOUR);
-      const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push });
-      touch(w.a, "two");
-      for (const bad of [{ seq: first.seq, pushes: "nope" }, { seq: "1", pushes: [] }, { pushes: [] }, "text", 7, null]) {
+    for (const bad of [{ seq: 1, pushes: "nope" }, { seq: "1", pushes: [] }, { pushes: [] }, "text", 7, null]) {
+      const w = world();
+      try {
+        const push = ref("sound", Date.now() + 5 * HOUR);
+        const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push });
+        touch(w.a, "two");
         const again = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { pushLedger: bad as never });
-        expect(again.pushLedger.pushes).toEqual([[push.id, 1, push.exp, ROOT]]);
-        // The next publish would be on the snapshot this one made.
-        w.gateway.head = { ...w.gateway.head!, seq: first.seq };
-        w.gateway.applied.set("dev-a", first.seq);
+        // The head's own list is read instead, and nothing of the record is carried or latched.
+        expect(again.pushLedger).toEqual({ seq: 2, pushes: [[push.id, 1, push.exp, ROOT]] });
+      } finally {
+        rmSync(w.root, { recursive: true, force: true });
       }
-    } finally {
-      rmSync(w.root, { recursive: true, force: true });
     }
   });
 
@@ -668,6 +684,96 @@ describe("publishing the ledger", () => {
     expect(withChain({ pushLedger: ledger }, given)).toEqual({ wholeTree: true, pushLedger: ledger });
     expect(given).toEqual({ wholeTree: true });
     expect(withChain({})).toEqual({});
+  });
+});
+
+describe("a head whose ledger cannot be read fails closed", () => {
+  const ref = (name: string, root = ROOT) => ({ id: pid(name), exp: Date.now() + 5 * HOUR, root });
+
+  /** Two snapshots: the first lists `a`, the second `a` and `b`. The member recorded only the first. */
+  async function twoPushes(w: World) {
+    const a = ref("a");
+    const b = ref("b");
+    const first = await publish(creds("dev-a"), "x", w.a, null, 0, 0, undefined, { push: a });
+    touch(w.a, "two");
+    const second = await publish(creds("dev-a"), "x", w.a, first.commit, 1, first.members, first.roster, { pushLedger: first.pushLedger, push: b });
+    expect(second.pushLedger.pushes.map((e) => e[0])).toEqual([a.id, b.id]);
+    touch(w.a, "three");
+    return { a, b, first, second };
+  }
+
+  /** The gateway answers every request for a manifest with `status` (a manifest it no longer has, or will not give). */
+  function refuseManifests(w: World, status: number): void {
+    const real = w.gateway.handle.bind(w.gateway);
+    w.gateway.handle = async (device, method, path, body) => (path.includes("/manifests/") && method === "GET" ? new Response("{}", { status }) : real(device, method, path, body));
+  }
+
+  test("a head manifest the gateway no longer has, with a ledger recorded for an older snapshot, latches: what the head listed since is lost to this member", async () => {
+    const w = world();
+    try {
+      const { a, second } = await twoPushes(w);
+      refuseManifests(w, 404);
+      const third = await publish(creds("dev-a"), "x", w.a, second.commit, 2, second.members, second.roster, {
+        pushLedger: { seq: 1, pushes: [[a.id, 1, a.exp, ROOT]] },
+        wholeTree: true,
+      });
+      expect(third.seq).toBe(3);
+      expect(third.pushLedger.pushes).toEqual([[a.id, 1, a.exp, ROOT]]);
+      expect(third.pushLedger.brokenAt).toBeGreaterThan(0);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("the same with no ledger recorded at all: every entry the head listed is lost, and that is latched", async () => {
+    const w = world();
+    try {
+      const { second } = await twoPushes(w);
+      refuseManifests(w, 404);
+      const third = await publish(creds("dev-a"), "x", w.a, second.commit, 2, second.members, second.roster, { wholeTree: true });
+      expect(third.seq).toBe(3);
+      expect(third.pushLedger.pushes).toEqual([]);
+      expect(third.pushLedger.brokenAt).toBeGreaterThan(0);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a head the member recorded as far as it goes is not a loss when its manifest cannot be read", async () => {
+    const w = world();
+    try {
+      const { second } = await twoPushes(w);
+      refuseManifests(w, 404);
+      // The recorded ledger is the head's own: nothing is read, so nothing can be missing.
+      const third = await publish(creds("dev-a"), "x", w.a, second.commit, 2, second.members, second.roster, { pushLedger: second.pushLedger, wholeTree: true });
+      expect(third.pushLedger.pushes).toEqual(second.pushLedger.pushes);
+      expect(third.pushLedger.brokenAt).toBeUndefined();
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a head manifest key that names an older, genuine snapshot is not the head's manifest: it is unreadable, and latches", async () => {
+    const w = world();
+    try {
+      const { a, first, second } = await twoPushes(w);
+      // The gateway says the head is snapshot 2 and points at the manifest of snapshot 1, which is genuine and lists only `a`.
+      const real = w.gateway.handle.bind(w.gateway);
+      w.gateway.handle = async (device, method, path, body) => {
+        const res = await real(device, method, path, body);
+        if (!(path.endsWith("/head") && method === "GET") || !res.ok) return res;
+        const said = (await res.json()) as { head: { manifestKey: string } };
+        return Response.json({ head: { ...said.head, manifestKey: first.manifestKey } });
+      };
+      const third = await publish(creds("dev-a"), "x", w.a, second.commit, 2, second.members, second.roster, {
+        pushLedger: { seq: 1, pushes: [[a.id, 1, a.exp, ROOT]] },
+        wholeTree: true,
+      });
+      expect(third.pushLedger.pushes).toEqual([[a.id, 1, a.exp, ROOT]]);
+      expect(third.pushLedger.brokenAt).toBeGreaterThan(0);
+    } finally {
+      rmSync(w.root, { recursive: true, force: true });
+    }
   });
 });
 

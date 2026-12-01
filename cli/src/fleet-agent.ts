@@ -590,7 +590,7 @@ export async function publish(
   // (it would drop what was listed between, and re-list what the head lost). What the head lost is not put back: `observeLedger` latches it.
   const builtAt = Date.now();
   const recorded = pushLedgerFrom(options.pushLedger, builtAt);
-  const headLedger = await ledgerOfHead(creds, keys, head, recorded, caughtLedger, headManifest, options.giveUp, builtAt);
+  const headLedger = await ledgerOfHead(creds, fleet, keys, head, recorded, caughtLedger, headManifest, options.giveUp, builtAt);
   const pushes = carryPushes(
     headLedger.entries,
     pushRefsOf(options.push).map((r): PushEntry => [r.id, seq, r.exp, r.root]),
@@ -909,10 +909,12 @@ export async function publish(
  * what it knew). Taken from what the member took in when it caught up to the head, or what it recorded for exactly the head's
  * sequence, or the head's own sealed metadata (read with this member's keys, epoch keys included). A head that has no ledger field lists
  * none. When the head's list cannot be found out: a request that did not get an answer postpones the publish (unless `giveUp`), and a head
- * whose metadata cannot be read at all (not sealed for this member, or gone) carries on what the member recorded, which is the best there is.
+ * whose metadata cannot be read at all (not sealed for this member, gone, or not the head's own) carries on what the member recorded, which is
+ * the best there is, and latches the loss when the head may list what the member never saw.
  */
 async function ledgerOfHead(
   creds: FleetCredentials,
+  fleet: string,
   keys: MemberKeyPair,
   head: FleetHead | null,
   recorded: PushLedgerState | undefined,
@@ -934,9 +936,12 @@ async function ledgerOfHead(
       m = await headManifest();
     } catch (err) {
       if (isDoubt(err) && giveUp === undefined) {
-        throw new PublishPostponed("the head's push ledger could not be read (" + (err instanceof Error ? err.message : String(err)).slice(0, 160) + "), so this snapshot is left for the next round");
+        throw new PublishPostponed("the head's push ledger could not be read (" + (err instanceof Error ? err.message : String(err)).slice(0, 160) + "), so this snapshot is left for the next round (nothing was written to the fleet: a command that publishes once is to be run again)");
       }
     }
+    // The gateway names the head's manifest and nothing seals that name: a manifest that is another snapshot's (an older, genuine one) or
+    // another fleet's is not the head's, and its ledger is not the head's ledger.
+    if (m !== undefined && (m.fleet !== fleet || m.seq !== head.seq)) m = undefined;
     if (m !== undefined && m.meta === undefined) listed = null;
     else if (m !== undefined && typeof m.meta === "string") {
       const epochs = { ...(m.epk !== undefined ? { epk: m.epk } : {}), keys: keys.epochs ?? [] };
@@ -946,7 +951,13 @@ async function ledgerOfHead(
       if (meta !== null) listed = pushEntriesFrom(meta.pushes) ?? null;
     }
   }
-  if (listed === undefined) return { entries: recorded?.pushes ?? [], state: own };
+  if (listed === undefined) {
+    // The head's list cannot be found out. What the member recorded is carried on, and is not the head's: if the head is newer than
+    // what the member recorded (or the member recorded nothing) it may list pushes the member never saw, and they are lost to it here,
+    // so that is latched (fails closed). A gateway that withholds or swaps the head's manifest costs a self-healing refusal, not the replay protection.
+    const unseen = head.seq > (recorded?.seq ?? 0);
+    return { entries: recorded?.pushes ?? [], state: unseen ? { seq: head.seq, pushes: recorded?.pushes ?? [], brokenAt: now } : own };
+  }
   return { entries: listed ?? [], state: observeLedger(recorded, head.seq, listed, now) };
 }
 
