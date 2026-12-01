@@ -2,7 +2,8 @@
 //
 // Every route needs two proofs: a transport credential (the device's, or the fleet's own token: `authHeaders`) and the push signature,
 //
-//   x-prime-push-sig: v1.<keyId>.<tsMs>.<nonce>.<sig>        sig = Ed25519(callSigMessage("push:" + fleet, ts, nonce, sha256hex(sigBody)))
+//   x-prime-push-sig: v1.<keyId>.<tsMs>.<nonce>.<sig>        sig = Ed25519(callSigMessage("push:" + fleet + "/" + route, ts, nonce, sha256hex(sigBody)))
+// route is `urls`, `missing`, `del`, `obj-put` or `obj-get`: a signature for one route is of no use on another.
 //
 // where `sigBody` is the request body text for the JSON routes, `{"name","sha256","bytes"}` (that key order) for a push-obj PUT and
 // `{"name"}` for a push-obj GET. Nothing is retried here, and every call has an explicit timeout: what to retry, and when to fall back from
@@ -20,6 +21,9 @@ import { allowedHeaders, assertPushUrl, sha256HexToBase64, UrlRefused, type UrlK
 export const PUSH_SIG_HEADER = "x-prime-push-sig";
 export const PUSH_REPLACE_HEADER = "x-prime-replace";
 export const PUSH_SHA_HEADER = "x-prime-sha256";
+/** What a push signature is bound to, besides the fleet. */
+export type PushRoute = "urls" | "missing" | "del" | "obj-put" | "obj-get";
+const ROUTE_OF = { "push-urls": "urls", "push-missing": "missing", "push-del": "del" } as const;
 export const MAX_URL_ITEMS = 256;
 export const MAX_DEL_NAMES = 16;
 /** Largest `c-` and `d-` objects the gateway takes. */
@@ -132,12 +136,12 @@ export class PushGateway {
     this.policy = { gatewayOrigin: cfg.gateway, fleet: cfg.fleet, bucket: cfg.bucket, testHosts: cfg.testHosts };
   }
 
-  /** The header value for a body that is signed: made fresh (its nonce is new) for every request. */
-  sigHeader(sigBody: string): string {
+  /** The header value for a body that is signed for one route: made fresh (its nonce is new) for every request. */
+  sigHeader(route: PushRoute, sigBody: string): string {
     const ts = String(this.now());
     const nonce = randomBytes(16).toString("base64url");
     const bodyHash = createHash("sha256").update(sigBody, "utf8").digest("hex");
-    const sig = cryptoSign(null, callSigMessage("push:" + this.cfg.fleet, ts, nonce, bodyHash), this.cfg.signer.privateKey).toString("base64url");
+    const sig = cryptoSign(null, callSigMessage("push:" + this.cfg.fleet + "/" + route, ts, nonce, bodyHash), this.cfg.signer.privateKey).toString("base64url");
     return [CALL_SIG_VERSION, this.cfg.signer.keyId, ts, nonce, sig].join(".");
   }
 
@@ -168,11 +172,11 @@ export class PushGateway {
     throw errorFrom(res, text);
   }
 
-  private async post(path: string, body: unknown, opts: CallOptions): Promise<unknown> {
+  private async post(path: "push-urls" | "push-missing" | "push-del", body: unknown, opts: CallOptions): Promise<unknown> {
     const text = JSON.stringify(body);
     const res = await this.send(
       this.route(path),
-      { method: "POST", headers: { ...this.cfg.authHeaders, "content-type": "application/json", accept: "application/json", [PUSH_SIG_HEADER]: this.sigHeader(text) }, body: text },
+      { method: "POST", headers: { ...this.cfg.authHeaders, "content-type": "application/json", accept: "application/json", [PUSH_SIG_HEADER]: this.sigHeader(ROUTE_OF[path], text) }, body: text },
       opts.timeoutMs,
     );
     return this.json(res);
@@ -264,7 +268,7 @@ export class PushGateway {
     }
     headers[PUSH_SHA_HEADER] = sha256;
     const sigBody = JSON.stringify({ name: minted.name, sha256, bytes: body.length });
-    const sendHeaders: Record<string, string> = { ...this.cfg.authHeaders, ...headers, [PUSH_SIG_HEADER]: this.sigHeader(sigBody), "content-type": "application/octet-stream" };
+    const sendHeaders: Record<string, string> = { ...this.cfg.authHeaders, ...headers, [PUSH_SIG_HEADER]: this.sigHeader("obj-put", sigBody), "content-type": "application/octet-stream" };
     if (opts.replace) sendHeaders[PUSH_REPLACE_HEADER] = "1";
     const res = await this.send(minted.url.toString(), { method: "PUT", headers: sendHeaders, body }, opts.timeoutMs);
     const text = await readLimited(res, 64 * 1024).then((b) => b.toString("utf8"));
@@ -280,7 +284,7 @@ export class PushGateway {
   async get(minted: MintedGet, maxBytes: number, opts: CallOptions): Promise<Buffer> {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new RangeError("maxBytes");
     let headers: Record<string, string> = {};
-    if (minted.kind === "gateway") headers = { ...this.cfg.authHeaders, [PUSH_SIG_HEADER]: this.sigHeader(JSON.stringify({ name: minted.name })) };
+    if (minted.kind === "gateway") headers = { ...this.cfg.authHeaders, [PUSH_SIG_HEADER]: this.sigHeader("obj-get", JSON.stringify({ name: minted.name })) };
     const res = await this.send(minted.url.toString(), { method: "GET", headers }, opts.timeoutMs);
     if (!res.ok) throw errorFrom(res, await readLimited(res, 64 * 1024).then((b) => b.toString("utf8")));
     return readLimited(res, maxBytes, true);

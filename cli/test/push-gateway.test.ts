@@ -47,29 +47,41 @@ function client(extra: Partial<PushGatewayConfig> = {}): PushGateway {
   return new PushGateway({ gateway: origin, fleet: "acme", signer, authHeaders: { "x-prime-device": "laptop", "x-device-token": "tok" }, testHosts: [storeHost], ...extra });
 }
 
-function checkSig(req: Seen, sigBody: string): void {
+function checkSig(req: Seen, route: string, sigBody: string): void {
   const parsed = parseCallSig(req.headers.get("x-prime-push-sig"));
   expect(parsed).toBeDefined();
   expect(parsed!.keyId).toBe(signer.keyId);
-  const msg = callSigMessage("push:acme", parsed!.tsText, parsed!.nonce, sha(Buffer.from(sigBody)));
+  const msg = callSigMessage(`push:acme/${route}`, parsed!.tsText, parsed!.nonce, sha(Buffer.from(sigBody)));
   expect(cryptoVerify(null, msg, publicKeyFromRaw(signerPub), parsed!.sig)).toBe(true);
 }
 
 const T = { timeoutMs: 5000 };
 
 describe("push signature header", () => {
-  test("v1.<keyId>.<ts>.<nonce>.<sig> over the push target and the body hash; fresh nonce each time", () => {
+  test("v1.<keyId>.<ts>.<nonce>.<sig> over push:<fleet>/<route> and the body hash; fresh nonce each time", () => {
     const g = client({ now: () => 1_700_000_000_000 });
-    const a = g.sigHeader("body");
-    const b = g.sigHeader("body");
+    const a = g.sigHeader("urls", "body");
+    const b = g.sigHeader("urls", "body");
     expect(a.split(".").length).toBe(5);
     expect(a.startsWith(`v1.${signer.keyId}.1700000000000.`)).toBe(true);
     expect(a).not.toBe(b);
     const p = parseCallSig(a)!;
-    expect(cryptoVerify(null, callSigMessage("push:acme", p.tsText, p.nonce, sha(Buffer.from("body"))), publicKeyFromRaw(signerPub), p.sig)).toBe(true);
-    // not valid for a call target, nor for another fleet
-    expect(cryptoVerify(null, callSigMessage("fleet:acme@m1", p.tsText, p.nonce, sha(Buffer.from("body"))), publicKeyFromRaw(signerPub), p.sig)).toBe(false);
-    expect(cryptoVerify(null, callSigMessage("push:other", p.tsText, p.nonce, sha(Buffer.from("body"))), publicKeyFromRaw(signerPub), p.sig)).toBe(false);
+    const verifies = (target: string): boolean => cryptoVerify(null, callSigMessage(target, p.tsText, p.nonce, sha(Buffer.from("body"))), publicKeyFromRaw(signerPub), p.sig);
+    expect(verifies("push:acme/urls")).toBe(true);
+    // not valid for another route, another fleet, the bare fleet target, or a call target
+    for (const other of ["missing", "del", "obj-put", "obj-get"]) expect(verifies(`push:acme/${other}`)).toBe(false);
+    expect(verifies("push:acme")).toBe(false);
+    expect(verifies("push:other/urls")).toBe(false);
+    expect(verifies("fleet:acme@m1")).toBe(false);
+  });
+
+  test("each call signs for its own route", async () => {
+    seen = [];
+    respond = () => Response.json({ deleted: 1 });
+    await client().del([dName], T);
+    checkSig(seen[0]!, "del", seen[0]!.body.toString());
+    const p = parseCallSig(seen[0]!.headers.get("x-prime-push-sig"))!;
+    expect(cryptoVerify(null, callSigMessage("push:acme/urls", p.tsText, p.nonce, sha(seen[0]!.body)), publicKeyFromRaw(signerPub), p.sig)).toBe(false);
   });
 });
 
@@ -113,7 +125,7 @@ describe("push-urls", () => {
         { op: "get", name: dName },
       ],
     });
-    checkSig(req, req.body.toString());
+    checkSig(req, "urls", req.body.toString());
     expect(r.mode).toBe("presigned");
     expect(r.items[0]).toMatchObject({ name: cName, method: "PUT", kind: "r2" });
     expect((r.items[0] as MintedPut).headers).toEqual({ "content-length": "100", "x-amz-checksum-sha256": "abc=" });
@@ -183,7 +195,7 @@ describe("push-missing and push-del", () => {
     const r = await client().missing([cName, other, `c-${"ef".repeat(32)}`], T);
     expect(r).toEqual({ missing: [cName], stale: [other] });
     expect(seen[0]!.path).toBe("gw:/fleets/acme/push-missing");
-    checkSig(seen[0]!, seen[0]!.body.toString());
+    checkSig(seen[0]!, "missing", seen[0]!.body.toString());
     respond = () => Response.json({ v: 1, missing: ["c-" + "99".repeat(32)], stale: [] });
     await expect(client().missing([cName], T)).rejects.toBeInstanceOf(PushGatewayError);
     respond = () => Response.json({ v: 1, missing: [] });
@@ -232,7 +244,7 @@ describe("object transfer", () => {
     expect(req.headers.get("x-prime-replace")).toBe("1");
     expect(req.headers.get("x-device-token")).toBe("tok");
     expect(req.headers.get("content-length")).toBe(String(body.length));
-    checkSig(req, JSON.stringify({ name: cName, sha256: hash, bytes: body.length }));
+    checkSig(req, "obj-put", JSON.stringify({ name: cName, sha256: hash, bytes: body.length }));
     respond = () => Response.json({ present: true });
     seen = [];
     expect(await client().put(minted, body, hash, T)).toBe("present");
@@ -257,7 +269,7 @@ describe("object transfer", () => {
     seen = [];
     const fromGw: MintedGet = { name: dName, method: "GET", kind: "gateway", url: new URL(`${origin}/fleets/acme/push-obj/${dName}`), headers: {} };
     await client().get(fromGw, 10_000, T);
-    checkSig(seen[0]!, JSON.stringify({ name: dName }));
+    checkSig(seen[0]!, "obj-get", JSON.stringify({ name: dName }));
     expect(seen[0]!.headers.get("x-device-token")).toBe("tok");
   });
 
