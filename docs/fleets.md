@@ -874,7 +874,16 @@ push by itself, the space is **held**: its rounds and its writes to the work tre
   `--discard` removes only the journal and keeps the originals (the command prints where they are). **The files the push wrote stay in the work tree, and the
   next round publishes them as ordinary changes without the push's ledger entry**: put back what you do not want from the originals first. Nothing is ever deleted unseen.
 - A space that stays held for **ten minutes** stops renewing its place in the fleet (and does not claim it again while held), so that another member takes
-  over and the fleet keeps publishing; it asks again when the hold is over.
+  over and the fleet keeps publishing; it asks again when the hold is over. This holds whatever else is wrong with the space: a publish that is
+  **blocked** (see "When a publish does not go through") keeps the lease on its own, but a space that is also held for a push gives it up after the ten minutes, and the
+  block is let go with it (what could not be published stays in the work tree). While both are there, `prime fleets status` says so. A full push ledger is
+  the push's hold, never counted as a publish that fails.
+- A push that **the space cannot take** is answered `refused: push-unavailable`, and nothing is written: the space does not say `push1` (rootful docker or an
+  old entrypoint: `prime update` recreates the space; podman without its default rootless mapping; a platform that cannot apply pushes, which includes
+  Windows), or `PRIME_FLEET_PUSH=off`. The inbox of such a space is not made, read or answered.
+- A push that would leave the work tree **empty** over a fleet that holds files is refused `limits` before anything is written (a publish that the agent
+  refuses as an empty tree puts the files back and answers the same): the agent never publishes an empty tree over a fleet that holds files, and a
+  push is no exception. To really delete everything, use `prime fleets sync <fleet> --space <name> --allow-empty` on that member.
 - Staging and backups must be on the work tree's file system (the default layout is); otherwise a push is refused with `staging-cross-fs` before anything is written.
 - `PRIME_FLEET_PUSH=off` turns off the inbox and `push1`, not the settling of journals: a push that was written is never published without its ledger entry,
   and one that was being written is put back.
