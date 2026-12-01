@@ -3,7 +3,7 @@
 
 import { execFile } from "node:child_process";
 import { createPrivateKey } from "node:crypto";
-import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
+import { statSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -44,7 +44,9 @@ export interface PushLoop {
   fleet: string;
   creds: FleetCredentials;
   paths: MemberPaths;
-  space: { secret_dir?: string };
+  space: { secret_dir?: string; entrypoint?: number };
+  /** The container runtime of the space (the daemon's loop has it): without it the space is not one that can take a push. */
+  runtime?: RuntimeInfo | undefined;
   primary: boolean;
   exclusive?: Mutex;
   noteTaken?: (p: { seq: number; manifestHash?: string; pushes?: PushEntry[] | null | undefined }) => void;
@@ -80,6 +82,7 @@ export function makePushEnv(loop: PushLoop, version: string, overrides: Partial<
     secretDir,
     now: () => Date.now(),
     log: (text) => process.stderr.write(`prime: fleet ${fleet}: ${loop.name}: ${text}\n`),
+    offered: () => offersPush(loop),
     keys() {
       const pair = loadOrCreateKeyPair(paths.keyFile);
       const sign = loadOrCreateSignKey(paths.keyFile);
@@ -291,7 +294,7 @@ export interface PushChannel {
  * channel: the host makes `push-in` (private, owned by the agent's user), watches it with a one-second poll behind, and keeps `push-out/agent.json`
  * fresh. The jobs are handled concurrently with the space's rounds (the engine serialises what writes).
  */
-export function startPushChannel(loop: PushLoop, version: string, options: { env?: PushEnv; pollMs?: number; wake?: () => void } = {}): PushChannel | undefined {
+export function startPushChannel(loop: PushLoop, version: string, options: { env?: PushEnv; pollMs?: number; wake?: () => void; offered?: () => boolean } = {}): PushChannel | undefined {
   const secretDir = loop.space.secret_dir;
   if (!secretDir) return undefined;
   const stateDir = spaceStateDir(secretDir);
@@ -300,20 +303,40 @@ export function startPushChannel(loop: PushLoop, version: string, options: { env
   const outbox = new Outbox(secretDir);
   const engine = new PushEngine(env, admission, { outbox });
   void engine.recover().catch((err) => env.log(`push: recovery: ${err instanceof Error ? err.message : String(err)}`));
-  let serving = pushEnabled();
-  if (serving) {
+  if (!pushEnabled()) return { engine, stop: () => env.close?.() };
+  // The inbox is made, read and answered only while the space may take pushes (the member's capability and this are one answer): a space that does
+  // not say `push1` (docker, an old entrypoint, podman without the mapping) never has a job of its inbox opened, and may get there later (a new entrypoint).
+  const offered = options.offered ?? ((): boolean => env.offered?.() ?? offersPush(loop));
+  let ready = false;
+  let watcher: FSWatcher | undefined;
+  let scanning = false;
+  let wasOffered = true;
+  const serve = (): boolean => {
+    if (!offered()) {
+      if (wasOffered) env.log("push is not offered by this space (its journals are still settled)");
+      wasOffered = false;
+      return false;
+    }
+    wasOffered = true;
+    if (ready) return true;
     try {
       ensureHostDir(join(stateDir, PUSH_IN));
+      ready = true;
     } catch (err) {
       env.log(`push is off for this space (its journals are still settled): ${err instanceof Error ? err.message : String(err)}`);
-      serving = false;
+      return false;
     }
-  }
-  if (!serving) return { engine, stop: () => env.close?.() };
-  let scanning = false;
+    try {
+      const dir = join(stateDir, PUSH_IN);
+      if (statSync(dir).isDirectory()) watcher = watch(dir, () => scan());
+    } catch {
+      // The poll covers it.
+    }
+    return true;
+  };
   const inflight = new Set<Promise<void>>();
   const scan = (): void => {
-    if (scanning) return;
+    if (scanning || !serve()) return;
     scanning = true;
     try {
       const { jobs, skipped } = scanInbox(stateDir, { uid: currentUid() });
@@ -327,6 +350,7 @@ export function startPushChannel(loop: PushLoop, version: string, options: { env
     }
   };
   const beat = (): void => {
+    if (!serve()) return;
     try {
       outbox.beat(version);
       outbox.prune(60 * 60_000);
@@ -337,13 +361,6 @@ export function startPushChannel(loop: PushLoop, version: string, options: { env
   beat();
   const timers = [setInterval(scan, options.pollMs ?? 1000), setInterval(beat, AGENT_BEAT_MS)];
   for (const t of timers) t.unref?.();
-  let watcher: FSWatcher | undefined;
-  try {
-    const dir = join(stateDir, PUSH_IN);
-    if (existsSync(dir) && statSync(dir).isDirectory()) watcher = watch(dir, () => scan());
-  } catch {
-    // The poll covers it.
-  }
   return {
     engine,
     stop: () => {
@@ -378,22 +395,25 @@ export function warmPushCaps(loop: { space: object; runtime?: RuntimeInfo | unde
 }
 
 /**
- * The capabilities a space's member says each time it takes a place: every one this build has, and `push1` only when this space can honestly
- * offer it (`mayOfferPush`). Podman's answer is the one `warmPushCaps` kept (none yet: not offered), so this never waits for a process.
+ * Whether this space may take pushes now: push is on, the platform can apply them, and the space can honestly say `push1` (`mayOfferPush`). The same
+ * answer decides what the member advertises and whether the inbox is served and its jobs applied: a space that does not say `push1` is not asked.
+ * Podman's answer is the one `warmPushCaps` kept (none yet: not offered), so this never waits for a process.
  */
+export function offersPush(loop: { space: { entrypoint?: number }; runtime?: RuntimeInfo | undefined }): boolean {
+  if (!pushEnabled()) return false;
+  const kind = loop.runtime?.kind;
+  void warmPushCaps(loop);
+  return mayOfferPush({
+    runtime: kind === "apple" || kind === "podman" || kind === "docker" ? kind : "other",
+    entrypoint: loop.space.entrypoint,
+    entrypointNow: ENTRYPOINT_VERSION,
+    rootful: false,
+    ...(kind === "podman" ? { podmanInfo: podmanSeen.get(loop.space)?.info } : {}),
+    uid: currentUid(),
+  }).ok;
+}
+
+/** The capabilities a space's member says each time it takes a place: every one this build has, and `push1` only when `offersPush`. */
 export function capsOfSpace(loop: { space: { entrypoint?: number }; runtime?: RuntimeInfo | undefined }): readonly string[] {
-  let push = false;
-  if (pushEnabled()) {
-    const kind = loop.runtime?.kind;
-    void warmPushCaps(loop);
-    push = mayOfferPush({
-      runtime: kind === "apple" || kind === "podman" || kind === "docker" ? kind : "other",
-      entrypoint: loop.space.entrypoint,
-      entrypointNow: ENTRYPOINT_VERSION,
-      rootful: false,
-      ...(kind === "podman" ? { podmanInfo: podmanSeen.get(loop.space)?.info } : {}),
-      uid: currentUid(),
-    }).ok;
-  }
-  return push ? MEMBER_CAPS : MEMBER_CAPS.filter((c) => c !== PUSH_CAP);
+  return offersPush(loop) ? MEMBER_CAPS : MEMBER_CAPS.filter((c) => c !== PUSH_CAP);
 }

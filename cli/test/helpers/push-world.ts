@@ -131,6 +131,8 @@ export class PushWorld {
   readonly otherCaller: CallerKey;
   readonly roster: VerifiedRoster;
   readonly loop: PushLoop & { primary: boolean };
+  /** Whether the space may take pushes (what the member would say as `push1`). */
+  offers = true;
   readonly env: PushEnv;
   engine: PushEngine;
   readonly admission: PushAdmission;
@@ -176,6 +178,7 @@ export class PushWorld {
       roster: async () => this.roster,
       incarnation: async () => INCARNATION,
       isPrimary: () => this.primary,
+      offered: () => this.offers,
       gateway: () =>
         new PushGateway({
           gateway: GW,

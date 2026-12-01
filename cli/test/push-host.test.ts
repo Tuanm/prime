@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { CALLER_REFUSED_CODE, parseCallSig } from "../src/caller-key.ts";
 import { IgnoreFilter } from "../src/fleet-ignore.ts";
-import { capsOfSpace, mayOfferPush, observeTaken, pushEnabled, startPushChannel, warmPushCaps } from "../src/fleet-push-host.ts";
+import { capsOfSpace, mayOfferPush, offersPush, observeTaken, pushEnabled, startPushChannel, warmPushCaps } from "../src/fleet-push-host.ts";
 import { PUSH_CAP, MEMBER_CAPS, capsBody } from "../src/fleet-transport.ts";
 import { mergeFleetState, readFleetState, updateFleetState } from "../src/fleets.ts";
 import { parseCodeMcpArgs, toCodeMcpArgv } from "../src/code-mcp-options.ts";
@@ -136,7 +136,7 @@ describe("the whole channel: the tool server writes, the agent answers, the call
     const w = new PushWorld();
     worlds.push(w);
     await w.firstSnapshot();
-    const channel = startPushChannel(w.loop, "test", { env: w.env, pollMs: 20 });
+    const channel = startPushChannel(w.loop, "test", { env: w.env, pollMs: 20, offered: () => true });
     expect(channel).toBeDefined();
     try {
       expect(statSync(join(w.stateDir, PUSH_IN)).mode & 0o777).toBe(0o700);
@@ -164,7 +164,7 @@ describe("the whole channel: the tool server writes, the agent answers, the call
     const w = new PushWorld();
     worlds.push(w);
     await w.firstSnapshot();
-    const channel = startPushChannel(w.loop, "test", { env: w.env, pollMs: 20 })!;
+    const channel = startPushChannel(w.loop, "test", { env: w.env, pollMs: 20, offered: () => true })!;
     try {
       const b = w.build([{ path: "a.txt", content: "a\n" }]);
       const { job } = w.job("hello", b.pushId, b.epk);
@@ -182,7 +182,7 @@ describe("the whole channel: the tool server writes, the agent answers, the call
     worlds.push(w);
     process.env.PRIME_FLEET_PUSH = "off";
     expect(pushEnabled()).toBe(false);
-    const channel = startPushChannel(w.loop, "test", { env: w.env });
+    const channel = startPushChannel(w.loop, "test", { env: w.env, offered: () => true });
     expect(channel?.engine).toBeDefined();
     expect(existsSync(join(w.stateDir, PUSH_IN))).toBe(false);
     expect(existsSync(join(w.secretDir, PUSH_OUT, "agent.json"))).toBe(false);
@@ -208,6 +208,23 @@ describe("whether a space may say push1", () => {
     expect(mayOfferPush({ ...base, runtime: "apple", rootful: true }).ok).toBe(false);
     expect(mayOfferPush({ ...base, runtime: "docker" }).ok).toBe(false);
     expect(mayOfferPush({ ...base, runtime: "podman", uid: undefined, podmanInfo: podmanInfo([{ container_id: 0, host_id: 1000, size: 1 }]) }).ok).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32")("the inbox and the capability are one answer: what does not say push1 is not served", () => {
+    const space = { entrypoint: ENTRYPOINT_VERSION };
+    expect(offersPush({ space, runtime: { kind: "apple", bin: "container" } })).toBe(true);
+    for (const loop of [
+      { space, runtime: { kind: "docker" as const, bin: "docker" } },
+      { space: { entrypoint: ENTRYPOINT_VERSION - 1 }, runtime: { kind: "apple" as const, bin: "container" } },
+      { space: {} },
+      { space, runtime: { kind: "podman" as const, bin: "podman" } },
+    ]) {
+      expect(offersPush(loop)).toBe(false);
+      expect(capsOfSpace(loop)).not.toContain(PUSH_CAP);
+    }
+    process.env.PRIME_FLEET_PUSH = "off";
+    expect(offersPush({ space, runtime: { kind: "apple", bin: "container" } })).toBe(false);
+    delete process.env.PRIME_FLEET_PUSH;
   });
 
   // Nothing is offered on Windows (see the test below), so what this asks for is the other platforms'.
