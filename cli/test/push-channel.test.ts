@@ -73,7 +73,7 @@ describe("the inbox of a space", () => {
 
   test.skipIf(process.platform === "win32")("a named pipe is refused without blocking", () => {
     const { state, dir } = inbox();
-    execFileSync("mkfifo", [join(dir, `${PID}.status.1.json`)]);
+    execFileSync("mkfifo", [join(dir, `${PID}.status.1.json`)], { timeout: 10_000 });
     const scan = scanInbox(state);
     expect(scan.jobs).toEqual([]);
     expect(scan.skipped[0]?.reason).toContain("not a regular file");

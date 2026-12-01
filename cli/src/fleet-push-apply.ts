@@ -8,12 +8,11 @@
 // Order (design §2.9.3): lease and catch-up, then the ledger by the pushId of the SIGNED call arguments, and only then the document, so that a re-sent
 // `apply` after a change of primary, when the documents may have been deleted, still answers `published`.
 
-import { createHash } from "node:crypto";
 import { createPrivateKey, type KeyObject } from "node:crypto";
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import type { CallerEntry } from "./caller-key.ts";
+import { keyIdOf as callerKeyIdOf, type CallerEntry } from "./caller-key.ts";
 import { callersOfRoster } from "./fleet-callers.ts";
 import { keyIdOf, ledgerRefuses, LedgerFullError, carryPushes, PUSH_LEDGER_GRACE_MS, PUSH_LEDGER_MAX, type PushEntry, type PushLedgerState } from "./fleet-crypto.ts";
 import type { PushRef, PublishResult } from "./fleet-agent.ts";
@@ -105,6 +104,8 @@ export interface PushEnv {
   trackedUnder(dir: string): Promise<string[]>;
   limits(): Promise<{ lastWholeBytes: number; chunkedLimit: number }>;
   foldsCase(): boolean;
+  /** Stop what the environment keeps running (git's ignore query). */
+  close?(): void;
   /** Tests: a hook between the steps of an apply. */
   hooks?: { afterStage?: () => void; afterWrite?: () => void; beforeItem?: (item: JournalItem) => void };
 }
@@ -269,7 +270,7 @@ export class PushEngine {
     const ledger = this.env.recordedLedger();
     await this.reply(call, args, {
       status: "ready",
-      rosterHead: { n: v.head.n, hash: v.head.hash },
+      rosterHead: rosterHeadWire(v.head),
       headSeq: ledger?.seq ?? 0,
       caps: [PUSH_CAP_NAME],
       limits: { files: LIMITS.entries, bytes: LIMITS.bytes, fileBytes: LIMITS.fileBytes, chunkedLimit },
@@ -309,6 +310,7 @@ export class PushEngine {
     try {
       plan = decodePlan(await this.openDoc("plan", args));
     } catch (err) {
+      this.env.log(`push: the plan ${args.pushId} was refused (${errText(err)})`);
       return this.reply(call, args, docRefusal(err));
     }
     const incarnation = (await this.env.incarnation()) ?? "";
@@ -327,7 +329,7 @@ export class PushEngine {
     const ledger = this.ledgerFree(await this.currentLedger());
     const answer = {
       v: 1,
-      rosterHead: { n: v.head.n, hash: v.head.hash },
+      rosterHead: rosterHeadWire(v.head),
       headSeq: this.env.recordedLedger()?.seq ?? 0,
       dest: { kind: result.destKind },
       verdicts: result.verdicts,
@@ -452,7 +454,7 @@ export class PushEngine {
     let used = 0;
     for (let i = 0; i < todo.length; i += DOWNLOADS_AT_ONCE) {
       const group = todo.slice(i, i + DOWNLOADS_AT_ONCE);
-      const minted = await gw.urls(s.pushId, group.map((w) => ({ op: "get" as const, name: w.name })), { timeoutMs: CALL_TIMEOUT_MS });
+      const minted = await this.mintGets(s.pushId, group.map((w) => w.name));
       await Promise.all(
         group.map(async (w, k) => {
           const item = minted.items[k];
@@ -483,6 +485,23 @@ export class PushEngine {
       );
     }
     return { missing, corrupt };
+  }
+
+  /** URLs to read objects from: for the names asked, in order. An item the gateway refuses as not found comes back as undefined. */
+  private async mintGets(pushId: string, names: string[]): Promise<{ items: Array<Awaited<ReturnType<PushGateway["urls"]>>["items"][number] | undefined> }> {
+    const gw = this.env.gateway();
+    try {
+      return await gw.urls(pushId, names.map((name) => ({ op: "get" as const, name })), { timeoutMs: CALL_TIMEOUT_MS });
+    } catch (err) {
+      if (!(err instanceof PushGatewayError) || err.status !== 404 || names.length === 1) {
+        if (err instanceof PushGatewayError && err.status === 404) return { items: [undefined] };
+        throw err;
+      }
+      // One of them is not there: they are asked one by one, so that it is only that one.
+      const items: Array<Awaited<ReturnType<PushGateway["urls"]>>["items"][number] | undefined> = [];
+      for (const name of names) items.push((await this.mintGets(pushId, [name])).items[0]);
+      return { items };
+    }
   }
 
   // ---- apply -----------------------------------------------------------------------------------------------------------
@@ -529,7 +548,8 @@ export class PushEngine {
     if (now?.applying) return this.reply(call, args, { status: "running", phase: now.phase, bytes: now.bytes, ...(this.blockedBy?.reason === "ledger-full" ? { code: "ledger-full" } : {}) });
     const journal = readJournal(this.env.gitDir, args.pushId);
     if (journal?.phase === "written") {
-      return this.reply(call, args, { status: "running", phase: "publishing", bytes: 0, ...(this.blockedBy?.reason === "ledger-full" ? { code: "ledger-full" } : {}), ...(this.blockedBy?.reason === "unresolved" ? { code: "unresolved" } : {}) });
+      const code = this.blockedBy?.pushId === args.pushId ? (this.blockedBy.reason === "ledger-full" || this.blockedBy.reason === "unresolved" ? this.blockedBy.reason : undefined) : now?.last?.code;
+      return this.reply(call, args, { status: "running", phase: "publishing", bytes: 0, ...(code ? { code } : {}) });
     }
     if (journal?.phase === "anomaly") return this.reply(call, args, { status: "refused", code: "host-write-anomaly" });
     if (now?.last && now.last.status !== "published") return this.reply(call, args, { status: now.last.status, ...(now.last.code ? { code: now.last.code } : {}), ...(now.last.extra ?? {}) });
@@ -575,6 +595,7 @@ export class PushEngine {
       const opened = openManifestDoc(await this.openDoc("manifest", args));
       manifest = opened.manifest;
     } catch (err) {
+      this.env.log(`push: the manifest of ${args.pushId} was refused (${errText(err)})`);
       const r = docRefusal(err);
       return fail(r.status, r.code!);
     }
@@ -588,7 +609,7 @@ export class PushEngine {
     if (keyIdOfSpub(manifest.callerSpub) !== s.callerKeyId || !callersOfRoster(v).some((c) => c.keyId === s.callerKeyId)) return fail("refused", "not-a-caller");
     if (now >= manifest.expiresAt) return fail("refused", "expired");
     const live = liveMembers(v).filter((t) => t.role !== "viewer");
-    const rosterHead = { n: v.head.n, hash: v.head.hash };
+    const rosterHead = rosterHeadWire(v.head);
     const recipients = (await this.recipientsOf(args)) ?? [];
     for (const r of recipients) {
       if (!live.some((t) => t.device === r.deviceId && t.xpub !== null && keyIdOf(t.xpub) === r.keyId)) return fail("refused", "roster-stale", { rosterHead });
@@ -1018,12 +1039,20 @@ export class PushEngine {
 
 // ---- small helpers -------------------------------------------------------------------------------------------------------------
 
+/**
+ * A roster head as the push documents carry it: the chain's hash (43 characters of base64url) as the lower-case hex of the same 32 bytes, which is
+ * how every hash in a push's documents is written.
+ */
+export function rosterHeadWire(head: { n: number; hash: string }): { n: number; hash: string } {
+  return { n: head.n, hash: Buffer.from(head.hash, "base64url").toString("hex") };
+}
+
 function refOf(m: Manifest): PushRef {
   return { id: m.pushId, exp: m.expiresAt, root: m.rootHash.slice(0, 32) };
 }
 
 function keyIdOfSpub(spubB64u: string): string {
-  return createHash("sha256").update(Buffer.from(spubB64u, "base64url")).digest().subarray(0, 16).toString("base64url").slice(0, 22);
+  return callerKeyIdOf(Buffer.from(spubB64u, "base64url"));
 }
 
 function errText(err: unknown): string {

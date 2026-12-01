@@ -179,6 +179,7 @@ export function makePushEnv(loop: PushLoop, version: string, overrides: Partial<
       return { lastWholeBytes, chunkedLimit: r?.chunkedLimit ?? DEFAULT_CHUNKED_LIMIT };
     },
     foldsCase: () => foldsCase(paths.work),
+    close: () => ignore.close(),
     ...overrides,
   };
   void version;
@@ -331,6 +332,7 @@ export function startPushChannel(loop: PushLoop, version: string, options: { env
     stop: () => {
       for (const t of timers) clearInterval(t);
       watcher?.close();
+      env.close?.();
     },
   };
 }

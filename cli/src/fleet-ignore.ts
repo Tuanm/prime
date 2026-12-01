@@ -177,6 +177,8 @@ export class IgnoreFilter {
     const out = new Map<string, boolean>();
     if (paths.length === 0) return out;
     if (this.closed) throw new Error("the ignore filter is closed");
+    // Nothing that was answered before is relied on: the rules are read again and every path is asked.
+    this.invalidate();
     await this.resolveRules();
     const verdicts = await this.check([...new Set(paths)]);
     for (const [path, verdict] of verdicts) {
