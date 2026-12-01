@@ -104,12 +104,14 @@ export function writeJournal(gitDir: string, journal: Journal): void {
 }
 
 /** Every journal of a space, by push id. A journal that cannot be read is reported as `unreadable`: it is never taken for none. */
-export function listJournals(gitDir: string): { journals: Journal[]; unreadable: string[] } {
-  const out = { journals: [] as Journal[], unreadable: [] as string[] };
+export function listJournals(gitDir: string): { journals: Journal[]; unreadable: string[]; dirError: string | undefined } {
+  const out = { journals: [] as Journal[], unreadable: [] as string[], dirError: undefined as string | undefined };
   let names: string[];
   try {
     names = readdirSync(pushRoot(gitDir));
-  } catch {
+  } catch (err) {
+    // No directory yet is no journal; a directory that cannot be read is not "none".
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") out.dirError = err instanceof Error ? err.message : String(err);
     return out;
   }
   for (const name of names) {
@@ -203,8 +205,11 @@ export interface Existing {
   mode?: number;
 }
 
-/** What is at `abs` now (lstat, never following), hashed when it is a file or a link. */
-export function lookAt(abs: string): Existing {
+/**
+ * What is at `abs` now (lstat, never following), hashed when it is a file or a link. With `hash: false` only the identity and the kind are looked at (nothing is
+ * read: a check that compares inodes does not have to read a file of any size).
+ */
+export function lookAt(abs: string, options: { hash?: boolean } = {}): Existing {
   let st;
   try {
     st = lstatSync(abs);
@@ -214,6 +219,7 @@ export function lookAt(abs: string): Existing {
     throw err;
   }
   const id = { dev: Number(st.dev), ino: Number(st.ino) };
+  if (options.hash === false) return { kind: st.isSymbolicLink() ? "link" : st.isDirectory() ? "dir" : st.isFile() ? "file" : "other", id, mode: st.mode };
   if (st.isSymbolicLink()) return { kind: "link", sha256: sha256Hex(readlinkSync(abs)), id };
   if (st.isDirectory()) return { kind: "dir", id };
   if (!st.isFile()) return { kind: "other", id };
@@ -313,7 +319,7 @@ export function writeItems(ctx: WriteContext): void {
     // And after it: a parent swapped for a link in the moment between the check and the rename puts the right inode in the wrong place.
     checkChainAfter(work, item, chain);
     // After it: the target must be the staged inode.
-    const now = lookAt(target);
+    const now = lookAt(target, { hash: false });
     const expected = item.stagedId;
     if (now.kind === "absent" || (expected !== null && expected !== undefined && !sameId(now.id, expected))) {
       throw new HostWriteAnomaly(`${item.rel} is not the file that was staged (it was replaced during the rename)`);
@@ -354,7 +360,7 @@ function moveAside(ctx: WriteContext, item: JournalItem, target: string): void {
   if (item.backup === null) throw new HostWriteAnomaly(`${item.rel} exists and has no backup recorded`);
   const to = backupPath(ctx.gitDir, ctx.journal.pushId, item.backup);
   renameSync(target, to);
-  const back = lookAt(to);
+  const back = lookAt(to, { hash: false });
   if (!sameId(back.id, item.old)) throw new HostWriteAnomaly(`${item.rel}: the backup is not the file that was moved`);
 }
 
@@ -380,7 +386,7 @@ function restoreBackup(backup: string, target: string, verify: () => void, repla
   renameSync(backup, target);
   afterRename?.();
   verify();
-  const back = lookAt(target);
+  const back = lookAt(target, { hash: false });
   if (!sameId(back.id, { dev: Number(st.dev), ino: Number(st.ino) })) throw new HostWriteAnomaly(`${rel}: what was put back is not the original (the path was replaced during the rename)`);
 }
 

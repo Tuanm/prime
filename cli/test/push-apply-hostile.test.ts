@@ -448,9 +448,8 @@ describe("a space held by an anomaly, across a restart", () => {
   test("the hold is found again at the start: another push is refused, nothing is planned, and no catch-up writes the tree", async () => {
     const w = await world({ "README.md": "hello\n", "sub/x.txt": "orig\n" });
     await held(w);
+    // The agent has just started: nothing has asked for the journals to be looked at, so the first job has to wait for it.
     w.restart();
-    await w.engine.recover();
-    expect(w.engine.blocked()?.reason).toBe("host-write-anomaly");
     let caught = 0;
     const real = w.env.catchUp;
     w.env.catchUp = async () => {
@@ -465,6 +464,7 @@ describe("a space held by an anomaly, across a restart", () => {
     expect(existsSync(join(w.work, "other.txt"))).toBe(false);
     expect(w.gateway.head?.seq).toBe(1);
     expect(caught).toBe(0);
+    expect(w.engine.blocked()?.reason).toBe("host-write-anomaly");
   });
 
   test("a space held for the ledger or an unreachable gateway answers `held` to another push, without a plan or a catch-up", async () => {
@@ -659,3 +659,250 @@ describe("the rest of a push's answers", () => {
     expect((await w.settle(b))?.status).toBe("published");
   });
 });
+
+describe("pushes in flight together", () => {
+  const inline = (d: Buffer) => ({ doc: { inline: d.toString("base64url") } });
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  test("a push accepted before another one turns into an anomaly is refused under the lock: nothing is written or published", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "orig\n" });
+    let fired = false;
+    w.env.hooks = {
+      afterWrite: () => {
+        if (fired) return;
+        fired = true;
+        renameSync(join(w.work, "sub"), join(w.work, "sub2"));
+      },
+    };
+    const a = w.build([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("orig\n") }]);
+    const b = w.build([{ path: "other.txt", content: "other\n" }]);
+    await w.call("plan", a, inline(a.planDoc));
+    await w.call("plan", b, inline(b.planDoc));
+    expect((await w.call("apply", a, inline(a.manifestDoc)))?.status).toBe("accepted");
+    expect((await w.call("apply", b, inline(b.manifestDoc)))?.status).toBe("accepted");
+    expect((await w.settle(a))?.code).toBe("host-write-anomaly");
+    const doneB = await w.settle(b);
+    expect(doneB?.status).toBe("refused");
+    expect(doneB?.code).toBe("host-write-anomaly");
+    expect(existsSync(join(w.work, "other.txt"))).toBe(false);
+    expect(w.gateway.head?.seq).toBe(1);
+    expect(phases(w)).toEqual(["anomaly"]);
+  });
+
+  test("an abort answered while the apply job is still catching up stops that apply; an apply sent after it runs", async () => {
+    const w = await world();
+    const real = w.env.catchUp;
+    let slow = false;
+    w.env.catchUp = async () => {
+      if (slow) {
+        slow = false;
+        await sleep(400);
+      }
+      return real();
+    };
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, inline(b.planDoc));
+    slow = true;
+    const { job } = w.job("apply", b.pushId, b.epk, inline(b.manifestDoc));
+    const applying = w.engine.handleJob(job, "test");
+    await sleep(50);
+    expect((await w.call("abort", b, {}))?.status).toBe("aborted");
+    await applying;
+    await sleep(100);
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+    expect(w.gateway.head?.seq).toBe(1);
+    expect(w.outAnswer(b.pushId)).toMatchObject({ status: "refused", code: "aborted" });
+    // A caller that applies again after the abort is a new request.
+    await w.call("plan", b, inline(b.planDoc));
+    await w.call("apply", b, inline(b.manifestDoc));
+    expect((await w.settle(b))?.status).toBe("published");
+  });
+
+  test("no catch-up runs for a job while a push of the space is written and waits for its publish", async () => {
+    const w = await world();
+    const real = w.env.publish;
+    let first = 0;
+    w.env.publish = async (refs) => {
+      if (first === 0) {
+        first = Date.now();
+        throw new PublishAmbiguousError("the write may have landed", { retryAfterMs: 700 });
+      }
+      return real(refs);
+    };
+    let caught = 0;
+    const realCatch = w.env.catchUp;
+    w.env.catchUp = async () => {
+      if (first !== 0 && phases(w).includes("written")) caught++;
+      return realCatch();
+    };
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, inline(b.planDoc));
+    await w.call("apply", b, inline(b.manifestDoc));
+    while (first === 0) await sleep(10);
+    await sleep(100);
+    const c = w.build([{ path: "c.txt", content: "c\n" }]);
+    await w.call("status", c, {});
+    await w.call("plan", c, inline(c.planDoc));
+    expect((await w.settle(b))?.status).toBe("published");
+    expect(caught).toBe(0);
+  });
+});
+
+describe("clearing one push of several", () => {
+  test("the hold stays on record while another journal still holds the space", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "orig\n" });
+    const realPublish = w.env.publish;
+    w.env.publish = async () => {
+      throw new PublishPostponed("the head could not be read");
+    };
+    await w.push([{ path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") }]);
+    w.env.publish = realPublish;
+    w.env.hooks = { afterWrite: () => renameSync(join(w.work, "sub"), join(w.work, "sub2")) };
+    const y = await w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("orig\n") }]);
+    w.env.hooks = undefined;
+    w.env.headLedger = async () => {
+      throw new Error("the gateway cannot be reached");
+    };
+    await w.engine.beforeRound();
+    renameSync(join(w.work, "sub2"), join(w.work, "sub"));
+    expect((await clearHeldPush(w.gitDir, w.work, y.b.pushId, { keyFile: w.paths.keyFile })).done).toBe("rolled-back");
+    expect(phases(w)).toEqual(["written"]);
+    expect(readPushBlock(w.paths.keyFile)).toBeDefined();
+  });
+});
+
+describe("a space that cannot look at its journals, and one that may not serve", () => {
+  test("a recovery that throws holds the space, and the next job looks again", async () => {
+    const w = await world();
+    const real = w.env.exclusive;
+    w.env.exclusive = async () => {
+      throw new Error("the lock could not be taken");
+    };
+    w.restart();
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    const planned = await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    expect(planned?.status).toBe("held");
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+    w.env.exclusive = real;
+    const again = await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    expect(again?.status).toBe("planned");
+    expect(w.engine.blocked()).toBeUndefined();
+  });
+
+  test("a directory of pushes that cannot be read holds the space, and is not taken for none", async () => {
+    const w = await world();
+    mkdirSync(w.gitDir, { recursive: true });
+    writeFileSync(join(w.gitDir, "push"), "not a directory");
+    expect(listJournals(w.gitDir).dirError).toBeDefined();
+    expect((await w.engine.beforeRound())?.reason).toBe("journal-unreadable");
+  });
+
+  test("on Windows the inbox is not served at all", () => {
+    const w = new PushWorld();
+    worlds.push(w);
+    const real = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const channel = startPushChannel(w.loop, "test", { env: w.env });
+      expect(existsSync(join(w.stateDir, "push-in"))).toBe(false);
+      expect(existsSync(join(w.secretDir, "push-out", "agent.json"))).toBe(false);
+      channel?.stop();
+    } finally {
+      Object.defineProperty(process, "platform", real);
+    }
+  });
+});
+
+describe("a file rewritten in place under a push", () => {
+  test("is not the file that was checked, whatever its inode number says: a write and a delete", async () => {
+    for (const mode of ["write", "delete"] as const) {
+      const w = await world();
+      w.env.hooks = {
+        beforeItem: () => writeFileSync(join(w.work, "README.md"), "somebody else's edit\n"),
+      };
+      const { done } =
+        mode === "write"
+          ? await w.push([{ path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") }])
+          : await w.push([{ path: "z.txt", content: "z\n" }], { delete: true, deletes: [{ path: "README.md", ifMatch: sha256Hex("hello\n") }] });
+      expect(done?.code, mode).toBe("host-write-anomaly");
+      expect(w.read("README.md"), mode).toBe("somebody else's edit\n");
+    }
+  });
+});
+
+describe("deletes of files that are not the fleet's to remove", () => {
+  test("a tracked file that looks like a secret, or one that is ignored now, is not deleted", async () => {
+    for (const how of ["secret", "ignored"] as const) {
+      const w = await world();
+      if (how === "secret") w.env.secretReason = (p) => (p === "README.md" ? "looks like a secret" : null);
+      else w.env.checkIgnored = async (paths) => new Map(paths.map((p) => [p, p === "README.md"]));
+      const { done } = await w.push([{ path: "z.txt", content: "z\n" }], { delete: true, force: true, deletes: [{ path: "README.md", ifMatch: null }] });
+      expect(done?.code, how).toBe("invalid-path");
+      expect(w.read("README.md"), how).toBe("hello\n");
+    }
+  });
+});
+
+describe("the second publish, after the wait", () => {
+  async function ambiguous(w: PushWorld, wait: number, second: (real: PushWorld["env"]["publish"]) => PushWorld["env"]["publish"]) {
+    const real = w.env.publish;
+    let calls = 0;
+    const times: number[] = [];
+    const after = second(real);
+    w.env.publish = async (refs) => {
+      times.push(Date.now());
+      if (calls++ === 0) throw new PublishAmbiguousError("the write may have landed", { retryAfterMs: wait });
+      return after(refs);
+    };
+    return { real, calls: () => calls };
+  }
+  const inline = (d: Buffer) => ({ doc: { inline: d.toString("base64url") } });
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  test("is not made when a round has published the push meanwhile", async () => {
+    const w = await world();
+    const h = await ambiguous(w, 500, (r) => r);
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, inline(b.planDoc));
+    await w.call("apply", b, inline(b.manifestDoc));
+    while (h.calls() === 0) await sleep(10);
+    // A round carries the written journal's entry with its own publish, which settles the journal.
+    const refs = w.engine.writtenRefs();
+    const result = await h.real(refs);
+    await w.engine.afterRoundPublish(result, refs);
+    await sleep(700);
+    expect(h.calls()).toBe(1);
+    expect((await w.settle(b))?.status).toBe("published");
+  });
+
+  test("keeps the push from being settled by a round while it waits", async () => {
+    const w = await world();
+    const h = await ambiguous(w, 800, (r) => r);
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, inline(b.planDoc));
+    await w.call("apply", b, inline(b.manifestDoc));
+    while (h.calls() === 0) await sleep(10);
+    await sleep(100);
+    // The head seems to have moved on without the push: a round that looked at the journal now would put the files back.
+    w.env.headLedger = async () => ({ seq: 9, pushes: [] });
+    await w.engine.beforeRound();
+    expect(w.read("a.txt")).toBe("a\n");
+    w.env.headLedger = async () => ({ seq: 1, pushes: [] });
+    expect((await w.settle(b))?.status).toBe("published");
+  });
+
+  test("that is fenced puts the files back and says fenced", async () => {
+    const w = await world();
+    await ambiguous(w, 100, () => async () => {
+      throw new PublishFencedError("another primary");
+    });
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, inline(b.planDoc));
+    await w.call("apply", b, inline(b.manifestDoc));
+    const done = await w.settle(b);
+    expect(done?.code).toBe("fenced");
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+    expect(phases(w)).toEqual([]);
+  });
+});
+

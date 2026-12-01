@@ -218,9 +218,18 @@ describe("a round with a push that was written and not published", () => {
       await w.firstSnapshot();
       const loop = loopOf(w);
       loop.pushHold = { since: 0, released: true };
+      // What the round sets, in order: it asks for the place again (a claim, at once, and a place taken anew), whatever it does with that after.
+      const claims: unknown[] = [];
+      const boots: unknown[] = [];
+      let claim = loop.claim;
+      Object.defineProperty(loop, "claim", { get: () => claim, set: (v) => void (claims.push(v), (claim = v)), configurable: true });
+      let boot = loop.lastBootstrap;
+      Object.defineProperty(loop, "lastBootstrap", { get: () => boot, set: (v) => void (boots.push(v), (boot = v)), configurable: true });
       const said: string[] = [];
       await round(loop, { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
       expect(said.join("\n")).toContain("asks for its place again");
+      expect(claims[0]).toBe(true);
+      expect(boots[0]).toBe(0);
       expect(loop.pushHold).toBeUndefined();
     });
   });

@@ -29,8 +29,12 @@ export function anomalies(gitDir: string): Array<{ pushId: string; note: string 
  */
 export async function clearHeldPush(gitDir: string, work: string, pushId: string, options: { discard?: boolean; keyFile?: string } = {}): Promise<ClearOutcome> {
   const outcome = await clearIn(gitDir, work, pushId, options);
-  // The hold that was written down goes with the last journal that held the space (the agent, stopped or not, would find the same at its next round).
-  if ((outcome.done === "rolled-back" || outcome.done === "discarded") && options.keyFile !== undefined && listJournals(gitDir).journals.every((j) => j.phase !== "anomaly")) writePushBlock(options.keyFile, undefined);
+  // The hold that was written down goes with the last journal of the space (the agent's next round removes one that is stale).
+  if ((outcome.done === "rolled-back" || outcome.done === "discarded") && options.keyFile !== undefined) {
+    // The record names the last hold the agent set, which may not be this push's: it goes only when no journal is left at all.
+    const left = listJournals(gitDir);
+    if (left.journals.length === 0 && left.unreadable.length === 0 && left.dirError === undefined) writePushBlock(options.keyFile, undefined);
+  }
   return outcome;
 }
 

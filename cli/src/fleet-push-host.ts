@@ -238,7 +238,9 @@ export async function recordPublication(loop: PushLoop, was: FleetMemberState, r
 export type PushRuntime = "apple" | "podman" | "docker" | "other";
 
 /** `PRIME_FLEET_PUSH=off` turns the agent's side of push off (the inbox is ignored and `push1` is not advertised). */
-export function pushEnabled(env: Record<string, string | undefined> = process.env): boolean {
+export function pushEnabled(env: Record<string, string | undefined> = process.env, platform: string = process.platform): boolean {
+  // Pushes are applied with POSIX file semantics: on Windows the inbox is not served, whatever the switch says.
+  if (platform === "win32") return false;
   return (env.PRIME_FLEET_PUSH ?? "").trim().toLowerCase() !== "off";
 }
 

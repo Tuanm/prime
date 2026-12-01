@@ -171,7 +171,6 @@ const liveEntries = (entries: readonly PushEntry[], now: number): number => entr
 export class PushEngine {
   private readonly sessions = new Map<string, Session>();
   private blockedBy: PushBlock | undefined;
-  private recovered = false;
   readonly outbox: Outbox;
   private readonly callers: () => Promise<CallerEntry[] | undefined>;
 
@@ -256,11 +255,32 @@ export class PushEngine {
   }
 
   private recovering: Promise<void> | undefined;
+  /** How many aborts were answered for a push (and when the last was): an apply that was on its way before the abort must not start after it. */
+  private readonly aborts = new Map<string, { n: number; at: number }>();
 
   /** The journals are looked at once before the first job is answered, so that a space held across a restart is held for the jobs too. */
   private ensureRecovered(): Promise<void> {
-    this.recovering ??= this.env.exclusive(() => this.beforeRound()).then(() => undefined, (err) => this.env.log(`push: recovery: ${errText(err)}`));
+    this.recovering ??= this.env.exclusive(() => this.beforeRound()).then(
+      () => undefined,
+      (err) => {
+        // Fail closed: a space whose journals could not be looked at is held (and says so), and the next job looks again.
+        this.recovering = undefined;
+        this.setBlock({ reason: "unresolved", detail: "the journals of the space could not be looked at: " + errText(err) });
+        this.env.log(`push: recovery: ${errText(err)}`);
+      },
+    );
     return this.recovering;
+  }
+
+  /**
+   * The catch-up a job asks for before it answers. It is not made while a push of this space is written and waits for its publish: what the snapshot will
+   * hold is what was pushed, and a pull that rewrites the tree under that journal would put an older file over a newer one when the journal is rolled back.
+   */
+  private async catchUpIfSettled(): Promise<void> {
+    await this.env.exclusive(async () => {
+      if (listJournals(this.env.gitDir).journals.some((j) => j.phase === "written")) return;
+      await this.env.catchUp();
+    });
   }
 
   /** What a held space answers to a job that would write: the code of the hold (never a plan or a catch-up). */
@@ -293,6 +313,7 @@ export class PushEngine {
   private session(args: PushCallArgs, call: Admitted, create: boolean): Session | undefined {
     const now = this.env.now();
     for (const [id, s] of this.sessions) if (now - s.createdAt > SESSION_MS && s.applying === undefined && !s.publishing) this.sessions.delete(id);
+    for (const [id, a] of this.aborts) if (now - a.at > SESSION_MS) this.aborts.delete(id);
     const have = this.sessions.get(args.pushId);
     if (have) {
       if (have.callerKeyId !== call.keyId) return undefined;
@@ -352,7 +373,7 @@ export class PushEngine {
     // A held space plans nothing and catches up on nothing: its work tree is left as it is.
     const heldNow = this.heldAnswer();
     if (heldNow) return this.reply(call, args, heldNow);
-    await this.env.exclusive(() => this.env.catchUp());
+    await this.catchUpIfSettled();
     let plan: Plan;
     try {
       plan = decodePlan(await this.openDoc("plan", args));
@@ -583,13 +604,14 @@ export class PushEngine {
 
   private async apply(call: Admitted, args: PushCallArgs): Promise<void> {
     const have = this.sessions.get(args.pushId);
+    const abortsBefore = this.aborts.get(args.pushId)?.n ?? 0;
     if (have?.callerKeyId !== undefined && have.callerKeyId !== call.keyId) return this.reply(call, args, { status: "refused", code: "not-a-caller" });
     // A push that is being applied, or was published, is answered from what is known.
     if (have?.published) return this.reply(call, args, { status: "published", seq: have.published.seq, root32: have.published.root32 });
     if (have?.applying) return this.reply(call, args, { status: "running", phase: have.phase, bytes: have.bytes });
     // Step 1 and 2: lease, catch up, then the ledger by the pushId of the signed arguments. A held space catches up on nothing: it answers from the ledger it
     // has recorded and from the journals.
-    if (this.blockedBy === undefined) await this.env.exclusive(() => this.env.catchUp());
+    if (this.blockedBy === undefined) await this.catchUpIfSettled();
     const hit = await this.ledgerHit(args.pushId);
     if (hit) return this.reply(call, args, hit);
     // A push that has a journal is never applied again: its files are written (or being put back), and the backups under its directory are the only copy of
@@ -602,6 +624,8 @@ export class PushEngine {
     // A space that is held writes nothing more to its work tree: another push says why it waits.
     const heldNow = this.heldAnswer();
     if (heldNow) return this.reply(call, args, heldNow);
+    // An abort that was answered while this job was catching up or reading the ledger wins: nothing of this push is started.
+    if ((this.aborts.get(args.pushId)?.n ?? 0) !== abortsBefore) return this.reply(call, args, { status: "refused", code: "aborted" });
     const s = this.session(args, call, true);
     if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
     s.last = undefined;
@@ -671,7 +695,7 @@ export class PushEngine {
     }
     if (now?.last && now.last.status !== "published") return this.reply(call, args, { status: now.last.status, ...(now.last.code ? { code: now.last.code } : {}), ...(now.last.extra ?? {}) });
     // Step 1 and 2 for a push this agent knows nothing of: catch up before saying anything (a held space does not: it says what holds it).
-    if (this.blockedBy === undefined) await this.env.exclusive(() => this.env.catchUp());
+    if (this.blockedBy === undefined) await this.catchUpIfSettled();
     const hit = await this.ledgerHit(args.pushId);
     if (hit) return this.reply(call, args, hit);
     const heldNow = this.heldAnswer();
@@ -711,6 +735,7 @@ export class PushEngine {
       return undefined;
     });
     if (settled) return this.reply(call, args, settled);
+    this.aborts.set(args.pushId, { n: (this.aborts.get(args.pushId)?.n ?? 0) + 1, at: this.env.now() });
     await this.reply(call, args, { status: "aborted" });
   }
 
@@ -880,6 +905,13 @@ export class PushEngine {
     // The lease is the member's to hold when files are written: a member that has lost it writes nothing.
     if (!this.env.isPrimary()) return fail("refused", "not-primary");
     if (s.aborted) return fail("refused", "aborted");
+    // A hold that came while this push was downloaded (another push's anomaly, an unresolved journal) stops it here, under the lock where every hold is set:
+    // nothing is written and nothing is caught up.
+    const heldNow = this.heldAnswer();
+    if (heldNow) {
+      this.purgeStaging(s.pushId);
+      return fail(heldNow.status, heldNow.code!);
+    }
     s.phase = "checking";
     // The head may have moved while chunks came down: the member catches up again before it looks at the files (the pull takes the apply lock itself).
     const builtOn = await this.env.catchUp();
@@ -1241,7 +1273,6 @@ export class PushEngine {
 
   /** At the agent's start: every journal is looked at, and a space with one that is not resolved holds its rounds. */
   async recover(): Promise<void> {
-    this.recovered = true;
     await this.ensureRecovered();
   }
 
@@ -1250,8 +1281,11 @@ export class PushEngine {
    * entry riding the next publish), `published` and `rolled-back` are purged. Returns why the round must not run, if it must not.
    */
   async beforeRound(): Promise<PushBlock | undefined> {
-    if (!this.recovered) this.recovered = true;
-    const { journals, unreadable } = listJournals(this.env.gitDir);
+    const { journals, unreadable, dirError } = listJournals(this.env.gitDir);
+    if (dirError !== undefined) {
+      this.setBlock({ reason: "journal-unreadable", detail: "the directory of the pushes cannot be read: " + dirError });
+      return this.blockedBy;
+    }
     if (unreadable.length > 0) {
       this.setBlock({ reason: "journal-unreadable", detail: "the journal of push " + unreadable[0] + " cannot be read", pushId: unreadable[0]! });
       return this.blockedBy;
