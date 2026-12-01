@@ -14,6 +14,7 @@ import { anomalies, clearHeldPush } from "../src/fleet-push-resolve.ts";
 import { startPushChannel } from "../src/fleet-push-host.ts";
 import { PublishAmbiguousError, PublishFencedError, PublishPostponed } from "../src/fleet-transport.ts";
 import { listJournals, lookAt, pushDir, readJournal, writeJournal } from "../src/push/apply-fs.ts";
+import { writePushBlock } from "../src/fleet-push-block.ts";
 import { sha256Hex } from "../src/push/format.ts";
 import { PushWorld } from "./helpers/push-world.ts";
 import { applyTestTimeout } from "./setup";
@@ -258,7 +259,8 @@ describe("what a push may delete", () => {
 });
 
 describe("a file that is not a regular file", () => {
-  test("a named pipe where a file was does not hang the agent, and is something that is not ours to replace", () => {
+  // Pushes are applied only on a Linux or macOS host (see `mayOfferPush`); what this checks is POSIX-only.
+  test.skipIf(process.platform === "win32")("a named pipe where a file was does not hang the agent, and is something that is not ours to replace", () => {
     const dir = mkdtempSync(join(tmpdir(), "push-fifo-"));
     scratch.push(dir);
     const fifo = join(dir, "pipe");
@@ -432,5 +434,228 @@ describe("a push that is held, and what an operator can do", () => {
     await holdForPush(loop, held, (m) => reports.push(m), t0 + PUSH_HOLD_LEASE_MS);
     expect(loop.pushHold?.released).toBe(true);
     expect(reports.some((r) => r.includes("gave up its place"))).toBe(true);
+  });
+});
+
+describe("a space held by an anomaly, across a restart", () => {
+  async function held(w: PushWorld) {
+    w.env.hooks = { afterWrite: () => renameSync(join(w.work, "sub"), join(w.work, "sub2")) };
+    const r = await w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("orig\n") }]);
+    w.env.hooks = undefined;
+    return r;
+  }
+
+  test("the hold is found again at the start: another push is refused, nothing is planned, and no catch-up writes the tree", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "orig\n" });
+    await held(w);
+    w.restart();
+    await w.engine.recover();
+    expect(w.engine.blocked()?.reason).toBe("host-write-anomaly");
+    let caught = 0;
+    const real = w.env.catchUp;
+    w.env.catchUp = async () => {
+      caught++;
+      return real();
+    };
+    const other = await w.push([{ path: "other.txt", content: "o\n" }]);
+    expect(other.plan?.status).toBe("refused");
+    expect(other.plan?.code).toBe("host-write-anomaly");
+    expect(other.done?.status).toBe("refused");
+    expect(other.done?.code).toBe("host-write-anomaly");
+    expect(existsSync(join(w.work, "other.txt"))).toBe(false);
+    expect(w.gateway.head?.seq).toBe(1);
+    expect(caught).toBe(0);
+  });
+
+  test("a space held for the ledger or an unreachable gateway answers `held` to another push, without a plan or a catch-up", async () => {
+    const w = await world();
+    w.env.publish = async () => {
+      throw new PublishPostponed("the head could not be read");
+    };
+    await w.push([{ path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") }]);
+    w.env.headLedger = async () => {
+      throw new Error("the gateway cannot be reached");
+    };
+    expect((await w.engine.beforeRound())?.reason).toBe("unresolved");
+    let caught = 0;
+    const real = w.env.catchUp;
+    w.env.catchUp = async () => {
+      caught++;
+      return real();
+    };
+    const other = await w.push([{ path: "other.txt", content: "o\n" }]);
+    expect(other.plan?.status).toBe("held");
+    expect(other.plan?.code).toBe("unresolved");
+    expect(other.done?.status).toBe("held");
+    expect(existsSync(join(w.work, "other.txt"))).toBe(false);
+    expect(caught).toBe(0);
+  });
+
+  test("clearing it while the agent is stopped takes the hold off `status` and `sync`, and a hold left over is removed at the start", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "orig\n" });
+    const { b } = await held(w);
+    expect(readPushBlock(w.paths.keyFile)?.reason).toBe("host-write-anomaly");
+    renameSync(join(w.work, "sub2"), join(w.work, "sub"));
+    expect((await clearHeldPush(w.gitDir, w.work, b.pushId, { keyFile: w.paths.keyFile })).done).toBe("rolled-back");
+    expect(readPushBlock(w.paths.keyFile)).toBeUndefined();
+    // A hold that is on record while nothing holds the space is not true any more.
+    writePushBlock(w.paths.keyFile, { reason: "host-write-anomaly", detail: "left over", pushId: b.pushId });
+    w.restart();
+    await w.engine.recover();
+    expect(readPushBlock(w.paths.keyFile)).toBeUndefined();
+    expect(w.engine.blocked()).toBeUndefined();
+  });
+});
+
+describe("a rollback, checked as the writes are", () => {
+  async function fenced(w: PushWorld, files: Parameters<PushWorld["push"]>[0]) {
+    w.env.publish = async () => {
+      throw new PublishFencedError("another primary");
+    };
+    return w.push(files);
+  }
+
+  test("an original put back into a directory that was swapped for a link at that moment is found, not taken for done", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "orig\n" });
+    const outside = canary();
+    w.env.hooks = { afterUndo: () => swapForLink(w, outside) };
+    const { done } = await fenced(w, [{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("orig\n") }]);
+    expect(done?.code).toBe("host-write-anomaly");
+    expect(phases(w)).toEqual(["anomaly"]);
+  });
+
+  test("a file the push made is not removed through a parent that was swapped for a link", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/keep.txt": "k\n" });
+    const outside = canary();
+    writeFileSync(join(outside, "new.txt"), "new\n");
+    w.env.hooks = { beforeUndo: () => swapForLink(w, outside) };
+    const { done } = await fenced(w, [{ path: "sub/new.txt", content: "new\n" }]);
+    expect(done?.code).toBe("host-write-anomaly");
+    expect(readFileSync(join(outside, "new.txt"), "utf8")).toBe("new\n");
+    expect(phases(w)).toEqual(["anomaly"]);
+  });
+
+  test("a file the push made, removed in the moment its directory is swapped for a link, is an anomaly the operator is told of", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/keep.txt": "k\n" });
+    const outside = canary();
+    w.env.hooks = { afterUndo: () => swapForLink(w, outside) };
+    const { done } = await fenced(w, [{ path: "sub/new.txt", content: "new\n" }]);
+    expect(done?.code).toBe("host-write-anomaly");
+    expect(phases(w)).toEqual(["anomaly"]);
+  });
+
+  test("a new file is not written through a parent that is swapped for a link just before its rename", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/keep.txt": "k\n" });
+    const outside = canary();
+    w.env.hooks = { beforeRename: () => swapForLink(w, outside) };
+    const { done } = await w.push([{ path: "sub/new.txt", content: "new\n" }]);
+    expect(done?.code).toBe("host-write-anomaly");
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  test("the journal says rolling-back before the first undo, and a rollback that was cut short is finished at the start, never published", async () => {
+    const w = await world();
+    let seen: string | undefined;
+    w.env.hooks = { beforeUndo: () => (seen ??= readJournal(w.gitDir, [...listJournals(w.gitDir).journals][0]!.pushId)?.phase) };
+    await fenced(w, [{ path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") }]);
+    expect(seen).toBe("rolling-back");
+    // A crash in the middle: the journal says rolling-back and the files are the push's.
+    w.env.hooks = undefined;
+    w.env.publish = async () => {
+      throw new PublishPostponed("the head could not be read");
+    };
+    const { b } = await w.push([{ path: "README.md", content: "changed again\n", ifMatch: sha256Hex("hello\n") }]);
+    writeJournal(w.gitDir, { ...readJournal(w.gitDir, b.pushId)!, phase: "rolling-back" });
+    w.restart();
+    await w.engine.recover();
+    expect(w.read("README.md")).toBe("hello\n");
+    expect(w.engine.writtenRefs()).toEqual([]);
+    expect(phases(w)).toEqual([]);
+  });
+});
+
+describe("an abort, at each step", () => {
+  const sessionsOf = (w: PushWorld) => (w.engine as unknown as { sessions: Map<string, { aborted?: boolean }> }).sessions;
+
+  test("after the staging, nothing is written", async () => {
+    const w = await world();
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    w.env.hooks = { afterStage: () => void (sessionsOf(w).get(b.pushId)!.aborted = true) };
+    await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } });
+    expect(await w.settle(b)).toMatchObject({ status: "refused", code: "aborted" });
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+    expect(phases(w)).toEqual([]);
+  });
+
+  test("while it waits for the member's lock to commit, nothing is written", async () => {
+    const w = await world();
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    let n = 0;
+    const real = w.env.catchUp;
+    w.env.catchUp = async () => {
+      // The first is the apply's own; the second is the commit's, after the last check outside the lock.
+      if (++n === 2) sessionsOf(w).get(b.pushId)!.aborted = true;
+      return real();
+    };
+    await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } });
+    expect(await w.settle(b)).toMatchObject({ status: "refused", code: "aborted" });
+    expect(n).toBe(2);
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+    expect(phases(w)).toEqual([]);
+  });
+
+  test("an abort that was not answered does not stop the apply sent again", async () => {
+    const w = await world();
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    sessionsOf(w).get(b.pushId)!.aborted = true;
+    await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } });
+    expect((await w.settle(b))?.status).toBe("published");
+  });
+});
+
+describe("the rest of a push's answers", () => {
+  test("a push the ledger lists as expired is replayed, not applied again", async () => {
+    const w = await world();
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    w.env.headLedger = async () => ({ seq: 5, pushes: [[b.pushId, 5, Date.now() - 1000, "ab".repeat(16)]] });
+    await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    const applied = await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } });
+    expect(applied).toMatchObject({ status: "refused", code: "replayed" });
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+  });
+
+  test("a fleet size that cannot be read makes the plan wait (retry), not fail", async () => {
+    const w = await world();
+    w.env.limits = async () => {
+      throw new Error("the fleet's index could not be read");
+    };
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    const plan = await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    expect(plan?.status).toBe("retry");
+  });
+
+  test("the wait before a second publish is not spent holding the member's lock", async () => {
+    const w = await world();
+    const real = w.env.publish;
+    let first = 0;
+    w.env.publish = async (refs) => {
+      if (first === 0) {
+        first = Date.now();
+        throw new PublishAmbiguousError("the write may have landed", { retryAfterMs: 600 });
+      }
+      return real(refs);
+    };
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } });
+    while (first === 0) await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 150));
+    const t = Date.now();
+    await w.env.exclusive(async () => undefined);
+    expect(Date.now() - t).toBeLessThan(300);
+    expect((await w.settle(b))?.status).toBe("published");
   });
 });

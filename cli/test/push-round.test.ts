@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { round } from "../src/fleet-daemon.ts";
+import { claimPlace, heartbeat, round } from "../src/fleet-daemon.ts";
 import { LedgerFullError, PUSH_LEDGER_MAX } from "../src/fleet-crypto.ts";
 import { updateFleetState } from "../src/fleets.ts";
 import { listJournals, readJournal, writeJournal } from "../src/push/apply-fs.ts";
@@ -170,5 +170,58 @@ describe("a round with a push that was written and not published", () => {
     } finally {
       globalThis.fetch = real;
     }
+  });
+
+  describe("a space that gave up its place because a push held it", () => {
+    async function spy<T>(fn: (asked: string[]) => Promise<T>): Promise<T> {
+      const real = globalThis.fetch;
+      const asked: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        asked.push(String(input));
+        return real(input as never, init);
+      }) as typeof fetch;
+      try {
+        return await fn(asked);
+      } finally {
+        globalThis.fetch = real;
+      }
+    }
+
+    test("its heartbeat does not take the place again", async () => {
+      const { w } = await writtenPush();
+      const loop = loopOf(w);
+      loop.pushHold = { since: 0, released: true };
+      await spy(async (asked) => {
+        expect(await heartbeat(loop, () => undefined)).toBe(true);
+        expect(asked).toEqual([]);
+        loop.pushHold = undefined;
+        await heartbeat(loop, () => undefined);
+        expect(asked.length).toBeGreaterThan(0);
+      });
+    });
+
+    test("a freed place is not claimed by it, and is by one that was never held", async () => {
+      const { w } = await writtenPush();
+      const loop = loopOf(w);
+      loop.primary = false;
+      loop.pushHold = { since: 0, released: true };
+      claimPlace(loop, () => undefined);
+      expect(loop.claim).toBe(false);
+      loop.pushHold = undefined;
+      claimPlace(loop, () => undefined);
+      expect(loop.claim).toBe(true);
+    });
+
+    test("when the hold is over, the round says it asks for the place again", async () => {
+      const w = new PushWorld();
+      worlds.push(w);
+      await w.firstSnapshot();
+      const loop = loopOf(w);
+      loop.pushHold = { since: 0, released: true };
+      const said: string[] = [];
+      await round(loop, { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
+      expect(said.join("\n")).toContain("asks for its place again");
+      expect(loop.pushHold).toBeUndefined();
+    });
   });
 });

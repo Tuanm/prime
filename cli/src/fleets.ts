@@ -1579,14 +1579,17 @@ export async function fleetsPush(ctx: Ctx): Promise<void> {
   if (!space || space.fleet !== fleetId) throw new UsageError("the space \"" + spaceName + "\" is not in the fleet " + fleetId);
   if (!space.work_dir) throw new CliError("the space " + spaceName + " has no work directory yet");
   const discard = bool(ctx.parsed, "discard");
-  const outcome = await clearHeldPush(fleetStateDir(ctx.configPath, fleetId, spaceName), space.work_dir, pushId, { discard });
+  const outcome = await clearHeldPush(fleetStateDir(ctx.configPath, fleetId, spaceName), space.work_dir, pushId, { discard, keyFile: fleetKeyFile(ctx.configPath, fleetId, spaceName) });
   if (ctx.json) printJson({ fleet: fleetId, space: spaceName, pushId, ...outcome });
   switch (outcome.done) {
     case "rolled-back":
       if (!ctx.json) ctx.out(green(pushId + ": put back") + dim("  " + outcome.restored + " path(s)" + (outcome.kept.length > 0 ? ", " + outcome.kept.length + " left that were changed since" : "") + "; the space goes on at its next round"));
       return;
     case "discarded":
-      if (!ctx.json) ctx.out(green(pushId + ": journal removed") + dim(outcome.backups ? "  the originals are kept in " + outcome.backups : "  there were no backups"));
+      if (!ctx.json) {
+        ctx.out(green(pushId + ": journal removed") + dim(outcome.backups ? "  the originals are kept in " + outcome.backups : "  there were no backups"));
+        ctx.out(yellow("warning: the files this push wrote stay in the work tree, and the next round publishes them as ordinary changes, without the push's ledger entry. Put back what you do not want from the originals first."));
+      }
       return;
     case "anomaly":
       throw new CliError("the push was not put back: " + outcome.detail + ". Nothing more was changed. Fix what is in the way (or recreate the space) and run it again, or use --discard to drop only the journal and keep the backups.");

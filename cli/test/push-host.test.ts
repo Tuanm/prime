@@ -131,7 +131,8 @@ describe("the tool server's side: a signed call becomes a job, and the host's an
 });
 
 describe("the whole channel: the tool server writes, the agent answers, the caller opens the answer", () => {
-  test("hello goes through the real inbox and outbox", async () => {
+  // Pushes are applied only on a Linux or macOS host (see `mayOfferPush`); what this checks is POSIX-only.
+  test.skipIf(process.platform === "win32")("hello goes through the real inbox and outbox", async () => {
     const w = new PushWorld();
     worlds.push(w);
     await w.firstSnapshot();
@@ -222,6 +223,23 @@ describe("whether a space may say push1", () => {
     expect(capsBody(capsOfSpace({ space: { ...apple.space }, runtime: apple.runtime })).caps).toContain(PUSH_CAP);
   });
 
+  test("nothing is offered on Windows, whatever the runtime says", () => {
+    const info = podmanInfo([{ container_id: 0, host_id: 1000, size: 1 }]);
+    for (const runtime of ["apple", "podman", "docker"] as const) expect(mayOfferPush({ ...base, runtime, podmanInfo: info, platform: "win32" }).ok).toBe(false);
+  });
+
+  test("a space's capabilities never carry push1 on Windows", () => {
+    const real = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const apple = { space: { entrypoint: ENTRYPOINT_VERSION }, runtime: { kind: "apple" as const, bin: "container" } };
+      expect(capsOfSpace(apple)).not.toContain(PUSH_CAP);
+      expect(capsOfSpace({ space: apple.space, runtime: { kind: "podman" as const, bin: "podman" } })).not.toContain(PUSH_CAP);
+    } finally {
+      Object.defineProperty(process, "platform", real);
+    }
+  });
+
   test("podman on a platform other than Linux is not offered, whatever its map says", () => {
     const info = podmanInfo([{ container_id: 0, host_id: 1000, size: 1 }]);
     expect(mayOfferPush({ ...base, runtime: "podman", uid: 1000, podmanInfo: info, platform: "linux" }).ok).toBe(true);
@@ -260,7 +278,8 @@ describe("the space's entrypoint", () => {
     expect(toCodeMcpArgv(opts)).toEqual(["--push-in", opts["push-in"], "--push-out", opts["push-out"]]);
   });
 
-  test("the host makes the inbox in the state directory it mounts into the space", () => {
+  // Pushes are applied only on a Linux or macOS host (see `mayOfferPush`); what this checks is POSIX-only.
+  test.skipIf(process.platform === "win32")("the host makes the inbox in the state directory it mounts into the space", () => {
     const root = scratch();
     const secret = join(root, "secret");
     mkdirSync(secret);

@@ -262,6 +262,8 @@ export interface PushCapInput {
  * processes apart, and the caller-signature check is the control, so it is offered.
  */
 export function mayOfferPush(i: PushCapInput): { ok: true } | { ok: false; reason: string } {
+  // The primary side writes with POSIX file semantics (links, modes, directory identity): it is never offered on Windows.
+  if ((i.platform ?? process.platform) === "win32") return { ok: false, reason: "push is not supported on Windows" };
   if (i.entrypoint === undefined || i.entrypoint < i.entrypointNow) return { ok: false, reason: "the space was made with an older entrypoint: prime update recreates it" };
   if (i.rootful) return { ok: false, reason: "push is not supported in rootful spaces" };
   if (i.runtime === "apple") return { ok: true };

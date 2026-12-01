@@ -1592,6 +1592,19 @@ export async function holdForPush(loop: SpaceLoop, held: { reason: string; detai
   report("push: this space gave up its place in the fleet so that another member can take over; it asks again when the hold is over");
 }
 
+/**
+ * A replica that was told the place is free sets about taking it, after the delay that keeps the members from all trying at once. A viewer never
+ * writes, and a space that gave up its place because a push holds it does not take it back until the hold is over.
+ */
+export function claimPlace(loop: SpaceLoop, wakeLater: (name: string) => void): void {
+  if (loop.viewer === true || loop.pushHold?.released === true) return;
+  const here = positions(readFleetState(loop.configPath, loop.fleet, loop.name)).fetched.seq;
+  loop.claim = true;
+  loop.claimAt = Date.now() + promotionDelayMs(loop.creds.deviceId, here < (loop.knownHeadSeq ?? 0));
+  // The round sleeps until something wakes it: this is that something.
+  setTimeout(() => wakeLater(loop.name), Math.max(0, loop.claimAt - Date.now()) + 5).unref?.();
+}
+
 /** One space as the agent keeps it (exported so a round can be driven in a test). */
 export interface SpaceLoop {
   configPath: string;
@@ -2941,15 +2954,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
 
   // What the fleet told a space. The socket only says that something happened;
   // the loop does the work, so each case just changes what the next round does.
-  const claimNow = (loop: SpaceLoop): void => {
-    // A viewer never writes: a freed lease is not for it, whatever it has applied.
-    if (loop.viewer === true || loop.pushHold?.released === true) return;
-    const here = positions(readFleetState(loop.configPath, loop.fleet, loop.name)).fetched.seq;
-    loop.claim = true;
-    loop.claimAt = Date.now() + promotionDelayMs(loop.creds.deviceId, here < (loop.knownHeadSeq ?? 0));
-    // The round sleeps until something wakes it: this is that something.
-    setTimeout(() => wake(loop.name, true), Math.max(0, loop.claimAt - Date.now()) + 5).unref?.();
-  };
+  const claimNow = (loop: SpaceLoop): void => claimPlace(loop, (name) => wake(name, true));
 
   const onEvent = (loop: SpaceLoop, event: FleetEvent): void => {
     switch (event.type) {

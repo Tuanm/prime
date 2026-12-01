@@ -132,7 +132,7 @@ export class PushWorld {
   readonly roster: VerifiedRoster;
   readonly loop: PushLoop & { primary: boolean };
   readonly env: PushEnv;
-  readonly engine: PushEngine;
+  engine: PushEngine;
   readonly admission: PushAdmission;
   /** Whether the member says it holds the lease. */
   primary = true;
@@ -202,6 +202,12 @@ export class PushWorld {
     add({ op: "caller", spub: this.callerKey.publicKey.toString("base64url"), extra: "laptop" });
     add({ op: "caller", spub: this.otherCaller.publicKey.toString("base64url"), extra: "desktop" });
     return verifyChain(entries, { fleet: FLEET });
+  }
+
+  /** The agent is started again: a new engine over the same store, work tree and journals. */
+  restart(): PushEngine {
+    this.engine = new PushEngine(this.env, this.admission, { outbox: new Outbox(this.secretDir) });
+    return this.engine;
   }
 
   /** The member publishes the work tree as snapshot 1 (and is the fleet's primary). */

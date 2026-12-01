@@ -38,7 +38,7 @@ function itemFor(w: ReturnType<typeof world>, n: number, rel: string, content: s
   const entry = fileEntry(rel, content);
   const staged = stageFile(w.gitDir, PID, n, entry, () => Buffer.from(content));
   const old = lookAt(join(w.work, ...rel.split("/")));
-  return { rel, kind: "f", newSha256: entry.sha256, target: null, mode: 0o644, backup: old.kind === "absent" ? null : "b" + n, staged: staged.name, old: old.kind === "absent" ? null : old.id!, stagedId: staged.id };
+  return { rel, kind: "f", newSha256: entry.sha256, target: null, mode: 0o644, backup: old.kind === "absent" ? null : "b" + n, staged: staged.name, old: old.kind === "absent" ? null : old.id!, ...(old.sha256 !== undefined ? { oldSha256: old.sha256 } : {}), stagedId: staged.id };
 }
 
 function journalOf(_w: ReturnType<typeof world>, items: JournalItem[]): Journal {
@@ -46,7 +46,8 @@ function journalOf(_w: ReturnType<typeof world>, items: JournalItem[]): Journal 
 }
 
 describe("staging and writing a push", () => {
-  test("new files, a changed file, a deletion and a link are written, and the old content is kept aside", () => {
+  // Pushes are applied only on a Linux or macOS host (see `mayOfferPush`); what this checks is POSIX-only.
+  test.skipIf(process.platform === "win32")("new files, a changed file, a deletion and a link are written, and the old content is kept aside", () => {
     const w = world();
     mkdirSync(join(w.work, "src"));
     writeFileSync(join(w.work, "src", "a.txt"), "old a");
@@ -142,6 +143,16 @@ describe("staging and writing a push", () => {
     expect(existsSync(join(w.gitDir, "push", PID, "s", "0"))).toBe(true);
   });
 
+  test("a target rewritten in place, or replaced by a file that got the same inode number, is not the file that was checked", () => {
+    const w = world();
+    writeFileSync(join(w.work, "a.txt"), "old a");
+    const journal = journalOf(w, [itemFor(w, 0, "a.txt", "new a")]);
+    // The same inode, other content: what an unlink and a create can do when the file system hands the freed number out again.
+    writeFileSync(join(w.work, "a.txt"), "somebody else");
+    expect(() => writeItems({ work: w.work, gitDir: w.gitDir, journal })).toThrow(HostWriteAnomaly);
+    expect(readFileSync(join(w.work, "a.txt"), "utf8")).toBe("somebody else");
+  });
+
   test("a target that is replaced by a different file during the rename is detected afterwards", () => {
     const w = world();
     const items = [itemFor(w, 0, "a.txt", "new a")];
@@ -151,7 +162,8 @@ describe("staging and writing a push", () => {
     expect(() => writeItems({ work: w.work, gitDir: w.gitDir, journal })).toThrow(HostWriteAnomaly);
   });
 
-  test("a link that leads out of the work tree is refused after it is made", () => {
+  // Pushes are applied only on a Linux or macOS host (see `mayOfferPush`); what this checks is POSIX-only.
+  test.skipIf(process.platform === "win32")("a link that leads out of the work tree is refused after it is made", () => {
     const w = world();
     const outside = join(w.root, "outside");
     mkdirSync(outside);

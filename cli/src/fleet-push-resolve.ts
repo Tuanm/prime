@@ -5,6 +5,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
+import { writePushBlock } from "./fleet-push-block.ts";
 import { withApplyLock } from "./fleet-sync.ts";
 import { fsyncDirsOf, journalPath, listJournals, pushDir, purgePush, rollbackItems, writeJournal } from "./push/apply-fs.ts";
 import { rmSync } from "node:fs";
@@ -26,7 +27,14 @@ export function anomalies(gitDir: string): Array<{ pushId: string; note: string 
  * Clear a held push. Without `discard` the rollback runs again with every one of its checks (a parent that is a link or missing while an original waits
  * stops it, and the journal stays an anomaly); with it only the journal is removed, and the backups are kept where they are (their directory is returned).
  */
-export async function clearHeldPush(gitDir: string, work: string, pushId: string, options: { discard?: boolean } = {}): Promise<ClearOutcome> {
+export async function clearHeldPush(gitDir: string, work: string, pushId: string, options: { discard?: boolean; keyFile?: string } = {}): Promise<ClearOutcome> {
+  const outcome = await clearIn(gitDir, work, pushId, options);
+  // The hold that was written down goes with the last journal that held the space (the agent, stopped or not, would find the same at its next round).
+  if ((outcome.done === "rolled-back" || outcome.done === "discarded") && options.keyFile !== undefined && listJournals(gitDir).journals.every((j) => j.phase !== "anomaly")) writePushBlock(options.keyFile, undefined);
+  return outcome;
+}
+
+async function clearIn(gitDir: string, work: string, pushId: string, options: { discard?: boolean }): Promise<ClearOutcome> {
   return withApplyLock(gitDir, async (): Promise<ClearOutcome> => {
     const { journals, unreadable } = listJournals(gitDir);
     const unreadableHere = unreadable.includes(pushId);

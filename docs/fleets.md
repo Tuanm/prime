@@ -871,7 +871,8 @@ push by itself, the space is **held**: its rounds and its writes to the work tre
 - `host-write-anomaly` (a directory of the work tree was swapped for a link, a file changed under the push, or the push could not be put back) clears only
   by the operator, on the member's own host: `prime fleets push <fleet> --clear <pushId> [--space <name>]` runs the rollback again with every one of its
   checks (what the push wrote is put back only if nobody changed it since). If it meets the anomaly again it prints what stopped it and changes nothing more.
-  `--discard` removes only the journal and keeps the originals (the command prints where they are). Nothing is ever deleted unseen.
+  `--discard` removes only the journal and keeps the originals (the command prints where they are). **The files the push wrote stay in the work tree, and the
+  next round publishes them as ordinary changes without the push's ledger entry**: put back what you do not want from the originals first. Nothing is ever deleted unseen.
 - A space that stays held for **ten minutes** stops renewing its place in the fleet (and does not claim it again while held), so that another member takes
   over and the fleet keeps publishing; it asks again when the hold is over.
 - Staging and backups must be on the work tree's file system (the default layout is); otherwise a push is refused with `staging-cross-fs` before anything is written.

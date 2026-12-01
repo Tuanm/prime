@@ -37,6 +37,8 @@ export interface JournalItem {
   staged: string | null;
   /** (dev, ino) of what was at the target before, and of what was staged: recorded under the lock. */
   old: { dev: number; ino: number } | null;
+  /** The hash of what was there (a file's content, a link's target), taken with `old`: a file replaced by another that got the freed inode number is not the one that was checked. */
+  oldSha256?: string;
   stagedId: { dev: number; ino: number } | null;
   oldWasDir?: boolean;
 }
@@ -346,7 +348,9 @@ function moveAside(ctx: WriteContext, item: JournalItem, target: string): void {
     if (item.old !== null) throw new HostWriteAnomaly(`${item.rel} was there when the push was checked and is gone now`);
     return;
   }
-  if (item.old === null || !sameId(now.id, item.old)) throw new HostWriteAnomaly(`${item.rel} is not the file that was checked: it was replaced since`);
+  if (item.old === null || !sameId(now.id, item.old) || (item.oldSha256 !== undefined && now.sha256 !== item.oldSha256)) {
+    throw new HostWriteAnomaly(`${item.rel} is not the file that was checked: it was replaced since`);
+  }
   if (item.backup === null) throw new HostWriteAnomaly(`${item.rel} exists and has no backup recorded`);
   const to = backupPath(ctx.gitDir, ctx.journal.pushId, item.backup);
   renameSync(target, to);
@@ -359,20 +363,25 @@ function moveAside(ctx: WriteContext, item: JournalItem, target: string): void {
 export interface RollbackOptions {
   /** Tests: called after the parents of an item were looked at, before it is touched. */
   beforeItem?: (item: JournalItem) => void;
+  /** Tests: called right after an original was put back, before the parents are looked at again. */
+  afterRestore?: (item: JournalItem) => void;
 }
 
-/** Put a backup back at `target`, replacing what is there. The parent chain is looked at again right before the rename. */
-function restoreBackup(backup: string, target: string, verify: () => void, replacing: boolean): void {
+/**
+ * Put a backup back at `target`, replacing what is there. The parent chain is looked at again right before the rename, and once more right after it:
+ * a parent swapped for a link in between (the race that cannot be closed without `renameat`) leaves the space's own file in a host directory, which is
+ * then an anomaly the operator is told of, not a rollback that went well.
+ */
+function restoreBackup(backup: string, target: string, verify: () => void, replacing: boolean, rel: string, afterRename?: () => void): void {
   verify();
   const st = lstatSync(backup);
-  if (st.isDirectory()) {
-    // A directory that was moved aside is put back by rename on the same device; what the push put in its place is removed first.
-    if (replacing) unlinkSync(target);
-    renameSync(backup, target);
-    return;
-  }
+  if (st.isDirectory() && replacing) unlinkSync(target);
   // Staging and backups are on the work tree's file system (the apply is refused before it writes anything otherwise): a rename never crosses devices.
   renameSync(backup, target);
+  afterRename?.();
+  verify();
+  const back = lookAt(target);
+  if (!sameId(back.id, { dev: Number(st.dev), ino: Number(st.ino) })) throw new HostWriteAnomaly(`${rel}: what was put back is not the original (the path was replaced during the rename)`);
 }
 
 /**
@@ -422,7 +431,7 @@ export function rollbackItems(gitDir: string, work: string, journal: Journal, op
     if (item.old !== null && sameId(now.id, item.old)) continue;
     if (item.kind === "x") {
       if (hasBackup && now.kind === "absent") {
-        restoreBackup(backup!, target, verify, false);
+        restoreBackup(backup!, target, verify, false, item.rel, () => options.afterRestore?.(item));
         restored++;
       }
       continue;
@@ -431,17 +440,19 @@ export function rollbackItems(gitDir: string, work: string, journal: Journal, op
     if (!ours) {
       // Nothing of ours is there: either it was not written yet (put back what was moved aside, if it was), or somebody has changed it since.
       if (now.kind === "absent" && hasBackup) {
-        restoreBackup(backup!, target, verify, false);
+        restoreBackup(backup!, target, verify, false, item.rel, () => options.afterRestore?.(item));
         restored++;
       } else if (now.kind !== "absent" && hasBackup) kept.push(item.rel);
       continue;
     }
     if (hasBackup) {
       // The original replaces what was written in one step: there is no moment at which the path holds neither.
-      restoreBackup(backup!, target, verify, true);
+      restoreBackup(backup!, target, verify, true, item.rel, () => options.afterRestore?.(item));
     } else {
       verify();
       unlinkSync(target);
+      options.afterRestore?.(item);
+      verify();
     }
     restored++;
   }

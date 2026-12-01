@@ -110,7 +110,7 @@ export interface PushEnv {
   /** Stop what the environment keeps running (git's ignore query). */
   close?(): void;
   /** Tests: a hook between the steps of an apply. */
-  hooks?: { afterStage?: () => void; afterWrite?: () => void; beforeItem?: (item: JournalItem) => void; beforeRename?: (item: JournalItem) => void; afterRename?: (item: JournalItem) => void; beforeUndo?: (item: JournalItem) => void; crossFs?: boolean };
+  hooks?: { afterStage?: () => void; afterWrite?: () => void; beforeItem?: (item: JournalItem) => void; beforeRename?: (item: JournalItem) => void; afterRename?: (item: JournalItem) => void; beforeUndo?: (item: JournalItem) => void; afterUndo?: (item: JournalItem) => void; crossFs?: boolean };
 }
 
 interface Session {
@@ -255,7 +255,24 @@ export class PushEngine {
     });
   }
 
+  private recovering: Promise<void> | undefined;
+
+  /** The journals are looked at once before the first job is answered, so that a space held across a restart is held for the jobs too. */
+  private ensureRecovered(): Promise<void> {
+    this.recovering ??= this.env.exclusive(() => this.beforeRound()).then(() => undefined, (err) => this.env.log(`push: recovery: ${errText(err)}`));
+    return this.recovering;
+  }
+
+  /** What a held space answers to a job that would write: the code of the hold (never a plan or a catch-up). */
+  private heldAnswer(): AnswerBody | undefined {
+    const b = this.blockedBy;
+    if (!b) return undefined;
+    if (b.reason === "host-write-anomaly" || b.reason === "journal-unreadable") return { status: "refused", code: "host-write-anomaly" };
+    return { status: "held", code: b.reason };
+  }
+
   private async dispatch(call: Admitted, args: PushCallArgs): Promise<void> {
+    await this.ensureRecovered();
     if (!this.env.isPrimary()) return this.reply(call, args, { status: "refused", code: "not-primary" });
     switch (args.op) {
       case "hello":
@@ -332,6 +349,9 @@ export class PushEngine {
     if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
     const v = await this.env.roster();
     if (v === null) return this.reply(call, args, { status: "refused", code: "roster-stale" });
+    // A held space plans nothing and catches up on nothing: its work tree is left as it is.
+    const heldNow = this.heldAnswer();
+    if (heldNow) return this.reply(call, args, heldNow);
     await this.env.exclusive(() => this.env.catchUp());
     let plan: Plan;
     try {
@@ -567,9 +587,10 @@ export class PushEngine {
     // A push that is being applied, or was published, is answered from what is known.
     if (have?.published) return this.reply(call, args, { status: "published", seq: have.published.seq, root32: have.published.root32 });
     if (have?.applying) return this.reply(call, args, { status: "running", phase: have.phase, bytes: have.bytes });
-    // Step 1 and 2: lease, catch up, then the ledger by the pushId of the signed arguments.
-    await this.env.exclusive(() => this.env.catchUp());
-    const hit = await this.ledgerAnswer(args.pushId);
+    // Step 1 and 2: lease, catch up, then the ledger by the pushId of the signed arguments. A held space catches up on nothing: it answers from the ledger it
+    // has recorded and from the journals.
+    if (this.blockedBy === undefined) await this.env.exclusive(() => this.env.catchUp());
+    const hit = await this.ledgerHit(args.pushId);
     if (hit) return this.reply(call, args, hit);
     // A push that has a journal is never applied again: its files are written (or being put back), and the backups under its directory are the only copy of
     // what it replaced. A re-sent apply is answered with where the journal stands.
@@ -578,21 +599,30 @@ export class PushEngine {
       const held = this.journalAnswer(kept, have);
       if (held) return this.reply(call, args, held);
     }
-    if (this.blockedBy && (this.blockedBy.reason === "host-write-anomaly" || this.blockedBy.reason === "journal-unreadable")) {
-      return this.reply(call, args, { status: "refused", code: "host-write-anomaly" });
-    }
     // A space that is held writes nothing more to its work tree: another push says why it waits.
-    if (this.blockedBy && (this.blockedBy.reason === "ledger-full" || this.blockedBy.reason === "unresolved" || this.blockedBy.reason === "invalid-entry")) {
-      return this.reply(call, args, { status: "held", code: this.blockedBy.reason });
-    }
+    const heldNow = this.heldAnswer();
+    if (heldNow) return this.reply(call, args, heldNow);
     const s = this.session(args, call, true);
     if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
     s.last = undefined;
+    // A new run is not the one an earlier abort (that timed out) was for.
+    s.aborted = false;
     s.phase = "accepted";
     s.applying = this.runApply(s, args).catch((err) => this.env.log(`push: apply ${args.pushId}: ${errText(err)}`)).finally(() => {
       s.applying = undefined;
     });
     await this.reply(call, args, { status: "accepted", phase: s.phase, bytes: s.bytes });
+  }
+
+  /** The ledger's word on a push, when it has one. A space that is held (whose gateway may be the very thing it waits for) says nothing of a ledger it cannot read. */
+  private async ledgerHit(pushId: string): Promise<AnswerBody | undefined> {
+    if (this.blockedBy === undefined) return this.ledgerAnswer(pushId);
+    try {
+      const hit = await this.ledgerAnswer(pushId);
+      return hit?.status === "retry" ? undefined : hit;
+    } catch {
+      return undefined;
+    }
   }
 
   /** `published` (with seq and root32) for a push the ledger lists, `replayed` for one that has expired, undefined for a miss (or `retry` when the ledger cannot be read). */
@@ -640,10 +670,12 @@ export class PushEngine {
       if (held) return this.reply(call, args, held);
     }
     if (now?.last && now.last.status !== "published") return this.reply(call, args, { status: now.last.status, ...(now.last.code ? { code: now.last.code } : {}), ...(now.last.extra ?? {}) });
-    // Step 1 and 2 for a push this agent knows nothing of: catch up before saying anything.
-    await this.env.exclusive(() => this.env.catchUp());
-    const hit = await this.ledgerAnswer(args.pushId);
+    // Step 1 and 2 for a push this agent knows nothing of: catch up before saying anything (a held space does not: it says what holds it).
+    if (this.blockedBy === undefined) await this.env.exclusive(() => this.env.catchUp());
+    const hit = await this.ledgerHit(args.pushId);
     if (hit) return this.reply(call, args, hit);
+    const heldNow = this.heldAnswer();
+    if (heldNow) return this.reply(call, args, heldNow);
     await this.reply(call, args, { status: "unknown" });
   }
 
@@ -789,7 +821,16 @@ export class PushEngine {
     this.env.hooks?.afterStage?.();
     if (stopped()) return fail("refused", "aborted");
     // 8 to 13 are one step of the member's life: a round, a catch-up and this do not interleave.
-    await this.env.exclusive(() => this.commit(s, manifest, staged, fail));
+    const again = await this.env.exclusive(() => this.commit(s, manifest, staged, fail));
+    // A publish in doubt that did not land is made again once, after the wait the gateway asked for: that wait is not spent holding the member's lock.
+    if (again) {
+      try {
+        await sleepMs(again.waitMs);
+        await this.env.exclusive(() => this.republish(s, again.journal, fail));
+      } finally {
+        s.publishing = false;
+      }
+    }
   }
 
   private async recipientsOf(args: PushCallArgs): Promise<Array<{ deviceId: string; keyId: string }> | undefined> {
@@ -834,7 +875,7 @@ export class PushEngine {
     manifest: Manifest,
     staged: Array<{ entry: Manifest["entries"][number]; name: string; id: { dev: number; ino: number } }>,
     fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>,
-  ): Promise<void> {
+  ): Promise<{ journal: Journal; waitMs: number } | void> {
     const { work, gitDir } = this.env;
     // The lease is the member's to hold when files are written: a member that has lost it writes nothing.
     if (!this.env.isPrimary()) return fail("refused", "not-primary");
@@ -888,6 +929,7 @@ export class PushEngine {
           backup: now.kind === "absent" ? null : "b" + backups++,
           staged: name,
           old: now.kind === "absent" ? null : now.id!,
+          ...(now.sha256 !== undefined ? { oldSha256: now.sha256 } : {}),
           stagedId: id,
           ...(now.kind === "dir" ? { oldWasDir: true } : {}),
         });
@@ -912,7 +954,7 @@ export class PushEngine {
           conflicts.push(d.path);
           continue;
         }
-        items.push({ rel, kind: "x", newSha256: null, target: null, mode: null, backup: "b" + backups++, staged: null, old: now.id!, stagedId: null });
+        items.push({ rel, kind: "x", newSha256: null, target: null, mode: null, backup: "b" + backups++, staged: null, old: now.id!, ...(now.sha256 !== undefined ? { oldSha256: now.sha256 } : {}), stagedId: null });
       }
       if (typeConflicts.length > 0) {
         this.purgeStaging(s.pushId);
@@ -985,7 +1027,7 @@ export class PushEngine {
     }
     // 12. Publish.
     s.phase = "publishing";
-    await this.publishPush(s, journal, fail);
+    return this.publishPush(s, journal, fail);
   }
 
   private async replicationProblem(manifest: Manifest, journal: Journal, preTree: string, prePaths: Set<string>): Promise<{ code: string; paths: string[] } | undefined> {
@@ -1019,54 +1061,29 @@ export class PushEngine {
     return listJournals(this.env.gitDir).journals.filter((j) => j.phase === "written").map((j) => ({ id: j.pushId, exp: j.exp, root: j.root }));
   }
 
-  private async publishPush(s: Session, journal: Journal, fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>): Promise<void> {
+  private async publishPush(s: Session, journal: Journal, fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>): Promise<{ journal: Journal; waitMs: number } | void> {
     s.publishing = true;
+    let wait: number | undefined;
     try {
       const refs = this.writtenRefs();
       let result: PublishResult;
       try {
         result = await this.env.publish(refs);
       } catch (err) {
-        return await this.afterFailedPublish(s, journal, err, fail);
+        wait = await this.afterFailedPublish(s, journal, err, fail);
+        return wait === undefined ? undefined : { journal, waitMs: wait };
       }
       await this.finalize(journal, result.seq, s);
     } finally {
-      s.publishing = false;
+      // While a second publish is still to be made the push stays "publishing": no round settles its journal meanwhile.
+      if (wait === undefined) s.publishing = false;
     }
   }
 
-  private async afterFailedPublish(s: Session, journal: Journal, err: unknown, fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>): Promise<void> {
-    if (err instanceof PublishPostponed) {
-      // Transient: the files stay written, and the next round (or this one's retry) publishes them. No rollback.
-      s.last = { status: "running", code: "postponed" };
-      this.env.log(`push: ${s.pushId}: the publish was left for the next round (${err.message})`);
-      return;
-    }
-    if (err instanceof PublishFencedError) {
-      if (!(await this.undo(journal))) return fail("refused", "host-write-anomaly");
-      return fail("retry", "fenced");
-    }
-    if (err instanceof SnapshotTooBigError) {
-      if (!(await this.undo(journal))) return fail("refused", "host-write-anomaly");
-      return fail("refused", "snapshot-too-big", err.sizes ? { projected: { wholeBytes: err.sizes.bytes, limit: err.sizes.limit } } : undefined);
-    }
-    if (err instanceof LedgerFullError) {
-      this.setBlock({ reason: "ledger-full", detail: err.message, pushId: s.pushId });
-      s.last = { status: "held", code: "ledger-full" };
-      return;
-    }
-    // Ambiguous (a transport error, a timeout, a 5xx including head-write-failed), or anything unnamed: resolve it, never roll back blind.
-    this.env.log(`push: ${s.pushId}: the publish ended in doubt (${err instanceof PublishAmbiguousError ? err.message : errText(err)}); resolving`);
-    const outcome = await this.resolveJournal(journal);
-    if (outcome === "published") return;
-    if (outcome === "rolled-back") return fail("retry", "head-moved");
-    if (outcome === "anomaly") return fail("refused", "host-write-anomaly");
-    if (outcome === "unresolved") {
-      s.last = { status: "held", code: "unresolved" };
-      return;
-    }
-    // The head has not moved: the publish did not land. It is tried again, once, here (and by the next round if that fails too), after the wait the gateway asked for.
-    await sleepMs(retryAfterOf(err));
+  /** The second publish, after the wait: only if the push is still waiting for it (a round may have published it with its entry meanwhile). */
+  private async republish(s: Session, journal: Journal, fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>): Promise<void> {
+    const now = readJournal(this.env.gitDir, journal.pushId);
+    if (now?.phase !== "written") return;
     try {
       const again = await this.env.publish(this.writtenRefs());
       await this.finalize(journal, again.seq, s);
@@ -1077,6 +1094,49 @@ export class PushEngine {
       }
       s.last = { status: "running", code: "postponed" };
     }
+  }
+
+  /** What follows a publish that did not succeed. Returns the wait before a second publish when the head has not moved (it did not land), else undefined. */
+  private async afterFailedPublish(s: Session, journal: Journal, err: unknown, fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>): Promise<number | undefined> {
+    if (err instanceof PublishPostponed) {
+      // Transient: the files stay written, and the next round (or this one's retry) publishes them. No rollback.
+      s.last = { status: "running", code: "postponed" };
+      this.env.log(`push: ${s.pushId}: the publish was left for the next round (${err.message})`);
+      return;
+    }
+    if (err instanceof PublishFencedError) {
+      if (!(await this.undo(journal))) await fail("refused", "host-write-anomaly");
+      else await fail("retry", "fenced");
+      return;
+    }
+    if (err instanceof SnapshotTooBigError) {
+      if (!(await this.undo(journal))) await fail("refused", "host-write-anomaly");
+      else await fail("refused", "snapshot-too-big", err.sizes ? { projected: { wholeBytes: err.sizes.bytes, limit: err.sizes.limit } } : undefined);
+      return;
+    }
+    if (err instanceof LedgerFullError) {
+      this.setBlock({ reason: "ledger-full", detail: err.message, pushId: s.pushId });
+      s.last = { status: "held", code: "ledger-full" };
+      return;
+    }
+    // Ambiguous (a transport error, a timeout, a 5xx including head-write-failed), or anything unnamed: resolve it, never roll back blind.
+    this.env.log(`push: ${s.pushId}: the publish ended in doubt (${err instanceof PublishAmbiguousError ? err.message : errText(err)}); resolving`);
+    const outcome = await this.resolveJournal(journal);
+    if (outcome === "published") return;
+    if (outcome === "rolled-back") {
+      await fail("retry", "head-moved");
+      return;
+    }
+    if (outcome === "anomaly") {
+      await fail("refused", "host-write-anomaly");
+      return;
+    }
+    if (outcome === "unresolved") {
+      s.last = { status: "held", code: "unresolved" };
+      return;
+    }
+    // The head has not moved: the publish did not land, and it is tried again once (and by the next round if that fails too), after the wait the gateway asked for.
+    return retryAfterOf(err);
   }
 
   /** The push is in the fleet: the journal is settled, staging and backups go, and the documents are deleted. */
@@ -1105,7 +1165,7 @@ export class PushEngine {
         journal.phase = "rolling-back";
         writeJournal(gitDir, journal);
       }
-      const result = rollbackItems(gitDir, work, journal, { ...(this.env.hooks?.beforeUndo ? { beforeItem: this.env.hooks.beforeUndo } : {}) });
+      const result = rollbackItems(gitDir, work, journal, { ...(this.env.hooks?.beforeUndo ? { beforeItem: this.env.hooks.beforeUndo } : {}), ...(this.env.hooks?.afterUndo ? { afterRestore: this.env.hooks.afterUndo } : {}) });
       if (result.kept.length > 0) this.env.log(`push: ${journal.pushId}: left ${result.kept.length} path(s) that were changed after the push wrote them`);
       journal.phase = "rolled-back";
       writeJournal(gitDir, journal);
@@ -1182,7 +1242,7 @@ export class PushEngine {
   /** At the agent's start: every journal is looked at, and a space with one that is not resolved holds its rounds. */
   async recover(): Promise<void> {
     this.recovered = true;
-    await this.env.exclusive(() => this.beforeRound());
+    await this.ensureRecovered();
   }
 
   /**
@@ -1200,7 +1260,7 @@ export class PushEngine {
     for (const journal of journals) {
       if (this.sessions.get(journal.pushId)?.publishing) continue;
       if (journal.phase === "anomaly") {
-        block = { reason: "host-write-anomaly", detail: journal.note ?? "a host write anomaly", pushId: journal.pushId };
+        block = this.setBlockAnd({ reason: "host-write-anomaly", detail: journal.note ?? "a host write anomaly", pushId: journal.pushId });
         continue;
       }
       if (journal.phase === "published" || journal.phase === "rolled-back") {
@@ -1230,6 +1290,8 @@ export class PushEngine {
         if (ledger !== undefined && this.ledgerFree(ledger) > 0) this.setBlock(undefined);
       }
     }
+    // Nothing holds the space: a hold that was written down (and not by this run) goes with it.
+    if (block === undefined && this.blockedBy === undefined) this.setBlock(undefined);
     return block ?? this.blockedBy;
   }
 

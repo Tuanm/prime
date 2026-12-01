@@ -45,7 +45,8 @@ describe("a push that goes through", () => {
     expect((plan!.answer.projected as { ok: boolean }).ok).toBe(true);
   });
 
-  test("apply writes the files, publishes one snapshot with the push in the ledger, and answers published", async () => {
+  // Pushes are applied only on a Linux or macOS host (see `mayOfferPush`); what this checks is POSIX-only.
+  test.skipIf(process.platform === "win32")("apply writes the files, publishes one snapshot with the push in the ledger, and answers published", async () => {
     const w = await world();
     const { b, applied, done } = await w.push([
       { path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") },
