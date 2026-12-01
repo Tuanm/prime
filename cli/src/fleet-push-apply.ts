@@ -107,6 +107,8 @@ export interface PushEnv {
   foldsCase(): boolean;
   /** Told whenever the state that holds this space's rounds changes (the agent writes it where `prime fleets status` reads it). */
   onBlock?(block: PushBlock | undefined): void;
+  /** Whether this space may take pushes now (the capability it says and this are one answer); absent: always. */
+  offered?(): boolean;
   /** Stop what the environment keeps running (git's ignore query). */
   close?(): void;
   /** Tests: a hook between the steps of an apply. */
@@ -256,7 +258,7 @@ export class PushEngine {
 
   private recovering: Promise<void> | undefined;
   /** How many aborts were answered for a push (and when the last was): an apply that was on its way before the abort must not start after it. */
-  private readonly aborts = new Map<string, { n: number; at: number }>();
+  private readonly aborts = new Map<string, { ts: number; at: number }>();
 
   /** The journals are looked at once before the first job is answered, so that a space held across a restart is held for the jobs too. */
   private ensureRecovered(): Promise<void> {
@@ -294,6 +296,8 @@ export class PushEngine {
   private async dispatch(call: Admitted, args: PushCallArgs): Promise<void> {
     await this.ensureRecovered();
     if (!this.env.isPrimary()) return this.reply(call, args, { status: "refused", code: "not-primary" });
+    // A space that does not say `push1` applies nothing, whoever wrote the job into its inbox.
+    if (this.env.offered && !this.env.offered()) return this.reply(call, args, { status: "refused", code: "push-unavailable" });
     switch (args.op) {
       case "hello":
         return this.hello(call, args);
@@ -604,7 +608,6 @@ export class PushEngine {
 
   private async apply(call: Admitted, args: PushCallArgs): Promise<void> {
     const have = this.sessions.get(args.pushId);
-    const abortsBefore = this.aborts.get(args.pushId)?.n ?? 0;
     if (have?.callerKeyId !== undefined && have.callerKeyId !== call.keyId) return this.reply(call, args, { status: "refused", code: "not-a-caller" });
     // A push that is being applied, or was published, is answered from what is known.
     if (have?.published) return this.reply(call, args, { status: "published", seq: have.published.seq, root32: have.published.root32 });
@@ -625,7 +628,8 @@ export class PushEngine {
     const heldNow = this.heldAnswer();
     if (heldNow) return this.reply(call, args, heldNow);
     // An abort that was answered while this job was catching up or reading the ledger wins: nothing of this push is started.
-    if ((this.aborts.get(args.pushId)?.n ?? 0) !== abortsBefore) return this.reply(call, args, { status: "refused", code: "aborted" });
+    const ab = this.aborts.get(args.pushId);
+    if (ab !== undefined && call.ts <= ab.ts) return this.reply(call, args, { status: "refused", code: "aborted" });
     const s = this.session(args, call, true);
     if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
     s.last = undefined;
@@ -715,6 +719,11 @@ export class PushEngine {
       if (s.published) return this.reply(call, args, { status: "published", seq: s.published.seq, root32: s.published.root32 });
     }
     const settled = await this.env.exclusive(async (): Promise<AnswerBody | undefined> => {
+      const live = this.sessions.get(args.pushId);
+      if (live?.applying || live?.publishing) {
+        live.aborted = true;
+        return { status: "running", phase: live.phase, bytes: live.bytes };
+      }
       const journal = readJournal(this.env.gitDir, args.pushId);
       if (journal?.phase === "anomaly") return { status: "refused", code: "host-write-anomaly" };
       if (journal?.phase === "written") {
@@ -732,10 +741,10 @@ export class PushEngine {
       }
       this.sessions.delete(args.pushId);
       purgePush(this.env.gitDir, args.pushId);
+      this.aborts.set(args.pushId, { ts: Math.max(call.ts, this.aborts.get(args.pushId)?.ts ?? 0), at: this.env.now() });
       return undefined;
     });
     if (settled) return this.reply(call, args, settled);
-    this.aborts.set(args.pushId, { n: (this.aborts.get(args.pushId)?.n ?? 0) + 1, at: this.env.now() });
     await this.reply(call, args, { status: "aborted" });
   }
 
@@ -911,6 +920,12 @@ export class PushEngine {
     if (heldNow) {
       this.purgeStaging(s.pushId);
       return fail(heldNow.status, heldNow.code!);
+    }
+    // Another push of the space is written and waits for its publish: a catch-up now would rewrite the tree under its journal (and a rollback of that journal
+    // would put an older file over a newer one). This one asks again once the other is settled.
+    if (listJournals(gitDir).journals.some((j) => j.phase === "written" && j.pushId !== s.pushId)) {
+      this.purgeStaging(s.pushId);
+      return fail("retry", "head-moved", { retryAfterMs: 3000 });
     }
     s.phase = "checking";
     // The head may have moved while chunks came down: the member catches up again before it looks at the files (the pull takes the apply lock itself).
@@ -1116,6 +1131,10 @@ export class PushEngine {
   private async republish(s: Session, journal: Journal, fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>): Promise<void> {
     const now = readJournal(this.env.gitDir, journal.pushId);
     if (now?.phase !== "written") return;
+    if (this.heldAnswer()) {
+      s.last = { status: "running", code: "postponed" };
+      return;
+    }
     try {
       const again = await this.env.publish(this.writtenRefs());
       await this.finalize(journal, again.seq, s);
