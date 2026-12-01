@@ -227,6 +227,9 @@ export function parentProblem(parent: unknown, head: Head, full: boolean): strin
   const manifest = typeof said.manifest === "string" ? said.manifest : undefined;
   const seq = typeof said.seq === "number" ? said.seq : undefined;
   if (head.seq > 0 && manifest === head.manifestKey && seq === head.seq) return undefined;
+  // An empty fleet reports a head of snapshot 0 with no manifest, and a member may name exactly that as what it follows
+  // (released prime does): it says "nothing", the same as leaving the link out.
+  if (head.seq === 0 && seq === 0 && (manifest === undefined || manifest === "")) return undefined;
   const short = (m: string | undefined): string => (m === undefined || m === "" ? "none" : m.slice(m.lastIndexOf("/") + 1, m.lastIndexOf("/") + 13));
   return (
     "this snapshot says it follows snapshot " + (seq ?? "none") + " (manifest " + short(manifest) + "), but the head is snapshot " + head.seq +

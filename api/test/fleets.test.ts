@@ -24,7 +24,7 @@ import {
   onlineNow,
   validFleetId,
 } from "../src/fleets";
-import { FleetDO } from "../src/fleet-do";
+import { FleetDO, parentProblem } from "../src/fleet-do";
 // The CLI makes the proofs the object checks: the one test that runs both ends of it together.
 import { keyFingerprintOf, keyIdOf, proveKeyChange } from "../../cli/src/fleet-crypto";
 import { handleFleetRoutes } from "../src/fleets-routes";
@@ -1877,6 +1877,19 @@ describe("who runs fleets as the operator", () => {
     expect(callers).toEqual([{ caller: "device", device: "dev-member" }]);
   });
 
+  test("creating a fleet that names no device is told it needs one, not refused with a bare 401", async () => {
+    const { answer, callers } = ask({ cfg, bearer: "operator-token", path: "/fleets/acme" });
+    const res = (await answer)!;
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string; hint: string };
+    expect(body.error).toContain("device");
+    expect(body.hint).toContain("x-prime-device");
+    expect(body.hint).toContain("--device");
+    expect(callers).toEqual([]);
+    const named = ask({ cfg, bearer: "operator-token", device: "dev-owner", path: "/fleets/acme" });
+    expect((await named.answer)!.status).toBe(200);
+  });
+
   test("the gateway token alone gets nothing of a fleet, and is told what changed", async () => {
     for (const path of ["/fleets/acme/invite", "/fleets/acme/approve", "/fleets/acme/pending", "/fleets/acme/delete"]) {
       const method = path.endsWith("pending") ? "GET" : "POST";
@@ -2325,6 +2338,30 @@ describe("head advance", () => {
     const stale = await call(doInstance, "/head/advance", { caller: "device", device: "dev-owner", body: { expectedSeq: 0, manifestKey: "m2", manifestHash: "h2" } });
     expect(stale.status).toBe(409);
     expect(bucket.objects.get("fleets/acme/head")!.body).toContain("m1");
+  });
+
+  describe("the first snapshot of an empty fleet", () => {
+    const empty = { seq: 0, manifestKey: "", manifestHash: "", epoch: 0 };
+    const head1 = { seq: 1, manifestKey: "fleets/acme/manifests/" + "a".repeat(64), manifestHash: "h", epoch: 0 };
+    test("★ follows nothing: no parent, or the empty head itself as released prime names it", () => {
+      expect(parentProblem(undefined, empty, true)).toBeUndefined();
+      expect(parentProblem(null, empty, true)).toBeUndefined();
+      expect(parentProblem(null, empty, false)).toBeUndefined();
+      expect(parentProblem({ seq: 0, manifest: "" }, empty, true)).toBeUndefined();
+      expect(parentProblem({ seq: 0, manifest: "" }, empty, false)).toBeUndefined();
+      expect(parentProblem({ seq: 0 }, empty, true)).toBeUndefined();
+    });
+    test("a parent that is anything else is refused on an empty head", () => {
+      expect(parentProblem({ seq: 0, manifest: "x" }, empty, true)).toBeDefined();
+      expect(parentProblem({ seq: 1 }, empty, true)).toBeDefined();
+      expect(parentProblem({ seq: 1, manifest: "" }, empty, true)).toBeDefined();
+      expect(parentProblem({ manifest: "" }, empty, true)).toBeDefined();
+      expect(parentProblem({}, empty, true)).toBeDefined();
+    });
+    test("the empty parent is no parent once the fleet has a head", () => {
+      expect(parentProblem({ seq: 0, manifest: "" }, head1, true)).toBeDefined();
+      expect(parentProblem({ seq: 1, manifest: head1.manifestKey }, head1, false)).toBeUndefined();
+    });
   });
 
   describe("the snapshot a publish says it follows", () => {

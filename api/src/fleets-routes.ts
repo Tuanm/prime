@@ -883,7 +883,15 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
   } else if (isCreateRoute(request.method, action)) {
     // The operator may create a fleet on behalf of a device it names.
     const named = request.headers.get("x-prime-device") ?? url.searchParams.get("device") ?? "";
-    if (!named) return deps.unauthorized();
+    if (!named) {
+      return Response.json(
+        {
+          error: "creating a fleet needs a device to own it, and this request names none",
+          hint: "name the owner device with the x-prime-device header (prime fleets create <fleet> --device <id>)",
+        },
+        { status: 400 },
+      );
+    }
     caller = { admin: true, deviceId: named };
   }
 
