@@ -187,6 +187,8 @@ async function openWithin(root: string, abs: string): Promise<FileHandle> {
   try {
     inside();
     if (!(await handle.stat()).isFile()) throw new CollectError("changed", `${abs}: it changed while it was read`);
+    // Where there is no O_NOFOLLOW (Windows) a link that was put in the name's place has been followed by now: the name is looked at again.
+    if ((await lstat(abs)).isSymbolicLink()) throw new CollectError("changed", `${abs}: it changed while it was read (a link was put in its place)`);
   } catch (err) {
     await handle.close();
     throw err;

@@ -10,7 +10,7 @@ import { loadOrCreateCallerKey } from "../src/caller-key.ts";
 import { FleetCallersWriter, startFleetCallers, type CallersLoop } from "../src/fleet-callers-agent.ts";
 import { readFleetCallers, replyKeyFileOf } from "../src/fleet-callers.ts";
 import { PushError, pushToFleet } from "../src/fleet-push.ts";
-import { generateOwnerKey } from "../src/fleet-roster.ts";
+import { type RosterEntry, type SignedEntry, entryHash, generateOwnerKey, makeEntry, signEntry, verifyChain } from "../src/fleet-roster.ts";
 import { spaceCallerStateDir } from "../src/spaces.ts";
 import { callerWorld } from "./helpers/push-caller-world.ts";
 import { PushWorld } from "./helpers/push-world.ts";
@@ -97,21 +97,55 @@ describe("the agent's look at a space's file", () => {
     const first = new FleetCallersWriter(file, "acme");
     first.setRoster({ open: true });
     first.update(true);
-    // as the agent wrote it after reading a signed roster: the caller listed, the space the primary
     const written = JSON.parse(readFileSync(file, "utf8"));
-    writeFileSync(file, JSON.stringify({ ...written, roster: "signed", primarySince: Date.now() - 60_000, callers: [{ pub: caller.publicKeyB64, label: "x", addedAt: "" }] }));
-    const restarted = new FleetCallersWriter(file, "acme");
-    restarted.update(false);
+    const listed = [{ pub: caller.publicKeyB64, label: "x", addedAt: "" }];
+    const put = (over: Record<string, unknown>) => writeFileSync(file, JSON.stringify({ ...written, roster: "signed", primarySince: Date.now() - 60_000, callers: listed, rosterVerifiedAt: Date.now() - 1_000, ...over }));
+    // as the agent wrote it after reading a signed roster: the caller listed, the space the primary
+    put({});
+    new FleetCallersWriter(file, "acme").update(false);
     const now = readFleetCallers(file).file!;
     expect(now.roster).toBe("signed");
     expect(now.callers.length).toBe(1);
     expect(now.primary).toBe(false);
-    // a file for another fleet, or one that is old, or not signed, is not carried over
-    writeFileSync(file, JSON.stringify({ ...written, fleet: "other", roster: "signed", callers: [{ pub: caller.publicKeyB64, label: "x", addedAt: "" }] }));
-    new FleetCallersWriter(file, "acme").update(false);
-    expect(readFleetCallers(file).file!.callers).toEqual([]);
-    writeFileSync(file, JSON.stringify({ ...written, roster: "signed", writtenAt: Date.now() - 2 * 60 * 60_000, callers: [{ pub: caller.publicKeyB64, label: "x", addedAt: "" }] }));
-    new FleetCallersWriter(file, "acme").update(false);
+    // a file for another fleet, one whose roster was verified long ago, or one that does not say when (an older agent's) is not carried over
+    for (const over of [{ fleet: "other" }, { rosterVerifiedAt: Date.now() - 2 * 60 * 60_000 }, { rosterVerifiedAt: undefined }, { rosterVerifiedAt: Date.now() + 60_000 }, { roster: "open" }]) {
+      put(over);
+      new FleetCallersWriter(file, "acme").update(false);
+      expect(readFleetCallers(file).file!.callers).toEqual([]);
+    }
+  });
+
+  test("restarts do not make a roster newer: its time is when it was read, and renewals of the file do not move it", () => {
+    const file = join(scratch(), "fleet-callers.json");
+    const owner = generateOwnerKey();
+    const member = generateOwnerKey();
+    const entries: SignedEntry[] = [];
+    const add = (f: Record<string, unknown>) => {
+      const prev = entries[entries.length - 1];
+      const e: RosterEntry = makeEntry({ ...(f as object), fleet: "acme", incarnation: "inc-1", n: entries.length, prevHash: prev ? entryHash(prev) : null, at: 1_700_000_000_000 + entries.length } as never);
+      entries.push({ entry: e, sig: signEntry(e, owner.privateKeyPem) });
+    };
+    add({ op: "genesis", seqAt: 0, extra: owner.publicKey });
+    add({ op: "add", device: "dev-x", xpub: Buffer.from("dev-x").toString("base64"), spub: member.publicKey, role: "member", seqAt: 0 });
+    const verified = verifyChain(entries, { fleet: "acme" });
+    const T0 = 10_000_000_000;
+    let now = T0;
+    const w = new FleetCallersWriter(file, "acme", () => undefined, () => now);
+    w.setRoster(verified);
+    w.update(true);
+    expect(readFleetCallers(file).file!.rosterVerifiedAt).toBe(T0);
+    // the roster cannot be read again, and the file is renewed for 59 minutes
+    for (let i = 0; i < 59 * 3; i++) {
+      now += 20_000;
+      w.update(true);
+    }
+    expect(readFleetCallers(file).file!.rosterVerifiedAt).toBe(T0);
+    expect(readFleetCallers(file).file!.callers.length).toBe(1);
+    // the agent restarts, and is up for an hour more without reading it: the list is not believed for another hour from the restart
+    const again = new FleetCallersWriter(file, "acme", () => undefined, () => now);
+    expect(readFleetCallers(file).file!.callers.length).toBe(1);
+    now += 60 * 60_000 - 60_000;
+    again.update(true);
     expect(readFleetCallers(file).file!.callers).toEqual([]);
   });
 });

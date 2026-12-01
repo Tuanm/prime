@@ -261,7 +261,9 @@ describe("an answer only the space vouches for", () => {
     expect(err.final).toBe(false);
     expect(err.pushId).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(resumeIds(c)).toEqual([err.pushId!]);
-    expect(w.gateway.head!.seq).toBe(2); // it was in fact published
+    // it was in fact published (the apply goes on in the primary while the answer that was made up is read: given the time a slow system needs)
+    for (let i = 0; i < 100 && w.gateway.head!.seq !== 2; i++) await new Promise((r) => setTimeout(r, 100));
+    expect(w.gateway.head!.seq).toBe(2);
   });
 
   test("a space that keeps answering pending is not waited for for ever", async () => {

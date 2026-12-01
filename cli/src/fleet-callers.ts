@@ -58,6 +58,11 @@ export interface FleetCallersFile {
   writtenAt: number;
   /** The roster's head the list comes from. */
   head?: { n: number; hash: string };
+  /**
+   * When the agent last read and verified the roster this list comes from (not when the file was written: a renewal keeps the list and does not read the
+   * roster). A restarted agent that takes the list over goes by this time, so that restarts do not make a list newer than it is.
+   */
+  rosterVerifiedAt?: number;
   /** The member's certificate for this space's reply key (see fleet-reply-cert.ts); the space adds it to the signature of the replies it gives a fleet. */
   replyCert?: { key: string; until: number; cert: string };
   callers: CallerEntry[];
@@ -132,6 +137,7 @@ export function readFleetCallers(path: string): { file?: FleetCallersFile; error
       primarySince: f.primarySince,
       writtenAt: f.writtenAt,
       ...(replyCert ? { replyCert } : {}),
+      ...(roster === "signed" && typeof f.rosterVerifiedAt === "number" && Number.isFinite(f.rosterVerifiedAt) ? { rosterVerifiedAt: f.rosterVerifiedAt } : {}),
       callers: roster === "signed" ? callers : [],
     },
   };

@@ -55,9 +55,11 @@ export class FleetCallersWriter {
       const prev = readFleetCallers(this.file).file;
       const at = this.now();
       if (!prev || prev.fleet !== this.fleet || prev.roster !== "signed" || prev.callers.length === 0) return;
-      if (prev.writtenAt > at || at - prev.writtenAt >= FLEET_ROSTER_KEEP_MS) return;
+      // The time the roster was last verified, as the file says: a file that does not say (an older agent wrote it) is one that is taken for expired.
+      const verified = prev.rosterVerifiedAt;
+      if (verified === undefined || verified > at || at - verified >= FLEET_ROSTER_KEEP_MS) return;
       this.lastRoster = { roster: "signed", callers: prev.callers };
-      this.rosterAt = prev.writtenAt;
+      this.rosterAt = verified;
     } catch {
       // not a file to seed from: the cold state it is
     }
@@ -129,6 +131,7 @@ export class FleetCallersWriter {
       writtenAt: now,
       ...(this.lastRoster.head ? { head: this.lastRoster.head } : {}),
       ...(this.replyCert ? { replyCert: this.replyCert } : {}),
+      ...(this.lastRoster.roster === "signed" && this.rosterAt > 0 ? { rosterVerifiedAt: this.rosterAt } : {}),
       callers: this.lastRoster.callers,
     };
     // What the file says apart from when it was written.
