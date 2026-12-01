@@ -89,8 +89,10 @@ export function describeRefusal(code: string, body: Record<string, unknown>, mem
     case "staging-cross-fs":
       return { message: `${member} cannot stage a push on the disk its work directory is on`, hint: `The push needs its staging on the same filesystem as the work dir: look at the mounts of ${member}'s space` };
     case "clock-skew": {
-      const theirs = typeof body.now === "number" ? new Date(body.now).toISOString() : typeof body.primaryNow === "number" ? new Date(body.primaryNow).toISOString() : "unknown";
-      return { message: `the clock of this machine is ahead of ${member}'s by more than 10 minutes (this machine: ${new Date().toISOString()}, ${member}: ${theirs})`, hint: "Set this machine's clock right, and push again." };
+      // The primary says what its clock reads; this machine says what its own does, so the person can see which is ahead.
+      const theirs = typeof body.memberNow === "number" ? new Date(body.memberNow).toISOString() : "unknown";
+      const mine = typeof body.createdAt === "number" ? new Date(body.createdAt).toISOString() : new Date().toISOString();
+      return { message: `the clocks of this machine and ${member} differ by more than 10 minutes (this machine: ${mine}, ${member}: ${theirs})`, hint: "Set the time of the machine that is ahead (NTP), and push again." };
     }
     case "bad-doc":
       return { message: `${member} could not read the push's documents` };

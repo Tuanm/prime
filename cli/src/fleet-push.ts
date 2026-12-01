@@ -141,6 +141,9 @@ export interface PushResult {
   rootHash: string;
   files: { added: number; changed: number; deleted: number; unchanged: number; skipped: number };
   skipped: SkippedPath[];
+  /** With `--delete`: the files under dest that the push left alone because the fleet does not track them (dest-prefixed; at most 1000, `keptMore` counts the rest). */
+  kept: string[];
+  keptMore?: number;
   /** With a dry run: what would change (at most 500 rows). */
   changes?: Array<{ path: string; action: "add" | "change" | "delete" }>;
   bytes: { total: number; changedPlain: number; sent: number; reused: number };
@@ -744,7 +747,7 @@ export class PushRun {
     answer: PlanAnswer,
     entries: LocalEntry[],
     collected: Collected,
-  ): { send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }>; deletes: ManifestDelete[]; unchanged: number; skipped: SkippedPath[]; conflicts: string[] } {
+  ): { send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: string[]; keptMore: number; unchanged: number; skipped: SkippedPath[]; conflicts: string[] } {
     const force = this.req.force === true;
     const send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }> = [];
     const skipped: SkippedPath[] = [...collected.skipped];
@@ -794,14 +797,18 @@ export class PushRun {
     if (this.req.delete === true) {
       deletes = answer.deletes.map(([path, sha]) => ({ path, ifMatch: force ? null : sha })).sort((a, b) => comparePaths(a.path, b.path));
     }
-    return { send, deletes, unchanged, skipped, conflicts };
+    // What a mirror leaves alone because the fleet does not track it (the primary says so; it is not a decision of this machine).
+    const keptPrefix = plan.dest === "" ? "" : plan.dest + "/";
+    const kept = this.req.delete === true ? (answer.kept ?? []).map(([path]) => keptPrefix + path) : [];
+    const keptMore = this.req.delete === true ? (answer.keptMore ?? 0) : 0;
+    return { send, deletes, kept, keptMore, unchanged, skipped, conflicts };
   }
 
   private summaryOf(
-    sorted: { send: Array<{ entry: LocalEntry; action: "add" | "change" }>; deletes: ManifestDelete[]; unchanged: number; skipped: SkippedPath[] },
+    sorted: { send: Array<{ entry: LocalEntry; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: string[]; keptMore: number; unchanged: number; skipped: SkippedPath[] },
     collected: Collected,
     _destKind: unknown,
-  ): { files: PushResult["files"]; skipped: SkippedPath[]; changes: NonNullable<PushResult["changes"]>; bytes: { total: number; changedPlain: number }; notes: string[] } {
+  ): { files: PushResult["files"]; skipped: SkippedPath[]; kept?: string[]; keptMore?: number; changes: NonNullable<PushResult["changes"]>; bytes: { total: number; changedPlain: number }; notes: string[] } {
     void _destKind;
     const changes: NonNullable<PushResult["changes"]> = [
       ...sorted.send.map((s) => ({ path: s.entry.path, action: s.action })),
@@ -816,6 +823,8 @@ export class PushRun {
         skipped: sorted.skipped.length,
       },
       skipped: sorted.skipped,
+      kept: sorted.kept,
+      ...(sorted.keptMore > 0 ? { keptMore: sorted.keptMore } : {}),
       changes,
       bytes: { total: collected.entries.reduce((n, e) => n + e.size, 0), changedPlain: sorted.send.reduce((n, s) => n + s.entry.size, 0) },
       notes: [...collected.notes],
@@ -832,6 +841,8 @@ export class PushRun {
       rootHash,
       files: summary.files,
       skipped: summary.skipped,
+      kept: summary.kept ?? [],
+      ...(summary.keptMore ? { keptMore: summary.keptMore } : {}),
       ...(dryRun ? { changes: summary.changes } : {}),
       bytes: { total: summary.bytes.total, changedPlain: summary.bytes.changedPlain, sent: this.sentBytes, reused: this.reusedBytes },
       chunks: { total: chunks ?? this.uploaded + this.reused, uploaded: this.uploaded, reused: this.reused },

@@ -162,6 +162,12 @@ export function renderResult(fleet: string, r: PushResult): string {
     for (const s of r.skipped.slice(0, 20)) lines.push(`    ${s.path}  ${dim(s.reason)}`);
     if (r.skipped.length > 20) lines.push(dim(`    ... and ${r.skipped.length - 20} more (--json lists all)`));
   }
+  if (r.kept.length > 0) {
+    const more = r.keptMore ?? 0;
+    lines.push(dim(`  kept, because the fleet does not track them (a mirror removes only what it tracks): ${r.kept.length + more}`));
+    for (const k of r.kept.slice(0, 20)) lines.push(`    ${k}`);
+    if (r.kept.length > 20 || more > 0) lines.push(dim(`    ... and ${r.kept.length - Math.min(20, r.kept.length) + more} more${more > 0 ? "" : " (--json lists all)"}`));
+  }
   for (const n of r.notes ?? []) lines.push(yellow("  " + n));
   return lines.join("\n");
 }

@@ -137,6 +137,42 @@ describe("a directory", () => {
     expect(w.read("other/x.txt")).toBe("x\n");
   });
 
+  test("a mirror leaves what the fleet does not track alone, and says so in the dry run and in the result", async () => {
+    const { w, c } = await setup({}, { "README.md": "hello\n", "site/old.txt": "old\n", "site/keep.txt": "keep\n" });
+    // A file that only this primary has: the fleet does not track it, so a mirror does not remove it.
+    writeFileSync(join(w.work, "site", "local-only.txt"), "mine\n");
+    const dir = c.src("kept", { "keep.txt": "keep\n" });
+    const dry = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true, dryRun: true });
+    expect(dry.kept).toEqual(["site/local-only.txt"]);
+    expect(dry.changes).toEqual([{ path: "old.txt", action: "delete" }]);
+    const result = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true });
+    expect(result.status).toBe("published");
+    expect(result.kept).toEqual(["site/local-only.txt"]);
+    expect(existsSync(join(w.work, "site/old.txt"))).toBe(false);
+    expect(w.read("site/local-only.txt")).toBe("mine\n");
+    // Without --delete nothing is kept, because nothing is removed.
+    const plain = await pushToFleet(c.deps, { src: dir, dest: "site", dryRun: true });
+    expect(plain.kept).toEqual([]);
+  });
+
+  test("a mirror of nothing would leave the work dir empty, which the primary refuses, and the message says why", async () => {
+    const { w, c } = await setup({}, { "site/only.txt": "x\n" });
+    const dir = c.src("emptied", { "unrelated.txt": "u\n" });
+    mkdirSync(join(dir, "sub"));
+    writeFileSync(join(dir, "sub", ".keep"), "");
+    // Everything the fleet holds is under site/: a mirror of a source that has nothing of it, into site/, is not an empty tree (it adds files) ...
+    const ok = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true });
+    expect(ok.status).toBe("published");
+    expect(ok.files.deleted).toBe(1);
+    // ... but a mirror that would delete everything and add nothing is refused before anything is written.
+    const none = c.src("none", {});
+    const err = (await pushToFleet(c.deps, { src: none, dest: "", delete: true }).catch((e: unknown) => e)) as PushError;
+    expect(err).toBeInstanceOf(PushError);
+    expect(err.code).toBe("limits");
+    expect(err.message).toMatch(/would leave the work tree empty/);
+    expect(w.read("site/unrelated.txt")).toBe("u\n");
+  });
+
   test("--delete is for a directory", async () => {
     const { c } = await setup();
     const dir = c.src("file-delete", { "a.txt": "A\n" });
@@ -453,7 +489,7 @@ describe("what the primary refuses", () => {
     const { describeHeld } = await import("../src/fleet-push-messages.ts");
     expect(describeHeld("ledger-full", "m1", "acme").message).toBe("the push is not published: m1 is holding it (its record of recent pushes is full)");
     expect(describeHeld("unresolved", "m1", "acme").message).toMatch(/cannot tell yet whether a snapshot was published/);
-    expect(describeRefusal("clock-skew", { now: Date.UTC(2026, 0, 1) }, "m1", "acme").message).toMatch(/ahead of m1's by more than 10 minutes \(this machine: .*, m1: 2026-01-01T00:00:00.000Z\)/);
+    expect(describeRefusal("clock-skew", { memberNow: Date.UTC(2026, 0, 1), createdAt: Date.UTC(2026, 0, 1, 1) }, "m1", "acme").message).toBe("the clocks of this machine and m1 differ by more than 10 minutes (this machine: 2026-01-01T01:00:00.000Z, m1: 2026-01-01T00:00:00.000Z)");
     expect(describeRefusal("staging-cross-fs", {}, "m1", "acme").message).toMatch(/cannot stage a push on the disk/);
   });
 });

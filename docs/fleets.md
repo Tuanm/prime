@@ -1006,7 +1006,9 @@ prime fleets push acme ./site site --delete --dry-run   # what a mirror would do
 
 - `--delete` makes `<dest>` a mirror: the tracked files under it that the source does not
   have are removed. Only tracked, non-ignored files under `<dest>` are ever removed, with or
-  without `--force`. It is for a directory source.
+  without `--force`; files the fleet does not track are left alone and listed as `kept` in the
+  dry run and the result. It is for a directory source. A mirror that would leave the work dir
+  empty is refused.
 - `--exclude <glob>` (repeatable) leaves paths out; a glob without a slash matches at any
   depth. The source's own `.gitignore`, `.git` directories, nested repositories, files that look
   like secrets (`--allow-secret <glob>` lets one through), special files, links that point out of
@@ -1015,6 +1017,9 @@ prime fleets push acme ./site site --delete --dry-run   # what a mirror would do
   with a file. Without it, a changed file is a conflict and nothing is published.
 - A push that is cut short keeps its id, and `--resume <pushId>` carries on, sending only the
   objects that are not there yet (a push is kept for 6 hours). `--abort <pushId>` gives it up.
+- A push the primary has written but cannot yet say is published (its record of pushes is full, or
+  it cannot tell) is reported as held, not as a success; the resume file is kept. What to do about
+  a held space is on the host of the member: `prime fleets push <fleet> --clear <pushId> [--discard]`.
 - Progress goes to stderr, and `--json` prints the result.
 - What is sent is sealed for the members that read it: the gateway sees sizes and names that mean
   nothing. Every answer is signed by the member that gave it, and checked against the signed

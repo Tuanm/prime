@@ -508,6 +508,9 @@ export interface PlanAnswer {
   dest: { kind: "dir" | "file" | null };
   verdicts: Array<[index: number, verdict: Verdict, currentSha256: string | null]>;
   deletes: Array<[path: string, sha256: string]>;
+  /** With a mirror (`delete`): the files under dest that the push leaves alone because the fleet does not track them (dest-relative), at most 1000; `keptMore` counts the rest. */
+  kept?: Array<[path: string, reason: "kept-untracked"]>;
+  keptMore?: number;
   projected: { wholeBytes: number; limit: number; ok: boolean };
   limits: { files: number; bytes: number; fileBytes: number };
 }
@@ -593,6 +596,17 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
   }
   const clash = findPathConflict(ctx.plan.entries.map((e) => e.path), deletes.map((d) => d[0]));
   if (clash) return refusePlan(`a delete is one of the pushed entries or is above or below one: ${JSON.stringify(clash[1])}`);
+  // What the mirror leaves alone is only said to the person: it is checked for shape, and it changes nothing that is written.
+  let kept: Array<[string, "kept-untracked"]> | undefined;
+  if (a.kept !== undefined) {
+    if (!Array.isArray(a.kept) || a.kept.length > 1000) return refusePlan("kept");
+    kept = [];
+    for (const row of a.kept) {
+      if (!Array.isArray(row) || row.length !== 2 || !isStr(row[0]) || row[1] !== "kept-untracked" || !checkRelPath(row[0]).ok) return refusePlan("a kept path is [path, \"kept-untracked\"]");
+      kept.push([row[0], "kept-untracked"]);
+    }
+  }
+  if (a.keptMore !== undefined && !isInt(a.keptMore)) return refusePlan("keptMore");
   return {
     v: 1,
     pushId: a.pushId as string,
@@ -602,6 +616,8 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
     dest: { kind: dest!.kind as "dir" | "file" | null },
     verdicts,
     deletes,
+    ...(kept !== undefined ? { kept } : {}),
+    ...(typeof a.keptMore === "number" ? { keptMore: a.keptMore } : {}),
     projected: { wholeBytes: projected!.wholeBytes as number, limit: projected!.limit as number, ok: projected!.ok as boolean },
     limits: { files: limits!.files as number, bytes: limits!.bytes as number, fileBytes: limits!.fileBytes as number },
   };

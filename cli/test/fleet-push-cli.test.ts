@@ -60,6 +60,22 @@ describe("prime fleets push", () => {
     expect(r.err).toContain("nope does not exist");
   });
 
+  test("--clear goes to the host's own clearing, with no source and no gateway; sending and clearing do not mix", async () => {
+    const id = "A".repeat(22);
+    // No space of the fleet on this machine: the clearing says so (it never asks a gateway, and PRIME_FLEET_PUSH=off does not stop it).
+    const bare = await prime(["fleets", "push", "acme", "--clear", id], { PRIME_FLEET_PUSH: "off" });
+    expect(bare.code).toBe(2);
+    expect(bare.err).toContain("name the space with --space");
+    const mixed = await prime(["fleets", "push", "acme", "a.txt", "x", "--clear", id]);
+    expect(mixed.code).toBe(2);
+    expect(mixed.err).toContain("--clear is used alone");
+    const orphan = await prime(["fleets", "push", "acme", "a.txt", "x", "--discard"]);
+    expect(orphan.code).toBe(2);
+    expect(orphan.err).toContain("--discard goes with --clear");
+    const bad = await prime(["fleets", "push", "acme", "--clear", "nope"]);
+    expect(bad.err).toContain('invalid push id "nope"');
+  });
+
   test("is off with PRIME_FLEET_PUSH=off", async () => {
     const r = await prime(["fleets", "push", "acme", "a.txt", "x"], { PRIME_FLEET_PUSH: "off" });
     expect(r.code).toBe(1);
@@ -82,6 +98,7 @@ describe("a result and an error as the command line shows them", () => {
     rootHash: "00".repeat(32),
     files: { added: 2, changed: 1, deleted: 0, unchanged: 3, skipped: 1 },
     skipped: [{ path: ".env", reason: "secret: an environment file" }],
+    kept: [],
     bytes: { total: 100, changedPlain: 2048, sent: 1024, reused: 0 },
     chunks: { total: 4, uploaded: 3, reused: 1 },
     transport: "stream",
@@ -103,6 +120,13 @@ describe("a result and an error as the command line shows them", () => {
     expect(text).toContain("dry run on acme (nothing was changed)");
     expect(text).toContain("+ a.txt");
     expect(text).toContain("- b.txt");
+  });
+
+  test("a mirror says what it left alone because the fleet does not track it", () => {
+    const text = renderResult("acme", result({ kept: ["site/cache.bin", "site/local.txt"], keptMore: 3 }));
+    expect(text).toContain("kept, because the fleet does not track them (a mirror removes only what it tracks): 5");
+    expect(text).toContain("    site/cache.bin");
+    expect(text).toContain("and 3 more");
   });
 
   test("a push that changed nothing says so", () => {
