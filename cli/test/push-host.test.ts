@@ -159,7 +159,8 @@ describe("the whole channel: the tool server writes, the agent answers, the call
     }
   });
 
-  test("a job written by anything else in the space, with no good signature, is taken and dropped without an answer", async () => {
+  // The channel is served, and podman asked about, only where pushes are applied (not on Windows).
+  test.skipIf(process.platform === "win32")("a job written by anything else in the space, with no good signature, is taken and dropped without an answer", async () => {
     const w = new PushWorld();
     worlds.push(w);
     await w.firstSnapshot();
@@ -247,7 +248,8 @@ describe("whether a space may say push1", () => {
     expect(mayOfferPush({ ...base, runtime: "podman", uid: 1000, podmanInfo: info, platform: "darwin" }).ok).toBe(false);
   });
 
-  test("podman is asked once, in the background, and what it said is used without waiting for it", async () => {
+  // The channel is served, and podman asked about, only where pushes are applied (not on Windows).
+  test.skipIf(process.platform === "win32")("podman is asked once, in the background, and what it said is used without waiting for it", async () => {
     const loop = { space: { entrypoint: ENTRYPOINT_VERSION }, runtime: { kind: "podman" as const, bin: "podman" } };
     let asked = 0;
     let release: (v: unknown) => void = () => {};
