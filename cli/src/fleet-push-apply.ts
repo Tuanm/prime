@@ -297,7 +297,10 @@ export class PushEngine {
     await this.ensureRecovered();
     if (!this.env.isPrimary()) return this.reply(call, args, { status: "refused", code: "not-primary" });
     // A space that does not say `push1` applies nothing, whoever wrote the job into its inbox.
-    if (this.env.offered && !this.env.offered()) return this.reply(call, args, { status: "refused", code: "push-unavailable" });
+    // (Only a job that starts something is refused for it: the `status` or `abort` of a push that is already in flight is answered, so that a space that stops
+    // offering push meanwhile does not turn a push that goes on, and will publish, into a refusal the caller takes as final.)
+    const starts = args.op === "hello" || args.op === "plan" || args.op === "prefetch" || args.op === "apply";
+    if (starts && this.env.offered && !this.env.offered()) return this.reply(call, args, { status: "refused", code: "push-unavailable" });
     switch (args.op) {
       case "hello":
         return this.hello(call, args);
@@ -925,7 +928,7 @@ export class PushEngine {
     // would put an older file over a newer one). This one asks again once the other is settled.
     if (listJournals(gitDir).journals.some((j) => j.phase === "written" && j.pushId !== s.pushId)) {
       this.purgeStaging(s.pushId);
-      return fail("retry", "head-moved", { retryAfterMs: 3000 });
+      return fail("retry", "push-waiting", { retryAfterMs: 3000 });
     }
     s.phase = "checking";
     // The head may have moved while chunks came down: the member catches up again before it looks at the files (the pull takes the apply lock itself).

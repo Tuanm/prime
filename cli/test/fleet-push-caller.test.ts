@@ -74,6 +74,14 @@ describe("a file", () => {
     expect(w.read("docs/b.txt")).toBe("B\n");
   });
 
+  test("a destination written with backslashes on Windows is the same path with slashes", async () => {
+    if (process.platform !== "win32") return;
+    const { w, c } = await setup();
+    const dir = c.src("bs", { "a.txt": "A\n" });
+    await pushToFleet(c.deps, { src: join(dir, "a.txt"), dest: "docs\\deep\\renamed.txt" });
+    expect(w.read("docs/deep/renamed.txt")).toBe("A\n");
+  });
+
   test("pushed again unchanged, nothing is sent and nothing is published", async () => {
     const { w, c } = await setup();
     const dir = c.src("same", { "a.txt": "A\n" });

@@ -458,7 +458,11 @@ export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
             tool: new PushTool({
               roots: push.roots,
               cwd: process.cwd(),
-              open: (fleet, io) => openPushDeps(ctx, fleet, { ...io, allowSecret: false }),
+              // A device that is the fleet itself (reached with the fleet's own token) is used as it is; a member of the fleet's callers is resolved as the caller.
+              open: (fleet, io) => {
+                const buddy = [...targets.values()].find((t) => t.fleetBuddy === true && t.deviceId === fleet);
+                return openPushDeps(ctx, fleet, { ...io, allowSecret: false }, buddy);
+              },
               note,
               progress: (token, p) => server.notify?.({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: token, ...p } }),
             }),

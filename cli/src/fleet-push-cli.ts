@@ -190,6 +190,8 @@ export async function fleetsPush(ctx: Ctx): Promise<void> {
     if (p.length > 3 || str(ctx.parsed, "resume") !== undefined || str(ctx.parsed, "abort") !== undefined) throw new UsageError("--clear is used alone: prime fleets push <fleet-id> --clear <pushId> [--space <name>] [--discard]");
     return fleetsPushClear(ctx);
   }
+  if (str(ctx.parsed, "resume") !== undefined && str(ctx.parsed, "abort") !== undefined) throw new UsageError("--resume and --abort do not go together", usage);
+  if (str(ctx.parsed, "resume") !== undefined && bool(ctx.parsed, "dry-run")) throw new UsageError("--dry-run does not go with --resume: a push that is carried on is carried on", usage);
   if (bool(ctx.parsed, "discard")) throw new UsageError("--discard goes with --clear", usage);
   const fleet = p[2] ?? "";
   if (!FLEET_ID_RE.test(fleet)) throw new UsageError(fleet === "" ? "missing <fleet>" : `invalid fleet id "${fleet}"`, usage);

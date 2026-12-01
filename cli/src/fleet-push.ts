@@ -425,6 +425,8 @@ export class PushRun {
 
   /** `dest` and the entry name for a source, as `cp` would map them (design §2.6). */
   private destination(srcKind: "file" | "dir", typed: string, srcBase: string): { dest: string; entry: string | null; alt?: { dest: string } } {
+    // A person on Windows writes the destination as the system does: `site\img` is `site/img` (a backslash is never part of a name on the fleet).
+    if (process.platform === "win32") typed = typed.replace(/\\/g, "/");
     const slash = typed.endsWith("/");
     let d = typed.replace(/^(\.\/)+/, "").replace(/^\/+/, "").replace(/\/+$/, "");
     if (d === ".") d = "";
@@ -1260,7 +1262,10 @@ export class PushRun {
           continue;
         }
         case "retry": {
-          if (++resends > 8) throw new PushError(r.code ?? "retry", `${r.member} could not finish the push (${r.code ?? "retry"})`, "Run the push again.");
+          if (++resends > 8) {
+            const d = describeRefusal(r.code ?? "retry", r.body, r.member, this.deps.fleet);
+            throw new PushError(r.code ?? "retry", r.code === "push-waiting" ? d.message : `${r.member} could not finish the push (${r.code ?? "retry"})`, d.hint ?? "Run the push again.");
+          }
           await this.sleep(r.retryAfterMs ?? 2000);
           r = await this.exchange("apply", { doc: current });
           continue;

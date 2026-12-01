@@ -375,6 +375,11 @@ const PODMAN_INFO_TTL_MS = 10 * 60_000;
 const podmanSeen = new WeakMap<object, { at: number; info: unknown }>();
 const podmanAsking = new WeakMap<object, Promise<void>>();
 
+/** What podman last said about its uid map for this space (none yet: undefined). */
+export function lastPodmanInfo(loop: { space: object }): unknown {
+  return podmanSeen.get(loop.space)?.info;
+}
+
 /**
  * Ask podman what its uid map is, without holding anything up: one question at a time per space, never more than once in ten minutes, and the answer
  * that is already there is used while a new one is on its way. The first caller can wait for it (`await`); the heartbeat never has to.
@@ -387,7 +392,8 @@ export function warmPushCaps(loop: { space: object; runtime?: RuntimeInfo | unde
   if (running) return running;
   const p = ask()
     .then((info) => void podmanSeen.set(loop.space, { at: Date.now(), info }))
-    .catch(() => void podmanSeen.set(loop.space, { at: Date.now(), info: undefined }))
+    // A question that fails does not black out push: the last good answer stays (and is asked again after the TTL, not at once).
+    .catch(() => void podmanSeen.set(loop.space, { at: Date.now(), info: seen?.info }))
     .finally(() => void podmanAsking.delete(loop.space));
   podmanAsking.set(loop.space, p);
   // A stale answer is used meanwhile.

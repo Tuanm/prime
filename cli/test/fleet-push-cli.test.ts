@@ -76,6 +76,12 @@ describe("prime fleets push", () => {
     expect(bad.err).toContain('invalid push id "nope"');
   });
 
+  test("options that do not go together are refused", async () => {
+    const id = "A".repeat(22);
+    expect((await prime(["fleets", "push", "acme", "--resume", id, "--abort", id])).err).toContain("--resume and --abort do not go together");
+    expect((await prime(["fleets", "push", "acme", "--resume", id, "--dry-run"])).err).toContain("--dry-run does not go with --resume");
+  });
+
   test("with --json an error carries its code, next to the message and the exit code", async () => {
     const r = await prime(["fleets", "push", "acme", "nope", "x", "--json"]);
     expect(r.code).toBe(1);

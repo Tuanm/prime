@@ -103,6 +103,8 @@ export function describeRefusal(code: string, body: Record<string, unknown>, mem
       return { message: `${member} could not read the push's documents` };
     case "internal":
       return { message: `${member} failed to apply the push` };
+    case "push-waiting":
+      return { message: `${member} has another push written that waits to be published, so this one waits`, hint: `If it stays so, ${member} is holding that push: prime fleets status ${fleet}` };
     case "ledger-unknown":
     case "ignore-unavailable":
     case "download-failed":
