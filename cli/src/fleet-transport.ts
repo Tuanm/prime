@@ -233,8 +233,12 @@ export class SnapshotTooBigError extends PublishError {
   readonly outcome = "too-big" as const;
   constructor(
     message: string,
-    /** The size that was refused and the most that is taken, when they are known. */
-    readonly sizes?: { bytes: number; limit: number },
+    /**
+     * The size that was refused and the most that is taken, when they are known. `top` is where the bytes are (the
+     * directories that hold most of them), `whole` says whether it is the whole tree or only the change, `early` that it was refused on the size read from
+     * the object store before any pack was built.
+     */
+    readonly sizes?: { bytes: number; limit: number; top?: Array<{ path: string; bytes: number }>; whole?: boolean; early?: true },
   ) {
     super(message);
     this.name = "SnapshotTooBigError";

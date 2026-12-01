@@ -18,7 +18,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { applyFetched, fetchAhead, type HeadHint, type MemberPaths, type Position } from "./fleet-agent";
-import { hasCommit, preserveLocalChange, readApplySidecar, snapshot, withApplyLock, workTreeMatchesApply } from "./fleet-sync";
+import { hasCommit, preserveLocalChange, type MovedAside, readApplySidecar, snapshot, withApplyLock, workTreeMatchesApply } from "./fleet-sync";
 import { reportApplied, type FleetCredentials, type FleetHead } from "./fleet-transport";
 
 /** `lazy` fetches ahead and applies on demand; `mirror` applies after every fetch. */
@@ -124,7 +124,7 @@ async function workTreeHolds(gitDir: string, commit: string | null): Promise<boo
 export interface ApplyReport {
   applied: Position;
   /** Paths of the replica's own that were moved aside, and where. */
-  kept?: { moved: number; to: string };
+  kept?: MovedAside;
 }
 
 /**

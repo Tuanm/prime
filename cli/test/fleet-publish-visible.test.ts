@@ -1,0 +1,382 @@
+// A publish that cannot go through is seen: the size is read before the packs are built, the refusal names where the bytes are,
+// a tree near the cap is said once, and the agent's record of it is what `prime fleets status` reads.
+import { randomBytes } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+import { loadOrCreateKeyPair, publish, type MemberPaths } from "../src/fleet-agent";
+import { notePublishFailure, notePublished, noteNoLongerPrimary, noteKept, type SpaceLoop } from "../src/fleet-daemon";
+import { preserveLocalChange, snapshot } from "../src/fleet-sync";
+import { forgetIncarnationAnswers } from "../src/fleet-trust";
+import { CHUNKS_CAP, PublishFencedError, PublishPostponed, SnapshotTooBigError } from "../src/fleet-transport";
+import { FAILING_ROUNDS, readPublishNotes, recordHeadroom, recordPublishFailure } from "../src/fleet-publish-notes";
+import { FakeGateway, credsFor, useFakeGateway } from "./fleet-fake-gateway";
+import { finish as finishReplicaWorld, space, world as replicaWorld } from "./helpers/fleet-replica-world";
+import { applyTestTimeout } from "./setup";
+
+applyTestTimeout();
+
+const KB = 1024;
+const roots: string[] = [];
+const logged: string[] = [];
+let write: typeof process.stderr.write;
+beforeEach(() => {
+  logged.length = 0;
+  write = process.stderr.write;
+  process.stderr.write = ((t: string) => void logged.push(String(t))) as never;
+});
+afterEach(() => {
+  process.stderr.write = write;
+  (globalThis as { __restoreFetch?: () => void }).__restoreFetch?.();
+  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+});
+
+interface World {
+  gateway: FakeGateway;
+  primary: MemberPaths;
+  work: string;
+}
+
+function put(work: string, rel: string, bytes: number): void {
+  const file = join(work, rel);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, randomBytes(bytes));
+}
+
+// A gateway that takes `cap` bytes for a pack in pieces, and a tree of incompressible files laid out as given.
+function world(cap: number, files: Array<[string, number]>): World {
+  forgetIncarnationAnswers();
+  const root = mkdtempSync(join(tmpdir(), "fleet-visible-"));
+  roots.push(root);
+  const gateway = new FakeGateway();
+  gateway.snapshotLimit = 600 * KB;
+  gateway.advertiseLimit = true;
+  gateway.chunkLimit = 48 * KB;
+  gateway.chunkedLimit = cap;
+  gateway.fleetCaps = [CHUNKS_CAP];
+  useFakeGateway(gateway);
+  const work = join(root, "primary");
+  mkdirSync(work, { recursive: true });
+  for (const [rel, bytes] of files) put(work, rel, bytes);
+  const primary: MemberPaths = { work, gitDir: join(root, "p-meta"), keyFile: join(root, "p.key") };
+  gateway.seed("primary-device", loadOrCreateKeyPair(primary.keyFile).publicKey);
+  return { gateway, primary, work };
+}
+
+describe("a tree that is too big", () => {
+  test("★ is refused with the largest directories named and the way out said, and not sealed again while it has not shrunk", async () => {
+    // 1.2 MB of build output and a small file, against a cap of 400 KB: well past it.
+    const w = world(400 * KB, [
+      ["notes.md", 2 * KB],
+      ["tools/app-a/out/debug/a.rlib", 700 * KB],
+      ["tools/app-a/out/debug/b.rlib", 500 * KB],
+    ]);
+    const err = (await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch((e: unknown) => e)) as SnapshotTooBigError;
+    expect(err).toBeInstanceOf(SnapshotTooBigError);
+    expect(err.message).toContain("the work tree is too big to publish");
+    expect(err.message).toContain("Largest in the tree (stored size): tools/app-a/out");
+    expect(err.message).toContain("a .gitignore alone does not drop what the fleet already holds");
+    expect(err.sizes!.limit).toBe(400 * KB);
+    expect(err.sizes!.bytes).toBeGreaterThan(1100 * KB);
+    expect(err.sizes!.top![0]!.path).toBe("tools/app-a/out");
+    expect(err.sizes!.whole).toBe(true);
+    // The first refusal is by the sealed pack: the figure the gateway holds the member to.
+    expect(err.sizes!.early).toBeUndefined();
+    // The next round, with the tree as it was, is refused on the figures that refusal taught: no pack is built or sealed.
+    const again = (await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch((e: unknown) => e)) as SnapshotTooBigError;
+    expect(again.sizes!.early).toBe(true);
+    expect(again.sizes!.top![0]!.path).toBe("tools/app-a/out");
+    expect(w.gateway.payloads.size).toBe(0);
+    expect(w.gateway.head).toBeNull();
+  });
+
+  test("★ a tree that has shrunk is built and sealed again, and goes through when its pack fits", async () => {
+    const w = world(400 * KB, [
+      ["notes.md", 2 * KB],
+      ["out/a.rlib", 700 * KB],
+      ["out/b.rlib", 500 * KB],
+    ]);
+    await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch(() => undefined);
+    const early = (await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch((e: unknown) => e)) as SnapshotTooBigError;
+    expect(early.sizes!.early).toBe(true);
+    // The big directory goes out of the work tree.
+    rmSync(join(w.work, "out"), { recursive: true });
+    const done = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    expect(done.seq).toBe(1);
+    expect(w.gateway.head!.seq).toBe(1);
+  });
+
+  test("★ the store's figure is never trusted alone: a tree of near-duplicate files whose figure is far above its pack is published", async () => {
+    // 40 files that differ in their first bytes: stored one by one they weigh 40 times a file, and the pack deltas them to about one.
+    const w = world(400 * KB, []);
+    const body = randomBytes(60 * KB);
+    for (let i = 0; i < 40; i++) {
+      const copy = Buffer.from(body);
+      copy.writeUInt32BE(i, 0);
+      mkdirSync(join(w.work, "copies"), { recursive: true });
+      writeFileSync(join(w.work, "copies", "f" + i + ".bin"), copy);
+    }
+    const done = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    expect(done.seq).toBe(1);
+    expect(done.bytes).toBeLessThan(400 * KB);
+  });
+
+  test("★ a tree a little past the cap is measured by its pack, and the refusal still names the directories", async () => {
+    // About 1.1 times the cap: not clearly past it by the size read from the store, so the sealed pack decides.
+    const w = world(430 * KB, [
+      ["src/main.rs", 10 * KB],
+      ["cache/a.bin", 240 * KB],
+      ["cache/b.bin", 240 * KB],
+    ]);
+    const err = (await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch((e: unknown) => e)) as SnapshotTooBigError;
+    expect(err).toBeInstanceOf(SnapshotTooBigError);
+    expect(err.sizes!.top!.map((d) => d.path)).toContain("cache");
+    expect(err.sizes!.early).toBeUndefined();
+    expect(w.gateway.payloads.size).toBe(0);
+  });
+
+  test("★ the agent keeps it as a blocked publish and logs it once: the record has the reason, since, sizes, cap, hint and where the bytes are", async () => {
+    const w = world(400 * KB, [["out/debug/app", 450 * KB], ["out/debug/lib", 450 * KB], ["a.txt", 1 * KB]]);
+    const err = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1).catch((e: unknown) => e);
+    const loop = { name: "s1", primary: true, publishTried: true, paths: w.primary } as unknown as SpaceLoop;
+    notePublishFailure(loop, err);
+    notePublishFailure(loop, err);
+    notePublishFailure(loop, err);
+    const blocked = readPublishNotes(w.primary.keyFile).blocked!;
+    expect(blocked).toMatchObject({ reason: "too-big", rounds: 3, cap: 400 * KB });
+    expect(blocked.bytes).toBeGreaterThan(800 * KB);
+    expect(blocked.top![0]!.path).toBe("out/debug");
+    expect(blocked.hint).toContain("prime fleets secrets");
+    // Said once, with the lease and the unpublished changes: three failed rounds are one cause.
+    const said = logged.join("");
+    expect(said.match(/PUBLISH BLOCKED/g)).toHaveLength(1);
+    expect(said).toContain("space s1: PUBLISH BLOCKED since ");
+    expect(said).toContain("largest in the tree (stored size): out/debug ");
+    expect(said).toContain("keeps the lease and holds unpublished changes since");
+    // A later publish that goes through clears it, and says so.
+    notePublished(loop);
+    expect(readPublishNotes(w.primary.keyFile).blocked).toBeUndefined();
+    expect(logged.join("")).toContain("publishing again; it was blocked since");
+  });
+
+  test("a change that is too big is refused as a change, and says so", async () => {
+    const w = world(400 * KB, [["a.txt", 1 * KB]]);
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    put(w.work, "cache/big.bin", 900 * KB);
+    const head = w.gateway.head!;
+    expect(head.seq).toBe(1);
+    const err = (await publish(credsFor("primary-device"), "acme", w.primary, first.commit, 1, 1, first.roster, { sinceWhole: first.sinceWhole }).catch((e: unknown) => e)) as SnapshotTooBigError;
+    expect(err).toBeInstanceOf(SnapshotTooBigError);
+    expect(err.sizes!.whole).toBe(false);
+    expect(err.sizes!.top![0]!.path).toBe("cache/big.bin");
+  });
+});
+
+describe("a publish that fails for another reason", () => {
+  const loopOf = (w: World): SpaceLoop => ({ name: "s1", primary: true, publishTried: true, paths: w.primary }) as unknown as SpaceLoop;
+
+  test("★ is blocked after a few rounds in a row, not at the first (a hiccup), and a postponed or fenced publish is not a failure at all", () => {
+    const w = world(400 * KB, []);
+    const loop = loopOf(w);
+    notePublishFailure(loop, new PublishPostponed("the head's manifest could not be read"));
+    notePublishFailure(loop, new PublishFencedError("the fleet head moved while publishing"));
+    loop.publishFailedSince = Date.now() - 5 * 60_000;
+    const began = loop.publishFailedSince;
+    for (let i = 0; i < FAILING_ROUNDS - 1; i++) notePublishFailure(loop, new Error("the gateway answered 500"));
+    expect(readPublishNotes(w.primary.keyFile).blocked).toBeUndefined();
+    expect(logged.join("")).not.toContain("PUBLISH BLOCKED");
+    notePublishFailure(loop, new Error("the gateway answered 500"));
+    expect(readPublishNotes(w.primary.keyFile).blocked).toMatchObject({ reason: "failing", rounds: FAILING_ROUNDS, since: began, message: "the gateway answered 500" });
+    expect(logged.join("")).toContain("PUBLISH BLOCKED");
+    // The same cause again is not said again.
+    logged.length = 0;
+    notePublishFailure(loop, new Error("the gateway answered 500"));
+    expect(logged.join("")).toBe("");
+    // A round that went through resets the count.
+    notePublished(loop);
+    notePublishFailure(loop, new Error("the gateway answered 500"));
+    expect(readPublishNotes(w.primary.keyFile).blocked).toBeUndefined();
+  });
+
+  test("a failure of a round that did not get as far as the tree is not a publish failure, and a replica has none", () => {
+    const w = world(400 * KB, []);
+    const loop = loopOf(w);
+    loop.publishTried = false;
+    for (let i = 0; i < 5; i++) notePublishFailure(loop, new Error("the network is down"));
+    expect(readPublishNotes(w.primary.keyFile).blocked).toBeUndefined();
+    loop.publishTried = true;
+    loop.primary = false;
+    for (let i = 0; i < 5; i++) notePublishFailure(loop, new Error("x"));
+    expect(readPublishNotes(w.primary.keyFile).blocked).toBeUndefined();
+  });
+
+  test("★ a primary that lost the lease with a block says what is still only in its work tree, and the block goes", () => {
+    const w = world(400 * KB, []);
+    const loop = loopOf(w);
+    notePublishFailure(loop, new SnapshotTooBigError("this snapshot is 9 MB, and the gateway takes at most 1 MB for one", { bytes: 9 << 20, limit: 1 << 20 }));
+    logged.length = 0;
+    noteNoLongerPrimary(loop);
+    expect(readPublishNotes(w.primary.keyFile).blocked).toBeUndefined();
+    expect(logged.join("")).toContain("no longer the primary");
+    expect(logged.join("")).toContain("local-change-*");
+  });
+});
+
+describe("a tree near the cap", () => {
+  test("★ a whole tree that is sealed says how big it is and where, the agent warns once at 80%, and the changes after it are projected", async () => {
+    // A whole tree of about 90% of the cap goes through, and is said to be near it.
+    const w = world(560 * KB, [["a/one.bin", 250 * KB], ["a/two.bin", 250 * KB]]);
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    expect(first.full).toBe(true);
+    expect(first.treeSize!.cap).toBe(560 * KB);
+    expect(first.treeSize!.bytes).toBe(first.bytes);
+    expect(first.treeSize!.projected).toBeUndefined();
+    expect(first.treeSize!.top[0]!.path).toBe("a");
+    const lines = recordHeadroom(w.primary.keyFile, first.treeSize!);
+    expect(lines.join("\n")).toContain("TREE NEAR THE CAP: the whole tree is");
+    expect(readPublishNotes(w.primary.keyFile).headroom).toMatchObject({ level: "near", cap: 560 * KB });
+    expect(recordHeadroom(w.primary.keyFile, first.treeSize!)).toEqual([]);
+    // A change after it is published as a change, and the tree is then projected: the whole tree's size and what the changes cost.
+    put(w.work, "note.txt", 20 * KB);
+    const second = await publish(credsFor("primary-device"), "acme", w.primary, first.commit, 1, 1, first.roster, { sinceWhole: first.sinceWhole });
+    expect(second.full).toBe(false);
+    expect(second.treeSize!.projected).toBe(true);
+    expect(second.treeSize!.bytes).toBeGreaterThanOrEqual(first.bytes + 20 * KB);
+    expect(second.treeSize!.bytes).toBeLessThan(first.bytes + 30 * KB);
+    // Said as a projection when it first crosses, and the directories of an earlier look are kept (a look is not repeated every round).
+    expect(recordHeadroom(w.primary.keyFile, second.treeSize!)).toEqual([]);
+    expect(readPublishNotes(w.primary.keyFile).headroom).toMatchObject({ level: "near", projected: true });
+    expect(readPublishNotes(w.primary.keyFile).headroom!.top[0]!.path).toBe("a");
+  });
+
+  test("★ a projection past the cap says so as a projection, once", () => {
+    const w = world(560 * KB, []);
+    const lines = recordHeadroom(w.primary.keyFile, { bytes: 600 * KB, cap: 560 * KB, top: [], projected: true });
+    expect(lines.join("\n")).toContain("TREE PAST THE CAP (projected): projected from the last whole tree and what the changes since cost");
+    expect(lines.join("\n")).toContain("will be refused and publishing will stop");
+    expect(recordHeadroom(w.primary.keyFile, { bytes: 610 * KB, cap: 560 * KB, top: [], projected: true })).toEqual([]);
+  });
+
+  test("a tree well under the cap is not said", async () => {
+    const w = world(4000 * KB, [["a.bin", 100 * KB]]);
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    expect(recordHeadroom(w.primary.keyFile, first.treeSize!)).toEqual([]);
+    expect(readPublishNotes(w.primary.keyFile).headroom).toBeUndefined();
+  });
+});
+
+describe("files moved aside", () => {
+  test("★ a promotion or a sync that moves local-only files logs the folder, the count and the size, and keeps it for the status", () => {
+    const w = world(400 * KB, []);
+    const loop = { name: "s1", primary: false, paths: w.primary } as unknown as SpaceLoop;
+    noteKept(loop, { moved: 3, to: "/srv/local-change-x", bytes: 5 * KB, sample: ["a.txt", "b/c.txt"] }, "promotion");
+    const said = logged.join("");
+    expect(said).toContain("space s1: MOVED ASIDE 3 locally changed paths (5 KiB) to /srv/local-change-x");
+    expect(said).toContain("this member was promoted to primary");
+    expect(readPublishNotes(w.primary.keyFile).kept).toMatchObject([{ how: "promotion", to: "/srv/local-change-x", moved: 3, bytes: 5 * KB, sample: ["a.txt", "b/c.txt"] }]);
+  });
+
+  test("★ the move itself reports how many paths and bytes it moved and the first few names, and the files are where it says", async () => {
+    const w = world(400 * KB, [["fleet.txt", 1 * KB]]);
+    const base = await snapshot({ work: w.work, gitDir: w.primary.gitDir, treeOnly: true });
+    for (let i = 0; i < 10; i++) put(w.work, "mine/f" + i + ".bin", 2 * KB);
+    writeFileSync(join(w.work, "fleet.txt"), "edited here");
+    const moved = await preserveLocalChange(w.work, w.primary.gitDir, base.tree, { base: base.commit });
+    expect(moved.moved).toBe(11);
+    expect(moved.bytes).toBe(10 * 2 * KB + "edited here".length);
+    expect(moved.sample).toHaveLength(8);
+    expect(moved.sample).toContain("fleet.txt");
+    expect(existsSync(join(moved.to, "mine", "f3.bin"))).toBe(true);
+    expect(existsSync(join(w.work, "mine", "f3.bin"))).toBe(false);
+    rmSync(moved.to, { recursive: true, force: true });
+  });
+});
+
+describe("a round of a primary", () => {
+  test("★ a tree that is back to what the fleet holds clears the block: nothing is unpublished any more", async () => {
+    const w = await replicaWorld();
+    try {
+      const s = await space(w, "r1");
+      w.gateway.primary = "r1";
+      s.loop.primary = true;
+      s.loop.dirty = true;
+      s.loop.lastBootstrap = Date.now();
+      writeFileSync(join(s.paths.work, "made.txt"), "by the primary\n");
+      await s.round();
+      expect(s.said).toContain("published 1");
+      // A block is on record (the tree had grown past the cap), and then the tree is what the fleet holds again.
+      recordPublishFailure(s.paths.keyFile, { reason: "too-big", message: "this snapshot is 9 MB, and the gateway takes at most 1 MB for one", bytes: 9 << 20, cap: 1 << 20 });
+      expect(readPublishNotes(s.paths.keyFile).blocked).toBeDefined();
+      s.loop.dirty = true;
+      s.loop.lastBootstrap = Date.now();
+      await s.round();
+      expect(readPublishNotes(s.paths.keyFile).blocked).toBeUndefined();
+      expect(logged.join("")).toContain("publishing again; it was blocked since");
+    } finally {
+      finishReplicaWorld(w);
+    }
+  }, 30_000);
+
+  test("★ a round that fails to publish a tree past the cap is recorded as the agent's loop records it, and a publish that goes through ends it", async () => {
+    const w = await replicaWorld();
+    try {
+      const s = await space(w, "r1");
+      w.gateway.primary = "r1";
+      w.gateway.snapshotLimit = 600 * KB;
+      w.gateway.advertiseLimit = true;
+      w.gateway.chunkLimit = 48 * KB;
+      w.gateway.chunkedLimit = 300 * KB;
+      w.gateway.fleetCaps = [CHUNKS_CAP];
+      s.loop.primary = true;
+      s.loop.dirty = true;
+      s.loop.lastBootstrap = Date.now();
+      rmSync(join(s.paths.work, "never"), { force: true });
+      put(s.paths.work, "cache/big.bin", 900 * KB);
+      s.loop.publishTried = false;
+      const err = await s.round().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(SnapshotTooBigError);
+      expect(s.loop.publishTried).toBe(true);
+      notePublishFailure(s.loop, err);
+      const blocked = readPublishNotes(s.paths.keyFile).blocked!;
+      expect(blocked).toMatchObject({ reason: "too-big", cap: 300 * KB, whole: true });
+      expect(blocked.top![0]!.path).toBe("cache/big.bin");
+      expect(logged.join("")).toContain("PUBLISH BLOCKED");
+      // The directory goes; the next round publishes and the record goes with it.
+      rmSync(join(s.paths.work, "cache"), { recursive: true });
+      s.loop.dirty = true;
+      s.loop.lastBootstrap = Date.now();
+      await s.round();
+      expect(s.said.some((t) => t.startsWith("published"))).toBe(true);
+      expect(readPublishNotes(s.paths.keyFile).blocked).toBeUndefined();
+    } finally {
+      finishReplicaWorld(w);
+    }
+  }, 30_000);
+});
+
+describe("a work tree that holds only what is ignored", () => {
+  // The guard that keeps an empty snapshot from being published over a fleet that holds files: a mount that is missing, with only
+  // an ignored file (a `.DS_Store`, a log) left in its place, is not a work tree that was emptied on purpose.
+  for (const [left, rule] of [["debug.log", "*.log"], [".DS_Store", ".DS_Store"]] as const) {
+    test("★ a tree with only an ignored " + left + " left is refused, not published as empty", async () => {
+      const w = world(400 * KB, [["src/a.txt", 100]]);
+      writeFileSync(join(w.work, ".gitignore"), rule + "\n");
+      const base = await snapshot({ work: w.work, gitDir: w.primary.gitDir, treeOnly: true });
+      rmSync(join(w.work, "src"), { recursive: true });
+      rmSync(join(w.work, ".gitignore"));
+      // The rule is in the store's own exclude file (as a user's global ignore file is), so it outlives the work tree's `.gitignore`.
+      mkdirSync(join(w.primary.gitDir, "info"), { recursive: true });
+      writeFileSync(join(w.primary.gitDir, "info", "exclude"), rule + "\n");
+      writeFileSync(join(w.work, left), "x");
+      await expect(snapshot({ work: w.work, gitDir: w.primary.gitDir, base: base.commit, treeOnly: true })).rejects.toThrow("the snapshot produced an empty tree; nothing was added");
+    });
+  }
+
+  test("a tree that is really empty is still an empty snapshot (a fresh fleet has nothing to publish)", async () => {
+    const w = world(400 * KB, []);
+    const snap = await snapshot({ work: w.work, gitDir: w.primary.gitDir, treeOnly: true });
+    expect(snap.tree).toBe("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+  });
+});

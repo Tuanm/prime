@@ -1156,7 +1156,8 @@ leases, per-member revocation, and a name to look at when something went wrong.
 | the name a fleet wants is a device's | refused: a fleet is reached under its own name, so the two must not collide |
 | two spaces would share a name | the second is refused when it asks to join, and told to pass `--name`; names are compared without case |
 | a member comes back with a new key | the fleet takes it only on proof that the member holds the old one (the agent makes it after `prime fleets rotate-key`), or when the operator or the owner approves it: without the proof (the old key is lost, the member is an older build) the member is told that its new key waits, and it takes no place until it is decided. The fleet then seals the next snapshot for the new key |
-| a replica's work tree was edited locally | the paths that differ from what the fleet gave it - and only those; ignored files and nested repositories are not touched - are moved aside into `local-change-<time>` beside the work tree when the replica is next brought up to date (a promotion, `prime fleets sync`, or every head in `mirror` mode): a replica that cannot catch up is a fleet that cannot promote it |
+| a replica's work tree was edited locally | the paths that differ from what the fleet gave it - and only those; ignored files and nested repositories are not touched - are moved aside into `local-change-<time>` beside the work tree when the replica is next brought up to date (a promotion, `prime fleets sync`, or every head in `mirror` mode): a replica that cannot catch up is a fleet that cannot promote it. The move is said loudly in the agent's log (`MOVED ASIDE ...`, with the folder, the count, the size and the first names) or on standard error for `prime fleets sync`, and kept as a `movedAside` note that `prime fleets status` lists, so the files can be found |
+| the primary's publish does not go through (the tree is over the cap, or it fails every round) | it keeps the lease (letting go would hand the fleet to a member that does not have its changes), says so once per cause in the agent's log, and records a `publishBlocked` note that `prime fleets status` shows first: see [When the work tree is too big](#when-the-work-tree-is-too-big) |
 | a replica is stuck behind a snapshot that links to the wrong manifest | it says so ("snapshot N is built on snapshot N-1 but links to the manifest of snapshot M") each round and waits for a whole tree: `prime fleets sync <fleet> --space <name> --full` on the primary publishes one now, and the replica takes it on its next round without being touched |
 | no member can be promoted | every member is behind the head (each one was edited and could not sync); the move above is what lets them catch up again |
 
@@ -1349,7 +1350,7 @@ says; it now means twenty dollars.
 | members per fleet | 32 |
 | invite lifetime | ten minutes by default, one hour at most |
 | lease | forty-five seconds unless the fleet has its own (`prime fleets set <fleet-id> --lease 90s`), renewed every third of it (two storage rows a renewal) |
-| snapshot | a thin delta pack per head; a whole tree when the changes since the last have cost as much as it and after at most 56 snapshots, and when the members change; one upload is at most 32 MiB, whole snapshot or change pack (the Worker holds a body about three times over while it hashes and stores it, in 128 MB; the member is told the limit and says so before it uploads anything, and the gateway answers 413 with the size too). When the gateway takes packs in pieces and every member can read them (`chunks` among the capabilities its members tell the gateway), a pack that does not fit in one request is cut into pieces of at most 8 MiB, stored under their own hashes four at a time, and named in the manifest (`chunks`, and `delta.chunks` for the change beside a whole tree); the seal still binds the hash of the whole sealed pack, so a replica joins the pieces (each checked against its hash and size as it arrives) and checks the result against that, and a piece the gateway swapped or reordered is refused. A whole pack may then be up to what the gateway says (512 MiB by default). Without that, or above it, a work tree whose whole tree is bigger than that stops the fleet at its next whole tree - at the latest every 57th snapshot, and whenever the members change - and nothing more is published until the tree is smaller, so keep what is not the work's out of it with `.gitignore`; the members keep what they have |
+| snapshot | a thin delta pack per head; a whole tree when the changes since the last have cost as much as it and after at most 56 snapshots, and when the members change; one upload is at most 32 MiB, whole snapshot or change pack (the Worker holds a body about three times over while it hashes and stores it, in 128 MB; the member is told the limit and says so before it uploads anything, and the gateway answers 413 with the size too). When the gateway takes packs in pieces and every member can read them (`chunks` among the capabilities its members tell the gateway), a pack that does not fit in one request is cut into pieces of at most 8 MiB, stored under their own hashes four at a time, and named in the manifest (`chunks`, and `delta.chunks` for the change beside a whole tree); the seal still binds the hash of the whole sealed pack, so a replica joins the pieces (each checked against its hash and size as it arrives) and checks the result against that, and a piece the gateway swapped or reordered is refused. A whole pack may then be up to what the gateway says (512 MiB by default). Without that, or above it, a work tree whose whole tree is bigger than that stops the fleet at its next whole tree - at the latest every 57th snapshot, and whenever the members change - and nothing more is published until the tree is smaller, so keep what is not the work's out of it with `.gitignore` (`prime fleets status` shows the block and the largest directories: [When the work tree is too big](#when-the-work-tree-is-too-big)); the members keep what they have |
 | snapshots kept | the last 64 |
 | a member's object store | collected the first time it passes 32 MB or `PRIME_FLEET_CACHE_MB` (512 by default), and again after it has grown by 64 MB or by half of what the last collection left; it keeps the snapshot the work tree holds, the newest fetched and what its indexes name, so a work tree bigger than the cap leaves it over the cap |
 | `PRIME_FLEET_REPLICA` | `lazy` (the default: fetch ahead, apply when needed) or `mirror` (apply every snapshot as it is fetched) |
@@ -1394,6 +1395,78 @@ not send it, or a runtime that cannot stream) is read whole into one buffer, has
 `POST /snapshot` frame (up to 32 MB), which is why a big one is better sent in pieces.
 
 **What a refused or failed upload says.** A pack upload (`POST /packs`) and a snapshot answer with a `code` besides the words, so that a member does not have to match them: `not-a-member` (403), `not-primary` (409: the member is not the primary, or its lease moved while the body was read), `too-big` (413), `empty-payload` (400), `body-mismatch` (400: the body is not the pack whose hash was named, or not as long as it said; send it again), `fleet-unreachable` (503, `retry-after`: the fleet's object could not note the upload) and `bucket-unavailable` (503, `retry-after`). `bucket-unavailable` means **retry**, not "refused": a body that breaks off on the way (the connection dropped, a member that stopped) is likely to land on it rather than on `body-mismatch`. A 5xx with no `code` is not the gateway's own answer (the platform's: Cloudflare's page, error 1102), and is not to be retried as one.
+
+## When the work tree is too big
+
+The primary publishes its work tree, and the gateway takes a pack of at most `chunkedLimit` (512 MiB by default; 32 MiB where the members
+cannot read pieces). That is the *stored* size (zlib or delta, what a pack weighs), not the size on disk: a 2 GB `target/` is about 600 MB
+stored. A whole tree is published at a checkpoint (every 57th snapshot at the latest, whenever the members change), and a tree past the cap
+cannot be: the publish is refused, every round, until the tree is smaller. Nothing is lost on the machine, but nothing is published either,
+and a primary that goes on like that holds changes nobody else has.
+
+**What is seen.** A publish that fails is not silent any more:
+
+- *The log.* The agent logs each distinct cause once (`PUBLISH BLOCKED since <time>: tree 1.21 GiB stored > cap 512 MiB`, the largest
+  directories, the way out), and again after 10 minutes, then 20, and so on up to every 6 hours while it goes on. A cause is the same one when only its
+  numbers differ. A publish that fails for another reason (the gateway, the witness fork stop, a full disk) is blocked once it has
+  failed three rounds in a row, so a hiccup of the network is not. A publish that was postponed, or that lost the lease to another member, is not a failure.
+  When one goes through, the log says it was blocked since.
+- *The record.* A per-space `publishBlocked` note (beside the member's key file, `<space>.key.publish.json`) with the reason (`too-big` or
+  `failing`), `since` (the first failed round since the last good one, even when the record was written later: the member holds unpublished changes from
+  then), the last time, the rounds, the size and the cap in stored bytes, whether it was the whole tree or the change, the largest directories, and the hint. A publish
+  that goes through (or a tree that is back to what the fleet holds) clears it; a primary that loses the lease clears it too, and logs that what
+  it could not publish is still only in its work tree.
+- *`prime fleets status`* (text and `--json`: `publishBlocked`, `treeHeadroom`, `movedAside`) says it first, before the role and the keys:
+
+  ```
+  acme: active
+  PUBLISH BLOCKED since 2031-03-04T10:12:09.000Z (2 h ago): tree 1.21 GiB stored > cap 512 MiB
+    this primary holds unpublished changes since 2031-03-04T10:12:09.000Z: the fleet and its other members do not have them. It keeps the lease ...
+    largest in the tree (stored size):
+      tools/app-a/target  604 MiB
+      app-b/target    591 MiB
+    last error (212 rounds in a row, the last 3 min ago): this snapshot is 1241 MB, and the gateway takes at most 512 MB for one ...
+    to fix: move or remove the directories named from the work tree ...
+  ```
+
+  `prime fleets agent status` lists the same for each space of the machine.
+
+**A tree that was refused is not sealed again every round.** The first refusal is by the sealed pack, which is the figure the gateway
+holds the member to, and it names the largest directories (by their stored size in the object store). Afterwards the agent reads the
+store's figure for the tree each round (a listing and a batch of object headers, about 0.8 s for 60 000 files) and scales it by what that
+refusal found (the sealed pack over the store's figure: the two differ, by a lot for a tree of near-duplicate files). While the projection is
+still more than 1.1 times the cap the publish is refused there, without building or sealing a pack (`SnapshotTooBigError.sizes.early`); as soon
+as the tree shrinks enough that the projection fits, the pack is built and its size decides.
+
+**How to fix it.** A `.gitignore` alone does **not** shrink a tree: a file the snapshot already holds is never ignored, whatever the rules say
+(as for `git add -A`). So:
+
+1. Move the directories the message names out of the work tree (or delete them: build output can be rebuilt; point `CARGO_TARGET_DIR`,
+   `CARGO_HOME` and the like elsewhere), on the primary. The next publish carries their deletion, and the next whole tree is small.
+2. Put them in a `.gitignore` (`target/`, `node_modules/`, `.venv/`, `__pycache__/`, a cache directory) so they are not added again. This is
+   done first for a new work tree, before the build output is there: nothing is ignored by default.
+3. A file that was left out because it looks like a secret is a different thing: `prime fleets secrets` ([Secrets are left out](#secrets-are-left-out)).
+4. A member's replicas apply the deletions when they next apply (a lazy replica: at promotion or `prime fleets sync`).
+
+`prime fleets sync --full` does not help: it republishes the same tree.
+
+**A tree that is getting there.** When the whole tree reaches 80% of the cap, the agent warns once per crossing, in the log (`TREE NEAR THE
+CAP`) and in `status` (`treeHeadroom`). At a checkpoint the figure is the sealed whole tree's. Between checkpoints it is *projected*: the last
+whole tree plus what the changes since cost (all sealed sizes, so an upper bound: a file that changes again and again counts every time), and
+is said to be projected. A projection past the cap says the next whole tree will be refused (`TREE PAST THE CAP (projected)`). Where the bytes
+are is looked up at most every ten minutes, while the tree is near the cap. The warning is forgotten when the figure falls under 75%, so one
+that hovers at the line is not repeated, and said again at its next crossing. A `MOVED ASIDE` note is shown for seven days.
+
+**A primary that cannot publish keeps the lease.** Letting it go would let a member that has not got the primary's changes take over, and
+the work the primary holds would then be moved aside into `local-change-<time>` when the primary is next brought up to date. So the primary
+stays the primary and says plainly what it holds. (When another member does take over, the old primary is a replica: its blocked note is cleared, and the move
+aside, when it happens, is the `MOVED ASIDE` line and note above.)
+
+### When a publish does not go through
+
+The note for a reason other than size is `failing`: the last error is shown as it was. The publish is tried again every round (the wait
+between rounds grows while it fails), and the member keeps the lease meanwhile. Look at the error: a witness fork needs `prime fleets witness status`;
+a gateway that does not answer is the gateway's.
 
 ## What is left in the bucket
 
@@ -1783,7 +1856,8 @@ you already run (the released 26.11.49 included); none of the changes below need
   keeps what it has. It is reported where the primary runs: `prime fleets agent status` shows the
   failure (`this snapshot is NN MB, and the gateway takes at most 32 MB for one ...`), and the snapshot is
   tried again every round, so it goes on by itself once the tree fits. To go on, make the work tree smaller (keep build output,
-  dependencies and caches out of it with `.gitignore`) until its sealed whole tree is under the limit.
+  dependencies and caches out of it with `.gitignore`) until its sealed whole tree is under the limit; see
+  [When the work tree is too big](#when-the-work-tree-is-too-big) (`prime fleets status` shows the block and the largest directories).
   Deploy the gateway first: upgraded members are then told the limit and refuse before uploading;
   members that are not upgraded yet are refused by the gateway, with its message (it follows "the fleet
   head moved while publishing:" in what they print), and leave the checkpoint's change pack behind on

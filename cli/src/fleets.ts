@@ -76,7 +76,8 @@ import { withDirLockSync, type HeldLock } from "./dir-lock.ts";
 import { fleetAgentServiceStatus } from "./fleet-service.ts";
 import { enrolFleetSpace, readyFleetMachine } from "./spaces.ts";
 import { readRosterRefusal, refusalLines } from "./fleet-refusal.ts";
-import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, resetAgentSettings, rosterRefusals, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
+import { blockedStatusLines, headroomStatusLines, keptStatusLines, readPublishNotes, recordKept, type PublishNotes } from "./fleet-publish-notes.ts";
+import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, publishNotesOfSpaces, resetAgentSettings, rosterRefusals, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
 import { DEFAULT_GATEWAY, ENV, fleetCallExample, normalizeGateway } from "./target.ts";
 import { pinFleetOwner, pinnedFleetOwner, unpinFleetOwner } from "./fleet-reply-trust.ts";
 import { accessToken, defaultAccessRunner, type AccessRunner } from "./access-login.ts";
@@ -1353,6 +1354,7 @@ export async function fleetsAgent(ctx: Ctx): Promise<void> {
   const status = fleetAgentStatus(ctx.configPath);
   const service = fleetAgentServiceStatus(ctx.configPath);
   const refusals = rosterRefusals(ctx.configPath);
+  const blockedSpaces = publishNotesOfSpaces(ctx.configPath);
   // A space whose roster the agent did not accept lists nobody: it is said whether or not the agent runs.
   const sayRefusals = (): void => {
     for (const { space, refusal } of refusals) {
@@ -1363,6 +1365,7 @@ export async function fleetsAgent(ctx: Ctx): Promise<void> {
     printJson({
       ...status,
       ...(refusals.length > 0 ? { roster_refused: refusals.map((r) => ({ space: r.space, ...r.refusal })) } : {}),
+      ...(blockedSpaces.length > 0 ? { publish_notes: blockedSpaces.map((b) => ({ space: b.space, fleet: b.fleet, ...b.notes })) } : {}),
       service: { installed: service.installed, where: service.where, ...(service.config ? { config: service.config } : {}), ...(service.detail ? { detail: service.detail } : {}) },
     });
     return;
@@ -1393,6 +1396,7 @@ export async function fleetsAgent(ctx: Ctx): Promise<void> {
   if (status.paused) ctx.out(yellow("  paused    the fleet is paused"));
   if (status.last_action) ctx.out(dim("  last      " + status.last_action));
   if (status.last_error) ctx.out(yellow("  error     " + status.last_error));
+  for (const b of blockedSpaces) for (const line of publishNoteLines(b.notes)) ctx.out("  " + b.space + ": " + line);
   const t = status.timing;
   if (t) {
     const parts: string[] = [];
@@ -1513,10 +1517,21 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
   failOn(res.status, res.json, "could not read the fleet status");
   if (ctx.json) {
     const refused = refusedRoster(ctx, fleetId, t);
-    printJson({ fleet: fleetId, ...res.json, ...(refused ? { rosterRefused: { ...refused.refusal, space: refused.space } } : {}) });
+    const publish = publishNotesOf(ctx, fleetId, t);
+    printJson({
+      fleet: fleetId,
+      ...res.json,
+      ...(refused ? { rosterRefused: { ...refused.refusal, space: refused.space } } : {}),
+      ...(publish?.notes.blocked ? { publishBlocked: { ...publish.notes.blocked, space: publish.space } } : {}),
+      ...(publish?.notes.headroom ? { treeHeadroom: { ...publish.notes.headroom, space: publish.space } } : {}),
+      ...(publish?.notes.kept ? { movedAside: publish.notes.kept.map((k) => ({ ...k, space: publish.space })) } : {}),
+    });
     return;
   }
   ctx.out(bold(fleetId) + ": " + res.json.status);
+  // What this member's publishing has to say comes first: a primary that cannot publish holds changes nobody else has.
+  const publish = publishNotesOf(ctx, fleetId, t);
+  if (publish !== undefined) for (const line of publishNoteLines(publish.notes)) ctx.out(line);
   if (res.json.member) ctx.out(dim("role: " + res.json.member.role));
   for (const line of ownKeyLines(ctx, fleetId, t)) ctx.out(line);
   // A roster this machine's agent did not accept: said plainly, with what to do.
@@ -1536,6 +1551,26 @@ function ownKeysOfSpace(ctx: Ctx, fleetId: string, space: string): { key: string
   } catch {
     return undefined;
   }
+}
+
+/** What the agent kept of this machine's space's publishing (a block, a tree near the cap, files moved aside; see fleet-publish-notes.ts), when there is any. */
+function publishNotesOf(ctx: Ctx, fleetId: string, t: FleetTarget): { space: string; notes: PublishNotes } | undefined {
+  const space = spaceArg(ctx) ?? (t.device ? spaceOfDevice(ctx.config, t.device) : undefined);
+  if (!space) return undefined;
+  const notes = readPublishNotes(fleetKeyFile(ctx.configPath, fleetId, space));
+  return notes.blocked || notes.headroom || notes.kept ? { space, notes } : undefined;
+}
+
+/** The notes as the lines of `prime fleets status`: the block in red, the warning in yellow, the moves aside plain. */
+function publishNoteLines(notes: PublishNotes, now: number = Date.now()): string[] {
+  const out: string[] = [];
+  const color = (lines: string[], paint: (s: string) => string): void => {
+    for (const [i, line] of lines.entries()) out.push(i === 0 ? paint(line) : line);
+  };
+  if (notes.blocked) color(blockedStatusLines(notes.blocked, now), red);
+  if (notes.headroom) color(headroomStatusLines(notes.headroom, now), notes.headroom.level === "over" ? red : yellow);
+  if (notes.kept) color(keptStatusLines(notes.kept), yellow);
+  return out;
 }
 
 /** The refusal the agent kept for this machine's space of the fleet, with the keys it holds. */
@@ -1732,7 +1767,12 @@ export async function syncFleetSpace(
       if (now.tree === undefined) return;
       const local = await snapshot({ work, gitDir: paths.gitDir, base: now.base ?? null, treeOnly: true });
       if (local.tree !== now.tree) {
-        await preserveLocalChange(work, paths.gitDir, now.tree, { base: now.base ?? null });
+        const moved = await preserveLocalChange(work, paths.gitDir, now.tree, { base: now.base ?? null });
+        if (moved.moved > 0) {
+          // Said loudly, and kept where `prime fleets status` finds it.
+          const lines = recordKept(paths.keyFile, { how: "sync", to: moved.to, moved: moved.moved, bytes: moved.bytes, sample: moved.sample });
+          for (const line of lines) process.stderr.write("prime: fleet " + fleetId + ": " + spaceName + ": " + line + "\n");
+        }
       }
     });
   }

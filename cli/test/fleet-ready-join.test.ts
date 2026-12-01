@@ -13,6 +13,7 @@ import { CliError } from "../src/errors";
 import { FleetTrust, forgetRosterAnswers } from "../src/fleet-trust";
 import { generateOwnerKey, normalizeFingerprint, ownerFingerprint, verifyChain } from "../src/fleet-roster";
 import { noteRosterRefusal } from "../src/fleet-refusal";
+import { clearPublishFailure, recordHeadroom, recordKept, recordPublishFailure } from "../src/fleet-publish-notes";
 import { useAgentReadiness } from "../src/spaces";
 import type { ReadyAgentDeps } from "../src/fleet-daemon";
 import { usePrompts } from "../src/prompt";
@@ -346,6 +347,59 @@ describe("a roster the agent did not accept is said by `prime fleets status`", (
       process.stdout.write = write;
     }
     expect(JSON.parse(printed.join("\n")).rosterRefused).toMatchObject({ fleet, device, space: "s1", code: "m3-other-xpub" });
+  });
+});
+
+describe("a publish that is blocked is said by `prime fleets status`", () => {
+  test("★ the block, since when, the sizes, the biggest directories, the unpublished changes and the way out; as data too; a publish that went through ends it", async () => {
+    const { fleet, code } = await fleetWithInvite();
+    const { m, keyFile } = memberMachine(fleet);
+    useAgentReadiness(manager().deps);
+    await join_(m, code);
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    expect(said()).not.toContain("PUBLISH BLOCKED");
+    const MB = 1024 * 1024;
+    const top = [{ path: "tools/app-a/target", bytes: 604 * MB }, { path: "app-b/target", bytes: 591 * MB }];
+    recordPublishFailure(keyFile, { reason: "too-big", message: "this snapshot is 1241 MB, and the gateway takes at most 512 MB for one", bytes: 1241 * MB, cap: 512 * MB, whole: true, top }, Date.now() - 2 * 3600_000);
+    recordHeadroom(keyFile, { bytes: 430 * MB, cap: 512 * MB, top });
+    recordKept(keyFile, { how: "promotion", to: "/srv/local-change-1", moved: 4, bytes: 2048, sample: ["a.txt"] });
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    const text = said();
+    expect(text).toMatch(/PUBLISH BLOCKED since \S+ \(2 h ago\): tree 1.21 GiB stored > cap 512 MiB/);
+    expect(text).toContain("holds unpublished changes since");
+    expect(text).toContain("keeps the lease");
+    expect(text).toContain("tools/app-a/target  604 MiB");
+    expect(text).toContain("to fix: move or remove");
+    expect(text).toContain("TREE NEAR THE CAP");
+    expect(text).toContain("MOVED ASIDE");
+    expect(text).toContain("4 paths (2 KiB) in /srv/local-change-1  [promotion]");
+    // It comes before the role and the keys: it is the first thing said after the fleet's own line.
+    expect(text.indexOf("PUBLISH BLOCKED")).toBeLessThan(text.indexOf("role:"));
+    // as data
+    const ctx = ctxOf(m, "status", [fleet], { space: "s1" });
+    (ctx as { json: boolean }).json = true;
+    const printed: string[] = [];
+    const write = process.stdout.write;
+    process.stdout.write = ((t: string) => void printed.push(String(t))) as never;
+    try {
+      await fleetsStatus(ctx);
+    } finally {
+      process.stdout.write = write;
+    }
+    const json = JSON.parse(printed.join("\n"));
+    expect(json.publishBlocked).toMatchObject({ reason: "too-big", space: "s1", bytes: 1241 * MB, cap: 512 * MB, whole: true });
+    expect(json.publishBlocked.top[0]).toEqual({ path: "tools/app-a/target", bytes: 604 * MB });
+    expect(json.publishBlocked.hint).toContain("move or remove");
+    expect(json.treeHeadroom).toMatchObject({ level: "near", space: "s1" });
+    expect(json.movedAside[0]).toMatchObject({ how: "promotion", moved: 4, space: "s1" });
+    // A publish that went through clears the block (and only the block).
+    expect(clearPublishFailure(keyFile)).toBeDefined();
+    out.length = 0;
+    await fleetsStatus(ctxOf(m, "status", [fleet], { space: "s1" }));
+    expect(said()).not.toContain("PUBLISH BLOCKED");
+    expect(said()).toContain("TREE NEAR THE CAP");
   });
 });
 

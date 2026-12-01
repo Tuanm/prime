@@ -1535,24 +1535,46 @@ export async function preserveLocalChange(
   gitDir: string,
   tree: string,
   opts: { exclude?: string[]; nested?: NestedRepoCache; base?: string | null } = {},
-): Promise<{ moved: number; to: string }> {
+): Promise<MovedAside> {
   const changed = await localChanges(work, gitDir, tree, opts);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const to = join(work, "..", "local-change-" + stamp);
   let moved = 0;
+  let bytes = 0;
+  const sample: string[] = [];
   for (const path of changed) {
     const from = join(work, path);
     if (!existsSync(from)) continue;
     const dest = join(to, path);
     mkdirSync(join(dest, ".."), { recursive: true });
+    let size = 0;
+    try {
+      const st = lstatSync(from);
+      size = st.isFile() ? st.size : 0;
+    } catch {
+      // Not measured; it is still moved.
+    }
     try {
       renameSync(from, dest);
       moved++;
+      bytes += size;
+      if (sample.length < MOVED_SAMPLE) sample.push(path);
     } catch {
       // A path that cannot be moved (a busy file) stays where it is: the pull
       // below will report the conflict instead of silently dropping anything.
     }
   }
-  return { moved, to };
+  return { moved, to, bytes, sample };
+}
+
+/** How many of the moved paths are named in what is said of a move. */
+const MOVED_SAMPLE = 8;
+
+/** What `preserveLocalChange` moved: how many paths, where to, how many bytes they held, and the first few names. */
+export interface MovedAside {
+  moved: number;
+  to: string;
+  bytes: number;
+  sample: string[];
 }
 

@@ -20,6 +20,8 @@ import { actorOf, type ActivitySource } from "./fleet-actor";
 import { findSecrets, keptForMeta, keptFrom, keptWasCut, readAllow, removedSecrets, secretGateMode, type SecretHit } from "./fleet-secrets";
 import { applyCommit, findNestedRepos, gitEnv, ingestPack, removedBetween, snapshot, withApplyLock, type NestedRepoCache } from "./fleet-sync";
 import { LEDGER_BROKEN_HOLD_MS, carryPushes, generateEpochKey, generateMemberKeyPair, keyIdOf, observeLedger, openPayload, openSnapshotMeta, pushEntriesFrom, pushLedgerFrom, sealManyForMembers, wrapIdOf, wrappedEntryFor, type ListedPushes, type MemberKeyPair, type MemberSignKey, type PushEntry, type PushLedgerState } from "./fleet-crypto";
+import { HEADROOM_WARN, tooBigMessage } from "./fleet-publish-notes";
+import { measureChange, measureTree, type DirSize } from "./fleet-tree-size";
 import { epochSettings, epochsToWrapTo, noteEpochTakenIn, tickEpoch } from "./fleet-epoch";
 import { FleetTrust, RosterRefusedError, TamperedSnapshotError, gatewayHasNoIncarnation, noteIncarnationAnswer, metaBindingOf, sealFieldsOf, verifySnapshot } from "./fleet-trust";
 import {
@@ -356,6 +358,12 @@ export interface PublishResult {
   fullBecause?: string;
   /** How the chain of deltas stands now, for the next publish; absent when it could not be told (the next publish counts by sequence). */
   sinceWhole?: SinceWhole;
+  /**
+   * How big the whole tree is against what the gateway takes for one pack: the sealed whole tree's size when this publish is one, and
+   * otherwise (`projected`) the last whole tree's plus what the changes since cost, an upper bound (a file that changes again and again
+   * counts every time). For the warning that the tree is near the cap; `top` is where the bytes are, when they were looked up.
+   */
+  treeSize?: { bytes: number; cap: number; top: DirSize[]; projected?: true };
   /** What the member knows of the push ledger after this snapshot (the entries it lists, and a loss seen on the way): for the next publish's `pushLedger`. */
   pushLedger: PushLedgerState;
 }
@@ -366,16 +374,39 @@ const MANIFEST_ALLOWANCE_BYTES = 256 * 1024;
 /** A pack of more than this many bytes is uploaded as pieces whenever every member can read them (the gateway holds one request's body whole). */
 export const STREAM_ABOVE_BYTES = 4 * 1024 * 1024;
 
-function snapshotTooBig(bytes: number, limit: number): SnapshotTooBigError {
-  return new SnapshotTooBigError(snapshotTooBigMessage(bytes, limit), { bytes, limit });
+function snapshotTooBig(bytes: number, limit: number, top?: DirSize[], whole?: boolean, early?: true): SnapshotTooBigError {
+  return new SnapshotTooBigError(tooBigMessage(bytes, limit, top), { bytes, limit, ...(top && top.length > 0 ? { top } : {}), ...(whole !== undefined ? { whole } : {}), ...(early ? { early } : {}) });
 }
 
-function snapshotTooBigMessage(bytes: number, limit: number): string {
-  const mb = (n: number): number => Math.ceil(n / (1024 * 1024));
-  return (
-    "this snapshot is " + mb(bytes) + " MB, and the gateway takes at most " + mb(limit) +
-    " MB for one: the work tree is too big to publish (keep what is not the work's, such as build output, out of it with .gitignore)"
-  );
+/**
+ * What the last snapshot refused for its size taught about the object store's figure for this store: the stored size of the blobs
+ * read from the store (`estimate`) against the sealed pack that was then refused (`sealed`). The store's figure is not the pack's (loose
+ * objects are compressed one by one, a pack deltas across them: the two differ by a small factor, and by a large one for a tree of
+ * near-duplicate files), so it is never trusted by itself; it is trusted to say how a tree that has been refused has changed since.
+ */
+interface Refusal {
+  estimate: number;
+  sealed: number;
+}
+const refused = new Map<string, { whole?: Refusal; change?: Refusal }>();
+/** A snapshot is refused before its packs are built when its projected sealed size is this many times the cap. */
+export const EARLY_MARGIN = 1.1;
+/** How often the largest directories are looked up for the warning that the tree is near the cap (a lookup reads the whole tree). */
+export const TOP_LOOK_MS = 10 * 60_000;
+const topLooked = new Map<string, number>();
+
+/**
+ * Whether this snapshot would be refused again, judged without building it: only after a sealed pack of this store was refused for
+ * its size, and by that refusal's own figures. The store's figure for the tree is read now and scaled by what it was then (the sealed
+ * pack over the store's figure), so a tree that has shrunk is built and sealed again, and the pack decides.
+ */
+async function projectedRefusal(gitDir: string, tree: string, base: string | null, wantFull: boolean, cap: number): Promise<{ bytes: number; top: DirSize[] } | undefined> {
+  const last = refused.get(gitDir)?.[wantFull ? "whole" : "change"];
+  if (last === undefined || last.estimate <= 0) return undefined;
+  const now = wantFull ? await measureTree(gitDir, tree) : base !== null ? await measureChange(gitDir, base, tree) : null;
+  if (now === null) return undefined;
+  const projected = now.bytes * (last.sealed / last.estimate);
+  return projected > cap * EARLY_MARGIN ? { bytes: Math.round(projected), top: now.top } : undefined;
 }
 
 /**
@@ -690,6 +721,17 @@ export async function publish(
     }
     if (kept.length > 0) noteSecrets(fleet, kept, true);
   }
+  // What the gateway takes: for one request, and (when every member can read pieces) for a pack in pieces.
+  const limit = role?.snapshotLimit;
+  const canChunk = members.length > 0 && members.every((m) => m.caps?.includes(CHUNKS_CAP) === true) && role?.chunkedLimit !== undefined;
+  const cap = limit === undefined ? undefined : canChunk ? role!.chunkedLimit! : limit;
+  // A tree that a sealed pack has already shown to be past the cap is not built and sealed again every round: its size is read from the
+  // store, scaled by what that refusal found, and it is refused here while it has not shrunk (see `projectedRefusal`).
+  if (cap !== undefined && refused.has(paths.gitDir)) {
+    tree ??= (await snapshot({ ...taken, treeOnly: true })).tree;
+    const again = await projectedRefusal(paths.gitDir, tree, base, wantFull, cap);
+    if (again !== undefined) throw snapshotTooBig(again.bytes, cap, again.top, wantFull, true);
+  }
   const snap = await snapshot({
     ...taken,
     wantFull,
@@ -711,18 +753,23 @@ export async function publish(
   const main = sealed.ciphertexts[0]!;
   // What the gateway would refuse is not uploaded in part: the change pack of a checkpoint goes up before
   // the snapshot that names it, and one that is then refused leaves it stored, one more for every attempt.
-  const limit = role?.snapshotLimit;
   // A pack that does not fit in one request is sent in pieces, when the gateway takes them (it says how big a piece
   // and a whole chunked pack may be) and every member can read them. Otherwise it is refused, as it always was.
   let chunkBytes: number | undefined;
   const sendInPieces = sealed.ciphertexts.map(() => false);
-  const canChunk = members.length > 0 && members.every((m) => m.caps?.includes(CHUNKS_CAP) === true) && role?.chunkedLimit !== undefined;
+  // Refused by the size of the sealed pack: where the bytes are is read now, with the store's figure for the tree, which is kept so that
+  // the next rounds can tell whether the tree has changed (see `projectedRefusal`).
+  const refuse = async (bytes: number, over: number): Promise<never> => {
+    const found = wantFull ? await measureTree(paths.gitDir, tree!) : base !== null ? await measureChange(paths.gitDir, base, tree!) : null;
+    if (found !== null && found.bytes > 0) refused.set(paths.gitDir, { ...refused.get(paths.gitDir), [wantFull ? "whole" : "change"]: { estimate: found.bytes, sealed: bytes } });
+    throw snapshotTooBig(bytes, over, found?.top, wantFull);
+  };
   if (limit !== undefined) {
     const biggest = Math.max(...sealed.ciphertexts.map((c) => c.length)) + MANIFEST_ALLOWANCE_BYTES;
-    if (biggest > limit && !canChunk) throw snapshotTooBig(biggest, limit);
+    if (biggest > limit && !canChunk) await refuse(biggest, limit);
     if (canChunk) {
       const chunkedLimit = role!.chunkedLimit!;
-      if (biggest - MANIFEST_ALLOWANCE_BYTES > chunkedLimit) throw snapshotTooBig(biggest - MANIFEST_ALLOWANCE_BYTES, chunkedLimit);
+      if (biggest - MANIFEST_ALLOWANCE_BYTES > chunkedLimit) await refuse(biggest - MANIFEST_ALLOWANCE_BYTES, chunkedLimit);
       chunkBytes = Math.min(CHUNK_BYTES, role!.chunkLimit ?? CHUNK_BYTES);
       // A pack in one request is held whole by the gateway's Worker, which shares its memory with every other request: once every
       // member can read pieces, a pack of more than `STREAM_ABOVE_BYTES` goes up as pieces, each streamed (see `putPayload`), however small the limit of one request is.
@@ -849,7 +896,9 @@ export async function publish(
     throw new SnapshotTooBigError("a member of the fleet cannot read a snapshot in pieces yet, so this one (" + main.length + " bytes) cannot be published: " + (moved.error ?? "the gateway refused it"));
   }
   // Too big for the gateway to take: the head did not move, and nobody won; the gateway says what to do.
-  if (!moved.ok && moved.status === 413) throw new SnapshotTooBigError(moved.error ?? "the snapshot is too big for the gateway");
+  if (!moved.ok && moved.status === 413) {
+    throw new SnapshotTooBigError(moved.error ?? "the snapshot is too big for the gateway", { bytes: main.length, limit: cap ?? 0, whole: wantFull });
+  }
   if (!moved.ok) {
     const said = "the fleet head moved while publishing: " + (moved.error ?? "another member won");
     // The gateway failed after the snapshot was sent: whether the head moved to it is not known. A 409 is its answer that nothing was
@@ -873,6 +922,29 @@ export async function publish(
   } catch {
     // Not being able to write it only leaves the guard to be learnt from the next sealed snapshot read.
   }
+  // This kind of snapshot went through: what a refusal of it taught is out of date.
+  const taught = refused.get(paths.gitDir);
+  if (taught) {
+    delete taught[wantFull ? "whole" : "change"];
+    if (taught.whole === undefined && taught.change === undefined) refused.delete(paths.gitDir);
+  }
+  const nextSince: SinceWhole | undefined = wantFull
+    ? { seq, wholeBytes: main.length, chainBytes: 0, count: 0 }
+    : chain !== null
+      ? { seq, wholeBytes: chain.wholeBytes, chainBytes: chain.chainBytes + main.length + checkpointPolicy.stepCost, count: chain.count + 1 }
+      : undefined;
+  // How big the whole tree is: sealed, when this was one, and otherwise projected from the last whole tree and the changes since.
+  let treeSize: PublishResult["treeSize"];
+  if (cap !== undefined && nextSince !== undefined) {
+    const bytes = wantFull ? main.length : nextSince.wholeBytes + Math.max(0, nextSince.chainBytes - nextSince.count * checkpointPolicy.stepCost);
+    let top: DirSize[] = [];
+    // Where the bytes are costs a read of the whole tree: only when the warning needs it, and not every round.
+    if (bytes >= cap * HEADROOM_WARN && Date.now() - (topLooked.get(paths.gitDir) ?? -Infinity) >= TOP_LOOK_MS) {
+      topLooked.set(paths.gitDir, Date.now());
+      top = (await measureTree(paths.gitDir, snap.tree))?.top ?? [];
+    }
+    treeSize = { bytes, cap, top, ...(wantFull ? {} : { projected: true as const }) };
+  }
   return {
     seq,
     commit: snap.commit,
@@ -885,22 +957,12 @@ export async function publish(
     roster,
     manifestKey: moved.manifestKey ?? "",
     pushLedger: { seq, pushes, ...(knownLedger?.brokenAt !== undefined ? { brokenAt: knownLedger.brokenAt } : {}) },
+    ...(treeSize ? { treeSize } : {}),
     full: wantFull,
     ...(wantFull
       ? { fullBecause: noBase ? "no base" : asked ? "asked for" : membershipChanged ? "the members changed (" + (lastRoster ?? String(lastMemberCount)) + " -> " + roster + ")" : checkpoint ? "a checkpoint (" + (chain === null ? "by sequence: " + seq + " every " + checkpointPolicy.fallbackModulo + ", policy " + JSON.stringify(checkpointPolicy) : "the chain has " + chain.count + " after the last whole tree, " + chain.chainBytes + " bytes against its " + chain.wholeBytes + ", at least " + checkpointPolicy.minSinceWhole + " and at most " + checkpointPolicy.maxSinceWhole) + ")" : "the head: " + headUnsealedWhy }
       : {}),
-    ...(wantFull
-      ? { sinceWhole: { seq, wholeBytes: main.length, chainBytes: 0, count: 0 } }
-      : chain !== null
-        ? {
-            sinceWhole: {
-              seq,
-              wholeBytes: chain.wholeBytes,
-              chainBytes: chain.chainBytes + main.length + checkpointPolicy.stepCost,
-              count: chain.count + 1,
-            },
-          }
-        : {}),
+    ...(nextSince ? { sinceWhole: nextSince } : {}),
   };
 }
 

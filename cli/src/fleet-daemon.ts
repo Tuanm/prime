@@ -54,8 +54,9 @@ import { fleetAgentServiceConfig, fleetAgentServiceRuns, fleetAgentServiceStatus
 import { commandRuns, runsProgram } from "./fleet-paths.ts";
 import { cacheLimitMb, collectStore, storeBytes } from "./fleet-store.ts";
 import { IgnoreFilter } from "./fleet-ignore.ts";
+import { FAILING_ROUNDS, clearPublishFailure, readPublishNotes, recordHeadroom, recordKept, recordPublishFailure, type KeptNote, type PublishNotes } from "./fleet-publish-notes.ts";
 import { MAX_STAGED_PATHS, NestedRepoCache, SETTLE_QUIET_MS, settle, snapshot, stampTree } from "./fleet-sync.ts";
-import { capsBody, fetchMemberKeys, fetchRole, fetchRoster, noteInline, plainText, releaseLease, reportApplied, type FleetCredentials } from "./fleet-transport.ts";
+import { PublishFencedError, SnapshotTooBigError, capsBody, fetchMemberKeys, fetchRole, fetchRoster, noteInline, plainText, releaseLease, reportApplied, type FleetCredentials } from "./fleet-transport.ts";
 import { detectRuntime, spaceContainerRunning, type RuntimeInfo } from "./spaces.ts";
 import { readRosterRefusal, type RosterRefusal } from "./fleet-refusal.ts";
 import { fleetKeyFile, fleetStateDir, hasUnwrittenPosition, readFleetState, recordedPosition, recordPublished, updateFleetState, writeFleetState, type FleetMemberState } from "./fleets.ts";
@@ -1230,6 +1231,17 @@ export function rosterRefusals(configPath: string): Array<{ space: string; refus
   return out;
 }
 
+/** The spaces of this configuration whose publishing is blocked or near the cap (see fleet-publish-notes.ts), for `prime fleets agent`. */
+export function publishNotesOfSpaces(configPath: string): Array<{ space: string; fleet: string; notes: PublishNotes }> {
+  const out: Array<{ space: string; fleet: string; notes: PublishNotes }> = [];
+  for (const { name, space } of fleetSpaces(configPath)) {
+    if (!space.fleet) continue;
+    const notes = readPublishNotes(fleetKeyFile(configPath, space.fleet, name));
+    if (notes.blocked || notes.headroom) out.push({ space: name, fleet: space.fleet, notes });
+  }
+  return out;
+}
+
 /** The spaces in the configuration that belong to a fleet. */
 export function fleetSpaces(configPath: string): Array<{ name: string; space: SpaceEntry }> {
   const config = loadConfig(configPath);
@@ -1639,6 +1651,11 @@ export interface SpaceLoop {
   upgrade?: { need: string; hint: string };
   /** Publishes that were left for the next round, in a row, and since when (see `PublishPostponed`). */
   postponed?: { count: number; since: number };
+  /** The primary got as far as looking at its tree to publish in this round: a failure from here on is a publish that failed. */
+  publishTried?: boolean;
+  /** Rounds in a row in which a publish failed, and when the first of them did (see `notePublishFailure`). */
+  publishFailures?: number;
+  publishFailedSince?: number;
   /** How long the gateway asked to be left alone after it refused the last request for the place. */
   refusedForMs?: number;
   /** The held connection that tells this space what happened. */
@@ -1797,6 +1814,7 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
   // A replica writes the work tree and does not stage it: what the index of the snapshots holds is out of date from here on.
   if (!loop.primary) loop.indexTrusted = false;
   if (loop.primary) {
+    loop.publishTried = true;
     // Two members were shown two histories of this fleet (see fleet-witness.ts): a snapshot made on top of one of them would
     // be a third. Nothing is published until the operator has looked (`prime fleets witness clear`).
     const fork = forkBlocking(paths.keyFile);
@@ -1849,6 +1867,8 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
     // for the old one.
     const roster = rosterOf(members);
     if (state.tree !== undefined && snap.tree === state.tree && roster === (state.roster ?? "")) {
+      // Nothing is unpublished: a tree that is back to what the fleet holds (the big directories gone) ends a block.
+      notePublished(loop);
       return;
     }
     const publishBegan = Date.now();
@@ -1939,6 +1959,8 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
       throw err;
     }
     if (result.manifestKey !== "") noteHeld(loop, result.seq, manifestIdOf(result.manifestKey));
+    notePublished(loop);
+    if (result.treeSize) logLines(loop, recordHeadroom(paths.keyFile, result.treeSize));
     report("published " + result.seq + (result.full && result.fullBecause !== "no base" ? " (whole tree: " + (result.fullBecause ?? "no reason given") + ")" : ""));
     return;
   }
@@ -1948,6 +1970,7 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
   // who wants the mirror current asks (`prime fleets sync`), or sets
   // PRIME_FLEET_REPLICA=mirror to have every snapshot written as it arrives.
   loop.primary = false;
+  noteNoLongerPrimary(loop);
   // A replica publishes nothing, so no publish is being left for the next round: whatever ended this member's turn as primary
   // (the lease freed or lost, a pause, a stop) ends the count with it.
   loop.postponed = undefined;
@@ -1972,7 +1995,10 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
           const now = readFleetState(loop.configPath, fleet, loop.name);
           await prefetch(creds, fleet, paths, now, keep, undefined, (p) => (p.manifestHash !== undefined ? noteHeld(loop, p.seq, p.manifestHash) : undefined));
           const done = await applyReady(creds, fleet, paths, readFleetState(loop.configPath, fleet, loop.name), keep, { report: true });
-          if (done?.kept) report("kept " + done.kept.moved + " locally changed path(s) aside in " + done.kept.to);
+          if (done?.kept) {
+            report("kept " + done.kept.moved + " locally changed path(s) aside in " + done.kept.to);
+            noteKept(loop, done.kept, "promotion");
+          }
         },
       });
     } catch (err) {
@@ -2046,7 +2072,10 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
   if (mode === "mirror" || fetchedState.base === undefined) {
     const done = await applyReady(creds, fleet, paths, readFleetState(loop.configPath, fleet, loop.name), keep);
     if (done) {
-      if (done.kept) report("kept " + done.kept.moved + " locally changed path(s) aside in " + done.kept.to + ", then caught up");
+      if (done.kept) {
+        report("kept " + done.kept.moved + " locally changed path(s) aside in " + done.kept.to + ", then caught up");
+        noteKept(loop, done.kept, "mirror");
+      }
       report("applied " + done.applied.seq);
     }
   }
@@ -2481,6 +2510,69 @@ function logAgent(text: string): void {
   process.stderr.write(new Date().toISOString() + " fleet agent (pid " + process.pid + "): " + text + "\n");
 }
 
+function logLines(loop: SpaceLoop, lines: string[]): void {
+  for (const line of lines) logAgent("space " + loop.name + ": " + line);
+}
+
+/**
+ * A round of a primary failed after it looked at its tree to publish it. A snapshot too big for the fleet is a block at
+ * once; anything else is one when it has failed `FAILING_ROUNDS` rounds in a row (a hiccup of the network is not). A publish that
+ * is postponed, or that lost the lease to another member, is how the loop works, not a failure. The record is the member's own
+ * (see fleet-publish-notes.ts): `prime fleets status` reads it, and the log is told once per cause, and again ever more rarely.
+ */
+export function notePublishFailure(loop: SpaceLoop, err: unknown): void {
+  if (loop.publishTried !== true || !loop.primary) return;
+  if (err instanceof PublishPostponed || err instanceof PublishFencedError) return;
+  const message = err instanceof Error ? err.message : String(err);
+  // The run of failures: when it began and how long it is, whichever failure writes the record first.
+  loop.publishFailedSince ??= Date.now();
+  loop.publishFailures = (loop.publishFailures ?? 0) + 1;
+  const run = { since: loop.publishFailedSince, rounds: loop.publishFailures };
+  if (err instanceof SnapshotTooBigError) {
+    const sizes = err.sizes;
+    logLines(
+      loop,
+      recordPublishFailure(loop.paths.keyFile, {
+        reason: "too-big",
+        message,
+        ...run,
+        ...(sizes && sizes.limit > 0 ? { bytes: sizes.bytes, cap: sizes.limit } : {}),
+        ...(sizes?.whole !== undefined ? { whole: sizes.whole } : {}),
+        ...(sizes?.top ? { top: sizes.top } : {}),
+      }),
+    );
+    return;
+  }
+  if (loop.publishFailures >= FAILING_ROUNDS) logLines(loop, recordPublishFailure(loop.paths.keyFile, { reason: "failing", message, ...run }));
+}
+
+/** The member's changes are published (or there is nothing left that is not): a block that was recorded ends, and the log says so. */
+export function notePublished(loop: SpaceLoop): void {
+  loop.publishFailures = 0;
+  loop.publishFailedSince = undefined;
+  const was = clearPublishFailure(loop.paths.keyFile);
+  if (was) logAgent("space " + loop.name + ": publishing again; it was blocked since " + new Date(was.since).toISOString() + " (" + was.message.slice(0, 200) + ")");
+}
+
+/** This member is not the primary (any more): a block belongs to the one that holds the lease. What it could not publish is in its work tree still. */
+export function noteNoLongerPrimary(loop: SpaceLoop): void {
+  if (loop.publishFailures === undefined && readPublishNotes(loop.paths.keyFile).blocked === undefined) return;
+  loop.publishFailures = 0;
+  loop.publishFailedSince = undefined;
+  const was = clearPublishFailure(loop.paths.keyFile);
+  if (was) {
+    logAgent(
+      "space " + loop.name + ": no longer the primary, and what it could not publish since " + new Date(was.since).toISOString() +
+        " is still only in this work tree: it is moved aside into local-change-* when this member is next brought up to date (promotion or 'prime fleets sync')",
+    );
+  }
+}
+
+/** Files of this member's own were moved aside so the fleet's state could be written: said loudly, and kept for `prime fleets status`. */
+export function noteKept(loop: SpaceLoop, moved: { moved: number; to: string; bytes: number; sample: string[] }, how: KeptNote["how"]): void {
+  logLines(loop, recordKept(loop.paths.keyFile, { how, to: moved.to, moved: moved.moved, bytes: moved.bytes, sample: moved.sample }));
+}
+
 /**
  * The agent's loop.
  *
@@ -2724,6 +2816,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
           lastAction = name + ": " + what;
           lastError = undefined;
         };
+        loop.publishTried = false;
         await round(loop, options, say);
         await maybeCollect(loop, say).catch(() => undefined);
         loop.failures = 0;
@@ -2733,6 +2826,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
         // agent: the network blinks, and the next round tries again.
         lastError = name + ": " + (err instanceof Error ? err.message : String(err));
         loop.failures = (loop.failures ?? 0) + 1;
+        notePublishFailure(loop, err);
       }
       rounds++;
       write(spacesSeen);
