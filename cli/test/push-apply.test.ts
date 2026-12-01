@@ -2,7 +2,7 @@
 // snapshots and a fake object store. What a push does to the work tree, to the ledger and to the fleet is what is asserted.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, statSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
+import { existsSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { sha256Hex } from "../src/push/format.ts";
@@ -152,9 +152,9 @@ describe("what is checked against the files that are there", () => {
   });
 
   test("a directory is not replaced by a file without force; with force it is kept aside and replaced", async () => {
-    const w = await world();
-    mkdirSync(join(w.work, "d"));
-    writeFileSync(join(w.work, "d", "x"), "x");
+    const w = new PushWorld({}, { files: { "README.md": "hello\n", "d/x": "x" } });
+    worlds.push(w);
+    await w.firstSnapshot();
     const refused = await w.push([{ path: "d", content: "file\n" }]);
     expect(refused.done).toMatchObject({ status: "refused", code: "conflict" });
     expect(statSync(join(w.work, "d")).isDirectory()).toBe(true);
@@ -331,7 +331,7 @@ describe("the outcomes of a publish", () => {
       throw new PublishAmbiguousError("timed out");
     };
     const { done, b } = await w.push([{ path: "a.txt", content: "a\n" }]);
-    expect(done).toMatchObject({ status: "running", code: "unresolved" });
+    expect(done).toMatchObject({ status: "held", code: "unresolved" });
     expect(w.engine.blocked()?.reason).toBe("unresolved");
     expect((await w.engine.beforeRound())?.reason).toBe("unresolved");
     expect(w.read("a.txt")).toBe("a\n");
@@ -347,7 +347,7 @@ describe("the outcomes of a publish", () => {
       throw new LedgerFullError("the ledger is full");
     };
     const { done, b } = await w.push([{ path: "a.txt", content: "a\n" }]);
-    expect(done).toMatchObject({ status: "running", code: "ledger-full" });
+    expect(done).toMatchObject({ status: "held", code: "ledger-full" });
     expect(w.engine.blocked()).toMatchObject({ reason: "ledger-full", pushId: b.pushId });
     expect(w.read("a.txt")).toBe("a\n");
   });
@@ -498,7 +498,7 @@ describe("an entry that no publish could list", () => {
     const ahead = Date.now() + 20 * 60 * 60 * 1000;
     const { done } = await w.push([{ path: "a.txt", content: "a\n" }], { createdAt: ahead, expiresAt: ahead + 6 * 60 * 60 * 1000 });
     expect(done).toMatchObject({ status: "refused" });
-    expect(["limits", "expired"]).toContain(done!.code!);
+    expect(done!.code).toBe("clock-skew");
     expect(existsSync(join(w.work, "a.txt"))).toBe(false);
   });
 });

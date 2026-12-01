@@ -52,6 +52,7 @@ import {
   fleetsReap,
   fleetsRotateKey,
   fleetsSecure,
+  fleetsPush,
   fleetsWitness,
   prepareFleetCredentials,
   fleetsRevoke,
@@ -438,8 +439,10 @@ async function main(argv: string[]): Promise<void> {
           return fleetsRotateKey(ctx);
         case "witness":
           return fleetsWitness(ctx);
+        case "push":
+          return fleetsPush(ctx);
         default:
-          throw new UsageError(`unknown fleets command "${sub}"`, "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|roster|witness|log|secrets|snapshots|status> [args]");
+          throw new UsageError(`unknown fleets command "${sub}"`, "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|roster|witness|push|log|secrets|snapshots|status> [args]");
       }
     case "vaults":
       return vaultsCommand(ctx);

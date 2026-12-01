@@ -56,7 +56,7 @@ import { cacheLimitMb, collectStore, storeBytes } from "./fleet-store.ts";
 import { IgnoreFilter } from "./fleet-ignore.ts";
 import { FAILING_ROUNDS, clearPublishFailure, readPublishNotes, recordHeadroom, recordKept, recordPublishFailure, type KeptNote, type PublishNotes } from "./fleet-publish-notes.ts";
 import { MAX_STAGED_PATHS, NestedRepoCache, SETTLE_QUIET_MS, settle, snapshot, stampTree } from "./fleet-sync.ts";
-import { capsOfSpace, Mutex, observeTaken, startPushChannel, type PushChannel } from "./fleet-push-host.ts";
+import { capsOfSpace, Mutex, observeTaken, startPushChannel, warmPushCaps, type PushChannel } from "./fleet-push-host.ts";
 import { PublishFencedError, SnapshotTooBigError, capsBody, fetchMemberKeys, fetchRole, fetchRoster, noteInline, plainText, releaseLease, reportApplied, type FleetCredentials } from "./fleet-transport.ts";
 import { detectRuntime, spaceContainerRunning, type RuntimeInfo } from "./spaces.ts";
 import { readRosterRefusal, type RosterRefusal } from "./fleet-refusal.ts";
@@ -1498,7 +1498,7 @@ export async function heartbeat(loop: SpaceLoop, wake: () => void, now: number =
     });
   // A space whose rounds keep failing leaves asking to the round and its longer wait - unless it holds
   // the place: the lease is what is at stake, and renewing it is one cheap request.
-  if (loop.paused || loop.upgrade || (!loop.primary && (loop.failures ?? 0) > 0) || !due) return true;
+  if (loop.paused || loop.upgrade || loop.pushHold?.released === true || (!loop.primary && (loop.failures ?? 0) > 0) || !due) return true;
   try {
     const answer = await takePlace(loop);
     // A renewal that is already on its way (the round's) is not this one's: look again soon.
@@ -1570,6 +1570,28 @@ export function applyHeadEvent(loop: Pick<SpaceLoop, "fleet" | "knownHeadSeq" | 
   loop.headDirty = true;
 }
 
+/**
+ * How long a space that is held for a push keeps the fleet's lease before it gives it up (see `holdForPush`). A space that cannot publish and keeps
+ * renewing its place would stop the whole fleet, and a hostile space can bring that state about.
+ */
+export const PUSH_HOLD_LEASE_MS = 10 * 60_000;
+
+/**
+ * A space whose rounds are held because of a push: it says so, and when the hold has lasted `PUSH_HOLD_LEASE_MS` it gives up its place (it stops renewing
+ * the lease and does not claim it again), so that another member can take over and the fleet keeps publishing. It asks again when the hold is over.
+ */
+export async function holdForPush(loop: SpaceLoop, held: { reason: string; detail: string }, report: (what: string) => void, now: number = Date.now()): Promise<void> {
+  report("push: rounds are held (" + held.reason + ": " + held.detail + "); 'prime fleets status' says what to do");
+  const hold = (loop.pushHold ??= { since: now, released: false });
+  if (hold.released || now - hold.since < PUSH_HOLD_LEASE_MS) return;
+  hold.released = true;
+  if (loop.primary) await releaseLease(loop.creds, loop.fleet).catch(() => false);
+  loop.primary = false;
+  loop.claim = false;
+  loop.callersWriter?.update(false);
+  report("push: this space gave up its place in the fleet so that another member can take over; it asks again when the hold is over");
+}
+
 /** One space as the agent keeps it (exported so a round can be driven in a test). */
 export interface SpaceLoop {
   configPath: string;
@@ -1607,6 +1629,8 @@ export interface SpaceLoop {
   primary: boolean;
   /** What the space's tool server is told of its place and of who may call it as the fleet (see fleet-callers.ts). */
   callersWriter?: FleetCallersWriter;
+  /** Set while a push holds the space's rounds, and whether the space has given up its place meanwhile (see `holdForPush`). */
+  pushHold?: { since: number; released: boolean };
   /** The channel to the space for fleet pushes (see fleet-push-host.ts), when the space has one. */
   push?: PushChannel;
   /** A round, a catch-up and the write and publish of a push do not interleave: each runs holding this. */
@@ -1768,8 +1792,21 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
   // that follows is the one that publishes it, or the files are put back. A space whose journal cannot be settled holds its rounds.
   const held = await loop.push?.engine.beforeRound();
   if (held) {
-    report("push: rounds are held (" + held.detail + ")");
+    await holdForPush(loop, held, report);
     return;
+  }
+  if (loop.pushHold !== undefined) {
+    // What held the space is settled. A space that gave up its place asks for it again.
+    const gaveUp = loop.pushHold.released;
+    loop.pushHold = undefined;
+    if (gaveUp) {
+      loop.lastBootstrap = 0;
+      if (loop.viewer !== true) {
+        loop.claim = true;
+        loop.claimAt = Date.now();
+      }
+      report("push: the hold is over; the space asks for its place again");
+    }
   }
 
   // Take a place in the fleet. The lease is short-lived, so a member that has
@@ -2426,6 +2463,8 @@ async function takePlace(loop: SpaceLoop): Promise<PlaceAnswer> {
       // On the gateway's clock when it says what it is (a proof is good for ten minutes), else on this machine's.
       if (role?.keyProofKey) proof = proveKeyChange(before.privateKey, role.keyProofKey, keys.publicKey, loop.fleet, loop.creds.deviceId, role.serverTimeMs !== undefined ? role.serverTimeMs + (Date.now() - fetchedAt) : Date.now());
     }
+    // The first time, podman is asked what its uid map is (once in ten minutes, never at a beat that has to be quick).
+    await warmPushCaps(loop);
     const placed = await bootstrapHere(creds, loop.fleet, keys.publicKey, loop.name, proof, loadOrCreateSignKey(loop.paths.keyFile).publicKey, capsOfSpace(loop)).catch((err: unknown) => {
       // The request did not get an answer: what an earlier refusal asked for is history.
       loop.refusedForMs = undefined;
@@ -2830,7 +2869,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
     // A space of a fleet that can take a push: its inbox is served and its outbox kept (see fleet-push-host.ts).
     if (space.secret_dir) {
       try {
-        loop.push = startPushChannel(loop, "push1");
+        loop.push = startPushChannel(loop, process.env.MCP_CLI_VERSION ?? "dev");
       } catch (err) {
         logAgent("space " + name + ": push is off (" + (err instanceof Error ? err.message : String(err)) + ")");
       }
@@ -2904,7 +2943,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
   // the loop does the work, so each case just changes what the next round does.
   const claimNow = (loop: SpaceLoop): void => {
     // A viewer never writes: a freed lease is not for it, whatever it has applied.
-    if (loop.viewer === true) return;
+    if (loop.viewer === true || loop.pushHold?.released === true) return;
     const here = positions(readFleetState(loop.configPath, loop.fleet, loop.name)).fetched.seq;
     loop.claim = true;
     loop.claimAt = Date.now() + promotionDelayMs(loop.creds.deviceId, here < (loop.knownHeadSeq ?? 0));

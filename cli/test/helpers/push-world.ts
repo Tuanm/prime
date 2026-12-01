@@ -40,6 +40,8 @@ export class PushStore {
   failGet = new Map<string, number>();
   /** The next reads of this many objects are answered with other bytes (a store that gives back what was not stored). */
   corrupt = new Set<string>();
+  /** While set, reading an object waits for it (a download that takes a while). */
+  gate: Promise<void> | undefined;
   fetch = (async (input: string, init: { method?: string; body?: string | Uint8Array }): Promise<Response> => {
     const url = new URL(input);
     const rest = url.pathname.split("/").filter(Boolean).slice(2);
@@ -76,6 +78,7 @@ export class PushStore {
       const name = rest[1]!;
       if (method === "GET") {
         this.gets.push(name);
+        if (this.gate) await this.gate;
         const status = this.failGet.get(name);
         if (status !== undefined) return json({ error: "no such object", code: status === 404 ? "not-found" : "error" }, status);
         const o = this.objects.get(name);
@@ -124,6 +127,8 @@ export class PushWorld {
   readonly paths: MemberPaths;
   readonly owner: OwnerKey = generateOwnerKey();
   readonly callerKey: CallerKey;
+  /** Another caller the roster names (a second device of the fleet's owner). */
+  readonly otherCaller: CallerKey;
   readonly roster: VerifiedRoster;
   readonly loop: PushLoop & { primary: boolean };
   readonly env: PushEnv;
@@ -147,6 +152,10 @@ export class PushWorld {
     writeFileSync(pem, generateOwnerKey().privateKeyPem, { mode: 0o600 });
     chmodSync(pem, 0o600);
     this.callerKey = loadOrCreateCallerKey(pem);
+    const pem2 = join(this.root, "caller2.pem");
+    writeFileSync(pem2, generateOwnerKey().privateKeyPem, { mode: 0o600 });
+    chmodSync(pem2, 0o600);
+    this.otherCaller = loadOrCreateCallerKey(pem2);
     const pair = loadOrCreateKeyPair(this.paths.keyFile);
     const sign = loadOrCreateSignKey(this.paths.keyFile);
     this.gateway.seed(MEMBER, pair.publicKey);
@@ -191,6 +200,7 @@ export class PushWorld {
     add({ op: "genesis", seqAt: 0, extra: this.owner.publicKey });
     add({ op: "add", device: MEMBER, xpub, spub, role: "member", seqAt: 0 });
     add({ op: "caller", spub: this.callerKey.publicKey.toString("base64url"), extra: "laptop" });
+    add({ op: "caller", spub: this.otherCaller.publicKey.toString("base64url"), extra: "desktop" });
     return verifyChain(entries, { fleet: FLEET });
   }
 
@@ -206,7 +216,7 @@ export class PushWorld {
   // ---- the caller ------------------------------------------------------------------------------------------------
 
   /** Build a push: chunks (stored in the object store), the plan and the manifest, sealed for the member. */
-  build(files: Pushed[], options: { dest?: string; delete?: boolean; force?: boolean; deletes?: Array<{ path: string; ifMatch: string | null }>; expiresAt?: number; createdAt?: number; pushId?: string; recipients?: Array<{ deviceId: string; xpub: string }> } = {}): BuiltPush {
+  build(files: Pushed[], options: { dest?: string; delete?: boolean; force?: boolean; deletes?: Array<{ path: string; ifMatch: string | null }>; expiresAt?: number; createdAt?: number; pushId?: string; recipients?: Array<{ deviceId: string; xpub: string }>; manifestCaller?: CallerKey; planEpk?: string } = {}): BuiltPush {
     const pushId = options.pushId ?? newPushId();
     const epk = newEpk();
     const dest = options.dest ?? "";
@@ -239,7 +249,8 @@ export class PushWorld {
     }
     const createdAt = options.createdAt ?? Date.now();
     const callerSpub = this.callerKey.publicKey.toString("base64url");
-    const plan: Plan = { fleet: FLEET, incarnation: INCARNATION, pushId, createdAt, callerSpub, epk: epk.publicB64u, dest, srcKind: "dir", delete: options.delete === true, force: options.force === true, entries: planEntries, excluded: 0 };
+    const manifestCaller = options.manifestCaller ?? this.callerKey;
+    const plan: Plan = { fleet: FLEET, incarnation: INCARNATION, pushId, createdAt, callerSpub, epk: options.planEpk ?? epk.publicB64u, dest, srcKind: "dir", delete: options.delete === true, force: options.force === true, entries: planEntries, excluded: 0 };
     const deletes = options.deletes ?? [];
     const manifest: Manifest = {
       fleet: FLEET,
@@ -248,7 +259,7 @@ export class PushWorld {
       nonce: randomBytes(16).toString("base64url"),
       createdAt,
       expiresAt: options.expiresAt ?? createdAt + 6 * HOUR,
-      callerSpub,
+      callerSpub: manifestCaller.publicKey.toString("base64url"),
       rosterN: this.roster.head.n,
       rosterHash: rosterHeadWire(this.roster.head).hash,
       dest,
@@ -263,7 +274,7 @@ export class PushWorld {
     const pair = loadOrCreateKeyPair(this.paths.keyFile);
     const recipients = options.recipients ?? [{ deviceId: MEMBER, xpub: pair.publicKey }];
     const planDoc = sealEnvelope({ kind: "plan", fleet: FLEET, incarnation: INCARNATION, pushId, recipients, docBytes: encodePlan(plan) });
-    const manifestDoc = sealEnvelope({ kind: "manifest", fleet: FLEET, incarnation: INCARNATION, pushId, recipients, docBytes: signManifest(this.callerKey.privateKey, manifest) });
+    const manifestDoc = sealEnvelope({ kind: "manifest", fleet: FLEET, incarnation: INCARNATION, pushId, recipients, docBytes: signManifest(manifestCaller.privateKey, manifest) });
     return { pushId, epk, plan, manifest, planDoc, manifestDoc, chunks, rows };
   }
 

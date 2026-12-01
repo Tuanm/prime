@@ -77,6 +77,8 @@ import { fleetAgentServiceStatus } from "./fleet-service.ts";
 import { enrolFleetSpace, readyFleetMachine } from "./spaces.ts";
 import { readRosterRefusal, refusalLines } from "./fleet-refusal.ts";
 import { blockedStatusLines, headroomStatusLines, keptStatusLines, readPublishNotes, recordKept, type PublishNotes } from "./fleet-publish-notes.ts";
+import { pushBlockHint, readPushBlock } from "./fleet-push-block.ts";
+import { clearHeldPush } from "./fleet-push-resolve.ts";
 import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, publishNotesOfSpaces, resetAgentSettings, rosterRefusals, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
 import { DEFAULT_GATEWAY, ENV, fleetCallExample, normalizeGateway } from "./target.ts";
 import { pinFleetOwner, pinnedFleetOwner, unpinFleetOwner } from "./fleet-reply-trust.ts";
@@ -1515,6 +1517,7 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
   const t = target(ctx, spaceArg(ctx));
   const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/me");
   failOn(res.status, res.json, "could not read the fleet status");
+  const held = heldPushOf(ctx, fleetId, t);
   if (ctx.json) {
     const refused = refusedRoster(ctx, fleetId, t);
     const publish = publishNotesOf(ctx, fleetId, t);
@@ -1525,6 +1528,7 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
       ...(publish?.notes.blocked ? { publishBlocked: { ...publish.notes.blocked, space: publish.space } } : {}),
       ...(publish?.notes.headroom ? { treeHeadroom: { ...publish.notes.headroom, space: publish.space } } : {}),
       ...(publish?.notes.kept ? { movedAside: publish.notes.kept.map((k) => ({ ...k, space: publish.space })) } : {}),
+      ...(held ? { pushHeld: { space: held.space, reason: held.note.reason, detail: held.note.detail, ...(held.note.pushId ? { pushId: held.note.pushId } : {}), since: new Date(held.note.since).toISOString(), hint: held.hint } } : {}),
     });
     return;
   }
@@ -1539,6 +1543,55 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
   if (refused !== undefined) {
     ctx.out("");
     for (const [i, line] of refusalLines(refused.refusal, refused.space, refused.own).entries()) ctx.out(i === 0 ? red(line) : line);
+  }
+  if (held !== undefined) {
+    ctx.out("");
+    ctx.out(red("PUSH HELD") + "  " + held.note.reason + ": " + held.note.detail + (held.note.pushId ? dim("  (push " + held.note.pushId + ", since " + new Date(held.note.since).toISOString() + ")") : ""));
+    ctx.out(dim("  " + held.hint));
+  }
+}
+
+/** What holds this machine's space of the fleet because of a push, as the agent wrote it down, with what to do about it. */
+function heldPushOf(ctx: Ctx, fleetId: string, t: FleetTarget): { space: string; note: NonNullable<ReturnType<typeof readPushBlock>>; hint: string } | undefined {
+  const space = spaceArg(ctx) ?? (t.device ? spaceOfDevice(ctx.config, t.device) : undefined);
+  if (!space) return undefined;
+  const note = readPushBlock(fleetKeyFile(ctx.configPath, fleetId, space));
+  return note === undefined ? undefined : { space, note, hint: pushBlockHint(note, fleetId, space) };
+}
+
+// ---- `prime fleets push` (the part of it that is the member's own host: clearing a held push) --------------------------------------------------
+/**
+ * `prime fleets push <fleet> --clear <pushId> [--space <name>] [--discard]`: what to do about a push this member's agent could not settle (`prime fleets
+ * status` says when a space is held). On this machine only, with no call to the gateway. It runs the rollback again with every one of its checks; if it
+ * meets an anomaly again it prints what stopped it and changes nothing more. `--discard` removes only the journal and keeps the backups, and says where they are.
+ * (The command that sends a push is not this block's.)
+ */
+export async function fleetsPush(ctx: Ctx): Promise<void> {
+  const usage = "Usage: prime fleets push <fleet-id> --clear <pushId> [--space <name>] [--discard]";
+  const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
+  const pushId = str(ctx.parsed, "clear");
+  if (pushId === undefined) throw new UsageError("this build of 'prime fleets push' only clears a held push", usage);
+  if (!/^[A-Za-z0-9_-]{22}$/.test(pushId)) throw new UsageError("invalid push id \"" + pushId + "\"", usage);
+  const own = Object.entries(ctx.config.spaces).filter(([, sp]) => sp.fleet === fleetId);
+  const spaceName = spaceArg(ctx) ?? (own.length === 1 ? own[0]![0] : undefined);
+  if (!spaceName) throw new UsageError("name the space with --space", "The spaces of " + fleetId + " on this machine: " + (own.map(([n]) => n).join(", ") || "none") + ".");
+  const space = ctx.config.spaces[spaceName];
+  if (!space || space.fleet !== fleetId) throw new UsageError("the space \"" + spaceName + "\" is not in the fleet " + fleetId);
+  if (!space.work_dir) throw new CliError("the space " + spaceName + " has no work directory yet");
+  const discard = bool(ctx.parsed, "discard");
+  const outcome = await clearHeldPush(fleetStateDir(ctx.configPath, fleetId, spaceName), space.work_dir, pushId, { discard });
+  if (ctx.json) printJson({ fleet: fleetId, space: spaceName, pushId, ...outcome });
+  switch (outcome.done) {
+    case "rolled-back":
+      if (!ctx.json) ctx.out(green(pushId + ": put back") + dim("  " + outcome.restored + " path(s)" + (outcome.kept.length > 0 ? ", " + outcome.kept.length + " left that were changed since" : "") + "; the space goes on at its next round"));
+      return;
+    case "discarded":
+      if (!ctx.json) ctx.out(green(pushId + ": journal removed") + dim(outcome.backups ? "  the originals are kept in " + outcome.backups : "  there were no backups"));
+      return;
+    case "anomaly":
+      throw new CliError("the push was not put back: " + outcome.detail + ". Nothing more was changed. Fix what is in the way (or recreate the space) and run it again, or use --discard to drop only the journal and keep the backups.");
+    case "not-held":
+      throw new CliError("nothing was cleared: " + outcome.detail);
   }
 }
 

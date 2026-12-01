@@ -859,6 +859,25 @@ and "ok" are all it can say), and a gateway and a witness in one Cloudflare acco
 numbers and times, and no content. The state is the file `<key file>.witness.json`.
 
 
+## A push that could not be settled
+
+A push writes a manifest's files into the primary's work tree under a journal and publishes them as one snapshot. When the agent cannot settle a
+push by itself, the space is **held**: its rounds and its writes to the work tree stop (so nothing half-written reaches the fleet), and the push answers `held`
+(or `refused: host-write-anomaly`).
+
+- `prime fleets status <fleet> --space <name>` shows `PUSH HELD`, the reason, the push id and what to do (`--json` has `pushHeld`).
+- `ledger-full`, `unresolved` and `invalid-entry` clear by themselves: a slot frees as entries expire (a day at most), the gateway answers again, or the clocks of
+  the caller and of this member come to agree (they are to agree within ten minutes: a manifest dated further ahead is refused as `clock-skew`).
+- `host-write-anomaly` (a directory of the work tree was swapped for a link, a file changed under the push, or the push could not be put back) clears only
+  by the operator, on the member's own host: `prime fleets push <fleet> --clear <pushId> [--space <name>]` runs the rollback again with every one of its
+  checks (what the push wrote is put back only if nobody changed it since). If it meets the anomaly again it prints what stopped it and changes nothing more.
+  `--discard` removes only the journal and keeps the originals (the command prints where they are). Nothing is ever deleted unseen.
+- A space that stays held for **ten minutes** stops renewing its place in the fleet (and does not claim it again while held), so that another member takes
+  over and the fleet keeps publishing; it asks again when the hold is over.
+- Staging and backups must be on the work tree's file system (the default layout is); otherwise a push is refused with `staging-cross-fs` before anything is written.
+- `PRIME_FLEET_PUSH=off` turns off the inbox and `push1`, not the settling of journals: a push that was written is never published without its ledger entry,
+  and one that was being written is put back.
+
 ## Who did it
 
 The gateway keeps a hash-chained log of what is done to a fleet (who created it, invited, admitted, removed, took the lease,

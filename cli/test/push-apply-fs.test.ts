@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { HostWriteAnomaly, PushConflict, listJournals, lookAt, matches, orderItems, purgePush, readJournal, rollbackItems, sameFilesystem, stageFile, stageLink, writeItems, writeJournal, type Journal, type JournalItem } from "../src/push/apply-fs";
+import { HostWriteAnomaly, PushConflict, listJournals, lookAt, matches, orderItems, purgePush, readJournal, rollbackItems, stageFile, stageLink, writeItems, writeJournal, type Journal, type JournalItem } from "../src/push/apply-fs";
 import { sha256Hex, type ManifestEntry } from "../src/push/format";
 import { PathError } from "../src/push/paths";
 
@@ -61,7 +61,7 @@ describe("staging and writing a push", () => {
     items.push({ rel: "l", kind: "l", newSha256: sha256Hex("src/a.txt"), target: "src/a.txt", mode: null, backup: null, staged: link.name, old: null, stagedId: link.id });
     const journal = journalOf(w, items);
     writeJournal(w.gitDir, journal);
-    writeItems({ work: w.work, gitDir: w.gitDir, journal, crossFs: false });
+    writeItems({ work: w.work, gitDir: w.gitDir, journal });
     expect(readFileSync(join(w.work, "src", "a.txt"), "utf8")).toBe("new a");
     expect(readFileSync(join(w.work, "deep", "er", "b.txt"), "utf8")).toBe("new b");
     expect(existsSync(join(w.work, "gone.txt"))).toBe(false);
@@ -81,7 +81,7 @@ describe("staging and writing a push", () => {
     const items = [itemFor(w, 0, "a.txt", "new a"), itemFor(w, 1, "b.txt", "new b"), itemFor(w, 2, "fresh.txt", "fresh")];
     items.push({ rel: "gone.txt", kind: "x", newSha256: null, target: null, mode: null, backup: "b3", staged: null, old: gone.id!, stagedId: null });
     const journal = journalOf(w, items);
-    writeItems({ work: w.work, gitDir: w.gitDir, journal, crossFs: false });
+    writeItems({ work: w.work, gitDir: w.gitDir, journal });
     // A process of the space edited b.txt after the push wrote it.
     writeFileSync(join(w.work, "b.txt"), "edited later");
     const result = rollbackItems(w.gitDir, w.work, journal);
@@ -102,7 +102,7 @@ describe("staging and writing a push", () => {
     const items = [itemFor(w, 0, "a.txt", "new a"), itemFor(w, 1, "b.txt", "new b")];
     const journal = journalOf(w, items);
     // The first item is moved aside and written; a crash comes before the second is touched.
-    writeItems({ work: w.work, gitDir: w.gitDir, journal: { ...journal, items: [journal.items[0]!] }, crossFs: false });
+    writeItems({ work: w.work, gitDir: w.gitDir, journal: { ...journal, items: [journal.items[0]!] } });
     rollbackItems(w.gitDir, w.work, journal);
     expect(readFileSync(join(w.work, "a.txt"), "utf8")).toBe("old a");
     expect(readFileSync(join(w.work, "b.txt"), "utf8")).toBe("old b");
@@ -120,7 +120,6 @@ describe("staging and writing a push", () => {
         work: w.work,
         gitDir: w.gitDir,
         journal,
-        crossFs: false,
         beforeItem: () => {
           // The space swaps the directory for a link to a host directory, after the parent chain was made ready.
           renameSync(join(w.work, "d"), join(w.root, "moved"));
@@ -138,7 +137,7 @@ describe("staging and writing a push", () => {
     const journal = journalOf(w, items);
     rmSync(join(w.work, "a.txt"));
     writeFileSync(join(w.work, "a.txt"), "somebody else's file");
-    expect(() => writeItems({ work: w.work, gitDir: w.gitDir, journal, crossFs: false })).toThrow(HostWriteAnomaly);
+    expect(() => writeItems({ work: w.work, gitDir: w.gitDir, journal })).toThrow(HostWriteAnomaly);
     expect(readFileSync(join(w.work, "a.txt"), "utf8")).toBe("somebody else's file");
     expect(existsSync(join(w.gitDir, "push", PID, "s", "0"))).toBe(true);
   });
@@ -149,7 +148,7 @@ describe("staging and writing a push", () => {
     const journal = journalOf(w, items);
     // The staged inode is not the one that ends up at the target: the record says another.
     journal.items[0]!.stagedId = { dev: journal.items[0]!.stagedId!.dev, ino: journal.items[0]!.stagedId!.ino + 12345 };
-    expect(() => writeItems({ work: w.work, gitDir: w.gitDir, journal, crossFs: false })).toThrow(HostWriteAnomaly);
+    expect(() => writeItems({ work: w.work, gitDir: w.gitDir, journal })).toThrow(HostWriteAnomaly);
   });
 
   test("a link that leads out of the work tree is refused after it is made", () => {
@@ -160,20 +159,7 @@ describe("staging and writing a push", () => {
     symlinkSync(outside, join(w.work, "hop"));
     const link = stageLink(w.gitDir, PID, 0, "hop");
     const journal = journalOf(w, [{ rel: "l", kind: "l", newSha256: sha256Hex("hop"), target: "hop", mode: null, backup: null, staged: link.name, old: null, stagedId: link.id }]);
-    expect(() => writeItems({ work: w.work, gitDir: w.gitDir, journal, crossFs: false })).toThrow(PushConflict);
-  });
-
-  test("with staging on another file system, files are copied into a temp of the verified directory and renamed", () => {
-    const w = world();
-    writeFileSync(join(w.work, "a.txt"), "old a");
-    const items = [itemFor(w, 0, "a.txt", "new a"), itemFor(w, 1, "sub/b.txt", "new b")];
-    const journal = journalOf(w, items);
-    writeItems({ work: w.work, gitDir: w.gitDir, journal, crossFs: true });
-    expect(readFileSync(join(w.work, "a.txt"), "utf8")).toBe("new a");
-    expect(readFileSync(join(w.work, "sub", "b.txt"), "utf8")).toBe("new b");
-    expect(readFileSync(join(w.gitDir, "push", PID, "b", "b0"), "utf8")).toBe("old a");
-    expect(readdirNames(w.work).filter((n) => n.startsWith(".prime-push-"))).toEqual([]);
-    expect(sameFilesystem(w.gitDir, w.work)).toBe(true);
+    expect(() => writeItems({ work: w.work, gitDir: w.gitDir, journal })).toThrow(PushConflict);
   });
 
   test("staged content that is not the manifest's is refused", () => {

@@ -9,7 +9,7 @@
 // `apply` after a change of primary, when the documents may have been deleted, still answers `published`.
 
 import { createPrivateKey, type KeyObject } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { keyIdOf as callerKeyIdOf, type CallerEntry } from "./caller-key.ts";
@@ -138,6 +138,10 @@ interface Session {
 const SESSION_MS = 60 * 60_000;
 const MAX_SESSIONS = 4;
 const PREFETCH_CAP_BYTES = 2 * 1024 * 1024 * 1024;
+const FREE_MARGIN_BYTES = 64 * 1024 * 1024;
+const KEPT_ROWS_MAX = 1000;
+/** Member and caller clocks must agree within this (the ledger takes no entry that is further ahead). */
+const CLOCK_SKEW_MS = 10 * 60_000;
 const DOWNLOADS_AT_ONCE = 6;
 const CALL_TIMEOUT_MS = 60_000;
 const MIN_WAIT_MS = 500;
@@ -357,6 +361,8 @@ export class PushEngine {
       dest: { kind: result.destKind },
       verdicts: result.verdicts,
       deletes: result.deletes,
+      kept: result.kept,
+      ...(result.keptMore > 0 ? { keptMore: result.keptMore } : {}),
       projected: { wholeBytes: whole, limit: limits.chunkedLimit, ok: wholeFits(whole, limits.chunkedLimit) },
       limits: { files: LIMITS.entries, bytes: LIMITS.bytes, fileBytes: LIMITS.fileBytes },
       ledgerFree: ledger,
@@ -367,7 +373,7 @@ export class PushEngine {
   }
 
   /** Verdict per plan entry, the deletes, the destination, and the projected whole-tree size. */
-  private async verdicts(plan: Plan): Promise<{ verdicts: Array<[number, Verdict, string | null]>; deletes: Array<[string, string]>; destKind: "dir" | "file" | null; whole: number; limits: { lastWholeBytes: number; chunkedLimit: number } }> {
+  private async verdicts(plan: Plan): Promise<{ verdicts: Array<[number, Verdict, string | null]>; deletes: Array<[string, string]>; kept: Array<[string, string]>; keptMore: number; destKind: "dir" | "file" | null; whole: number; limits: { lastWholeBytes: number; chunkedLimit: number } }> {
     const work = this.env.work;
     const rel = (p: string): string => joinDest(plan.dest, p);
     const nested = this.env.nestedRepos();
@@ -400,25 +406,47 @@ export class PushEngine {
       out.push([i, verdict, current]);
     });
     const deletes: Array<[string, string]> = [];
+    const kept: Array<[string, string]> = [];
+    let keptMore = 0;
     if (plan.delete) {
       const entryPaths = plan.entries.map((e) => e.path);
+      const covered = (local: string): boolean => entryPaths.some((p) => p === local || p.startsWith(local + "/") || local.startsWith(p + "/"));
       const tracked = await this.env.trackedUnder(plan.dest);
       const prefix = plan.dest === "" ? "" : plan.dest + "/";
+      const candidates: string[] = [];
       for (const full of tracked) {
         if (!full.startsWith(prefix)) continue;
         const local = full.slice(prefix.length);
-        if (local === "" || !checkRelPath(local).ok) continue;
-        if (entryPaths.some((p) => p === local || p.startsWith(local + "/") || local.startsWith(p + "/"))) continue;
+        if (local === "" || !checkRelPath(local).ok || covered(local)) continue;
+        candidates.push(full);
+      }
+      // Only tracked files that are not ignored or secret now are deleted: what is only on this machine is kept, and said so.
+      const asked = candidates.filter((f) => this.env.secretReason(f) === null);
+      const strict = asked.length > 0 ? await this.env.checkIgnored(asked) : new Map<string, boolean>();
+      const deletable = new Set<string>();
+      for (const full of asked) {
+        if (strict.get(full) === true) continue;
         const now = lookAt(join(work, ...full.split("/")));
-        if ((now.kind === "file" || now.kind === "link") && now.sha256) deletes.push([local, now.sha256]);
+        if ((now.kind === "file" || now.kind === "link") && now.sha256) {
+          deletes.push([full.slice(prefix.length), now.sha256]);
+          deletable.add(full);
+        }
       }
       deletes.sort((a, b) => Buffer.compare(Buffer.from(a[0]), Buffer.from(b[0])));
+      for (const full of walkFiles(join(work, ...(plan.dest === "" ? [] : plan.dest.split("/"))), plan.dest)) {
+        if (deletable.has(full) || !full.startsWith(prefix)) continue;
+        const local = full.slice(prefix.length);
+        if (covered(local)) continue;
+        if (kept.length >= KEPT_ROWS_MAX) keptMore++;
+        else kept.push([local, "kept-untracked"]);
+      }
+      kept.sort((a, b) => Buffer.compare(Buffer.from(a[0]), Buffer.from(b[0])));
     }
     const destAbs = plan.dest === "" ? work : join(work, ...plan.dest.split("/"));
     const d = lookAt(destAbs);
     const destKind = d.kind === "dir" ? "dir" : d.kind === "absent" ? null : "file";
     const limits = await this.env.limits();
-    return { verdicts: out, deletes, destKind, whole: projectedWholeBytes(limits.lastWholeBytes, newBytes), limits };
+    return { verdicts: out, deletes, kept, keptMore, destKind, whole: projectedWholeBytes(limits.lastWholeBytes, newBytes), limits };
   }
 
   // ---- ledger ----------------------------------------------------------------------------------------------------------
@@ -474,7 +502,6 @@ export class PushEngine {
       }
       return true;
     });
-    let used = 0;
     for (let i = 0; i < todo.length; i += DOWNLOADS_AT_ONCE) {
       if (s.aborted) throw new ApplyAborted();
       const group = todo.slice(i, i + DOWNLOADS_AT_ONCE);
@@ -499,8 +526,12 @@ export class PushEngine {
             corrupt.push(w.name);
             return;
           }
-          used += body.length;
-          if (used > PREFETCH_CAP_BYTES) throw new PushConflict("no-space", "more than the staging cap of 2 GiB is wanted");
+          // The cap is the member's, all pushes together, and what is left on the disk is looked at before a piece is written.
+          let held = 0;
+          for (const other of this.sessions.values()) held += other.bytes;
+          if (held + body.length > PREFETCH_CAP_BYTES) throw new PushConflict("no-space", "more than the staging cap of 2 GiB is wanted");
+          const free = freeBytes(this.env.gitDir);
+          if (free !== undefined && free < body.length + FREE_MARGIN_BYTES) throw new PushConflict("no-space", "the disk has no room for the staging");
           const tmp = join(dir, w.name.slice(2) + ".part");
           writeFileSync(tmp, body, { mode: 0o600 });
           renameSync(tmp, join(dir, w.name.slice(2)));
@@ -550,6 +581,10 @@ export class PushEngine {
     if (this.blockedBy && (this.blockedBy.reason === "host-write-anomaly" || this.blockedBy.reason === "journal-unreadable")) {
       return this.reply(call, args, { status: "refused", code: "host-write-anomaly" });
     }
+    // A space that is held writes nothing more to its work tree: another push says why it waits.
+    if (this.blockedBy && (this.blockedBy.reason === "ledger-full" || this.blockedBy.reason === "unresolved" || this.blockedBy.reason === "invalid-entry")) {
+      return this.reply(call, args, { status: "held", code: this.blockedBy.reason });
+    }
     const s = this.session(args, call, true);
     if (!s) return this.reply(call, args, { status: "refused", code: "busy" });
     s.last = undefined;
@@ -577,8 +612,9 @@ export class PushEngine {
         return { status: "refused", code: "host-write-anomaly" };
       case "written": {
         const block = this.blockedBy?.pushId === journal.pushId ? this.blockedBy : undefined;
-        const code = block !== undefined && (block.reason === "ledger-full" || block.reason === "unresolved" || block.reason === "invalid-entry") ? (block.reason === "invalid-entry" ? "limits" : block.reason) : session?.last?.code;
-        return { status: "running", phase: "publishing", bytes: 0, ...(code ? { code } : {}) };
+        if (block !== undefined && (block.reason === "ledger-full" || block.reason === "unresolved" || block.reason === "invalid-entry")) return { status: "held", code: block.reason };
+        const code = session?.last?.code;
+        return { status: "running", phase: "publishing", bytes: 0, ...(code && code !== "ledger-full" && code !== "unresolved" ? { code } : {}) };
       }
       case "writing":
       case "rolling-back":
@@ -597,7 +633,7 @@ export class PushEngine {
     }
     const now = this.sessions.get(args.pushId);
     if (now?.published) return this.reply(call, args, { status: "published", seq: now.published.seq, root32: now.published.root32 });
-    if (now?.applying) return this.reply(call, args, { status: "running", phase: now.phase, bytes: now.bytes, ...(this.blockedBy?.reason === "ledger-full" ? { code: "ledger-full" } : {}) });
+    if (now?.applying) return this.reply(call, args, { status: "running", phase: now.phase, bytes: now.bytes });
     const journal = readJournal(this.env.gitDir, args.pushId);
     if (journal) {
       const held = this.journalAnswer(journal, now);
@@ -628,12 +664,13 @@ export class PushEngine {
       if (journal?.phase === "written") {
         const outcome = await this.resolveJournal(journal);
         if (outcome === "published") return { status: "published", seq: journal.seq ?? null, root32: journal.root };
-        if (outcome === "unresolved") return { status: "running", phase: "publishing", bytes: 0, code: "unresolved" };
+        if (outcome === "unresolved") return { status: "held", code: "unresolved" };
         if (outcome === "anomaly") return { status: "refused", code: "host-write-anomaly" };
         // The head shows it was not published (or it was still waiting to be): the files are put back at the caller's request.
         if (outcome === "pending" && !(await this.undo(journal))) return { status: "refused", code: "host-write-anomaly" };
       } else if (journal?.phase === "writing" || journal?.phase === "rolling-back") {
-        if (!(await this.undo(journal))) return { status: "refused", code: "host-write-anomaly" };
+        // Once the writing has begun an abort changes nothing: the agent's own recovery puts the files back.
+        return { status: "running", phase: "recovering", bytes: 0 };
       } else if (journal !== undefined) {
         purgePush(this.env.gitDir, args.pushId, { journal: true });
       }
@@ -673,6 +710,10 @@ export class PushEngine {
     if (manifest.pushId !== args.pushId) return fail("refused", "bad-doc");
     if (keyIdOfSpub(manifest.callerSpub) !== s.callerKeyId || !callersOfRoster(v).some((c) => c.keyId === s.callerKeyId)) return fail("refused", "not-a-caller");
     if (now >= manifest.expiresAt) return fail("refused", "expired");
+    // Member and caller clocks agree within ten minutes: a manifest dated further ahead is from a clock that is wrong on one side, and says which.
+    if (manifest.createdAt > now + CLOCK_SKEW_MS) {
+      return fail("refused", "clock-skew", { reason: `the manifest is dated ${new Date(manifest.createdAt).toISOString()} and this member's clock says ${new Date(now).toISOString()}; the clocks are to agree within 10 minutes: fix the time (NTP) of the device that is ahead`, memberNow: now, createdAt: manifest.createdAt });
+    }
     const live = liveMembers(v).filter((t) => t.role !== "viewer");
     const rosterHead = rosterHeadWire(v.head);
     const recipients = (await this.recipientsOf(args)) ?? [];
@@ -689,7 +730,13 @@ export class PushEngine {
     if (wherever.some((p) => nested.some((n) => p === n || p.startsWith(n + "/")))) return fail("refused", "invalid-path");
     if (this.env.foldsCase() && findFoldCollisions(wherever).length > 0) return fail("refused", "invalid-path");
     const newBytes = manifest.entries.reduce((n, e) => n + (e.kind === "f" ? e.size : 0), 0);
-    const limits = await this.env.limits();
+    let limits: { lastWholeBytes: number; chunkedLimit: number };
+    try {
+      limits = await this.env.limits();
+    } catch (err) {
+      this.env.log(`push: ${args.pushId}: the fleet's size could not be read (${errText(err)})`);
+      return fail("retry", "ledger-unknown", { retryAfterMs: 3000 });
+    }
     if (!wholeFits(projectedWholeBytes(limits.lastWholeBytes, newBytes), limits.chunkedLimit)) return fail("refused", "snapshot-too-big", { projected: { wholeBytes: projectedWholeBytes(limits.lastWholeBytes, newBytes), limit: limits.chunkedLimit } });
     const ledger = await this.currentLedger();
     if (ledger === undefined) return fail("retry", "ledger-unknown", { retryAfterMs: 2000 });
@@ -723,7 +770,11 @@ export class PushEngine {
     if (stopped()) return fail("refused", "aborted");
     // 7. Stage into the host-only directory.
     s.phase = "staging";
-    const crossFs = this.env.hooks?.crossFs ?? !sameFilesystem(this.env.gitDir, this.env.work);
+    // Staging and backups are on the work tree's file system, so that no rename of a push or of its rollback goes across devices: checked before any write.
+    if (this.env.hooks?.crossFs ?? !sameFilesystem(this.env.gitDir, this.env.work)) {
+      this.env.log(`push: ${s.pushId}: the staging directory is not on the file system of the work tree`);
+      return fail("refused", "staging-cross-fs");
+    }
     const total = manifest.entries.reduce((n, e) => n + e.size, 0);
     const free = freeBytes(this.env.gitDir);
     if (free !== undefined && free < 2 * total) return fail("refused", "no-space");
@@ -738,7 +789,7 @@ export class PushEngine {
     this.env.hooks?.afterStage?.();
     if (stopped()) return fail("refused", "aborted");
     // 8 to 13 are one step of the member's life: a round, a catch-up and this do not interleave.
-    await this.env.exclusive(() => this.commit(s, manifest, staged, crossFs, fail));
+    await this.env.exclusive(() => this.commit(s, manifest, staged, fail));
   }
 
   private async recipientsOf(args: PushCallArgs): Promise<Array<{ deviceId: string; keyId: string }> | undefined> {
@@ -782,7 +833,6 @@ export class PushEngine {
     s: Session,
     manifest: Manifest,
     staged: Array<{ entry: Manifest["entries"][number]; name: string; id: { dev: number; ino: number } }>,
-    crossFs: boolean,
     fail: (status: string, code: string, extra?: Record<string, unknown>) => Promise<void>,
   ): Promise<void> {
     const { work, gitDir } = this.env;
@@ -803,7 +853,9 @@ export class PushEngine {
       // 8. If-match, hashing now, and what is there is recorded.
       const items: JournalItem[] = [];
       const conflicts: string[] = [];
+      const typeConflicts: string[] = [];
       let backups = 0;
+      let trackedAll: Set<string> | undefined;
       for (const { entry, name, id } of staged) {
         const rel = joinDest(manifest.dest, entry.path);
         const now = lookAt(join(work, ...rel.split("/")));
@@ -815,10 +867,17 @@ export class PushEngine {
           conflicts.push(entry.path);
           continue;
         }
-        // A directory cannot be kept aside across file systems.
-        if (now.kind === "dir" && crossFs) {
-          conflicts.push(entry.path);
-          continue;
+        // A directory that `force` replaces is taken aside whole: it must hold nothing but what the fleet tracks (and is not ignored or secret), or what is
+        // only on this machine would go with it.
+        if (now.kind === "dir") {
+          trackedAll ??= new Set(await this.env.trackedUnder(""));
+          const inside = walkFiles(join(work, ...rel.split("/")), rel);
+          const loose = inside.filter((f) => !trackedAll!.has(f) || this.env.secretReason(f) !== null);
+          const strictInside = inside.length - loose.length > 0 ? await this.env.checkIgnored(inside.filter((f) => !loose.includes(f))) : new Map<string, boolean>();
+          if (loose.length > 0 || [...strictInside.values()].some((v) => v) || inside.length >= 20_000) {
+            typeConflicts.push(entry.path);
+            continue;
+          }
         }
         items.push({
           rel,
@@ -840,7 +899,7 @@ export class PushEngine {
       for (const d of manifest.deletes) {
         const rel = joinDest(manifest.dest, d.path);
         if (!tracked.has(rel) || this.env.secretReason(rel) !== null || strict.get(rel) === true) {
-          purgePush(gitDir, s.pushId);
+          this.purgeStaging(s.pushId);
           return failed(fail("refused", "invalid-path", { paths: [d.path] }));
         }
         const now = lookAt(join(work, ...rel.split("/")));
@@ -854,6 +913,10 @@ export class PushEngine {
           continue;
         }
         items.push({ rel, kind: "x", newSha256: null, target: null, mode: null, backup: "b" + backups++, staged: null, old: now.id!, stagedId: null });
+      }
+      if (typeConflicts.length > 0) {
+        this.purgeStaging(s.pushId);
+        return failed(fail("refused", "type-conflict", { paths: typeConflicts.slice(0, 200) }));
       }
       if (conflicts.length > 0) {
         this.purgeStaging(s.pushId);
@@ -891,7 +954,6 @@ export class PushEngine {
           work,
           gitDir,
           journal,
-          crossFs,
           ...(hooks?.beforeItem ? { beforeItem: hooks.beforeItem } : {}),
           ...(hooks?.beforeRename ? { beforeRename: hooks.beforeRename } : {}),
           ...(hooks?.afterRename ? { afterRename: hooks.afterRename } : {}),
@@ -990,7 +1052,7 @@ export class PushEngine {
     }
     if (err instanceof LedgerFullError) {
       this.setBlock({ reason: "ledger-full", detail: err.message, pushId: s.pushId });
-      s.last = { status: "running", code: "ledger-full" };
+      s.last = { status: "held", code: "ledger-full" };
       return;
     }
     // Ambiguous (a transport error, a timeout, a 5xx including head-write-failed), or anything unnamed: resolve it, never roll back blind.
@@ -1000,7 +1062,7 @@ export class PushEngine {
     if (outcome === "rolled-back") return fail("retry", "head-moved");
     if (outcome === "anomaly") return fail("refused", "host-write-anomaly");
     if (outcome === "unresolved") {
-      s.last = { status: "running", code: "unresolved" };
+      s.last = { status: "held", code: "unresolved" };
       return;
     }
     // The head has not moved: the publish did not land. It is tried again, once, here (and by the next round if that fails too), after the wait the gateway asked for.
@@ -1043,8 +1105,7 @@ export class PushEngine {
         journal.phase = "rolling-back";
         writeJournal(gitDir, journal);
       }
-      const crossFs = this.env.hooks?.crossFs ?? !sameFilesystem(gitDir, work);
-      const result = rollbackItems(gitDir, work, journal, { crossFs, ...(this.env.hooks?.beforeUndo ? { beforeItem: this.env.hooks.beforeUndo } : {}) });
+      const result = rollbackItems(gitDir, work, journal, { ...(this.env.hooks?.beforeUndo ? { beforeItem: this.env.hooks.beforeUndo } : {}) });
       if (result.kept.length > 0) this.env.log(`push: ${journal.pushId}: left ${result.kept.length} path(s) that were changed after the push wrote them`);
       journal.phase = "rolled-back";
       writeJournal(gitDir, journal);
@@ -1056,7 +1117,7 @@ export class PushEngine {
     }
   }
 
-  /** A journal that cannot be settled by the agent: kept as it is, with the reason, and the space holds its rounds until an operator has looked (`prime fleets push-resolve`). */
+  /** A journal that cannot be settled by the agent: kept as it is, with the reason, and the space holds its rounds until an operator has looked (`prime fleets push <fleet> --clear <pushId>`). */
   private holdAnomaly(journal: Journal, note: string): void {
     journal.phase = "anomaly";
     journal.note = note;
@@ -1207,12 +1268,37 @@ function keyIdOfSpub(spubB64u: string): string {
   return callerKeyIdOf(Buffer.from(spubB64u, "base64url"));
 }
 
+/** The files (and links) under a directory of the work tree, as paths from the root of the work tree; `.git` is not entered. At most 20000 are looked at. */
+function walkFiles(abs: string, rel: string, budget = { left: 20_000 }): string[] {
+  const out: string[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(abs);
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    if (name === ".git" || budget.left-- <= 0) continue;
+    const childAbs = join(abs, name);
+    const childRel = rel === "" ? name : rel + "/" + name;
+    let st;
+    try {
+      st = lstatSync(childAbs);
+    } catch {
+      continue;
+    }
+    if (st.isDirectory()) out.push(...walkFiles(childAbs, childRel, budget));
+    else out.push(childRel);
+  }
+  return out;
+}
+
 const sleepMs = (ms: number): Promise<void> => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
 
-/** How long a publish that ended in doubt waits before it is made again: what the gateway asked for (`retryAfterMs` on the error), at most 30 s. */
+/** How long a publish that ended in doubt waits before it is made again: what the gateway asked for (`retryAfterMs` on the error), at most 60 s. */
 function retryAfterOf(err: unknown): number {
   const ms = (err as { retryAfterMs?: unknown } | null)?.retryAfterMs;
-  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? Math.min(ms, 30_000) : 0;
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? Math.min(ms, 60_000) : 0;
 }
 
 function errText(err: unknown): string {

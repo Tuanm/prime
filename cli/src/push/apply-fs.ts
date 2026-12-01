@@ -8,8 +8,8 @@
 //   <gitDir>/push/<pushId>/s/<n>        staged plaintext (a file, or a link made ready)
 //   <gitDir>/push/<pushId>/b/<n>        what a write moved out of the way
 
-import { createHash, randomBytes } from "node:crypto";
-import { constants, chmodSync, closeSync, copyFileSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, statfsSync, symlinkSync, unlinkSync, writeSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { constants, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, statfsSync, symlinkSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 
 import { writeFileAtomic } from "../atomic-write.ts";
@@ -256,8 +256,6 @@ export interface WriteContext {
   work: string;
   gitDir: string;
   journal: Journal;
-  /** True when staging cannot share a file system with the work tree: files are copied into a temp in the verified directory. */
-  crossFs: boolean;
   /** Called before each item (tests make the space move a directory here). */
   beforeItem?: (item: JournalItem) => void;
   /** Called immediately before the parent chain is looked at for the rename of an item, and immediately after the rename (tests make the space swap a parent here). */
@@ -302,40 +300,19 @@ export function writeItems(ctx: WriteContext): void {
     }
     const chain = ensureDirChain(work, item.rel);
     const staged = join(pushDir(gitDir, journal.pushId), "s", item.staged!);
-    let source = staged;
-    let temp: string | undefined;
-    if (ctx.crossFs) {
-      // Another file system: the staged file is copied into a temp of a random name made O_EXCL in the verified directory, then renamed.
-      temp = join(dirname(target), ".prime-push-" + randomBytes(8).toString("hex"));
-      if (item.kind === "f") {
-        verifyDirChain(work, item.rel, chain);
-        const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, item.mode ?? 0o644);
-        try {
-          const content = readFileSync(staged);
-          let at = 0;
-          while (at < content.length) at += writeSync(fd, content, at, content.length - at);
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
-      } else {
-        symlinkSync(item.target!, temp);
-      }
-      source = temp;
-    }
-    if (item.kind === "f" && !ctx.crossFs) chmodSync(staged, item.mode ?? 0o644);
+    if (item.kind === "f") chmodSync(staged, item.mode ?? 0o644);
     // Immediately before the rename: the whole chain again, identity included.
     ctx.beforeRename?.(item);
     verifyDirChain(work, item.rel, chain);
     moveAside(ctx, item, target);
     verifyDirChain(work, item.rel, chain);
-    renameSync(source, target);
+    renameSync(staged, target);
     ctx.afterRename?.(item);
     // And after it: a parent swapped for a link in the moment between the check and the rename puts the right inode in the wrong place.
     checkChainAfter(work, item, chain);
-    // After it: the target must be the staged inode (a temp has its own, taken now).
+    // After it: the target must be the staged inode.
     const now = lookAt(target);
-    const expected = ctx.crossFs ? undefined : item.stagedId;
+    const expected = item.stagedId;
     if (now.kind === "absent" || (expected !== null && expected !== undefined && !sameId(now.id, expected))) {
       throw new HostWriteAnomaly(`${item.rel} is not the file that was staged (it was replaced during the rename)`);
     }
@@ -372,20 +349,6 @@ function moveAside(ctx: WriteContext, item: JournalItem, target: string): void {
   if (item.old === null || !sameId(now.id, item.old)) throw new HostWriteAnomaly(`${item.rel} is not the file that was checked: it was replaced since`);
   if (item.backup === null) throw new HostWriteAnomaly(`${item.rel} exists and has no backup recorded`);
   const to = backupPath(ctx.gitDir, ctx.journal.pushId, item.backup);
-  if (ctx.crossFs) {
-    // The backup is on another file system: it is a copy, and a rename never crosses. A directory cannot be copied this way and is refused.
-    if (now.kind === "file") {
-      copyFileSync(target, to, constants.COPYFILE_EXCL);
-      if (lookAt(to).sha256 !== now.sha256) throw new HostWriteAnomaly(`${item.rel}: the backup is not a copy of what was there`);
-    } else if (now.kind === "link") {
-      symlinkSync(readlinkSync(target), to);
-      if (lookAt(to).sha256 !== now.sha256) throw new HostWriteAnomaly(`${item.rel}: the backup is not a copy of what was there`);
-    } else {
-      throw new PushConflict("conflict", `${item.rel} is a directory, which cannot be kept aside across file systems`, [item.rel]);
-    }
-    if (item.kind === "x") unlinkSync(target);
-    return;
-  }
   renameSync(target, to);
   const back = lookAt(to);
   if (!sameId(back.id, item.old)) throw new HostWriteAnomaly(`${item.rel}: the backup is not the file that was moved`);
@@ -394,14 +357,12 @@ function moveAside(ctx: WriteContext, item: JournalItem, target: string): void {
 // ---- rollback --------------------------------------------------------------------------------------
 
 export interface RollbackOptions {
-  /** The backups are on another file system than the work tree: they are put back by copy and rename, never by a rename across devices. */
-  crossFs?: boolean;
   /** Tests: called after the parents of an item were looked at, before it is touched. */
   beforeItem?: (item: JournalItem) => void;
 }
 
 /** Put a backup back at `target`, replacing what is there. The parent chain is looked at again right before the rename. */
-function restoreBackup(backup: string, target: string, verify: () => void, crossFs: boolean, replacing: boolean): void {
+function restoreBackup(backup: string, target: string, verify: () => void, replacing: boolean): void {
   verify();
   const st = lstatSync(backup);
   if (st.isDirectory()) {
@@ -410,40 +371,8 @@ function restoreBackup(backup: string, target: string, verify: () => void, cross
     renameSync(backup, target);
     return;
   }
-  if (!crossFs) {
-    try {
-      renameSync(backup, target);
-      return;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
-    }
-  }
-  // Another device: a temp of a random name is made O_EXCL in the verified directory, then renamed over the target (which is replaced in one step).
-  const temp = join(dirname(target), ".prime-push-" + randomBytes(8).toString("hex"));
-  if (st.isSymbolicLink()) {
-    symlinkSync(readlinkSync(backup), temp);
-  } else {
-    const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, st.mode & 0o777);
-    try {
-      const content = readFileSync(backup);
-      let at = 0;
-      while (at < content.length) at += writeSync(fd, content, at, content.length - at);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  }
-  try {
-    verify();
-    renameSync(temp, target);
-  } catch (err) {
-    try {
-      unlinkSync(temp);
-    } catch {
-      // gone
-    }
-    throw err;
-  }
+  // Staging and backups are on the work tree's file system (the apply is refused before it writes anything otherwise): a rename never crosses devices.
+  renameSync(backup, target);
 }
 
 /**
@@ -458,7 +387,6 @@ function restoreBackup(backup: string, target: string, verify: () => void, cross
 export function rollbackItems(gitDir: string, work: string, journal: Journal, options: RollbackOptions = {}): { restored: number; kept: string[] } {
   let restored = 0;
   const kept: string[] = [];
-  const crossFs = options.crossFs === true;
   for (const item of [...journal.items].reverse()) {
     const target = abs(work, item.rel);
     const backup = item.backup !== null ? backupPath(gitDir, journal.pushId, item.backup) : undefined;
@@ -494,7 +422,7 @@ export function rollbackItems(gitDir: string, work: string, journal: Journal, op
     if (item.old !== null && sameId(now.id, item.old)) continue;
     if (item.kind === "x") {
       if (hasBackup && now.kind === "absent") {
-        restoreBackup(backup!, target, verify, crossFs, false);
+        restoreBackup(backup!, target, verify, false);
         restored++;
       }
       continue;
@@ -503,14 +431,14 @@ export function rollbackItems(gitDir: string, work: string, journal: Journal, op
     if (!ours) {
       // Nothing of ours is there: either it was not written yet (put back what was moved aside, if it was), or somebody has changed it since.
       if (now.kind === "absent" && hasBackup) {
-        restoreBackup(backup!, target, verify, crossFs, false);
+        restoreBackup(backup!, target, verify, false);
         restored++;
       } else if (now.kind !== "absent" && hasBackup) kept.push(item.rel);
       continue;
     }
     if (hasBackup) {
       // The original replaces what was written in one step: there is no moment at which the path holds neither.
-      restoreBackup(backup!, target, verify, crossFs, true);
+      restoreBackup(backup!, target, verify, true);
     } else {
       verify();
       unlinkSync(target);
@@ -518,6 +446,24 @@ export function rollbackItems(gitDir: string, work: string, journal: Journal, op
     restored++;
   }
   return { restored, kept };
+}
+
+/** Flush the directories a journal's items are in, so that renames are on disk (a platform that cannot flush a directory relies on the rest). */
+export function fsyncDirsOf(work: string, journal: Journal): void {
+  const dirs = new Set<string>();
+  for (const i of journal.items) dirs.add(dirname(abs(work, i.rel)));
+  for (const d of dirs) {
+    try {
+      const fd = openSync(d, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      // not flushable here
+    }
+  }
 }
 
 /** The items a manifest turns into, in the order they are written: files and deletions by path, links last. `dest` is joined on. */

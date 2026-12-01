@@ -133,6 +133,12 @@ const FLEET_WITNESS_FLAGS: FlagSpec[] = [
   flag("check", "boolean", "With `status`: look at the witness now"),
 ];
 
+const FLEET_PUSH_FLAGS: FlagSpec[] = [
+  ...FLEET_FLAGS,
+  flag("clear", "string", "On the host of a held member: run the held push's rollback again, with all its checks", { placeholder: "<pushId>" }),
+  flag("discard", "boolean", "With --clear: remove only the journal and keep the backups (their directory is printed)"),
+];
+
 /** `prime fleets agent ...`: the common flags, and `--force` for `uninstall`. */
 const FLEET_AGENT_FLAGS: FlagSpec[] = [
   ...FLEET_FLAGS,
@@ -154,6 +160,7 @@ export function fleetFlagsFor(sub: string | undefined): FlagSpec[] {
   if (sub === "agent") return FLEET_AGENT_FLAGS;
   if (sub === "set") return FLEET_SET_FLAGS;
   if (sub === "witness") return FLEET_WITNESS_FLAGS;
+  if (sub === "push") return FLEET_PUSH_FLAGS;
   if (sub === "roster" || sub === "trust") return FLEET_ROSTER_FLAGS;
   return FLEET_FLAGS;
 }

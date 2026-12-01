@@ -1,0 +1,436 @@
+// What a space that acts against the agent can and cannot do to a push, and how a push that stops in the middle is settled: the parent directories of a
+// path swapped for links, a rollback that fails, a re-sent apply, an abort during a download, files that are not the fleet's to delete, and the
+// documents a caller names and the agent checks.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { holdForPush, PUSH_HOLD_LEASE_MS, type SpaceLoop } from "../src/fleet-daemon.ts";
+import { readPushBlock } from "../src/fleet-push-block.ts";
+import { anomalies, clearHeldPush } from "../src/fleet-push-resolve.ts";
+import { startPushChannel } from "../src/fleet-push-host.ts";
+import { PublishAmbiguousError, PublishFencedError, PublishPostponed } from "../src/fleet-transport.ts";
+import { listJournals, lookAt, pushDir, readJournal, writeJournal } from "../src/push/apply-fs.ts";
+import { sha256Hex } from "../src/push/format.ts";
+import { PushWorld } from "./helpers/push-world.ts";
+import { applyTestTimeout } from "./setup";
+
+applyTestTimeout();
+
+const worlds: PushWorld[] = [];
+const scratch: string[] = [];
+async function world(files?: Record<string, string>): Promise<PushWorld> {
+  const w = new PushWorld({}, files ? { files } : {});
+  worlds.push(w);
+  await w.firstSnapshot();
+  return w;
+}
+function canary(): string {
+  const dir = mkdtempSync(join(tmpdir(), "push-canary-"));
+  scratch.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const w of worlds.splice(0)) w.close();
+  for (const d of scratch.splice(0)) rmSync(d, { recursive: true, force: true });
+  delete process.env.PRIME_FLEET_PUSH;
+});
+
+/** The directory `sub` goes aside, and a link to a directory of the host takes its place. */
+function swapForLink(w: PushWorld, outside: string): void {
+  renameSync(join(w.work, "sub"), join(w.work, "sub.real"));
+  symlinkSync(outside, join(w.work, "sub"));
+}
+
+const phases = (w: PushWorld): string[] => listJournals(w.gitDir).journals.map((j) => j.phase);
+
+describe("a parent directory that the space swapped for a link", () => {
+  test("after the files are written, a rollback does not follow it: nothing is written outside the work tree, and the push is held, not published", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "original\n" });
+    const outside = canary();
+    w.env.hooks = { afterWrite: () => swapForLink(w, outside) };
+    const { done } = await w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("original\n") }]);
+    expect(done?.status).toBe("refused");
+    expect(done?.code).toBe("host-write-anomaly");
+    expect(readdirSync(outside)).toEqual([]);
+    expect(phases(w)).toEqual(["anomaly"]);
+    expect(w.gateway.head?.seq).toBe(1);
+    expect(readFileSync(join(w.work, "sub.real", "x.txt"), "utf8")).toBe("new\n");
+  });
+
+  test("between the check and the rename of a write, the swap is found and nothing is written through the link", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "original\n" });
+    const outside = canary();
+    w.env.hooks = { beforeRename: () => swapForLink(w, outside) };
+    const { done } = await w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("original\n") }]);
+    expect(done?.code).toBe("host-write-anomaly");
+    expect(readdirSync(outside)).toEqual([]);
+    expect(phases(w)).toEqual(["anomaly"]);
+    expect(w.gateway.head?.seq).toBe(1);
+  });
+
+  test("a swap right after a rename is found too, and the push is not published", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "original\n" });
+    const outside = canary();
+    w.env.hooks = { afterRename: () => swapForLink(w, outside) };
+    const { done } = await w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("original\n") }]);
+    expect(done?.code).toBe("host-write-anomaly");
+    expect(readdirSync(outside)).toEqual([]);
+    expect(w.gateway.head?.seq).toBe(1);
+  });
+
+  test("during the rollback itself, a swap stops it before the next removal or rename", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "original\n" });
+    const outside = canary();
+    w.env.hooks = { beforeUndo: () => swapForLink(w, outside) };
+    w.env.publish = async () => {
+      throw new PublishFencedError("another primary");
+    };
+    const { done } = await w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("original\n") }]);
+    expect(done?.code).toBe("host-write-anomaly");
+    expect(readdirSync(outside)).toEqual([]);
+    expect(phases(w)).toEqual(["anomaly"]);
+  });
+
+  test("a directory that is gone while its original waits in the backups holds the push; the next round does not publish it", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "original\n" });
+    w.env.hooks = { afterWrite: () => renameSync(join(w.work, "sub"), join(w.work, "sub2")) };
+    const { b, done } = await w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("original\n") }]);
+    expect(done?.code).toBe("host-write-anomaly");
+    expect(phases(w)).toEqual(["anomaly"]);
+    w.env.hooks = undefined;
+    const held = await w.engine.beforeRound();
+    expect(held?.reason).toBe("host-write-anomaly");
+    expect(w.engine.writtenRefs()).toEqual([]);
+    const st = await w.call("status", b, { waitMs: 0 });
+    expect(st?.status).toBe("refused");
+    expect(st?.code).toBe("host-write-anomaly");
+    expect(w.gateway.head?.seq).toBe(1);
+    // The originals are still there.
+    expect(readdirSync(join(pushDir(w.gitDir, b.pushId), "b")).length).toBe(1);
+  });
+});
+
+describe("a push whose journal is not over", () => {
+  test("an apply sent again does not run again, does not purge the backups, and a later rollback gets the original back", async () => {
+    const w = await world();
+    const real = w.env.publish;
+    w.env.publish = async () => {
+      throw new PublishPostponed("the head could not be read");
+    };
+    const { done, b } = await w.push([{ path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") }]);
+    expect(done).toMatchObject({ status: "running", code: "postponed" });
+    const bdir = join(pushDir(w.gitDir, b.pushId), "b");
+    const kept = readdirSync(bdir);
+    expect(kept.length).toBe(1);
+    const again = await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } });
+    expect(again?.status).toBe("running");
+    expect(readdirSync(bdir)).toEqual(kept);
+    expect(phases(w)).toEqual(["written"]);
+    // Another publish moves the head without the push: the files are put back.
+    w.env.publish = real;
+    writeFileSync(join(w.work, "other.txt"), "other\n");
+    await real([]);
+    await w.engine.beforeRound();
+    expect(w.read("README.md")).toBe("hello\n");
+    expect(phases(w)).toEqual([]);
+  });
+
+  test("a rollback that cannot be done never leaves the journal publishable: it is held, and the round that follows publishes nothing of it", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "orig\n" });
+    w.env.hooks = { afterWrite: () => renameSync(join(w.work, "sub"), join(w.work, "sub2")) };
+    const { b } = await w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("orig\n") }]);
+    w.env.hooks = undefined;
+    const held = await w.engine.beforeRound();
+    expect(held?.reason).toBe("host-write-anomaly");
+    expect(w.engine.writtenRefs()).toEqual([]);
+    const st = await w.call("status", b, { waitMs: 0 });
+    expect(st?.status).not.toBe("published");
+  });
+
+  test("staging that is not on the file system of the work tree is refused before anything is written", async () => {
+    const w = await world();
+    w.env.hooks = { crossFs: true };
+    const { done } = await w.push([{ path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") }]);
+    expect(done?.status).toBe("refused");
+    expect(done?.code).toBe("staging-cross-fs");
+    expect(w.read("README.md")).toBe("hello\n");
+    expect(phases(w)).toEqual([]);
+  });
+
+  test("a manifest dated more than ten minutes ahead of this member's clock is refused as clock skew, with both clocks", async () => {
+    const w = await world();
+    const { done } = await w.push([{ path: "a.txt", content: "a\n" }], { createdAt: Date.now() + 15 * 60_000, expiresAt: Date.now() + 2 * 60 * 60_000 });
+    expect(done?.status).toBe("refused");
+    expect(done?.code).toBe("clock-skew");
+    expect(JSON.stringify(done?.answer)).toContain("fix the time");
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+  });
+
+  test("a publish in doubt that did not land is made again, once, after the wait the gateway asked for", async () => {
+    const w = await world();
+    const real = w.env.publish;
+    let calls = 0;
+    const times: number[] = [];
+    w.env.publish = async (refs) => {
+      times.push(Date.now());
+      if (calls++ === 0) throw new PublishAmbiguousError("the write may have landed", { retryAfterMs: 300 });
+      return real(refs);
+    };
+    const { done } = await w.push([{ path: "a.txt", content: "a\n" }]);
+    expect(done?.status).toBe("published");
+    expect(times.length).toBe(2);
+    expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(280);
+  });
+});
+
+describe("an abort while the push is being downloaded", () => {
+  test("says aborted only when nothing is written, and the push never lands afterwards", async () => {
+    const w = await world();
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    let release: () => void = () => {};
+    w.store.gate = new Promise<void>((r) => (release = r));
+    const applied = await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } });
+    expect(applied?.status).toBe("accepted");
+    const aborting = w.call("abort", b, {});
+    await new Promise((r) => setTimeout(r, 150));
+    release();
+    const aborted = await aborting;
+    expect(aborted?.status).toBe("aborted");
+    await new Promise((r) => setTimeout(r, 400));
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+    expect(w.gateway.head?.seq).toBe(1);
+    expect(phases(w)).toEqual([]);
+  });
+});
+
+describe("what a push may delete", () => {
+  test("an ignored file that only this machine has is never deleted, not even with force", async () => {
+    const w = await world();
+    writeFileSync(join(w.work, "local.log"), "only on this machine\n");
+    const { done } = await w.push([{ path: "z.txt", content: "z\n" }], { delete: true, force: true, deletes: [{ path: "local.log", ifMatch: null }] });
+    expect(done?.status).toBe("refused");
+    expect(done?.code).toBe("invalid-path");
+    expect(w.read("local.log")).toBe("only on this machine\n");
+    expect(existsSync(join(w.work, "z.txt"))).toBe(false);
+  });
+
+  test("a file that is not tracked is never deleted either", async () => {
+    const w = await world();
+    writeFileSync(join(w.work, "untracked.txt"), "mine\n");
+    const { done } = await w.push([{ path: "z.txt", content: "z\n" }], { delete: true, force: true, deletes: [{ path: "untracked.txt", ifMatch: null }] });
+    expect(done?.code).toBe("invalid-path");
+    expect(w.read("untracked.txt")).toBe("mine\n");
+  });
+
+  test("the plan lists what a delete keeps, and the file stays", async () => {
+    const w = await world();
+    writeFileSync(join(w.work, "local.log"), "only on this machine\n");
+    writeFileSync(join(w.work, "mine.txt"), "mine\n");
+    const b = w.build([{ path: "z.txt", content: "z\n" }], { delete: true });
+    const plan = await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    expect(plan?.status).toBe("planned");
+    const answer = plan!.answer as unknown as { kept: Array<[string, string]>; deletes: Array<[string, string]> };
+    expect(answer.kept).toEqual([["local.log", "kept-untracked"], ["mine.txt", "kept-untracked"]]);
+    expect(answer.deletes.map((d) => d[0])).toEqual([".gitignore", "README.md"]);
+  });
+
+  test("a directory that force replaces holds nothing that is only on this machine, or it is a type conflict", async () => {
+    const w = await world({ "README.md": "hello\n", "d/inner.txt": "inner\n" });
+    writeFileSync(join(w.work, "d", "mine.txt"), "mine\n");
+    const { done } = await w.push([{ path: "d", content: "now a file\n", ifMatch: null }], { force: true });
+    expect(done?.status).toBe("refused");
+    expect(done?.code).toBe("type-conflict");
+    expect(w.read("d/mine.txt")).toBe("mine\n");
+    expect(phases(w)).toEqual([]);
+  });
+
+  test("a tracked file is deleted", async () => {
+    const w = await world();
+    const { done } = await w.push([{ path: "z.txt", content: "z\n" }], { delete: true, deletes: [{ path: "README.md", ifMatch: sha256Hex("hello\n") }] });
+    expect(done?.status).toBe("published");
+    expect(existsSync(join(w.work, "README.md"))).toBe(false);
+  });
+});
+
+describe("a file that is not a regular file", () => {
+  test("a named pipe where a file was does not hang the agent, and is something that is not ours to replace", () => {
+    const dir = mkdtempSync(join(tmpdir(), "push-fifo-"));
+    scratch.push(dir);
+    const fifo = join(dir, "pipe");
+    execFileSync("mkfifo", [fifo], { timeout: 5000 });
+    const seen = lookAt(fifo);
+    expect(seen.kind).toBe("other");
+    mkdirSync(join(dir, "d"));
+    expect(lookAt(join(dir, "d")).kind).toBe("dir");
+  });
+});
+
+describe("the documents a caller names, and who the caller is", () => {
+  test("a plan that is for another key of the push is refused", async () => {
+    const w = await world();
+    const b = w.build([{ path: "a.txt", content: "a\n" }], { planEpk: "A".repeat(43) });
+    const planned = await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    expect(planned?.status).toBe("refused");
+    expect(planned?.code).toBe("wrong-fleet");
+  });
+
+  test("a document that is not the one named by its hash is refused", async () => {
+    const w = await world();
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    const named = w.stored(b.planDoc);
+    const wrongHash = await w.call("plan", b, { doc: { ...named, sha256: sha256Hex("something else") } });
+    expect(wrongHash?.status).toBe("refused");
+    expect(wrongHash?.code).toBe("bad-doc");
+    const wrongSize = await w.call("plan", b, { doc: { ...named, bytes: named.bytes + 1 } });
+    expect(wrongSize?.code).toBe("bad-doc");
+    const right = await w.call("plan", b, { doc: named });
+    expect(right?.status).toBe("planned");
+  });
+
+  test("a manifest made by another caller than the one of the call is refused", async () => {
+    const w = await world();
+    const b = w.build([{ path: "a.txt", content: "a\n" }], { manifestCaller: w.otherCaller });
+    await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } });
+    const done = await w.settle(b);
+    expect(done?.status).toBe("refused");
+    expect(done?.code).toBe("not-a-caller");
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+  });
+
+  test("a call for a push from a caller other than the one that planned it is refused", async () => {
+    const w = await world();
+    const b = w.build([{ path: "a.txt", content: "a\n" }]);
+    await w.call("plan", b, { doc: { inline: b.planDoc.toString("base64url") } });
+    const other = await w.call("apply", b, { doc: { inline: b.manifestDoc.toString("base64url") } }, { key: w.otherCaller });
+    expect(other?.status).toBe("refused");
+    expect(other?.code).toBe("not-a-caller");
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+  });
+});
+
+describe("settling a push that was written when the agent looks at it again", () => {
+  async function written(w: PushWorld) {
+    w.env.publish = async () => {
+      throw new PublishPostponed("the head could not be read");
+    };
+    const { b, done } = await w.push([{ path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") }]);
+    expect(done?.code).toBe("postponed");
+    const journal = readJournal(w.gitDir, b.pushId)!;
+    return { b, journal };
+  }
+
+  test("the fleet lists it and this member published it: it is final", async () => {
+    const w = await world();
+    const { b, journal } = await written(w);
+    w.env.headLedger = async () => ({ seq: 2, pushes: [[b.pushId, 2, journal.exp, journal.root]] });
+    w.env.publisherOf = async () => journal.publisher;
+    expect(await w.engine.beforeRound()).toBeUndefined();
+    expect(w.read("README.md")).toBe("changed\n");
+  });
+
+  test("the fleet lists it but another member published that snapshot: the files are put back", async () => {
+    const w = await world();
+    const { b, journal } = await written(w);
+    w.env.headLedger = async () => ({ seq: 2, pushes: [[b.pushId, 2, journal.exp, journal.root]] });
+    w.env.publisherOf = async () => "another member's key";
+    await w.engine.beforeRound();
+    expect(w.read("README.md")).toBe("hello\n");
+    expect(phases(w)).toEqual([]);
+  });
+
+  test("a head whose ledger cannot be opened leaves it unresolved, and the round is held", async () => {
+    const w = await world();
+    await written(w);
+    w.env.headLedger = async () => ({ seq: 2, pushes: undefined });
+    const held = await w.engine.beforeRound();
+    expect(held?.reason).toBe("unresolved");
+    expect(w.read("README.md")).toBe("changed\n");
+    expect(phases(w)).toEqual(["written"]);
+  });
+});
+
+describe("the push is settled whether or not the channel is on", () => {
+  test("with the kill switch on, a push that was being written is put back and one that was written is kept for its ledger entry", async () => {
+    const w = await world();
+    w.env.publish = async () => {
+      throw new PublishPostponed("the head could not be read");
+    };
+    const { b } = await w.push([{ path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") }]);
+    const journal = readJournal(w.gitDir, b.pushId)!;
+    writeJournal(w.gitDir, { ...journal, phase: "writing" });
+    process.env.PRIME_FLEET_PUSH = "off";
+    const channel = startPushChannel(w.loop, "test", { env: w.env });
+    expect(channel).toBeDefined();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(w.read("README.md")).toBe("hello\n");
+    expect(phases(w)).toEqual([]);
+    channel!.stop();
+  });
+});
+
+describe("a push that is held, and what an operator can do", () => {
+  async function anomaly(w: PushWorld) {
+    w.env.hooks = { afterWrite: () => renameSync(join(w.work, "sub"), join(w.work, "sub2")) };
+    return w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("orig\n") }]);
+  }
+
+  test("the held state is written where `prime fleets status` reads it; clearing runs the checked rollback and the hold ends", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "orig\n" });
+    const { b } = await anomaly(w);
+    const note = readPushBlock(w.paths.keyFile);
+    expect(note?.reason).toBe("host-write-anomaly");
+    expect(note?.pushId).toBe(b.pushId);
+    expect(anomalies(w.gitDir).map((h) => h.pushId)).toEqual([b.pushId]);
+    // The operator puts the directory back and clears the push.
+    renameSync(join(w.work, "sub2"), join(w.work, "sub"));
+    const out = await clearHeldPush(w.gitDir, w.work, b.pushId);
+    expect(out.done).toBe("rolled-back");
+    expect(w.read("sub/x.txt")).toBe("orig\n");
+    expect(await w.engine.beforeRound()).toBeUndefined();
+    expect(readPushBlock(w.paths.keyFile)).toBeUndefined();
+  });
+
+  test("a clear that meets the anomaly again changes nothing and says what stopped it; `--discard` drops only the journal and keeps the backups", async () => {
+    const w = await world({ "README.md": "hello\n", "sub/x.txt": "orig\n" });
+    const { b } = await anomaly(w);
+    const failed = await clearHeldPush(w.gitDir, w.work, b.pushId);
+    expect(failed.done).toBe("anomaly");
+    expect(phases(w)).toEqual(["anomaly"]);
+    const kept = await clearHeldPush(w.gitDir, w.work, b.pushId, { discard: true });
+    expect(kept).toMatchObject({ done: "discarded" });
+    expect(phases(w)).toEqual([]);
+    expect(existsSync(join(pushDir(w.gitDir, b.pushId), "b", "b0"))).toBe(true);
+    expect(await w.engine.beforeRound()).toBeUndefined();
+  });
+
+  test("only an anomaly is cleared by hand: a push that is waiting for its ledger entry, or that is unknown, is refused", async () => {
+    const w = await world();
+    w.env.publish = async () => {
+      throw new PublishPostponed("the head could not be read");
+    };
+    const { b } = await w.push([{ path: "README.md", content: "changed\n", ifMatch: sha256Hex("hello\n") }]);
+    expect((await clearHeldPush(w.gitDir, w.work, b.pushId)).done).toBe("not-held");
+    expect((await clearHeldPush(w.gitDir, w.work, "x".repeat(22))).done).toBe("not-held");
+    expect(w.read("README.md")).toBe("changed\n");
+  });
+
+  test("a space held for ten minutes gives up its place, and asks for it again when the hold is over", async () => {
+    const reports: string[] = [];
+    const loop = { primary: false, claim: false, creds: { gateway: "http://fake", deviceId: "d", deviceToken: "t" }, fleet: "acme" } as unknown as SpaceLoop;
+    const held = { reason: "host-write-anomaly", detail: "x" };
+    const t0 = 1_000_000;
+    await holdForPush(loop, held, (m) => reports.push(m), t0);
+    expect(loop.pushHold?.released).toBe(false);
+    await holdForPush(loop, held, (m) => reports.push(m), t0 + PUSH_HOLD_LEASE_MS - 1);
+    expect(loop.pushHold?.released).toBe(false);
+    await holdForPush(loop, held, (m) => reports.push(m), t0 + PUSH_HOLD_LEASE_MS);
+    expect(loop.pushHold?.released).toBe(true);
+    expect(reports.some((r) => r.includes("gave up its place"))).toBe(true);
+  });
+});
