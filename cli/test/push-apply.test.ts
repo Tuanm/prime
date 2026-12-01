@@ -416,11 +416,12 @@ describe("a crash between the rename and the publish", () => {
       beforeItem: () => {
         // Another process takes the file's place with one of its own, between the check and the rename.
         rmSync(join(w.work, "README.md"));
-        writeFileSync(join(w.work, "README.md"), "hello\n");
+        writeFileSync(join(w.work, "README.md"), "somebody else's edit\n");
       },
     };
     const { done, b } = await w.push([{ path: "README.md", content: "changed\n", ifMatch: readme }]);
     expect(done).toMatchObject({ status: "refused", code: "host-write-anomaly" });
+    expect(w.read("README.md")).toBe("somebody else's edit\n");
     expect(w.engine.blocked()).toMatchObject({ reason: "host-write-anomaly", pushId: b.pushId });
     expect((await w.engine.beforeRound())?.reason).toBe("host-write-anomaly");
     expect(listJournals(w.gitDir).journals.map((j) => j.phase)).toEqual(["anomaly"]);
