@@ -22,6 +22,19 @@ const FLEET_LOG_FLAGS: FlagSpec[] = [
   flag("all", "boolean", "Every entry the gateway holds, page by page"),
 ];
 
+const FLEET_PUSH_FLAGS: FlagSpec[] = [
+  ...FLEET_FLAGS,
+  flag("delete", "boolean", "Mirror: remove the tracked files under <dest> that the source does not have (a directory source only)"),
+  flag("dry-run", "boolean", "Show what would change and change nothing"),
+  flag("exclude", "string", "Leave out the paths that match this glob (a glob without a slash matches at any depth)", { placeholder: "<glob>", repeatable: true }),
+  flag("allow-secret", "string", "Send a file that looks like a secret, if its path matches this glob", { placeholder: "<glob>", repeatable: true }),
+  flag("force", "boolean", "Overwrite files that changed on the fleet since the plan, and replace a directory with a file"),
+  flag("resume", "string", "Carry on with a push that was cut short (its id is printed when it starts)", { placeholder: "<pushId>" }),
+  flag("abort", "string", "Give up a push that was cut short, and forget what was sent for it", { placeholder: "<pushId>" }),
+  flag("clear", "string", "On the host of a held member: run the held push's rollback again, with all its checks (no source or destination)", { placeholder: "<pushId>" }),
+  flag("discard", "boolean", "With --clear: remove only the journal and keep the backups (their directory is printed)"),
+];
+
 /** The owner key of a fleet's signed roster: where this machine keeps it. */
 const OWNER_KEY_FLAG = flag("owner-key", "string", "The file holding the fleet's owner key (default: PRIME_FLEET_OWNER_KEY, or ~/.prime/fleet-owner/)", { placeholder: "<file>" });
 
@@ -133,12 +146,6 @@ const FLEET_WITNESS_FLAGS: FlagSpec[] = [
   flag("check", "boolean", "With `status`: look at the witness now"),
 ];
 
-const FLEET_PUSH_FLAGS: FlagSpec[] = [
-  ...FLEET_FLAGS,
-  flag("clear", "string", "On the host of a held member: run the held push's rollback again, with all its checks", { placeholder: "<pushId>" }),
-  flag("discard", "boolean", "With --clear: remove only the journal and keep the backups (their directory is printed)"),
-];
-
 /** `prime fleets agent ...`: the common flags, and `--force` for `uninstall`. */
 const FLEET_AGENT_FLAGS: FlagSpec[] = [
   ...FLEET_FLAGS,
@@ -156,11 +163,11 @@ export function fleetFlagsFor(sub: string | undefined): FlagSpec[] {
   if (sub === "remove") return FLEET_REMOVE_FLAGS;
   if (sub === "sync") return FLEET_SYNC_FLAGS;
   if (sub === "log") return FLEET_LOG_FLAGS;
+  if (sub === "push") return FLEET_PUSH_FLAGS;
   if (sub === "snapshots") return FLEET_SNAPSHOTS_FLAGS;
   if (sub === "agent") return FLEET_AGENT_FLAGS;
   if (sub === "set") return FLEET_SET_FLAGS;
   if (sub === "witness") return FLEET_WITNESS_FLAGS;
-  if (sub === "push") return FLEET_PUSH_FLAGS;
   if (sub === "roster" || sub === "trust") return FLEET_ROSTER_FLAGS;
   return FLEET_FLAGS;
 }

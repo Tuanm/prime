@@ -12,11 +12,14 @@
 // namespaced "<device>__<tool>" (see namespaceTools) and calls are routed back
 // through GatewayClient, returning the device's result verbatim.
 
-import { bool, num, str } from "./args.ts";
+import { bool, num, str, strList } from "./args.ts";
 import { CALLER_REFUSED_CODE, CallSigner, callerRefusedHint } from "./caller-key.ts";
 import { GatewayClient } from "./client.ts";
 import { type Ctx, overridesFrom, targetFor } from "./context.ts";
 import { McpError, UsageError } from "./errors.ts";
+import { PUSH_TOOL, PUSH_TOOL_NAME, PushTool } from "./fleet-push-tool.ts";
+import { openPushDeps } from "./fleet-push-cli.ts";
+import { pushRoots } from "./fleet-push-roots.ts";
 import { pool } from "./pool.ts";
 import { assertDeviceId } from "./target.ts";
 
@@ -38,6 +41,7 @@ const LIST_TIMEOUT_MS = 10_000;
 export interface DeviceTool {
   deviceId: string;
   tool: Record<string, unknown> & { name: string };
+  local?: true;
 }
 
 export interface ExposedTool {
@@ -45,6 +49,8 @@ export interface ExposedTool {
   deviceId: string;
   toolName: string;
   definition: Record<string, unknown>;
+  /** Answered by this process, not forwarded to the device (the `push` of a fleet). */
+  local?: true;
 }
 
 /** Replace everything outside [a-zA-Z0-9_-] with "_" (dots included). */
@@ -91,6 +97,7 @@ export function namespaceTools(items: DeviceTool[]): ExposedTool[] {
       name,
       deviceId: item.deviceId,
       toolName: item.tool.name,
+      ...(item.local ? { local: true as const } : {}),
       definition: {
         ...item.tool,
         name,
@@ -127,6 +134,8 @@ export interface ServeOptions {
   listTtlMs?: number;
   /** Signs the calls; its key is named in the answer to a client whose call a device refused for want of a trusted key. */
   signer?: CallSigner;
+  /** The `push` tool of the fleets among the devices: the fleet a device id is, and what answers its calls. */
+  push?: { fleetOf: (deviceId: string) => string | undefined; tool: PushTool };
 }
 
 /** The transport-independent MCP server: tool aggregation and routing. */
@@ -138,6 +147,9 @@ export class AggregateServer {
   private readonly state = new Map<string, "online" | "offline">();
   /** Called when the exposed tool set changes (stdio sends list_changed). */
   onToolsChanged: (() => void) | undefined;
+  /** Sends a notification to the client (stdio only). */
+  notify: ((message: unknown) => void) | undefined;
+  private droppedRemotePush = new Set<string>();
 
   constructor(opts: ServeOptions) {
     this.opts = opts;
@@ -201,7 +213,24 @@ export class AggregateServer {
         return [];
       }
     });
-    const tools = namespaceTools(listed.flat());
+    const all = listed.flat();
+    const push = this.opts.push;
+    if (push) {
+      for (const deviceId of ids) {
+        if (!push.fleetOf(deviceId) || this.state.get(deviceId) !== "online") continue;
+        // A tool of the fleet's own that is called `push` loses to this one: the name is the one a client learns.
+        const at = all.findIndex((d) => d.deviceId === deviceId && d.tool.name === PUSH_TOOL_NAME && !d.local);
+        if (at >= 0) {
+          all.splice(at, 1);
+          if (!this.droppedRemotePush.has(deviceId)) {
+            this.droppedRemotePush.add(deviceId);
+            this.opts.note(`prime serve: ${deviceId} has a tool called push: the local push tool is listed instead`);
+          }
+        }
+        all.push({ deviceId, tool: PUSH_TOOL, local: true });
+      }
+    }
+    const tools = namespaceTools(all);
     const before = this.snapshot?.tools.map((t) => t.name).join("\n");
     this.snapshot = { at: Date.now(), tools };
     if (before !== undefined && before !== tools.map((t) => t.name).join("\n")) this.onToolsChanged?.();
@@ -248,6 +277,13 @@ export class AggregateServer {
         // refreshed yet (or a device just came online): look once more.
         if (!target) target = (await this.tools(true)).find((t) => t.name === name);
         if (!target) return rpcError(id, -32602, `Unknown tool: ${name}`);
+        if (target.local) {
+          const fleet = this.opts.push?.fleetOf(target.deviceId);
+          if (!fleet || !this.opts.push) return rpcError(id, -32602, `Unknown tool: ${name}`);
+          const meta = params._meta && typeof params._meta === "object" ? (params._meta as Record<string, unknown>) : undefined;
+          const token = typeof meta?.progressToken === "string" || typeof meta?.progressToken === "number" ? (meta.progressToken as string | number) : undefined;
+          return rpcResult(id, await this.opts.push.tool.call(fleet, params.arguments, token));
+        }
         try {
           const result = await this.client(target.deviceId).callTool(target.toolName, params.arguments ?? {});
           return rpcResult(id, result ?? { content: [] });
@@ -293,6 +329,7 @@ async function serveStdio(server: AggregateServer, note: (t: string) => void): P
     process.stdout.write(`${JSON.stringify(value)}\n`);
   };
   server.onToolsChanged = () => write({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+  server.notify = write;
   const timer = setInterval(() => {
     server.tools(true).catch(() => {});
   }, REFRESH_INTERVAL_MS);
@@ -368,6 +405,17 @@ export function startHttp(server: AggregateServer, host: string, port: number): 
   });
 }
 
+/** The roots a push reads from, or nothing (with the reason on stderr once) when this server offers no push tool. */
+function pushSetup(ctx: Ctx, o: { cwd: string; http: boolean; note: (t: string) => void; fleetOf: (id: string) => string | undefined; deviceIds: string[] }): { roots: string[] } | undefined {
+  if (!o.deviceIds.some((id) => o.fleetOf(id) !== undefined)) return undefined;
+  const roots = pushRoots({ cwd: o.cwd, flags: strList(ctx.parsed, "push-root"), http: o.http, disabled: (process.env.PRIME_FLEET_PUSH ?? "").trim().toLowerCase() === "off" });
+  if (roots.off !== undefined) {
+    o.note(roots.off);
+    return undefined;
+  }
+  return { roots: roots.roots };
+}
+
 export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
   const positionals = ctx.parsed.positionals.slice(1);
   const deviceIds = positionals.length > 0 ? positionals.map(assertDeviceId) : Object.keys(ctx.config.devices).sort();
@@ -392,12 +440,31 @@ export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
   // Resolve every target up front so a broken config fails loudly at start.
   const targets = new Map(deviceIds.map((id) => [id, targetFor(ctx, id, overrides)]));
   const signer = new CallSigner({ warn: note });
-  const server = new AggregateServer({
+  const fleetOf = (id: string): string | undefined => {
+    const t = targets.get(id);
+    return t && (t.fleet || t.fleetBuddy) ? (t.fleet ?? t.deviceId) : undefined;
+  };
+  const push = pushSetup(ctx, { cwd: process.cwd(), http: !stdio, note, fleetOf, deviceIds });
+  const server: AggregateServer = new AggregateServer({
     deviceIds,
     clientFor: (id) => new GatewayClient(targets.get(id)!, { signer }),
     version,
     note,
     signer,
+    ...(push
+      ? {
+          push: {
+            fleetOf,
+            tool: new PushTool({
+              roots: push.roots,
+              cwd: process.cwd(),
+              open: (fleet, io) => openPushDeps(ctx, fleet, io),
+              note,
+              progress: (token, p) => server.notify?.({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: token, ...p } }),
+            }),
+          },
+        }
+      : {}),
   });
   if (deviceIds.length === 0) {
     note("prime serve: no devices configured - serving an empty tool list (add one with 'prime connect' or 'prime devices connect').");

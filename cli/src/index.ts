@@ -52,7 +52,6 @@ import {
   fleetsReap,
   fleetsRotateKey,
   fleetsSecure,
-  fleetsPush,
   fleetsWitness,
   prepareFleetCredentials,
   fleetsRevoke,
@@ -66,6 +65,7 @@ import {
   fleetsSnapshots,
   fleetsTrust,
 } from "./fleets.ts";
+import { fleetsPush } from "./fleet-push-cli.ts";
 import { refreshCommandAfterUpdate, removeStaleWindowsBinary, renderUpdate, runUpdate } from "./update.ts";
 import type { AgentRestart } from "./fleet-daemon.ts";
 import { agentRestartJson } from "./fleet-agent-handover.ts";
@@ -221,6 +221,7 @@ const SERVE_FLAGS: FlagSpec[] = [
   flag("port", "number", "Serve Streamable HTTP on this port instead of stdio", { placeholder: "<n>" }),
   flag("host", "string", "Address for --port (default 127.0.0.1)", { placeholder: "<addr>" }),
   flag("allow-remote", "boolean", "Permit a non-loopback --host (no authentication!)"),
+  flag("push-root", "string", "A directory the push tool of a fleet may read from (repeatable; the default is the directory prime serve was started in, and nothing when that is too broad); needed with --port", { placeholder: "<dir>", repeatable: true }),
 ];
 
 const UPDATE_FLAGS: FlagSpec[] = [

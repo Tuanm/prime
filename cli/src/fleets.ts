@@ -1566,9 +1566,9 @@ function heldPushOf(ctx: Ctx, fleetId: string, t: FleetTarget): { space: string;
  * `prime fleets push <fleet> --clear <pushId> [--space <name>] [--discard]`: what to do about a push this member's agent could not settle (`prime fleets
  * status` says when a space is held). On this machine only, with no call to the gateway. It runs the rollback again with every one of its checks; if it
  * meets an anomaly again it prints what stopped it and changes nothing more. `--discard` removes only the journal and keeps the backups, and says where they are.
- * (The command that sends a push is not this block's.)
+ * (The command that sends a push is in fleet-push-cli.ts, which calls this for `--clear`.)
  */
-export async function fleetsPush(ctx: Ctx): Promise<void> {
+export async function fleetsPushClear(ctx: Ctx): Promise<void> {
   const usage = "Usage: prime fleets push <fleet-id> --clear <pushId> [--space <name>] [--discard]";
   const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
   const pushId = str(ctx.parsed, "clear");

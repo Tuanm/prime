@@ -13,7 +13,7 @@ applyTestTimeout();
 // eslint-disable-next-line no-control-regex
 const plain = (s: string): string => s.replace(/\u001b\[[0-9;]*m/g, "");
 
-const FLEET_SUBS = ["list", "create", "secure", "invite", "join", "approve", "pending", "members", "remove", "leave", "revoke", "rotate-key", "set", "roster", "witness", "log", "secrets", "snapshots", "status", "sync", "delete", "agent", "trust"];
+const FLEET_SUBS = ["list", "create", "secure", "invite", "join", "approve", "pending", "members", "remove", "leave", "revoke", "rotate-key", "set", "roster", "witness", "log", "push", "secrets", "snapshots", "status", "sync", "delete", "agent", "trust"];
 
 /** The text that documents commands: the help pages, each usage line, and the usage of `fleets roster`. */
 function documented(): string[] {

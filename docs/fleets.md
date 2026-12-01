@@ -992,6 +992,44 @@ checks membership instead of the fleet token. And a space that has stopped its
 agent stops holding the lease, so a call made in the gap fails with a plain
 "no primary right now" rather than hanging.
 
+### Pushing files into a fleet
+
+`prime fleets push` copies a file, or a whole directory, of this machine into the
+work dir of the space in charge, and succeeds only once a fleet snapshot that
+holds it is published:
+
+```bash
+prime fleets push acme ./site site            # a directory into site/
+prime fleets push acme ./notes.txt docs/      # a file into docs/notes.txt
+prime fleets push acme ./site site --delete --dry-run   # what a mirror would do, changing nothing
+```
+
+- `--delete` makes `<dest>` a mirror: the tracked files under it that the source does not
+  have are removed. Only tracked, non-ignored files under `<dest>` are ever removed, with or
+  without `--force`. It is for a directory source.
+- `--exclude <glob>` (repeatable) leaves paths out; a glob without a slash matches at any
+  depth. The source's own `.gitignore`, `.git` directories, nested repositories, files that look
+  like secrets (`--allow-secret <glob>` lets one through), special files, links that point out of
+  the source and empty directories are left out too, and listed in the result.
+- `--force` overwrites files that changed on the fleet since the plan, and replaces a directory
+  with a file. Without it, a changed file is a conflict and nothing is published.
+- A push that is cut short keeps its id, and `--resume <pushId>` carries on, sending only the
+  objects that are not there yet (a push is kept for 6 hours). `--abort <pushId>` gives it up.
+- Progress goes to stderr, and `--json` prints the result.
+- What is sent is sealed for the members that read it: the gateway sees sizes and names that mean
+  nothing. Every answer is signed by the member that gave it, and checked against the signed
+  roster, so the gateway cannot turn a refusal into a success. The secret that names the objects is
+  made on first use under `~/.prime/push/` (directory `0700`, file `0600`).
+- Never read, anywhere: `~/.prime`, `~/.ssh`, `~/.gnupg`. `PRIME_FLEET_PUSH=off` turns push off
+  on this machine.
+
+`prime serve` offers the same as the tool `<fleet>__push` (`src`, `dest`, `delete`, `dry_run`,
+`exclude`, `force`, `resume`, `wait_s`). It reads from the machine that runs `prime serve`, and only inside the
+**push roots**: the directory it was started in, or each `--push-root <dir>`. When it was started in
+`/`, in `$HOME` or in a parent of it, or with `--port`, there is no tool until `--push-root` is given.
+A tool of the fleet that is also called `push` gives way to this one. A push that is not done after
+`wait_s` (50 s) answers `running` with its id; `push {resume: <id>}` waits for it again.
+
 ### Only the space in charge is entered
 
 `prime spaces enter` works on any space that is not in a fleet. In a fleet it

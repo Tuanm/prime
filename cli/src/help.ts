@@ -308,9 +308,18 @@ OPTIONS
   --allow-remote           Required for a non-loopback --host. The server has NO
                            authentication: anyone who reaches it can run every
                            device's tools, shell included
+  --push-root <dir>        A directory the push tool of a fleet may read from
+                           (repeatable). Without it the tool reads from the
+                           directory prime serve was started in, and is not
+                           offered when that is /, $HOME or a parent of it;
+                           with --port it is not offered unless this is given
   --gateway, --gateway-token, --token, --timeout
                            Override the gateway/credentials for every device
                            (default gateway: https://prime.tuanm.workers.dev)
+
+A device that is a fleet also gets <fleet>__push: it copies a file or directory
+of THIS machine (inside the push roots) into the fleet's work dir and publishes
+a snapshot. PRIME_FLEET_PUSH=off removes it.
 `;
 
 const CODE_MCP = `prime code-mcp - the bundled device buddy   (advanced)
@@ -565,6 +574,7 @@ USAGE
   prime fleets log <fleet-id> [--tail <n>|--after <n>|--all]  What was done to the fleet, by whom; checks the log's hash chain
   (operator commands)  --sso / --no-sso         Speak as yourself through Cloudflare Access (the default at a terminal), or with PRIME_FLEET_OPERATOR_TOKEN (the default in a script).
                                                  --operator-token <value> on the command line is deprecated (shell history, ps): use - to read it from stdin
+  prime fleets push <fleet-id> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--force] [--allow-secret <glob>]...  Copy a file or a directory of this machine into the fleet's work dir; done when a snapshot with it is published (--resume <id> / --abort <id> for one cut short)
   prime fleets secrets list|allow|disallow <fleet-id> --space <name> [<glob>...]  Files left out of snapshots as secrets, and which are let through
   prime fleets snapshots <fleet-id> --space <name> [--limit <n>]  Who made each snapshot and which tools ran for it (read from the sealed metadata)
   prime fleets trust accept <fleet-id> --space <name> --manifest <hash>  Take one snapshot that has no seal (see docs/fleets.md)
@@ -801,9 +811,9 @@ export function usageLine(topic: string, sub?: string): string {
     if (sub === "approve") return "Usage: prime fleets approve <fleet-id> --member <id> [--viewer | --role <member|viewer>] [--key <fingerprint>] [--signing-key <fingerprint>]";
     if (sub === "remove") return "Usage: prime fleets remove <fleet-id> --member <id> [--key-change]";
     if (sub === "rotate-key") return "Usage: prime fleets rotate-key <fleet-id> --space <name>";
+    if (sub === "push") return "Usage: prime fleets push <fleet-id> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--force] [--allow-secret <glob>]... [--resume <pushId>] [--abort <pushId>]      |  prime fleets push <fleet-id> --clear <pushId> [--space <name>] [--discard]      (--clear: what to do when 'prime fleets status' says a push holds the space; local to the member's host, and only an anomaly is cleared by hand: the other holds clear themselves)";
     if (sub === "witness") return "Usage: prime fleets witness <set|status|clear> <fleet-id> --space <name> [--witness <url> | --clear] [--check]";
-    if (sub === "push") return "Usage: prime fleets push <fleet-id> --clear <pushId> [--space <name>] [--discard]      (what to do when 'prime fleets status' says a push holds the space; local to the member's host, and only an anomaly is cleared by hand: the other holds clear themselves)";
-    return "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|status> [args]";
+    return "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|push|status> [args]";
   }
   if (topic === "devices") {
     if (sub === "connect") return "Usage: prime devices connect <device-id> [--token <t>] [--gateway <url>]";
