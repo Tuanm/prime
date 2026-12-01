@@ -2,13 +2,16 @@
 // together with the push's ref, recording the ledger that comes back.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { round } from "../src/fleet-daemon.ts";
 import { LedgerFullError, PUSH_LEDGER_MAX } from "../src/fleet-crypto.ts";
 import { updateFleetState } from "../src/fleets.ts";
 import { listJournals, readJournal, writeJournal } from "../src/push/apply-fs.ts";
+import { clearHeldPush } from "../src/fleet-push-resolve.ts";
+import { syncFleetSpace } from "../src/fleets.ts";
+import { sha256Hex } from "../src/push/format.ts";
 import { PushWorld } from "./helpers/push-world.ts";
 import { applyTestTimeout } from "./setup";
 
@@ -131,5 +134,41 @@ describe("a round with a push that was written and not published", () => {
     await round(loopOf(w), { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
     expect(said.join("\n")).toContain("rounds are held");
     expect(w.gateway.head!.seq).toBe(1);
+  });
+
+  test("a space held by an anomaly stays frozen: no round, no catch-up, no manual sync, nothing written to its tree, until it is cleared", async () => {
+    const w = new PushWorld({}, { files: { "README.md": "hello\n", "sub/x.txt": "orig\n" } });
+    worlds.push(w);
+    await w.firstSnapshot();
+    w.env.hooks = { afterWrite: () => renameSync(join(w.work, "sub"), join(w.work, "sub2")) };
+    const { b } = await w.push([{ path: "sub/x.txt", content: "new\n", ifMatch: sha256Hex("orig\n") }]);
+    w.env.hooks = undefined;
+    expect(listJournals(w.gitDir).journals.map((j) => j.phase)).toEqual(["anomaly"]);
+    // The space has lost the lease (a replica now) and the fleet has a newer snapshot: none of it may touch the held tree.
+    const real = globalThis.fetch;
+    const asked: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      asked.push(String(input));
+      return real(input as never, init);
+    }) as typeof fetch;
+    const said: string[] = [];
+    try {
+      const loop = loopOf(w);
+      loop.primary = false;
+      await round(loop, { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
+      expect(said.join("\n")).toContain("rounds are held");
+      expect(asked).toEqual([]);
+      await expect(syncFleetSpace(w.configPath, "acme", "a", { work_dir: w.work, gateway: "http://fake", gateway_device: "dev-a", remote_token: "t", fleet: "acme" } as never)).rejects.toThrow(/held by a push/);
+      expect(asked).toEqual([]);
+      // Cleared: the next round goes on as usual.
+      renameSync(join(w.work, "sub2"), join(w.work, "sub"));
+      expect((await clearHeldPush(w.gitDir, w.work, b.pushId)).done).toBe("rolled-back");
+      said.length = 0;
+      await round(loopOf(w), { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
+      expect(said.join("\n")).not.toContain("rounds are held");
+      expect(asked.length).toBeGreaterThan(0);
+    } finally {
+      globalThis.fetch = real;
+    }
   });
 });

@@ -1757,6 +1757,12 @@ export async function syncFleetSpace(
     keyFile: fleetKeyFile(configPath, fleetId, spaceName),
     recorded: recordedPosition(configPath, fleetId, spaceName),
   };
+  // A space held by a push keeps its work tree as it is: a manual sync would write the tree under the journal, and a later rollback would put the
+  // pre-push files over newer content.
+  const held = readPushBlock(paths.keyFile);
+  if (held !== undefined) {
+    throw new CliError("the space " + spaceName + " is held by a push (" + held.reason + "): its work tree is left as it is. " + pushBlockHint(held, fleetId, spaceName));
+  }
   const role = await fetchRole(creds, fleetId);
   if (!role.member) throw new CliError("this device is not a member of the fleet " + fleetId);
 

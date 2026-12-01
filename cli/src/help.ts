@@ -802,7 +802,7 @@ export function usageLine(topic: string, sub?: string): string {
     if (sub === "remove") return "Usage: prime fleets remove <fleet-id> --member <id> [--key-change]";
     if (sub === "rotate-key") return "Usage: prime fleets rotate-key <fleet-id> --space <name>";
     if (sub === "witness") return "Usage: prime fleets witness <set|status|clear> <fleet-id> --space <name> [--witness <url> | --clear] [--check]";
-    if (sub === "push") return "Usage: prime fleets push <fleet-id> --clear <pushId> [--space <name>] [--discard]      (what to do when 'prime fleets status' says a push holds the space)";
+    if (sub === "push") return "Usage: prime fleets push <fleet-id> --clear <pushId> [--space <name>] [--discard]      (what to do when 'prime fleets status' says a push holds the space; local to the member's host, and only an anomaly is cleared by hand: the other holds clear themselves)";
     return "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|status> [args]";
   }
   if (topic === "devices") {
