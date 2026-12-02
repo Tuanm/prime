@@ -143,6 +143,19 @@ describe("prime fleets revoke-device", () => {
     await expect(fleetsRevokeDevice(ctx)).rejects.toThrow(/no owner key for acme/);
   });
 
+  test("--list says what was revoked, when and by whom, and of a deleted fleet the devices that still hold tokens", async () => {
+    const sent = gateway(() => ({ ok: true, deleted: true, deletedAt: 1_700_000_000_000, revoked: [{ deviceId: "dev-2", at: 1_700_000_100_000, by: { kind: "device", id: "owner" } }], devices: ["dev-3"] }));
+    const { ctx, out } = run("revoke-device", ["acme"], { list: true });
+    await fleetsRevokeDevice(ctx);
+    expect(sent.map((s) => [s.method, s.path])).toEqual([["GET", "/fleets/acme/revoke-device"]]);
+    const text = out.join("\n");
+    expect(text).toContain("was deleted at 2023-11-14");
+    expect(text).toContain("revoked dev-2");
+    expect(text).toContain("by device owner");
+    expect(text).toContain("still holds its token");
+    expect(text).toContain("dev-3");
+  });
+
   test("with --json the answer is a document", async () => {
     gateway(() => ({ ok: true }));
     const { ctx, out } = run("revoke-device", ["acme", "dev-2"], {}, { json: true });

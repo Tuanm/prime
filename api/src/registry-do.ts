@@ -547,6 +547,13 @@ export class RegistryDO extends DurableObject<Env> {
       return Response.json({ ok: true, kept: next.length > 0 });
     }
 
+    // Which fleets keep each anonymous device as their caller's (a fleet that is another's is a reason not to cut the device off).
+    if (request.method === "GET" && path === "/anon/kept") {
+      const kept: Record<string, string[]> = {};
+      for (const [id, rec] of this.anon) if (rec.keptBy && rec.keptBy.length > 0) kept[id] = [...rec.keptBy];
+      return Response.json({ kept });
+    }
+
     if (request.method === "GET" && path === "/map") {
       // Expire anonymous devices here too: this is what the entry authenticates
       // against, so a deleted one stops working within the cache TTL.

@@ -1227,6 +1227,7 @@ leases, per-member revocation, and a name to look at when something went wrong.
 | Situation | What the fleet does |
 |---|---|
 | the space in charge stops | it gives up the lease at once; the next member that asks takes over |
+| the gateway is upgraded before the agents | an agent from before the link grace does not know the `link-down` answer: in a fleet with a single member, the primary may take up to five minutes to come back after its link returns (a current agent asks again within five seconds). Upgrade the agents too |
 | its tunnel goes away | the gateway notes when it first found the holder's link down. A link that is back within a minute (`LEASE_LINK_GRACE_MS`) costs nothing; one that stays down loses the lease to the next connected member that asks, and the reason (`holder-offline`) is kept. A call to the fleet in the meantime is refused naming the holder and how long its link has been down. A member whose own link is down is never given the lease (`link-down`) |
 | the operator switches a space off | the same, at once; it stays a member until it is removed |
 | the operator pauses the fleet | nothing joins, nobody takes a place, nothing is published; members stay, the lease runs out. The agents are told over their socket and stop asking, so a paused fleet costs the gateway nothing until it is resumed |
@@ -1360,10 +1361,14 @@ gateway's idle sweep removes it). The fleet's owner can cut a device off at the 
   than seven days ago (the object keeps only who ran the fleet and the names of its devices, for that long).
 
 The gateway revokes a device only if it is anonymous, is or was a member of this fleet, is in no other
-fleet, and is neither the owner's device nor the device that asks. Where the roster is signed the
+fleet (as a member, as the device that runs one, or as one's caller), and is neither the owner's device
+nor the device that asks. If the gateway cannot read its device registry or one of its fleets, it answers
+503 and revokes nothing. Where the roster is signed the
 request carries the owner key's signature over `["prime-revoke-device-v1", fleet, deviceId, ts]`: the
 owner device's token alone is not enough. The operator's token needs none. The revocation is written
-to the fleet's log (`prime fleets log`) as `device-revoked`.
+to the fleet's log (`prime fleets log`) as `device-revoked`. `prime fleets revoke-device <fleet> --list`
+says what was revoked, when and by whom; for a fleet that was deleted it also lists the devices that
+still hold tokens.
 
 ## What it costs
 

@@ -132,7 +132,7 @@ const FLEET_DELETE_FLAGS: FlagSpec[] = [
   flag("revoke-members", "boolean", "Also revoke the devices of every member (but the owner's own) at the gateway, so that their tokens stop working"),
 ];
 
-const FLEET_REVOKE_DEVICE_FLAGS: FlagSpec[] = [...FLEET_FLAGS, OWNER_KEY_FLAG];
+const FLEET_REVOKE_DEVICE_FLAGS: FlagSpec[] = [...FLEET_FLAGS, OWNER_KEY_FLAG, flag("list", "boolean", "Say what was revoked of the fleet's devices, when and by whom (and, of a deleted fleet, which still hold tokens)")];
 
 const FLEET_SYNC_FLAGS: FlagSpec[] = [
   ...FLEET_FLAGS,

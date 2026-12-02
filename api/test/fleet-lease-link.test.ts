@@ -298,6 +298,22 @@ describe("why the lease moved", () => {
   });
 });
 
+describe("who reads the ids of the last change of hands", () => {
+  test("the holder, the owner and the operator read them; another member or a caller reads the names, and the ids cut short", async () => {
+    const w = await fleetOf(["holder-000001", "next-0000001", "other-000001"]);
+    await ask(w, "holder-000001", UP);
+    await call(w, "/lease/release", "holder-000001", "device");
+    await ask(w, "next-0000001", UP);
+    const seen = async (device: string) => (await call(w, "/primary", device, "device", {}, "GET")).json.move as { from: string; to: string; fromLabel: string; toLabel: string };
+    expect(await seen("other-000001")).toMatchObject({ from: "holder-0\u2026", to: "next-000\u2026", fromLabel: "acme-holder-000001", toLabel: "acme-next-0000001" });
+    // The device that holds the lease now, and the one that runs the fleet.
+    expect(await seen("next-0000001")).toMatchObject({ from: "holder-000001", to: "next-0000001" });
+    expect(await seen("owner")).toMatchObject({ from: "holder-000001", to: "next-0000001" });
+    const admin = (await call(w, "/primary", "", "admin", {}, "GET")).json.move as { from: string };
+    expect(admin.from).toBe("holder-000001");
+  });
+});
+
 // ---- through the gateway: the whole of what happened in the live run ------------------------------------------------
 
 describe("through the gateway", () => {
@@ -420,6 +436,29 @@ describe("through the gateway", () => {
     );
     expect(((await res.json()) as { reason: string }).reason).toBe("link-down");
     expect(w.data.has("lease")).toBe(false);
+  });
+
+  test("a member whose link is down asks, and finds the lease held by one that is not connected: the members that are connected are told it is free", async () => {
+    const w = await fleetOf(["dev-a", "dev-b", "dev-c"]);
+    const online = new Set(["dev-a", "dev-c"]);
+    const { env } = await gateway(w, online);
+    expect(((await (await post(env, "/fleets/acme/bootstrap", "dev-a", { seals: true })).json()) as { role: string }).role).toBe("primary");
+    online.delete("dev-a");
+    for (let i = 0; i < 4; i++) {
+      tick(15_000);
+      resetRegistryCache();
+      await post(env, "/fleets/acme/bootstrap", "dev-a", { seals: true });
+    }
+    tick(20_000);
+    resetRegistryCache();
+    const before = w.sent.filter((m) => m.includes("lease-free")).length;
+    // dev-b's own link is down too (the same host as dev-a): it cannot take the place, so the vacate is the only word the others get of it.
+    const b = (await (await post(env, "/fleets/acme/bootstrap", "dev-b", { seals: true })).json()) as { reason: string };
+    expect(b.reason).toBe("link-down");
+    expect(w.data.has("lease")).toBe(false);
+    expect(w.sent.filter((m) => m.includes("lease-free")).length).toBe(before + 1);
+    // dev-c, connected, takes it on its next ask.
+    expect(((await (await post(env, "/fleets/acme/bootstrap", "dev-c", { seals: true })).json()) as { role: string }).role).toBe("primary");
   });
 
   test("a renewal through the gateway is held to the same: a holder whose link is down past the grace is told it is not the holder", async () => {

@@ -84,6 +84,16 @@ describe("an anonymous device that is a fleet's caller", () => {
     expect(await listed()).toEqual([]);
   });
 
+  test("the gateway reads which fleets keep which device (and a fleet that is deleted keeps none)", async () => {
+    const { call } = await registry([1, 2], 1);
+    expect((await call("GET", "/anon/kept")).kept).toEqual({});
+    await call("POST", "/anon/keep?id=" + ID(1) + "&fleet=acme&on=1");
+    await call("POST", "/anon/keep?id=" + ID(1) + "&fleet=beta&on=1");
+    expect((await call("GET", "/anon/kept")).kept).toEqual({ [ID(1)]: ["acme", "beta"] });
+    await call("POST", "/fleet-remove?id=acme");
+    expect((await call("GET", "/anon/kept")).kept).toEqual({ [ID(1)]: ["beta"] });
+  });
+
   test("the keeping is saved with the device, and a device that is not anonymous or an id that is not one is no business of it", async () => {
     const { call, data } = await registry([1], 1);
     await call("POST", "/anon/keep?id=" + ID(1) + "&fleet=acme&on=1");

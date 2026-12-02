@@ -77,6 +77,16 @@ interface RegistrySnapshot {
   disabled: Set<string>; // devices the operator switched off
 }
 let mapCache: { at: number; snap: RegistrySnapshot } | null = null;
+// The last registry read that was whole. A read that fails never replaces it, and is never cached: an empty snapshot is "no device is registered",
+// which is an open gateway, and a failed read must not open one.
+let lastGood: RegistrySnapshot | null = null;
+
+/** The registry could not be read, and this isolate has no earlier read to go on: nothing can be said of who a device is. */
+export class RegistryUnavailable extends Error {
+  constructor() {
+    super("the device registry could not be read");
+  }
+}
 
 // What this isolate has served, sent on in batches: a write per request would
 // cost more than it measures.
@@ -182,7 +192,8 @@ function hasNonVirtualDevice(snap: RegistrySnapshot, env: Env): boolean {
   return false;
 }
 
-// Always read the authoritative registry snapshot, bypassing the TTL cache.
+// Always read the authoritative registry snapshot, bypassing the TTL cache. A read that fails (the registry errors, answers something that is not a
+// device map, or cannot be reached) throws `RegistryUnavailable`, never an empty snapshot.
 async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
   const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
   const snap: RegistrySnapshot = {
@@ -199,7 +210,8 @@ async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
   };
   try {
     const r = await reg.fetch("https://registry/map");
-    if (r.ok) {
+    if (!r.ok) throw new RegistryUnavailable();
+    {
       const j = (await r.json()) as {
         map?: Record<string, string>;
         anonymous?: string[];
@@ -212,6 +224,8 @@ async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
         blocked?: string[];
         disabled?: string[];
       };
+      // Not a device map (whatever else answers): the same as a registry that did not answer.
+      if (!j || typeof j !== "object" || typeof j.map !== "object" || j.map === null) throw new RegistryUnavailable();
       for (const [id, tok] of Object.entries(j.map || {})) {
         if (typeof tok === "string" && tok.length > 0) snap.map.set(id, tok);
       }
@@ -229,8 +243,23 @@ async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
       for (const key of j.blocked || []) if (typeof key === "string" && key) snap.blocked.add(key);
       for (const id of j.disabled || []) if (validDeviceId(id)) snap.disabled.add(id);
     }
-  } catch {}
+  } catch {
+    throw new RegistryUnavailable();
+  }
+  lastGood = snap;
   return snap;
+}
+
+/** A fresh read, cached; or, when the registry cannot be read now, the last good one (not cached: the next request asks again), or the error when there is none. */
+async function readOrLastGood(env: Env): Promise<RegistrySnapshot> {
+  try {
+    const snap = await freshSnapshot(env);
+    mapCache = { at: Date.now(), snap };
+    return snap;
+  } catch (err) {
+    if (lastGood) return lastGood;
+    throw err;
+  }
 }
 
 /**
@@ -239,15 +268,14 @@ async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
  */
 export function resetRegistryCache(): void {
   mapCache = null;
+  lastGood = null;
   usageCache = null;
   offlineAt.clear();
 }
 
 export async function effectiveSnapshot(env: Env): Promise<RegistrySnapshot> {
   if (mapCache && Date.now() - mapCache.at < MAP_CACHE_TTL_MS) return mapCache.snap;
-  const snap = await freshSnapshot(env);
-  mapCache = { at: Date.now(), snap };
-  return snap;
+  return readOrLastGood(env);
 }
 
 // Resolve the device -> token map for identity checks. A device registered via
@@ -263,8 +291,12 @@ async function resolveSnapshot(env: Env, deviceId: string): Promise<RegistrySnap
   // Also re-read for an unknown id in open mode: it may be an anonymous device
   // created moments ago on another isolate, whose code must then be enforced.
   if (!snap.map.has(deviceId)) {
-    snap = await freshSnapshot(env);
-    mapCache = { at: Date.now(), snap };
+    try {
+      snap = await freshSnapshot(env);
+      mapCache = { at: Date.now(), snap };
+    } catch {
+      // The registry cannot be read now: what is known of it stands (an unknown device stays unknown).
+    }
   }
   return snap;
 }
@@ -450,46 +482,96 @@ async function fleetsWithMember(env: Env, deviceId: string): Promise<string[]> {
 
 /** The same, or null when the fleets could not all be asked (a decision that must not be made on a partial answer is not made). */
 async function fleetsWithMemberOrNull(env: Env, deviceId: string): Promise<string[] | null> {
+  const rosters = await fleetRosters(env);
+  if (rosters === null) return null;
+  return rosters.filter((r) => r.members.includes(deviceId)).map((r) => r.fleet);
+}
+
+/** What each fleet says of the devices it counts: its members, and the device that runs it. Null when a fleet could not be asked. */
+async function fleetRosters(env: Env): Promise<Array<{ fleet: string; members: string[]; ownerDevice?: string }> | null> {
   if (!env.FLEET) return [];
   try {
     const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
     const listed = await reg.fetch("https://registry/fleets");
     if (!listed.ok) return null;
     const ids = ((await listed.json()) as { fleets?: string[] }).fleets ?? [];
-    const found: string[] = [];
+    const out: Array<{ fleet: string; members: string[]; ownerDevice?: string }> = [];
     for (const id of ids) {
       const headers = new Headers({ "x-prime-caller": "admin", "x-prime-fleet": id });
       const stub = env.FLEET.get(env.FLEET.idFromName(id));
       const roster = await stub.fetch("https://fleet/members", { method: "GET", headers }).catch(() => null);
       if (!roster || !roster.ok) return null;
-      const body = (await roster.json().catch(() => ({}))) as { members?: Array<{ deviceId?: string }> };
-      if ((body.members ?? []).some((m) => m.deviceId === deviceId)) found.push(id);
+      const body = (await roster.json().catch(() => ({}))) as { members?: Array<{ deviceId?: string }>; ownerDevice?: string };
+      out.push({
+        fleet: id,
+        members: (body.members ?? []).map((m) => m.deviceId).filter((d): d is string => typeof d === "string"),
+        ...(typeof body.ownerDevice === "string" ? { ownerDevice: body.ownerDevice } : {}),
+      });
     }
-    return found;
+    return out;
   } catch {
     return null;
   }
 }
 
 /**
+ * The devices that other fleets than `fleetId` depend on, and which fleets: a member, the device that runs a fleet (which need not be a member of
+ * it), and the device that is a fleet's caller (the registry keeps which fleets an anonymous device is kept by). Null when it could not all be
+ * read: a revocation is not decided on part of an answer. Read once for a request, however many devices it revokes.
+ */
+export async function otherFleetClaims(env: Env, fleetId: string): Promise<Map<string, string[]> | null> {
+  const rosters = await fleetRosters(env);
+  if (rosters === null) return null;
+  const claims = new Map<string, string[]>();
+  const claim = (device: string, fleet: string): void => {
+    if (fleet === fleetId) return;
+    const had = claims.get(device) ?? [];
+    if (!had.includes(fleet)) claims.set(device, [...had, fleet]);
+  };
+  for (const r of rosters) {
+    for (const d of r.members) claim(d, r.fleet);
+    if (r.ownerDevice) claim(r.ownerDevice, r.fleet);
+  }
+  try {
+    const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
+    const kept = await reg.fetch("https://registry/anon/kept");
+    if (!kept.ok) return null;
+    const body = (await kept.json()) as { kept?: Record<string, unknown> };
+    if (!body || typeof body.kept !== "object" || body.kept === null) return null;
+    for (const [device, fleets] of Object.entries(body.kept)) {
+      if (Array.isArray(fleets)) for (const f of fleets) if (typeof f === "string") claim(device, f);
+    }
+  } catch {
+    return null;
+  }
+  return claims;
+}
+
+/**
  * Revoke a fleet's anonymous device at the gateway, as the operator's delete of it does: it is taken out of the registry, so its token stops
- * working at once, and its open tunnel is dropped. Only an anonymous device that no other fleet counts as a member is (the fleet's owner may not
- * cut off a device that another fleet, or a person, relies on); a device the gateway no longer knows is already revoked.
+ * working at once, and its open tunnel is dropped. Only an anonymous device that no other fleet depends on (as a member, as the device that
+ * runs it, or as its caller) is: the fleet's owner may not cut off a device that another fleet, or a person, relies on. A device the registry
+ * does not list is already revoked; one the registry cannot be read for is not said to be (503).
  */
 async function revokeAnonymousDevice(
   env: Env,
   deviceId: string,
   fleetId: string,
+  claims?: Map<string, string[]> | null,
 ): Promise<{ ok: true; already?: true; tunnelDropped: boolean } | { ok: false; status: number; error: string }> {
-  const snap = await freshSnapshot(env);
+  let snap: RegistrySnapshot;
+  try {
+    snap = await freshSnapshot(env);
+  } catch {
+    return { ok: false, status: 503, error: "the gateway cannot read its device registry right now: the device was not revoked, try again in a moment" };
+  }
   if (!snap.map.has(deviceId)) return { ok: true, already: true, tunnelDropped: false };
   if (!snap.anon.has(deviceId)) {
     return { ok: false, status: 409, error: "that device is not an anonymous one: a fleet's owner revokes only the devices that joined it by an invite; the operator removes the others" };
   }
-  const others = await fleetsWithMemberOrNull(env, deviceId);
-  if (others === null) return { ok: false, status: 503, error: "the gateway could not look at its other fleets: try again in a moment" };
-  const elsewhere = others.filter((f) => f !== fleetId);
-  if (elsewhere.length > 0) return { ok: false, status: 409, error: "that device is also a member of another fleet: only the operator revokes it" };
+  const known = claims === undefined ? await otherFleetClaims(env, fleetId) : claims;
+  if (known === null) return { ok: false, status: 503, error: "the gateway could not look at its other fleets: try again in a moment" };
+  if ((known.get(deviceId) ?? []).length > 0) return { ok: false, status: 409, error: "that device is also used by another fleet (as a member, the device that runs it, or its caller): only the operator revokes it" };
   const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
   const removed = await reg.fetch(new Request("https://registry/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ deviceId }) })).catch(() => null);
   if (!removed || !removed.ok) return { ok: false, status: 503, error: "the registry did not take the revocation: try again" };
@@ -531,9 +613,7 @@ async function deviceOnline(env: Env, deviceId: string, since?: number): Promise
     async (notBefore) => {
       // A snapshot read a moment ago is as fresh as one read now (unless the device took its place after it).
       if (mapCache && Date.now() - mapCache.at < 250 && (notBefore === undefined || mapCache.at >= notBefore)) return mapCache.snap.online;
-      const snap = await freshSnapshot(env);
-      mapCache = { at: Date.now(), snap };
-      return snap.online;
+      return (await readOrLastGood(env)).online;
     },
     offlineAt,
     MAP_CACHE_TTL_MS,
@@ -999,7 +1079,7 @@ function redirectTo(url: URL, pathname: string): Response {
   return new Response(null, { status: 302, headers: { location: to.toString(), "cache-control": "no-store" } });
 }
 
-export default {
+const worker = {
   async fetch(request: Request, env: Env): Promise<Response> {
     // The headers by which the Worker tells a Durable Object who is acting are the Worker's alone to set: one a
     // client sends is dropped here, so that no route can pass it on.
@@ -1225,7 +1305,8 @@ export default {
           return { ok: false as const, response: (await limitAsk(env, "unknown-device", request)) ?? unauthorized() };
         },
         deviceOnline: (deviceId: string, since?: number) => deviceOnline(env, deviceId, since),
-        revokeAnonymous: (deviceId: string, fleetId: string) => revokeAnonymousDevice(env, deviceId, fleetId),
+        revokeAnonymous: (deviceId: string, fleetId: string, claims?: Map<string, string[]> | null) => revokeAnonymousDevice(env, deviceId, fleetId, claims),
+        otherFleetClaims: (fleetId: string) => otherFleetClaims(env, fleetId),
         fleetPaused: async (fleetId: string) => (await effectiveSnapshot(env)).paused.has(fleetId),
         fleetRollCall: async (fleetId: string) => (await effectiveSnapshot(env)).rollCall.get(fleetId) ?? 0,
         registryChanged: invalidateBlockedCache,
@@ -1988,4 +2069,19 @@ export default {
       })(),
     );
   },
+};
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      return await worker.fetch(request, env);
+    } catch (err) {
+      // The registry says who a device is: with no read of it to go on, the answer is "try again", never a guess.
+      if (err instanceof RegistryUnavailable) {
+        return Response.json({ error: "the gateway cannot read its device registry right now: try again in a moment" }, { status: 503, headers: { "retry-after": "5", "cache-control": "no-store" } });
+      }
+      throw err;
+    }
+  },
+  scheduled: worker.scheduled,
 };

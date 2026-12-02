@@ -1411,6 +1411,26 @@ function revokeRefusal(status: number, json: { error?: unknown; signed?: unknown
   return json?.signed === true ? said + " (this machine has no owner key for " + fleetId + ": run it where the owner key is, or pass --owner-key)" : said;
 }
 
+/** `prime fleets revoke-device <fleet> --list`: what was revoked of the fleet's devices, when and by whom; for a deleted fleet, also the devices that still hold tokens. */
+async function listRevocations(ctx: Ctx, fleetId: string): Promise<void> {
+  const t = target(ctx, spaceArg(ctx));
+  const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/revoke-device");
+  const j = (res.json ?? {}) as { deleted?: boolean; deletedAt?: number; revoked?: Array<{ deviceId?: unknown; at?: unknown; by?: { kind?: unknown; id?: unknown; email?: unknown } }>; devices?: unknown };
+  const revoked = Array.isArray(j.revoked) ? j.revoked.filter((r) => typeof r.deviceId === "string" && typeof r.at === "number") : [];
+  const devices = Array.isArray(j.devices) ? j.devices.filter((d): d is string => typeof d === "string") : [];
+  if (ctx.json) {
+    printJson({ fleet: fleetId, deleted: j.deleted === true, revoked, ...(j.deleted ? { devices } : {}) });
+    return;
+  }
+  ctx.out(j.deleted ? "fleet " + fleetId + " was deleted" + (typeof j.deletedAt === "number" ? " at " + new Date(j.deletedAt).toISOString() : "") + "; its devices can be revoked for seven days after" : "fleet " + fleetId);
+  if (revoked.length === 0) ctx.out(dim("no device was revoked"));
+  for (const r of revoked) {
+    const by = r.by?.kind === "device" ? "device " + String(r.by.id ?? "") : r.by?.kind === "access" ? String(r.by.email ?? r.by.id ?? "operator") : String(r.by?.kind ?? "operator");
+    ctx.out("revoked " + String(r.deviceId) + dim("  " + new Date(r.at as number).toISOString() + " by " + by));
+  }
+  if (j.deleted) for (const d of devices) ctx.out(yellow("still holds its token") + " " + d + dim("  prime fleets revoke-device " + fleetId + " " + d));
+}
+
 function revokedLines(r: Revoked): string[] {
   return [
     ...r.revoked.map((d) => green("revoked") + " " + d + dim("  its token no longer works at the gateway")),
@@ -1425,7 +1445,8 @@ function revokedLines(r: Revoked): string[] {
 export async function fleetsRevokeDevice(ctx: Ctx): Promise<void> {
   const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
   const deviceId = ctx.parsed.positionals[3] ?? "";
-  if (!deviceId) throw new UsageError("missing the device", "Usage: prime fleets revoke-device <fleet-id> <device-id>");
+  if (bool(ctx.parsed, "list")) return listRevocations(ctx, fleetId);
+  if (!deviceId) throw new UsageError("missing the device", "Usage: prime fleets revoke-device <fleet-id> <device-id>   (or --list for what was revoked)");
   const t = target(ctx, spaceArg(ctx));
   const done = await revokeDevices(ctx, t, fleetId, [deviceId]);
   if (ctx.json) printJson({ fleet: fleetId, revoked: done.revoked, ...(done.refused.length > 0 ? { refused: done.refused } : {}) });

@@ -69,7 +69,7 @@ import {
   REVOKE_PROOF_WINDOW_MS,
   signedInvitesOn,
 } from "./fleets";
-import { AUDIT_PAGE_MAX, AuditLog, type AuditDetail, actorOf, auditLimits } from "./fleet-audit";
+import { AUDIT_PAGE_MAX, AuditLog, type AuditActor, type AuditDetail, actorOf, auditLimits } from "./fleet-audit";
 import { HitMeter, meterStorage, sendUsage } from "./usage";
 import { EPOCH_KEY_MAX_AHEAD_MS, EPOCH_KEY_MIN_INTERVAL_MS, epochKeySigned, parseEpochKey } from "./fleet-epoch";
 import { type ChainState, ROSTER_MAX_ENTRIES, RosterRefusal, type SignedEntry, begin, entryHash, extend, foldTrusted, fleetKeyOf, fromB64url, parseClaimExtra, parseSigned, toB64url } from "./fleet-roster";
@@ -199,8 +199,8 @@ interface Tombstone {
   ownerPub?: string;
   /** The devices that were members, or had left within the time. */
   members: string[];
-  /** Those already revoked. */
-  revoked?: string[];
+  /** Those already revoked, when and by whom. */
+  revoked?: Array<{ deviceId: string; at: number; by: AuditActor }>;
 }
 
 /** How long a member whose gateway link is down is told to wait before it asks for the lease again. */
@@ -706,14 +706,17 @@ export class FleetDO implements DurableObject {
       const owners = [...new Set([...(named ? [named] : []), ...Object.values(members).filter((m) => m.role === "owner").map((m) => m.deviceId)])];
       const former = Object.keys(await this.formerMembers());
       const ownerPub = (await this.rosterSigned()) ? (await this.chainState(fleetId))?.owner : undefined;
-      tomb = { at: Date.now(), owners, ...(ownerPub ? { ownerPub } : {}), members: [...new Set([...Object.keys(members), ...former])].slice(0, MAX_MEMBERS + FORMER_MAX) };
+      // What was revoked while the fleet lived goes with it, so that the devices left are those that still hold a token.
+      const revoked = await this.revocationsInLog().catch(() => []);
+      const kept = revoked.slice(-FORMER_MAX);
+      tomb = { at: Date.now(), owners, ...(ownerPub ? { ownerPub } : {}), members: [...new Set([...Object.keys(members), ...former])].slice(0, MAX_MEMBERS + FORMER_MAX), ...(kept.length > 0 ? { revoked: kept } : {}) };
     }
     // A delete of a name that is no fleet (a retry, a reap of one already gone) leaves no entry and no file.
     if (existed) await this.audit(caller, "fleet-deleted", undefined, typeof body.reason === "string" ? { reason: body.reason } : undefined);
     const kept = await this.clear(fleetId);
     if (tomb) await this.storage.put("tombstone", tomb);
     // The devices that were in it, for the owner to see which ones still hold a token (the owner's own are not among them).
-    const left = tomb ? tomb.members.filter((d) => !tomb!.owners.includes(d)) : [];
+    const left = tomb ? tomb.members.filter((d) => !tomb!.owners.includes(d) && !(tomb!.revoked ?? []).some((r) => r.deviceId === d)) : [];
     // `auditKept: false`: the log could not be copied to the bucket and stays in the object. It is readable by the operator, and
     // copied the next time the gateway asks whether the fleet exists (the daily sweep does) or the operator reads it.
     return Response.json({ ok: true, deleted: fleetId, ...(left.length > 0 ? { devices: left } : {}), ...(kept ? {} : { auditKept: false }) });
@@ -748,7 +751,7 @@ export class FleetDO implements DurableObject {
         member: true,
         primary: held ? held.holder : null,
         epoch: held ? held.epoch : 0,
-        ...(await this.leaseFacts(held)),
+        ...(await this.leaseFacts(held, true)),
       });
     }
     if (caller.kind !== "device") return this.deny();
@@ -768,7 +771,8 @@ export class FleetDO implements DurableObject {
       ...(viewer ? { role: "viewer" } : asCaller ? { role: "caller" } : {}),
       primary: held ? held.holder : null,
       epoch: held ? held.epoch : 0,
-      ...(await this.leaseFacts(held)),
+      // The ids of the last change of hands are the holder's and the owner's to read; any other member or caller reads the names (and the ids cut short).
+      ...(await this.leaseFacts(held, held?.holder === caller.deviceId || (await this.isOwnerDevice(caller.deviceId)))),
     });
   }
 
@@ -776,14 +780,16 @@ export class FleetDO implements DurableObject {
    * What is known of the lease besides who holds it: since when, the holder's name (a label, which any member reads in the roster),
    * when the gateway first found its link down, and how the lease came to be where it is (the last change of hands and why).
    */
-  private async leaseFacts(held: Lease | null): Promise<Record<string, unknown>> {
+  private async leaseFacts(held: Lease | null, ids: boolean): Promise<Record<string, unknown>> {
     const move = await this.storage.get<LeaseMove>("leaseMove");
     const members = await this.members();
     const label = held ? members[held.holder]?.label : undefined;
     // The names of the two ends, which a member may read; the ids are the owner's and the operator's to see.
+    const cut = (id: string): string => id.slice(0, 8) + "\u2026";
     const named = move
       ? {
           ...move,
+          ...(ids ? {} : { from: cut(move.from), ...(move.to !== undefined ? { to: cut(move.to) } : {}) }),
           ...(members[move.from]?.label ? { fromLabel: members[move.from]!.label } : {}),
           ...(move.to !== undefined && members[move.to]?.label ? { toLabel: members[move.to]!.label } : {}),
         }
@@ -1423,6 +1429,7 @@ export class FleetDO implements DurableObject {
     if (path === "/remove-fence" && request.method === "POST") return this.removeFence(caller, body, request);
     if (path === "/vacate" && request.method === "POST") return this.vacate(caller, body);
     if (path === "/revoke-device" && request.method === "POST") return this.revokeDevice(caller, body, request);
+    if (path === "/revoke-device" && request.method === "GET") return this.listRevocations(caller);
     if (path === "/revoked" && request.method === "POST") return this.revoked(caller, body);
 
     return Response.json({ error: "not found" }, { status: 404 });
@@ -2248,7 +2255,9 @@ export class FleetDO implements DurableObject {
         applied: applied[m.deviceId] ?? 0,
         ...(fetched[m.deviceId] !== undefined ? { fetched: fetched[m.deviceId] } : {}),
       }));
-      return Response.json({ ok: true, members: shown, left: await this.leftKeys(), fences: await this.fencesShown(), pendingRemoves: await this.pendingRemoves() });
+      // The device that runs the fleet need not be a member of it: the gateway counts it as the fleet's own.
+      const runs = (await this.meta()).ownerDevice;
+      return Response.json({ ok: true, members: shown, ...(runs ? { ownerDevice: runs } : {}), left: await this.leftKeys(), fences: await this.fencesShown(), pendingRemoves: await this.pendingRemoves() });
     }
     // The owner runs the fleet: it admits and removes members, so it needs
     // their ids in full. Any other member sees the other ids cut short:
@@ -2370,8 +2379,38 @@ export class FleetDO implements DurableObject {
     }
     const gone = await this.tombstone();
     if (!gone) return Response.json({ error: "no such fleet" }, { status: 404 });
-    await this.storage.put("tombstone", { ...gone, revoked: [...new Set([...(gone.revoked ?? []), deviceId])].slice(-FORMER_MAX) } satisfies Tombstone);
+    const by = actorOf(caller.kind, caller.deviceId, caller.actorHeader ?? null, false);
+    const revoked = [...(gone.revoked ?? []).filter((r) => r.deviceId !== deviceId), { deviceId, at: Date.now(), by }].slice(-FORMER_MAX);
+    await this.storage.put("tombstone", { ...gone, revoked } satisfies Tombstone);
     return Response.json({ ok: true });
+  }
+
+  /** The revocations the log of a live fleet holds (the newest it reads), as the fleet keeps them when it is deleted. */
+  private async revocationsInLog(): Promise<Array<{ deviceId: string; at: number; by: AuditActor }>> {
+    const log = await this.auditLog().readLast(AUDIT_PAGE_MAX);
+    return log.entries.filter((e) => e.action === "device-revoked" && e.target !== undefined).map((e) => ({ deviceId: e.target!, at: e.at, by: e.actor }));
+  }
+
+  /**
+   * What was revoked of this fleet's devices, for the operator and the device that runs it: of a live fleet, from its log; of one that was deleted,
+   * from what is kept of it (with the devices of it that were not revoked: they still hold their tokens).
+   */
+  private async listRevocations(caller: Caller): Promise<Response> {
+    const live = await this.exists();
+    const gone = live ? undefined : await this.tombstone();
+    if (!live && !gone) return Response.json({ error: "no such fleet" }, { status: 404 });
+    if (caller.kind === "device" && !(live ? await this.isOwnerDevice(caller.deviceId) : gone!.owners.includes(caller.deviceId))) return this.deny();
+    if (live) {
+      return Response.json({ ok: true, deleted: false, revoked: await this.revocationsInLog() });
+    }
+    const done = new Set((gone!.revoked ?? []).map((r) => r.deviceId));
+    return Response.json({
+      ok: true,
+      deleted: true,
+      deletedAt: gone!.at,
+      revoked: gone!.revoked ?? [],
+      devices: gone!.members.filter((d) => !gone!.owners.includes(d) && !done.has(d)),
+    });
   }
 
   /** Take the lease from its holder, and keep why: the fleet says it when it is asked who holds the lease and what became of the one before. */

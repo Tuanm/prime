@@ -212,6 +212,9 @@ async function gateway(fleets: Record<string, World>, anonymous: string[], named
   for (const id of [...anonymous, ...named, "root"]) map[id] = await verifierFor(env as never, "device", "token-" + id);
   const kicked: string[] = [];
   const removed: string[] = [];
+  // Which fleets keep an anonymous device as their caller's, and whether the registry can be read.
+  const kept: Record<string, string[]> = {};
+  const down = { map: false, kept: false };
   env.FLEET = { idFromName: (n: string) => n, get: (n: string) => ({ fetch: (i: Request | string, init?: RequestInit) => fleets[n]!.fleet.fetch(typeof i === "string" ? new Request(i, init) : i) }) };
   env.BUCKET = fleets.acme!.bucket;
   env.DEVICES = {
@@ -232,6 +235,8 @@ async function gateway(fleets: Record<string, World>, anonymous: string[], named
       fetch: async (input: string | Request, init?: RequestInit) => {
         const req = typeof input === "string" ? new Request(input, init) : input;
         const path = new URL(req.url).pathname;
+        if (path === "/map" && down.map) return new Response("registry unavailable", { status: 500 });
+        if (path === "/anon/kept") return down.kept ? new Response("registry unavailable", { status: 500 }) : Response.json({ kept });
         if (path === "/map") return Response.json({ map, anonymous: [...anon], online: [], locked: {}, previous: {}, buddies: {}, paused: [], blocked: [], disabled: [] });
         if (path === "/usage") return Response.json({ spentUsd: 0, budgetUsd: 20, overBudget: false });
         if (path === "/fleets") return Response.json({ fleets: Object.keys(fleets) });
@@ -247,7 +252,7 @@ async function gateway(fleets: Record<string, World>, anonymous: string[], named
     }),
   };
   resetRegistryCache();
-  return { env, kicked, removed, map };
+  return { env, kicked, removed, map, kept, down };
 }
 
 const asDevice = (id: string) => ({ "x-prime-device": id, "x-device-token": "token-" + id, "cf-connecting-ip": "198.51.100.5" });
@@ -364,6 +369,112 @@ describe("the owner revokes a device of its fleet", () => {
   });
 });
 
+describe("a device that another fleet depends on", () => {
+  // The other fleet is run by a device that is not on its roster, and has a caller of its own: neither shows as a member, and neither is the owner's to cut off.
+  test("the device that runs another fleet (not a member of it) is refused, and keeps its token", async () => {
+    const w = await openFleet(["owner", "dev-a"]);
+    const other = await openFleet(["boss"], "other");
+    expect((await call(other, "/owner-device", "", "admin", { deviceId: "dev-a" })).status).toBe(200);
+    const { env, removed } = await gateway({ acme: w, other }, ["owner", "dev-a", "boss"], []);
+    const res = await revoke(env, "acme", asDevice("owner"), { deviceId: "dev-a" });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain("another fleet");
+    expect(removed).toEqual([]);
+    expect((await via(env, "/fleets/other/me", asDevice("dev-a"), {}, "GET")).status).not.toBe(401);
+    expect((await auditOf(w)).some((e) => e.action === "device-revoked")).toBe(false);
+  });
+
+  test("the device that is another fleet's caller is refused, and keeps its token", async () => {
+    const w = await openFleet(["owner", "dev-a"]);
+    const other = await openFleet(["boss"], "other");
+    const { env, removed, kept } = await gateway({ acme: w, other }, ["owner", "dev-a", "boss"], []);
+    kept["dev-a"] = ["other"];
+    const res = await revoke(env, "acme", asDevice("owner"), { deviceId: "dev-a" });
+    expect(res.status).toBe(409);
+    expect(removed).toEqual([]);
+    // The same device kept only by this fleet is this fleet's to revoke.
+    kept["dev-a"] = ["acme"];
+    expect((await revoke(env, "acme", asDevice("owner"), { deviceId: "dev-a" })).status).toBe(200);
+    expect(removed).toEqual(["dev-a"]);
+  });
+
+  test("a registry that cannot say which devices other fleets keep, or a fleet that cannot be asked, is a 503 and nothing is revoked", async () => {
+    const w = await openFleet(["owner", "dev-a"]);
+    const other = await openFleet(["boss"], "other");
+    const { env, removed, down } = await gateway({ acme: w, other }, ["owner", "dev-a", "boss"], []);
+    down.kept = true;
+    expect((await revoke(env, "acme", asDevice("owner"), { deviceId: "dev-a" })).status).toBe(503);
+    down.kept = false;
+    const real = other.fleet.fetch.bind(other.fleet);
+    other.fleet.fetch = (async () => new Response("down", { status: 500 })) as never;
+    expect((await revoke(env, "acme", asDevice("owner"), { deviceId: "dev-a" })).status).toBe(503);
+    expect(removed).toEqual([]);
+    other.fleet.fetch = real;
+    expect((await revoke(env, "acme", asDevice("owner"), { deviceId: "dev-a" })).status).toBe(200);
+  });
+
+  test("a delete that revokes many devices reads what the other fleets depend on once", async () => {
+    const w = await openFleet(["owner", "dev-a", "dev-b", "dev-c"]);
+    const other = await openFleet(["boss"], "other");
+    const { env, removed } = await gateway({ acme: w, other }, ["owner", "dev-a", "dev-b", "dev-c", "boss"], []);
+    let asked = 0;
+    const real = other.fleet.fetch.bind(other.fleet);
+    other.fleet.fetch = ((req: Request) => (new URL(req.url).pathname === "/members" && asked++, real(req))) as never;
+    const res = await via(env, "/fleets/acme/delete", asDevice("owner"), { revoke: ["dev-a", "dev-b", "dev-c"].map((deviceId) => ({ deviceId })) });
+    expect(res.status).toBe(200);
+    expect(removed.sort()).toEqual(["dev-a", "dev-b", "dev-c"]);
+    expect(asked).toBe(1);
+  });
+});
+
+describe("a registry that cannot be read", () => {
+  test("a revocation is a 503, not 'already revoked': nothing is written to the log, and the token still works until it is revoked", async () => {
+    const w = await openFleet(["owner", "dev-a"]);
+    const { env, removed, down } = await gateway({ acme: w }, ["owner", "dev-a"], []);
+    // The owner's own request is known from before the registry fails; the operator needs no read to authenticate at all.
+    expect((await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET")).status).toBe(200);
+    down.map = true;
+    for (const who of [asDevice("owner"), asOperator]) {
+      const res = await revoke(env, "acme", who, { deviceId: "dev-a" });
+      expect(res.status).toBe(503);
+      expect(((await res.json()) as { error: string }).error).toContain("not revoked");
+    }
+    expect(removed).toEqual([]);
+    expect((await auditOf(w)).some((e) => e.action === "device-revoked")).toBe(false);
+    down.map = false;
+    resetRegistryCache();
+    expect((await revoke(env, "acme", asOperator, { deviceId: "dev-a" })).status).toBe(200);
+    expect(removed).toEqual(["dev-a"]);
+  });
+
+  test("with no earlier read to go on, a device is told to try again (503), never let in as on a gateway with no devices", async () => {
+    const w = await openFleet(["owner", "dev-a"]);
+    const { env, down } = await gateway({ acme: w }, ["dev-a"], ["owner"]);
+    down.map = true;
+    // A device that was never registered, and one that is, each with a token nobody checked.
+    for (const id of ["stranger", "dev-a", "owner"]) {
+      const res = await via(env, "/fleets/acme/me", { "x-prime-device": id, "x-device-token": "token-" + id, "cf-connecting-ip": "198.51.100.9" }, {}, "GET");
+      expect(res.status).toBe(503);
+    }
+    expect((await via(env, "/device/stranger", { "x-prime-device": "stranger", "x-device-token": "x", "cf-connecting-ip": "198.51.100.9" }, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(503);
+  });
+
+  test("with an earlier read, that one stands: a known device is served, an unknown one is refused, and the failure is not cached", async () => {
+    const w = await openFleet(["owner", "dev-a"]);
+    const { env, down, map } = await gateway({ acme: w }, ["owner", "dev-a"], []);
+    expect((await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET")).status).toBe(200);
+    down.map = true;
+    // The cache of a read is a short one: after it, the registry is asked again, fails, and the read before is used.
+    setSystemTime(new Date(Date.now() + 10_000));
+    expect((await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET")).status).toBe(200);
+    expect((await via(env, "/fleets/acme/me", asDevice("stranger"), {}, "GET")).status).toBe(401);
+    // The registry is back and says the device is gone: the next request knows, with no wait for a cache of the failure.
+    delete map["owner"];
+    down.map = false;
+    expect((await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET")).status).toBe(401);
+  });
+});
+
 describe("a fleet whose roster the owner key signs", () => {
   const sign = (chain: Chain, device: string, ts: number, fleet = "acme") => chain.owner.signBytes(revokeDeviceBytes(fleet, device, ts));
 
@@ -405,6 +516,28 @@ describe("a fleet whose roster the owner key signs", () => {
 });
 
 describe("a fleet that was deleted", () => {
+  test("the owner reads what was revoked, and who: of a live fleet and of a deleted one (with the devices that still hold tokens)", async () => {
+    const w = await openFleet(["owner", "dev-a", "dev-b", "dev-c"]);
+    const { env } = await gateway({ acme: w }, ["owner", "dev-a", "dev-b", "dev-c"], []);
+    const list = (who: Record<string, string>) => via(env, "/fleets/acme/revoke-device", who, {}, "GET");
+    expect((await revoke(env, "acme", asDevice("owner"), { deviceId: "dev-a" })).status).toBe(200);
+    const live = (await (await list(asDevice("owner"))).json()) as { deleted: boolean; revoked: Array<{ deviceId: string; by: { kind: string; id?: string } }> };
+    expect(live.deleted).toBe(false);
+    expect(live.revoked).toMatchObject([{ deviceId: "dev-a", by: { kind: "device", id: "owner" } }]);
+    // A member that does not run the fleet reads nothing of it.
+    expect((await list(asDevice("dev-b"))).status).toBe(403);
+    await via(env, "/fleets/acme/delete", asDevice("owner"), {});
+    expect((await revoke(env, "acme", asOperator, { deviceId: "dev-b" })).status).toBe(200);
+    const gone = (await (await list(asDevice("owner"))).json()) as { deleted: boolean; revoked: Array<{ deviceId: string; by: { kind: string } }>; devices: string[] };
+    expect(gone.deleted).toBe(true);
+    expect(gone.revoked.map((r) => [r.deviceId, r.by.kind]).sort()).toEqual([["dev-a", "device"], ["dev-b", "operator"]]);
+    // Of the devices the fleet had, those not revoked (here or before it was deleted) still hold their tokens.
+    expect(gone.revoked.map((r) => r.deviceId).sort()).toEqual(["dev-a", "dev-b"]);
+    expect(gone.devices).toEqual(["dev-c"]);
+    expect((await list(asDevice("dev-c"))).status).toBe(403);
+    expect((await list(asOperator)).status).toBe(200);
+  });
+
   test("keeps only who ran it and which devices were in it, and its owner revokes them for a week", async () => {
     const w = await openFleet(["owner", "dev-a", "dev-b"]);
     const { env, removed } = await gateway({ acme: w }, ["owner", "dev-a", "dev-b"], []);

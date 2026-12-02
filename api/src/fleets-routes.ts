@@ -689,7 +689,9 @@ export interface FleetDeps {
    * Revoke an anonymous device at the gateway (the registry forgets it, so its token stops working, and its tunnel is dropped), after the fleet
    * has said its owner may. Refuses a device that is not anonymous, or that another fleet counts.
    */
-  revokeAnonymous?: (deviceId: string, fleetId: string) => Promise<{ ok: true; already?: true; tunnelDropped: boolean } | { ok: false; status: number; error: string }>;
+  revokeAnonymous?: (deviceId: string, fleetId: string, claims?: Map<string, string[]> | null) => Promise<{ ok: true; already?: true; tunnelDropped: boolean } | { ok: false; status: number; error: string }>;
+  /** The devices other fleets than this one depend on (members, the device that runs one, a caller), with which fleets; null when it could not be read. */
+  otherFleetClaims?: (fleetId: string) => Promise<Map<string, string[]> | null>;
   /** whether the operator has paused this fleet, from the registry's copy. */
   fleetPaused?: (fleetId: string) => Promise<boolean>;
   /** when the operator's roll-call window of a paused fleet ends, from the registry's copy; 0 (or absent) for none. */
@@ -1080,7 +1082,7 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
     target.pathname = "/members";
   }
   // The roster is read and written at one name.
-  const method = takesBackInvite ? "DELETE" : action === "roster" ? (request.method === "POST" ? "POST" : "GET") : action !== undefined && READ_ACTIONS.has(action) ? "GET" : "POST";
+  const method = takesBackInvite ? "DELETE" : action === "roster" || action === "revoke-device" ? (request.method === "POST" ? "POST" : "GET") : action !== undefined && READ_ACTIONS.has(action) ? "GET" : "POST";
   // Every route takes a small JSON document; what is bigger is refused here, not handed to the object.
   let body: string | undefined;
   if (method === "POST") {
@@ -1119,7 +1121,7 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
   if (action === "revoke-device" && method === "POST") {
     const asked = parseRevocation(body);
     if (asked === null) return Response.json({ error: "say the device: {deviceId, ts, sig}" }, { status: 400 });
-    const done = await revokeOne(deps, stub, headers, { admin: caller.admin, deviceId: caller.deviceId ?? "" }, asked);
+    const done = await revokeOne(deps, stub, headers, { admin: caller.admin, deviceId: caller.deviceId ?? "" }, asked, {});
     if (!done.ok) return Response.json({ error: done.error, ...(done.signed ? { signed: true } : {}) }, { status: done.status });
     return Response.json({ ok: true, revoked: asked.deviceId, ...(done.already ? { already: true } : {}), tunnelDropped: done.tunnelDropped });
   }
@@ -1139,10 +1141,12 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
     if (Array.isArray(list) && list.length > 0) {
       const revoked: string[] = [];
       const refused: Array<{ deviceId: string; error: string }> = [];
+      // What the other fleets depend on is read once for all of them.
+      const scope: RevokeScope = {};
       for (const raw of list.slice(0, 64)) {
         const asked = parseRevocation(JSON.stringify(raw));
         if (asked === null) continue;
-        const done = await revokeOne(deps, stub, headers, { admin: caller.admin, deviceId: caller.deviceId ?? "" }, asked);
+        const done = await revokeOne(deps, stub, headers, { admin: caller.admin, deviceId: caller.deviceId ?? "" }, asked, scope);
         if (done.ok) revoked.push(asked.deviceId);
         // A device that runs the fleet is the owner's own: it is left alone, and not a refusal.
         else if (!done.runs) refused.push({ deviceId: asked.deviceId, error: done.error });
@@ -1168,8 +1172,9 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
           .fetch("https://fleet/lease/link", {
             method: "POST",
             headers: linkHeaders,
-            // quiet: the asker takes the place on the repeat just below; nobody else needs to be woken for it.
-            body: JSON.stringify({ deviceId: ask.holder, online, quiet: true }),
+            // quiet: the asker takes the place on the repeat just below; nobody else needs to be woken for it. An asker whose own link is down is
+            // not given it, so the members that are connected are told it is free.
+            body: JSON.stringify({ deviceId: ask.holder, online, quiet: headers.get("x-prime-link") !== "down" }),
           })
           .catch(() => null);
         const verdict = told && told.ok ? ((await told.json().catch(() => ({}))) as { vacated?: boolean }) : {};
@@ -1282,6 +1287,11 @@ function parseRevocation(text: string | undefined): { deviceId: string; ts?: num
   return { deviceId: r.deviceId, ...(typeof r.ts === "number" ? { ts: r.ts } : {}), ...(typeof r.sig === "string" ? { sig: r.sig.slice(0, 200) } : {}) };
 }
 
+/** What a request that revokes devices has read once: what the other fleets depend on (null: it could not be read). */
+interface RevokeScope {
+  claims?: Map<string, string[]> | null;
+}
+
 /** One revocation: the fleet says the caller may, the gateway revokes the device, the fleet writes it down. */
 async function revokeOne(
   deps: FleetDeps,
@@ -1289,6 +1299,7 @@ async function revokeOne(
   headers: Headers,
   caller: { admin: boolean; deviceId: string },
   asked: { deviceId: string; ts?: number; sig?: string },
+  scope: RevokeScope,
 ): Promise<{ ok: true; already?: true; tunnelDropped: boolean } | { ok: false; status: number; error: string; signed?: boolean; runs?: boolean }> {
   if (!deps.revokeAnonymous) return { ok: false, status: 501, error: "this gateway does not revoke devices for a fleet's owner" };
   const checked = await stub.fetch("https://fleet/revoke-device", { method: "POST", headers, body: JSON.stringify(asked) });
@@ -1296,7 +1307,9 @@ async function revokeOne(
     const said = (await checked.json().catch(() => ({}))) as { error?: string; signed?: boolean; runs?: boolean };
     return { ok: false, status: checked.status, error: said.error ?? "refused", ...(said.signed ? { signed: true } : {}), ...(said.runs ? { runs: true } : {}) };
   }
-  const gone = await deps.revokeAnonymous(asked.deviceId, headers.get("x-prime-fleet") ?? "");
+  const fleetId = headers.get("x-prime-fleet") ?? "";
+  if (scope.claims === undefined && deps.otherFleetClaims) scope.claims = await deps.otherFleetClaims(fleetId);
+  const gone = await deps.revokeAnonymous(asked.deviceId, fleetId, scope.claims);
   if (!gone.ok) return gone;
   // Written down as who asked: the operator's own entry says so, an owner device's names it.
   const noted = new Headers(headers);
