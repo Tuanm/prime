@@ -129,6 +129,24 @@ describe("wire paths", () => {
     // names that differ are not collisions
     expect(findFoldCollisions(["d/a.txt", "d/b.txt", "e/a.txt"])).toEqual([]);
   });
+
+  test("the capital sharp s is one name with the sharp s and ss, and the dotless i is not the i", () => {
+    expect(findFoldCollisions(["d/\u1E9E.txt", "d/\u00DF.txt", "d/ss.txt", "d/SS.txt"])).toEqual([["d/\u1E9E.txt", "d/\u00DF.txt", "d/ss.txt", "d/SS.txt"]]);
+    expect(findFoldCollisions(["d/\u1E9E.txt", "d/\u00DF.txt"])).toHaveLength(1);
+    expect(findFoldCollisions(["k\u0131rm\u0131z\u0131.txt", "kirmizi.txt"])).toEqual([]);
+    expect(findFoldCollisions(["d/\u0131.txt", "d/I.txt"])).toEqual([]);
+    expect(findFoldCollisions(["K\u0131r", "k\u0131r"])).toEqual([["K\u0131r", "k\u0131r"]]);
+  });
+
+  test("a name that folds with another entry's parent directory clashes with that entry too: a file and the directory it would be, two spellings of one new parent, with the folds above", () => {
+    expect(findFoldCollisions(["Sub", "sub/x"])).toEqual([["Sub", "sub/x"]]);
+    expect(findFoldCollisions(["\u017Fub", "sub/x"])).toEqual([["\u017Fub", "sub/x"]]);
+    expect(findFoldCollisions(["Dir/a", "dir/b"])).toEqual([["Dir/a", "dir/b"]]);
+    expect(findFoldCollisions(["Stra\u00DFe/a", "strasse/b"])).toEqual([["Stra\u00DFe/a", "strasse/b"]]);
+    expect(findFoldCollisions(["a/B/c", "a/b/d", "a/other"])).toEqual([["a/B/c", "a/b/d"]]);
+    // one spelling of a parent is no clash, however many entries are under it
+    expect(findFoldCollisions(["dir/a", "dir/b", "dir/sub/c", "other"])).toEqual([]);
+  });
 });
 
 describe("link targets", () => {

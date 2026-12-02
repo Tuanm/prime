@@ -197,21 +197,42 @@ export function findPathConflict(a: readonly string[], b: readonly string[]): [s
 
 /**
  * The key paths share when a file system that folds case takes them for one name. APFS folds with the full case folding of Unicode, not just lower case:
- * the sharp s is `ss`, the final sigma is the sigma, the long s is `s`, ligatures are their letters, the micro sign is mu. Upper-casing first (which expands
- * those) and then lower-casing gets all of them; canonical equivalence is taken out before and after.
+ * the sharp s is `ss` (and so is the capital sharp s), the final sigma is the sigma, the long s is `s`, ligatures are their letters, the micro sign is mu.
+ * Lower-casing, upper-casing (which expands those) and lower-casing again gets all of them; canonical equivalence is taken out before and after. The dotless
+ * i is the one letter this would take for another that APFS keeps apart (it upper-cases to `I`), so it keeps its own key.
  */
-export const foldKey = (path: string): string => path.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD");
+export const foldKey = (path: string): string =>
+  path
+    .normalize("NFD")
+    .split("\u0131")
+    .map((part) => part.toLowerCase().toUpperCase().toLowerCase().normalize("NFD"))
+    .join("\u0131");
 
-/** Paths that are one name where the file system folds case (and, on macOS, normalization). Each group is two or more of the input. */
+/**
+ * Paths that are one name where the file system folds case (and, on macOS, normalization). A path is taken with every directory above it: `Sub` and `sub/x`
+ * clash (the file `Sub` would be the parent of `sub/x`), and so do `Dir/a` and `dir/b` (two spellings of one new parent: both files would land in one of
+ * them). Each group is the input paths that have one folded name, as the path or as a directory above it, spelled in two or more ways.
+ */
 export function findFoldCollisions(paths: readonly string[]): string[][] {
-  const groups = new Map<string, string[]>();
+  const spellings = new Map<string, Set<string>>();
+  const users = new Map<string, Set<string>>();
   for (const p of paths) {
-    const key = foldKey(p);
-    const group = groups.get(key);
-    if (group) group.push(p);
-    else groups.set(key, [p]);
+    let folded = "";
+    let spelled = "";
+    for (const segment of p.split("/")) {
+      folded = folded === "" ? foldKey(segment) : `${folded}/${foldKey(segment)}`;
+      spelled = spelled === "" ? segment : `${spelled}/${segment}`;
+      const names = spellings.get(folded);
+      if (names) names.add(spelled);
+      else spellings.set(folded, new Set([spelled]));
+      const who = users.get(folded);
+      if (who) who.add(p);
+      else users.set(folded, new Set([p]));
+    }
   }
-  return [...groups.values()].filter((g) => new Set(g).size > 1);
+  const out: string[][] = [];
+  for (const [key, names] of spellings) if (names.size > 1) out.push([...users.get(key)!]);
+  return out;
 }
 
 // ---- modes -------------------------------------------------------------------------

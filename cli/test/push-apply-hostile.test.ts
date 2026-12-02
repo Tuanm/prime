@@ -224,6 +224,25 @@ describe("names a file system that folds case takes for one", () => {
   }
 });
 
+describe("names that fold with another entry's parent directory", () => {
+  for (const files of [
+    [["Sub", "a file\n"], ["sub/x", "x\n"]],
+    [["\u017Fub", "a file\n"], ["sub/x", "x\n"]],
+    [["Dir/a", "a\n"], ["dir/b", "b\n"]],
+    [["Stra\u00DFe/a", "a\n"], ["strasse/b", "b\n"]],
+  ] as Array<Array<[string, string]>>) {
+    test(`a fleet push of ${files.map((f) => f[0]).join(" and ")} to a folding work tree is refused as invalid-path, and writes nothing`, async () => {
+      const w = new PushWorld({ foldsCase: () => true });
+      worlds.push(w);
+      await w.firstSnapshot();
+      const { done } = await w.push(files.map(([path, content]) => ({ path, content })));
+      expect(done?.status).toBe("refused");
+      expect(done?.code).toBe("invalid-path");
+      for (const [path] of files) expect(existsSync(join(w.work, path.split("/")[0]!))).toBe(false);
+    });
+  }
+});
+
 describe("what a push may delete", () => {
   test("an ignored file that only this machine has is never deleted, not even with force", async () => {
     const w = await world();

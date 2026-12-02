@@ -115,8 +115,8 @@ pdescribe("the reserved area", () => {
   onFolding("on this file system an existing parent under other letters makes an entry invalid at plan and a forged manifest invalid-path at apply", async () => {
     const w = world({ foldsCase: true, files: { "site/a.txt": "a" } });
     const c = w.client();
-    const p = await c.plan({ "Site/new.txt": "n", "site/new2.txt": "m" });
-    expect(verdictsOf(c, p)).toEqual({ "Site/new.txt": "invalid", "site/new2.txt": "new" });
+    const p = await c.plan({ "Site/new.txt": "n", "other.txt": "m" });
+    expect(verdictsOf(c, p)).toEqual({ "Site/new.txt": "invalid", "other.txt": "new" });
     const m = c.buildManifest({ mutate: (x) => (x.entries[0]!.path = "SITE/new.txt") });
     await c.upload(m.objects);
     expect((await c.call("apply", { doc: { inline: m.envelope.toString("base64url") }, waitMs: 20_000 })).code).toBe("invalid-path");
@@ -134,6 +134,8 @@ pdescribe("names a folding file system takes for one", () => {
     ["\u017Fame.txt", "same.txt"],
     ["o\uFB00.txt", "off.txt"],
     ["\u00B5.txt", "\u03BC.txt"],
+    ["\u1E9E.txt", "\u00DF.txt"],
+    ["\u1E9E.txt", "ss.txt"],
   ] as const;
   for (const [a, b] of pairs) {
     test(`two new entries ${a} and ${b} are invalid at plan, a forged manifest with both is invalid-path at apply, and the root is not left blocked`, async () => {
@@ -159,6 +161,54 @@ pdescribe("names a folding file system takes for one", () => {
       expect((await w.client().call("hello")).status).toBe("ready");
     });
   }
+});
+
+pdescribe("a name that folds with another entry's parent directory", () => {
+  const cases: Array<Record<string, string | { link: string }>> = [
+    { Sub: "a file", "sub/x": "x" },
+    { "\u017Fub": { link: ".prime-push" }, "sub/x": "x" },
+    { "Dir/a": "a", "dir/b": "b" },
+    { "Stra\u00DFe/a": "a", "strasse/b": "b" },
+  ];
+  for (const files of cases) {
+    test(`${Object.keys(files).join(" + ")}: every entry is invalid at plan, nothing is written, and the next hello is ready`, async () => {
+      const w = world({ foldsCase: true });
+      const c = w.client();
+      const p = await c.plan(files);
+      expect(Object.values(verdictsOf(c, p)).every((v) => v === "invalid")).toBe(true);
+      expect(w.tree()).toEqual({});
+      await c.call("abort");
+      expect((await w.client().call("hello")).status).toBe("ready");
+    });
+  }
+
+  test("a forged manifest that has two spellings of one parent is invalid-path at apply, and a forged delete that clashes with an entry is too", async () => {
+    const w = world({ foldsCase: true, files: { "old/gone.txt": "g" } });
+    const c = w.client();
+    await c.plan({ "d/x.txt": "x", "d/y.txt": "y" });
+    const m = c.buildManifest({
+      mutate: (x) => {
+        x.entries[0]!.path = "Dir/a";
+        x.entries[1]!.path = "dir/b";
+      },
+    });
+    await c.upload(m.objects);
+    expect((await c.call("apply", { doc: { inline: m.envelope.toString("base64url") }, waitMs: 20_000 })).code).toBe("invalid-path");
+    await c.call("abort");
+    const d = w.client();
+    await d.plan({ "k/keep.txt": "k" }, { delete: true });
+    const dm = d.buildManifest({ deletes: [["K/gone.txt", sha256Hex("g")]] });
+    await d.upload(dm.objects);
+    expect((await d.call("apply", { doc: { inline: dm.envelope.toString("base64url") }, waitMs: 20_000 })).code).toBe("invalid-path");
+    expect(w.tree()).toEqual({ "old/gone.txt": sha256Hex("g") });
+  });
+
+  test("the dotless i is not the i: kırmızı and kirmizi are two names", async () => {
+    const w = world({ foldsCase: true });
+    const c = w.client();
+    const p = await c.plan({ "k\u0131rm\u0131z\u0131.txt": "a", "kirmizi.txt": "b" });
+    expect(Object.values(verdictsOf(c, p))).toEqual(["new", "new"]);
+  });
 });
 
 pdescribe("a repository whose git directory is spelled another way", () => {
