@@ -103,7 +103,9 @@ describe("the fleet label", () => {
 });
 
 describe("credentials in --json", () => {
-  const secret = space({ token: "T1", remote_token: "RT1", gateway_token: "GT1", broker_token: "BT1", fleet: "f", fleet_role: "primary" });
+  // Long, unique fake values: a short one such as "T1" can occur by chance in other output (a temp dir name, a path).
+  const CREDS = { token: "fake-token-7c1e9a03d5b84f62", remote: "fake-remote-token-2e8f0b4d91a6c375", gateway: "fake-gateway-token-a94d1f7e0c2b5836", broker: "fake-broker-token-6b3e8d2f1a7c0459" };
+  const secret = space({ token: CREDS.token, remote_token: CREDS.remote, gateway_token: CREDS.gateway, broker_token: CREDS.broker, fleet: "f", fleet_role: "primary" });
 
   test("redactSpace hides every credential, leaves the rest, and reveals only when told", () => {
     const hidden = redactSpace(secret, false);
@@ -113,12 +115,12 @@ describe("credentials in --json", () => {
     expect(hidden.broker_token).toBe(REDACTED);
     expect(hidden.id).toBe("space-1");
     expect(redactSpace(space(), false).remote_token).toBeUndefined();
-    expect(redactSpace(secret, true).remote_token).toBe("RT1");
-    expect(secret.token).toBe("T1");
+    expect(redactSpace(secret, true).remote_token).toBe(CREDS.remote);
+    expect(secret.token).toBe(CREDS.token);
   });
 
   test("a connect URL, which embeds the token, is hidden unless asked for", () => {
-    const url = "https://gw/connect?token=RT1";
+    const url = `https://gw/connect?token=${CREDS.remote}`;
     const ctxWith = (flags: string[]) =>
       ({ parsed: parseArgs(flags, [{ name: "show-secrets", type: "boolean", description: "" }]) }) as unknown as Ctx;
     expect(secretOr(ctxWith([]), url)).toBe(REDACTED);
@@ -129,12 +131,12 @@ describe("credentials in --json", () => {
     const config: Config = { defaults: {}, devices: {}, spaces: { a: secret }, codeMcp: {} };
     const out = await listJson(config);
     const text = JSON.stringify(out);
-    for (const value of ["T1", "RT1", "GT1", "BT1"]) expect(text).not.toContain(value);
+    for (const value of [CREDS.token, CREDS.remote, CREDS.gateway, CREDS.broker]) expect(text).not.toContain(value);
     expect(out.spaces[0]!.remote_token).toBe(REDACTED);
     expect(out.spaces[0]!.token).toBe(REDACTED);
     const shown = await listJson(config, ["--show-secrets"]);
-    expect(shown.spaces[0]!.remote_token).toBe("RT1");
-    expect(shown.spaces[0]!.token).toBe("T1");
+    expect(shown.spaces[0]!.remote_token).toBe(CREDS.remote);
+    expect(shown.spaces[0]!.token).toBe(CREDS.token);
     // Each list looks for the space's runtime, which a busy runner can take seconds to answer.
   }, 30_000);
 });
