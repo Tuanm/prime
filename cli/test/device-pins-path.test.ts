@@ -11,6 +11,7 @@ import { pushHome } from "../src/fleet-push-store.ts";
 const NAMES = ["PRIME_DEVICE_KEYS", "PRIME_CONFIG", "PRIME_PUSH_DIR"];
 const saved: Record<string, string | undefined> = {};
 beforeEach(() => {
+  useConfigPath(undefined);
   for (const n of NAMES) {
     saved[n] = process.env[n];
     delete process.env[n];
@@ -63,6 +64,7 @@ describe("a config that is not in ~/.prime, for a user who has files in ~/.prime
   let scratch: string;
   let realHome: string | undefined;
   beforeEach(() => {
+    useConfigPath(undefined);
     realHome = process.env.HOME;
     home = realpathSync(mkdtempSync(join(tmpdir(), "acme-home-")));
     scratch = join(home, "elsewhere");
@@ -117,7 +119,7 @@ describe("a config that is not in ~/.prime, for a user who has files in ~/.prime
     expect(dir).toBe(join(scratch, "push"));
     expect(readdirSync(dir).sort()).toEqual(names);
     expect(readFileSync(join(dir, "acme@0123456789abcdef.key"), "utf8")).toBe("K".repeat(32));
-    expect(statSync(join(dir, "acme@0123456789abcdef.key")).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") expect(statSync(join(dir, "acme@0123456789abcdef.key")).mode & 0o777).toBe(0o600);
     // what is written now is written beside the config
     writeFileSync(join(dir, "new.json"), "{}");
     expect(readdirSync(old).sort()).toEqual(names);
