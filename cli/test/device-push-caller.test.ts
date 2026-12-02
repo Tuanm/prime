@@ -14,12 +14,13 @@ import {
   abortDevicePush,
   destRelativeToRoot,
   describeDeviceRefusal,
+  holdsBackups,
   pushToDevice,
   type DeviceCallResult,
   type DevicePushDeps,
   type DevicePushResult,
 } from "../src/device-push.ts";
-import { ClientDeviceCaller, deviceTargetProblem, openDevicePushDeps, renderAbort, renderDeviceResult, requirePinnedDevice } from "../src/device-push-cli.ts";
+import { ClientDeviceCaller, deviceTargetProblem, openDevicePushDeps, renderAbort, renderDeviceResult, requirePinnedDevice, resumeHintOf } from "../src/device-push-cli.ts";
 import { checkDeviceKey, expectDeviceKey, expectedDeviceKey } from "../src/device-pins.ts";
 import { UsageError } from "../src/errors.ts";
 import { DeviceReplyError, RateLimitedError } from "../src/client.ts";
@@ -1225,6 +1226,40 @@ describe("a push the device holds backups of", () => {
     const e = await fails(run(c, c.src("keptfile", { "a.txt": "A\n" }), ""));
     expect(JSON.parse(readFileSync(join(c.storeDir, e.pushId + ".json"), "utf8")).unacknowledged).toBe(true);
     void held;
+  });
+
+  test("only an anomaly or a rollback that left originals marks the resume file: another refusal that mentions backups does not", async () => {
+    const c = setup();
+    (c.device as unknown as { apply: unknown }).apply = () => ({ status: "refused", code: "no-space", backups: ".prime-push/push/x/b" });
+    const e = await fails(run(c, c.src("other", { "a.txt": "A\n" }), ""));
+    expect(e.code).toBe("no-space");
+    expect(holdsBackups(e)).toBe(false);
+    expect(resumeFiles(c)).toEqual([]);
+  });
+
+  test("an anomaly and a rollback with originals left behind are held; the resume hint is not given for them, and is for a push cut short", async () => {
+    const c = setup();
+    c.device.anomalyOnApply = true;
+    const a = await fails(run(c, c.src("anomhint", { "a.txt": "A\n" }), ""));
+    expect(holdsBackups(a)).toBe(true);
+    expect(resumeHintOf(a, DEVICE)).toBeUndefined();
+    c.device.blocked = [];
+    c.device.keptOnApply = true;
+    const k = await fails(run(c, c.src("kepthint", { "b.txt": "B\n" }), ""));
+    expect(holdsBackups(k)).toBe(true);
+    expect(resumeHintOf(k, DEVICE)).toBeUndefined();
+    c.caller.meddle.fail = (op) => (op === "put" ? new TimeoutError("no") : undefined);
+    const t = await fails(run(c, c.src("cuthint", { "c.txt": "C\n" }), ""));
+    expect(holdsBackups(t)).toBe(false);
+    expect(resumeHintOf(t, DEVICE)).toBe(`the push ${t.pushId} can be carried on: prime devices push ${DEVICE} --resume ${t.pushId}`);
+  });
+
+  test("the files the device cannot check are left out of the push: its fileBytes is the collector's limit", async () => {
+    const c = setup();
+    c.device.tweakHello = (b) => ({ ...b, limits: { ...(b.limits as object), fileBytes: 100 } });
+    const r = await run(c, c.src("toobig", { "small.txt": "s\n", "big.txt": "x".repeat(200) }), "");
+    expect(r.skipped).toEqual([{ path: "big.txt", reason: "too big" }]);
+    expect(c.device.list()).toEqual(["small.txt"]);
   });
 
   test("what --abort says: acknowledged with where the backups are and when they go, an anomaly found again, a running push", () => {

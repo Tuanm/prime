@@ -11,7 +11,7 @@ import { expectDeviceKey, expectedDeviceKey, pinnedDeviceKey, PinsFileError } fr
 import { GatewayClient } from "./client.ts";
 import { type Ctx, overridesFrom, targetFor } from "./context.ts";
 import { CliError, UsageError } from "./errors.ts";
-import { abortDevicePush, devicePushDisabled, DEVICE_PUSH_TOOL, pushToDevice, type DeviceCallResult, type DevicePushCaller, type DevicePushDeps, type DevicePushResult } from "./device-push.ts";
+import { abortDevicePush, devicePushDisabled, holdsBackups, DEVICE_PUSH_TOOL, pushToDevice, type DeviceCallResult, type DevicePushCaller, type DevicePushDeps, type DevicePushResult } from "./device-push.ts";
 import { PushError } from "./fleet-push-messages.ts";
 import { cliErrorOf } from "./fleet-push-cli.ts";
 import type { PushProgress } from "./fleet-push.ts";
@@ -164,6 +164,12 @@ export function renderDeviceResult(r: DevicePushResult): string {
   return lines.join("\n");
 }
 
+/** What is said of a push that was cut short and can be carried on; nothing for one the device holds backups of (that one is cleared with `--abort`). */
+export function resumeHintOf(err: PushError, device: string): string | undefined {
+  if (!err.pushId || holdsBackups(err)) return undefined;
+  return `the push ${err.pushId} can be carried on: prime devices push ${device} --resume ${err.pushId}`;
+}
+
 /** What `--abort` says of what became of the push. */
 export function renderAbort(device: string, pushId: string, done: { status: string; backups?: string; pruneAfter?: string | number }): string {
   switch (done.status) {
@@ -248,7 +254,8 @@ export async function devicesPush(ctx: Ctx): Promise<void> {
     else ctx.out(renderDeviceResult(result));
   } catch (err) {
     if (err instanceof PushError && err.code === "unauthenticated") ctx.note(yellow("the push stopped: " + err.message));
-    if (err instanceof PushError && err.pushId && err.code !== "host-write-anomaly" && typeof err.detail?.backups !== "string") ctx.note(`the push ${err.pushId} can be carried on: prime devices push ${given} --resume ${err.pushId}`);
+    const hint = err instanceof PushError ? resumeHintOf(err, given) : undefined;
+    if (hint) ctx.note(hint);
     throw cliErrorOf(err);
   }
 }

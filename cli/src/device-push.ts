@@ -236,6 +236,13 @@ const list = (v: unknown, max = 8): string => {
   return items.slice(0, max).join(", ") + (items.length > max ? ` and ${items.length - max} more` : "");
 };
 
+const HOLDING = new WeakSet<PushError>();
+
+/** Whether the device keeps backups of the push this error ended: it stays known on this machine until `--abort` clears it. */
+export function holdsBackups(e: PushError): boolean {
+  return HOLDING.has(e);
+}
+
 /** The sentence for a code a device (or the caller) refuses with. */
 export function describeDeviceRefusal(code: string, body: Record<string, unknown>, device: string, key?: string): { message: string; hint?: string } {
   const paths = list(body.paths);
@@ -555,7 +562,7 @@ export class DevicePushRun {
       // carries on from where it stopped. After the apply was sent, only a verified answer that ends the push forgets it: an answer that cannot be
       // believed says nothing about whether the device applied it, so --resume and --abort must still know the push.
       // A push that stopped on an anomaly stays known on this machine too: its --abort is how the device is cleared, and the device only takes it from the caller that made the push.
-      const keepsBackups = e.code === "host-write-anomaly" || (typeof e.detail?.backups === "string" && e.detail.backups !== "");
+      const keepsBackups = holdsBackups(e);
       if (keepsBackups) this.holdResume();
       if (!RESUMABLE.has(e.code) && !keepsBackups && (e.final || !this.applySent)) removeResume(deps.storeDir, this.pushId);
       else if (this.pushId !== "" && this.safeReadResume() !== undefined) e.pushId = this.pushId;
@@ -652,6 +659,8 @@ export class DevicePushRun {
       const d = describeDeviceRefusal(code, { ...r.body, ...(r.retryAfterMs !== undefined ? { retryAfterMs: r.retryAfterMs } : {}), ...(code === "host-write-anomaly" || code === "interrupted" ? { pushId: this.pushId } : {}) }, this.deps.deviceId);
       const err = new PushError(code, d.message, d.hint, r.body);
       err.final = true;
+      // The device keeps backups of a push that stopped on an anomaly, or that it rolled back leaving originals behind: only these.
+      if (code === "host-write-anomaly" || (r.status === "rolled-back" && typeof r.body.backups === "string" && r.body.backups !== "")) HOLDING.add(err);
       throw err;
     }
     throw new PushError("unexpected", `${this.deps.deviceId} answered ${op} with ${r.status}, which this machine does not know what to do with`);
