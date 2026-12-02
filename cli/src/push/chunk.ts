@@ -12,6 +12,9 @@
 //   objectIdRaw = HMAC-SHA256(K, "prime-push-name-v1" ‖ 0 ‖ fleet ‖ 0 ‖ incarnation ‖ 0 ‖ codec ‖ 0 ‖ plainSha256)
 //   chunkKey    = HMAC-SHA256(K, "prime-push-key-v1"  ‖ 0 ‖ fleet ‖ 0 ‖ incarnation ‖ 0 ‖ codec ‖ 0 ‖ plainSha256)
 //
+// In a device push the labels are "prime-push-dev-name-v1" and "prime-push-dev-key-v1", and the two slots after them are the device id and the push key id
+// (the scope, below): a device chunk never has the name or key of a fleet chunk, for the same K and plaintext.
+//
 // A chunk key is thus unique to one plaintext and one codec, so the nonce (a function of the plaintext) can be deterministic: the same
 // chunk always gives the same bytes, and two uploads of it are one object. A change of the zstd build changes the codec, hence the name.
 //
@@ -74,23 +77,75 @@ function checkCodec(codec: string): number {
   return codec === "raw" ? FMT_RAW : FMT_ZSTD;
 }
 
-export interface NamingContext {
-  /** K: the caller's 32-byte secret for this (gateway, fleet, incarnation). */
-  secret: Uint8Array;
+// ---- scope -----------------------------------------------------------------------------
+//
+// What a push document, an envelope, an answer and a chunk name belong to: a fleet's incarnation, or one device and the push key of that device.
+// It is defined here, in the leaf module, and re-exported by `format.ts`, so that no module of this directory imports another in a cycle.
+
+export interface FleetScope {
+  kind: "fleet";
   fleet: string;
   incarnation: string;
 }
+export interface DeviceScope {
+  kind: "device";
+  deviceId: string;
+  /** The id of the device's push key (`KEY_ID_RE`). */
+  keyId: string;
+}
+export type PushScope = FleetScope | DeviceScope;
 
-function derive(label: string, ctx: NamingContext, codec: string, plainSha256: Uint8Array): Buffer {
+/** A scope given either whole or, as every fleet caller does, as its two fields. */
+export type ScopeSel = { scope: PushScope } | { fleet: string; incarnation: string; scope?: undefined };
+
+export const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+/** A push key's id: `fleet-crypto.keyIdOf` of its public key, 12 characters of standard base64 (the one format of a key id in this directory). */
+export const KEY_ID_RE = /^[A-Za-z0-9+/]{11}=$/;
+
+export function scopeOf(sel: ScopeSel): PushScope {
+  if (sel.scope) return sel.scope;
+  return { kind: "fleet", fleet: sel.fleet, incarnation: sel.incarnation };
+}
+
+/** The two values of a scope that go in slots 1 and 2 of every document, label and info string. */
+export function scopeSlots(scope: PushScope): [string, string] {
+  return scope.kind === "fleet" ? [scope.fleet, scope.incarnation] : [scope.deviceId, scope.keyId];
+}
+
+/**
+ * Why a scope cannot be used, or undefined. A fleet scope is not looked at here (each user of it has always checked, or not checked, its names
+ * as it does); a device scope must be a device id and a key id, so that no slot can hold a separator.
+ */
+export function scopeProblem(scope: PushScope): string | undefined {
+  if (scope.kind === "fleet") return undefined;
+  if (typeof scope.deviceId !== "string" || !DEVICE_ID_RE.test(scope.deviceId)) return "the scope's device id";
+  if (typeof scope.keyId !== "string" || !KEY_ID_RE.test(scope.keyId)) return "the scope's key id";
+  return undefined;
+}
+
+export type NamingContext = {
+  /** K: the caller's 32-byte secret for this (gateway, fleet, incarnation), or for this (device, origin, push key). */
+  secret: Uint8Array;
+} & ScopeSel;
+
+const NAME_LABEL = { fleet: "prime-push-name-v1", device: "prime-push-dev-name-v1" } as const;
+const KEY_LABEL = { fleet: "prime-push-key-v1", device: "prime-push-dev-key-v1" } as const;
+
+function derive(which: "name" | "key", ctx: NamingContext, codec: string, plainSha256: Uint8Array): Buffer {
   if (ctx.secret.length !== 32) throw new ChunkError("bad-chunk", "the secret is 32 bytes");
+  const scope = scopeOf(ctx);
+  const problem = scopeProblem(scope);
+  if (problem) throw new ChunkError("bad-chunk", problem);
+  const [slot1, slot2] = scopeSlots(scope);
+  const label = (which === "name" ? NAME_LABEL : KEY_LABEL)[scope.kind];
   if (plainSha256.length !== 32) throw new ChunkError("bad-chunk", "a plaintext hash is 32 bytes");
   const zero = Buffer.from([0]);
   return createHmac("sha256", ctx.secret)
     .update(label, "utf8")
     .update(zero)
-    .update(ctx.fleet, "utf8")
+    .update(slot1, "utf8")
     .update(zero)
-    .update(ctx.incarnation, "utf8")
+    .update(slot2, "utf8")
     .update(zero)
     .update(codec, "utf8")
     .update(zero)
@@ -107,8 +162,8 @@ export interface ChunkIdentity {
 
 export function chunkIdentity(ctx: NamingContext, codec: string, plainSha256: Uint8Array): ChunkIdentity {
   checkCodec(codec);
-  const objectIdRaw = derive("prime-push-name-v1", ctx, codec, plainSha256);
-  return { objectIdRaw, objectId: objectIdRaw.toString("hex"), chunkKey: derive("prime-push-key-v1", ctx, codec, plainSha256) };
+  const objectIdRaw = derive("name", ctx, codec, plainSha256);
+  return { objectIdRaw, objectId: objectIdRaw.toString("hex"), chunkKey: derive("key", ctx, codec, plainSha256) };
 }
 
 // ---- encode ---------------------------------------------------------------------

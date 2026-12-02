@@ -12,6 +12,10 @@
 //
 //   answerSigMsg = utf8(JSON.stringify(["prime-push-answer-v1", fleet, incarnation, pushId, op, member, callNonce, status, seq, hex(SHA-256(utf8(answerJson)))]))
 //
+// In a device scope the tag is "prime-push-dev-answer-v1" and slots 1 and 2 are the device id and the push key id; the member is the device id, and the
+// key id is "" for the answer to `hello` only (the caller does not know the key yet), so the same answer is bound to the key it was made under:
+// one made for `hello` does not open as one for any other call, and one for a key does not open for another key.
+//
 // A caller accepts an answer only if it opens under its epk and the info of THIS call, the agent's signature verifies with the member's
 // signing key from the verified roster, and the clear status, seq and code that came with it are the signed ones. Whether the reply that
 // carried it was certified by the roster, and that the member is the one called, are the transport's checks (design §2.5.3, rules 1 and 2).
@@ -20,23 +24,25 @@ import { createHash, randomBytes, sign as cryptoSign, verify as cryptoVerify } f
 import type { KeyObject } from "node:crypto";
 import { publicKeyFromRaw } from "../caller-key.ts";
 import { generateX25519Pair, HpkeError, openBase, sealBase } from "./hpke.ts";
-import { parseBounded } from "./format.ts";
+import { parseBounded, scopeOf, scopeSlots, type ScopeSel } from "./format.ts";
+import { DEVICE_ID_RE, KEY_ID_RE } from "./chunk.ts";
 import { zstdPack, zstdUnpack, ZstdError } from "./zstd.ts";
 
 export const ANSWER_TAG = "prime-push-answer-v1";
+export const DEV_ANSWER_TAG = "prime-push-dev-answer-v1";
+const TAG = { fleet: ANSWER_TAG, device: DEV_ANSWER_TAG } as const;
 export const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
 
 export type PushOp = "hello" | "plan" | "prefetch" | "apply" | "status" | "abort";
 
 /** What an answer is bound to: the push, the operation, the member, and the call (its nonce). */
-export interface AnswerBinding {
-  fleet: string;
-  incarnation: string;
+export type AnswerBinding = {
   pushId: string;
   op: PushOp;
+  /** The member; in a device scope, the device id. */
   member: string;
   callNonce: string;
-}
+} & ScopeSel;
 
 /** The fields every answer carries, signed. Other fields are the operation's (see `PlanAnswer`). */
 export interface AnswerBody {
@@ -81,14 +87,29 @@ export function newPushId(): string {
   return randomBytes(16).toString("base64url");
 }
 
+/** Why a binding cannot be used, or undefined. Only a device scope is looked at: its member is its device id, and its key id is "" for `hello` and only for it. */
+function bindingProblem(b: AnswerBinding): string | undefined {
+  const scope = scopeOf(b);
+  if (scope.kind === "fleet") return undefined;
+  if (typeof scope.deviceId !== "string" || !DEVICE_ID_RE.test(scope.deviceId)) return "the scope's device id";
+  if (b.member !== scope.deviceId) return "the member is not the scope's device";
+  if (scope.keyId === "") return b.op === "hello" ? undefined : "only the answer to hello has no key id";
+  if (typeof scope.keyId !== "string" || !KEY_ID_RE.test(scope.keyId)) return "the scope's key id";
+  return undefined;
+}
+
 function infoOf(b: AnswerBinding): Buffer {
-  return Buffer.from(`${ANSWER_TAG}\n${b.fleet}\n${b.incarnation}\n${b.pushId}\n${b.op}\n${b.member}\n${b.callNonce}`, "utf8");
+  const scope = scopeOf(b);
+  const [slot1, slot2] = scopeSlots(scope);
+  return Buffer.from(`${TAG[scope.kind]}\n${slot1}\n${slot2}\n${b.pushId}\n${b.op}\n${b.member}\n${b.callNonce}`, "utf8");
 }
 
 /** The bytes the agent signs. `seq` is a number or null. */
 export function answerSigMessage(b: AnswerBinding, status: string, seq: number | null, answerJson: string): Buffer {
+  const scope = scopeOf(b);
+  const [slot1, slot2] = scopeSlots(scope);
   return Buffer.from(
-    JSON.stringify([ANSWER_TAG, b.fleet, b.incarnation, b.pushId, b.op, b.member, b.callNonce, status, seq, createHash("sha256").update(answerJson, "utf8").digest("hex")]),
+    JSON.stringify([TAG[scope.kind], slot1, slot2, b.pushId, b.op, b.member, b.callNonce, status, seq, createHash("sha256").update(answerJson, "utf8").digest("hex")]),
     "utf8",
   );
 }
@@ -102,6 +123,8 @@ export interface SealedAnswer {
 
 /** The agent's side: sign the answer with the member's signing key and seal it to the caller's `epk`. */
 export function sealAnswer(binding: AnswerBinding, epkPublicB64u: string, answer: AnswerBody, signingKey: KeyObject): SealedAnswer {
+  const problem = bindingProblem(binding);
+  if (problem) throw new AnswerError("bad-answer", problem);
   if (typeof answer.status !== "string" || answer.status.length === 0) throw new AnswerError("bad-answer", "an answer has a status");
   const seq = answer.seq ?? null;
   if (seq !== null && !Number.isSafeInteger(seq)) throw new AnswerError("bad-answer", "seq is an integer or null");
@@ -136,6 +159,8 @@ const unauthenticated = (why: string): never => {
 
 /** The caller's side. Throws `AnswerError("unauthenticated")` on any failure: the push stops, with no retry against a lying gateway. */
 export function openAnswer(sealed: unknown, input: OpenAnswerInput): OpenedAnswer {
+  const problem = bindingProblem(input.binding);
+  if (problem) return unauthenticated(problem);
   if (typeof sealed !== "string") return unauthenticated("no sealed answer");
   const parts = sealed.split(".");
   if (parts.length !== 2 || !/^[A-Za-z0-9_-]{43}$/.test(parts[0]!) || !/^[A-Za-z0-9_-]+$/.test(parts[1]!)) return unauthenticated("a malformed sealed answer");

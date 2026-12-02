@@ -20,6 +20,7 @@ import {
   zstdIsSingleFrame,
   type DecodeInput,
   type NamingContext,
+  type PushScope,
 } from "../src/push/chunk.ts";
 import { zstdPack, zstdUnpack, ZstdError } from "../src/push/zstd.ts";
 
@@ -387,3 +388,64 @@ describe("the output bound is what stops a bomb (measured in a fresh process)", 
 function frameOf2(data: Buffer): Buffer {
   return zstdCompressSync(data, { params: { [zlibConstants.ZSTD_c_compressionLevel]: 3 } });
 }
+
+describe("device scope naming", () => {
+  const keyId = "K".repeat(11) + "=";
+  const dctx: NamingContext = { secret: K, scope: { kind: "device", deviceId: "dev-1", keyId } };
+  const h = createHash("sha256").update("x").digest();
+  const hmac = (label: string, slot1: string, slot2: string, codec: string): string => {
+    const zero = Buffer.from([0]);
+    return createHmac("sha256", K).update(label).update(zero).update(slot1).update(zero).update(slot2).update(zero).update(codec).update(zero).update(h).digest("hex");
+  };
+
+  test("the labels and the slots are the documented ones", () => {
+    const id = chunkIdentity(dctx, "raw", h);
+    expect(id.objectId).toBe(hmac("prime-push-dev-name-v1", "dev-1", keyId, "raw"));
+    expect(id.chunkKey.toString("hex")).toBe(hmac("prime-push-dev-key-v1", "dev-1", keyId, "raw"));
+    // the fleet's, in the same function, as before
+    expect(chunkIdentity(ctx, "raw", h).objectId).toBe(hmac("prime-push-name-v1", "acme", "inc1", "raw"));
+    expect(chunkIdentity({ secret: K, scope: { kind: "fleet", fleet: "acme", incarnation: "inc1" } }, "raw", h).objectId).toBe(chunkIdentity(ctx, "raw", h).objectId);
+  });
+
+  test("a device chunk's name and key are never a fleet chunk's, for the same K and plaintext, whatever the slots", () => {
+    const device = chunkIdentity(dctx, "raw", h);
+    // the fleet with the very same two slot values
+    const fleet = chunkIdentity({ secret: K, scope: { kind: "fleet", fleet: "dev-1", incarnation: keyId } }, "raw", h);
+    expect(device.objectId).not.toBe(fleet.objectId);
+    expect(device.chunkKey.equals(fleet.chunkKey)).toBe(false);
+    const plain = text(5000);
+    const d = encodeChunk(dctx, plain);
+    const f = encodeChunk({ secret: K, fleet: "dev-1", incarnation: keyId }, plain);
+    expect(d.objectId).not.toBe(f.objectId);
+    expect(d.object.equals(f.object)).toBe(false);
+  });
+
+  test("the device id, the key id, the secret and the codec each change the name and the key", () => {
+    const base = chunkIdentity(dctx, "raw", h);
+    const device = (deviceId: string, kid: string): NamingContext => ({ secret: K, scope: { kind: "device", deviceId, keyId: kid } });
+    const others = [
+      chunkIdentity(device("dev-2", keyId), "raw", h),
+      chunkIdentity(device("dev-1", "L".repeat(11) + "="), "raw", h),
+      chunkIdentity({ ...dctx, secret: Buffer.alloc(32, 8) }, "raw", h),
+      chunkIdentity(dctx, zstdCodecId(), h),
+    ];
+    for (const o of others) {
+      expect(o.objectId).not.toBe(base.objectId);
+      expect(o.chunkKey.equals(base.chunkKey)).toBe(false);
+    }
+  });
+
+  test("a scope that is not a device id and a key id is refused", () => {
+    const device = (deviceId: string, kid: string): PushScope => ({ kind: "device", deviceId, keyId: kid });
+    for (const scope of [device("", keyId), device("a b", keyId), device("a\0b", keyId), device("x".repeat(129), keyId), device("dev-1", "short"), device("dev-1", "K".repeat(22)), device("dev-1", "")]) {
+      expect(() => chunkIdentity({ secret: K, scope }, "raw", h)).toThrow(ChunkError);
+    }
+  });
+
+  test("a device chunk round trips through the decoder, which needs no scope", () => {
+    for (const plain of [text(10_000), randomBytes(2000)]) {
+      const e = encodeChunk(dctx, plain);
+      expect(decodeChunk(inputOf(e)).equals(plain)).toBe(true);
+    }
+  });
+});

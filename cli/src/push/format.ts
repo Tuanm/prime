@@ -8,12 +8,26 @@ import { createHash, sign as cryptoSign, verify as cryptoVerify } from "node:cry
 import type { KeyObject } from "node:crypto";
 import { publicKeyFromRaw } from "../caller-key.ts";
 import { comparePaths } from "./pack.ts";
-import { MAX_OBJECT_BYTES, MAX_PLAIN_BYTES } from "./chunk.ts";
+import { DEVICE_ID_RE, KEY_ID_RE, MAX_OBJECT_BYTES, MAX_PLAIN_BYTES, scopeProblem, scopeSlots, type PushScope } from "./chunk.ts";
 import { checkDest, checkLinkTarget, checkRelPath, checkLinkSet, findPathConflict } from "./paths.ts";
 
 export const PLAN_TAG = "prime-push-plan-v1";
 export const MANIFEST_TAG = "prime-push-v1";
 export const MANIFEST_SIG_TAG = "prime-push-manifest-v1";
+export const DEV_PLAN_TAG = "prime-push-dev-plan-v1";
+export const DEV_MANIFEST_TAG = "prime-push-dev-v1";
+export const DEV_MANIFEST_SIG_TAG = "prime-push-dev-manifest-v1";
+
+export { scopeOf, scopeSlots, scopeProblem } from "./chunk.ts";
+export type { DeviceScope, FleetScope, PushScope, ScopeSel } from "./chunk.ts";
+
+const TAGS = {
+  fleet: { plan: PLAN_TAG, manifest: MANIFEST_TAG, manifestSig: MANIFEST_SIG_TAG },
+  device: { plan: DEV_PLAN_TAG, manifest: DEV_MANIFEST_TAG, manifestSig: DEV_MANIFEST_SIG_TAG },
+} as const;
+
+/** A device manifest has no roster: its roster slot is always `[0, ZERO_ROSTER_HASH]`. */
+export const ZERO_ROSTER_HASH = "0".repeat(64);
 
 /** Appendix A. */
 export const LIMITS = {
@@ -180,10 +194,39 @@ export interface Manifest {
   rootHash: string;
 }
 
-function checkHeader(fleet: unknown, incarnation: unknown, pushId: unknown): void {
-  if (!isStr(fleet) || !FLEET.test(fleet)) bad("the fleet is not a fleet's name");
-  if (!isStr(incarnation) || !INCARNATION.test(incarnation)) bad("the incarnation is not a name");
+/**
+ * Slots 1 and 2 and the push id. A fleet's are the fleet and the incarnation, a device's the device id and the push key id. When `scope` is given
+ * the document must also be for exactly that scope.
+ */
+function checkHeader(kind: PushScope["kind"], slot1: unknown, slot2: unknown, pushId: unknown, scope?: PushScope): void {
+  if (kind === "fleet") {
+    if (!isStr(slot1) || !FLEET.test(slot1)) bad("the fleet is not a fleet's name");
+    if (!isStr(slot2) || !INCARNATION.test(slot2)) bad("the incarnation is not a name");
+  } else {
+    if (!isStr(slot1) || !DEVICE_ID_RE.test(slot1)) bad("the device id is not a device's name");
+    if (!isStr(slot2) || !KEY_ID_RE.test(slot2)) bad("the key id is not a key id");
+  }
   if (!isPushId(pushId)) bad("the push id is not 22 characters of base64url");
+  if (scope) {
+    const [want1, want2] = scopeSlots(scope);
+    if (slot1 !== want1 || slot2 !== want2) bad("the document is for another scope");
+  }
+}
+
+/** The scope a decoder or encoder works in (a fleet's when none is given), after the check that a given one is usable. */
+function scopeKind(scope: PushScope | undefined): PushScope["kind"] {
+  if (!scope) return "fleet";
+  const problem = scopeProblem(scope);
+  if (problem) bad(problem);
+  return scope.kind;
+}
+
+/** An encoder given a scope writes that scope's slots: the document's own must be the same, or the bytes would say something else. */
+function checkEncodeScope(slot1: string, slot2: string, scope: PushScope | undefined): void {
+  if (!scope) return;
+  scopeKind(scope);
+  const [want1, want2] = scopeSlots(scope);
+  if (slot1 !== want1 || slot2 !== want2) bad("the document is not for the scope it is encoded in");
 }
 
 function flagsOf(v: unknown): [boolean, boolean] {
@@ -226,9 +269,15 @@ function checkPathSet(paths: readonly string[], what: string): void {
 
 // ---- plan ------------------------------------------------------------------------------
 
-export function encodePlan(plan: Plan): Buffer {
+/**
+ * `scope` is the scope the plan is for; none means a fleet's, whose slots are the plan's own. In a device scope the plan's `fleet` and
+ * `incarnation` fields hold the device id and the push key id (slots 1 and 2), and they must be the scope's.
+ */
+export function encodePlan(plan: Plan, scope?: PushScope): Buffer {
+  const kind = scopeKind(scope);
+  checkEncodeScope(plan.fleet, plan.incarnation, scope);
   return canonicalBytes([
-    PLAN_TAG,
+    TAGS[kind].plan,
     plan.fleet,
     plan.incarnation,
     plan.pushId,
@@ -243,12 +292,17 @@ export function encodePlan(plan: Plan): Buffer {
   ]);
 }
 
-export function decodePlan(bytes: Uint8Array): Plan {
+/**
+ * `scope`: the scope the plan must be for. None means a fleet's (any fleet: the primary checks which). A plan of the other scope is `bad-doc`;
+ * with a scope given, one for another fleet, device or key is too.
+ */
+export function decodePlan(bytes: Uint8Array, scope?: PushScope): Plan {
+  const kind = scopeKind(scope);
   if (bytes.length > LIMITS.planBytes) bad("the plan is too large");
   const v = parseBounded(bytes);
-  if (!Array.isArray(v) || v.length !== 12 || v[0] !== PLAN_TAG) return bad("not a plan");
+  if (!Array.isArray(v) || v.length !== 12 || v[0] !== TAGS[kind].plan) return bad("not a plan");
   const [, fleet, incarnation, pushId, createdAt, callerSpub, epk, dest, srcKind, flags, entriesRaw, excluded] = v as unknown[];
-  checkHeader(fleet, incarnation, pushId);
+  checkHeader(kind, fleet, incarnation, pushId, scope);
   if (!isInt(createdAt)) bad("createdAt");
   if (!isStr(callerSpub) || !B64U_43.test(callerSpub)) bad("callerSpub");
   if (!isStr(epk) || !B64U_43.test(epk)) bad("epk");
@@ -305,9 +359,9 @@ export function computeRootHash(m: Pick<Manifest, "dest" | "entries" | "deletes"
   return sha256Hex(canonicalBytes([m.dest, m.entries.map((e) => [e.path, e.kind, e.mode, e.size, e.sha256, e.target]), m.deletes.map((d) => d.path)]));
 }
 
-function manifestArray(m: Manifest): unknown[] {
+function manifestArray(m: Manifest, kind: PushScope["kind"]): unknown[] {
   return [
-    MANIFEST_TAG,
+    TAGS[kind].manifest,
     m.fleet,
     m.incarnation,
     m.pushId,
@@ -325,8 +379,16 @@ function manifestArray(m: Manifest): unknown[] {
   ];
 }
 
-export function encodeManifest(m: Manifest): Buffer {
-  return canonicalBytes(manifestArray(m));
+function checkEncodeManifest(m: Manifest, scope: PushScope | undefined): PushScope["kind"] {
+  const kind = scopeKind(scope);
+  checkEncodeScope(m.fleet, m.incarnation, scope);
+  if (kind === "device" && (m.rosterN !== 0 || m.rosterHash !== ZERO_ROSTER_HASH)) bad("a device manifest has no roster");
+  return kind;
+}
+
+/** `scope` as for `encodePlan`; in a device scope the roster is `[0, "0"×64]`. */
+export function encodeManifest(m: Manifest, scope?: PushScope): Buffer {
+  return canonicalBytes(manifestArray(m, checkEncodeManifest(m, scope)));
 }
 
 function ifMatchOf(v: unknown, force: boolean): string | null {
@@ -338,20 +400,23 @@ function ifMatchOf(v: unknown, force: boolean): string | null {
   return bad("ifMatch is a sha256, \"\" or null");
 }
 
-export function decodeManifest(bytes: Uint8Array): Manifest {
+/** `scope` as for `decodePlan`. */
+export function decodeManifest(bytes: Uint8Array, scope?: PushScope): Manifest {
+  const kind = scopeKind(scope);
   if (bytes.length > LIMITS.manifestBytes) bad("the manifest is too large");
-  return manifestFromValue(parseBounded(bytes));
+  return manifestFromValue(parseBounded(bytes), kind, scope);
 }
 
-function manifestFromValue(v: unknown): Manifest {
-  if (!Array.isArray(v) || v.length !== 15 || v[0] !== MANIFEST_TAG) return bad("not a manifest");
+function manifestFromValue(v: unknown, kind: PushScope["kind"], scope: PushScope | undefined): Manifest {
+  if (!Array.isArray(v) || v.length !== 15 || v[0] !== TAGS[kind].manifest) return bad("not a manifest");
   const [, fleet, incarnation, pushId, nonce, createdAt, expiresAt, callerSpub, roster, dest, flags, chunksRaw, entriesRaw, deletesRaw, rootHash] = v as unknown[];
-  checkHeader(fleet, incarnation, pushId);
+  checkHeader(kind, fleet, incarnation, pushId, scope);
   if (!isStr(nonce) || !B64U_22.test(nonce)) bad("the nonce is 22 characters of base64url");
   if (!isInt(createdAt) || !isInt(expiresAt)) bad("createdAt or expiresAt");
   if ((expiresAt as number) <= (createdAt as number) || (expiresAt as number) > (createdAt as number) + LIMITS.maxExpirySpanMs) bad("expiresAt is not within 24 hours after createdAt");
   if (!isStr(callerSpub) || !B64U_43.test(callerSpub)) bad("callerSpub");
   if (!Array.isArray(roster) || roster.length !== 2 || !isInt(roster[0]) || !isHex64(roster[1])) bad("the roster head is [n, hash]");
+  if (kind === "device" && ((roster as unknown[])[0] !== 0 || (roster as unknown[])[1] !== ZERO_ROSTER_HASH)) bad("a device manifest has no roster");
   const [del, force] = flagsOf(flags);
 
   if (!Array.isArray(chunksRaw) || chunksRaw.length > LIMITS.chunks) return bad("too many chunks");
@@ -451,15 +516,30 @@ function manifestFromValue(v: unknown): Manifest {
 // ---- signature ---------------------------------------------------------------------------
 
 /** What the caller signs: the domain, the push's identity, and the hash of the manifest's canonical bytes. */
-export function manifestSigMessage(fleet: string, incarnation: string, pushId: string, manifestBytes: Uint8Array): Buffer {
-  return Buffer.concat([Buffer.from(`${MANIFEST_SIG_TAG}\n${fleet}\n${incarnation}\n${pushId}\n`, "utf8"), createHash("sha256").update(manifestBytes).digest()]);
+export function manifestSigMessageFor(scope: PushScope, pushId: string, manifestBytes: Uint8Array): Buffer {
+  const [slot1, slot2] = scopeSlots(scope);
+  return Buffer.concat([Buffer.from(`${TAGS[scope.kind].manifestSig}\n${slot1}\n${slot2}\n${pushId}\n`, "utf8"), createHash("sha256").update(manifestBytes).digest()]);
 }
 
-/** The document that is wrapped and stored: `[manifest, b64u(sig)]`, signed by the caller's key (`privateKey` is its Ed25519 key). */
-export function signManifest(privateKey: KeyObject, manifest: Manifest): Buffer {
-  const bytes = encodeManifest(manifest);
-  const sig = cryptoSign(null, manifestSigMessage(manifest.fleet, manifest.incarnation, manifest.pushId, bytes), privateKey);
-  return canonicalBytes([manifestArray(manifest), sig.toString("base64url")]);
+/** A fleet manifest's signature message. */
+export function manifestSigMessage(fleet: string, incarnation: string, pushId: string, manifestBytes: Uint8Array): Buffer {
+  return manifestSigMessageFor({ kind: "fleet", fleet, incarnation }, pushId, manifestBytes);
+}
+
+/** The scope of a manifest that has been checked against `scope` (or, with none, a fleet's own slots). */
+function manifestScope(m: Manifest, kind: PushScope["kind"]): PushScope {
+  return kind === "fleet" ? { kind, fleet: m.fleet, incarnation: m.incarnation } : { kind, deviceId: m.fleet, keyId: m.incarnation };
+}
+
+/**
+ * The document that is wrapped and stored: `[manifest, b64u(sig)]`, signed by the caller's key (`privateKey` is its Ed25519 key). `scope` as
+ * for `encodeManifest`: the signature is over that scope's domain.
+ */
+export function signManifest(privateKey: KeyObject, manifest: Manifest, scope?: PushScope): Buffer {
+  const kind = checkEncodeManifest(manifest, scope);
+  const bytes = canonicalBytes(manifestArray(manifest, kind));
+  const sig = cryptoSign(null, manifestSigMessageFor(manifestScope(manifest, kind), manifest.pushId, bytes), privateKey);
+  return canonicalBytes([manifestArray(manifest, kind), sig.toString("base64url")]);
 }
 
 export interface OpenedManifest {
@@ -472,18 +552,22 @@ export interface OpenedManifest {
  * Open a manifest document: the shape is checked, the signature is verified with the `callerSpub` the manifest itself names, and the bytes
  * that were signed are re-made from the parsed value. Whether that key is a caller of the fleet, the signer of the apply call, the fleet and
  * the incarnation, the expiry and the wraps are the primary's to check (design §2.7): this is the part that needs no roster.
+ *
+ * `scope`: with none, a fleet manifest of any fleet; a device manifest is `bad-doc` (its tag is another). With a scope, the manifest must be for
+ * exactly that scope (`bad-doc` otherwise), and the signature is checked over that scope's domain.
  */
-export function openManifestDoc(doc: Uint8Array): OpenedManifest {
+export function openManifestDoc(doc: Uint8Array, scope?: PushScope): OpenedManifest {
+  const kind = scopeKind(scope);
   if (doc.length > LIMITS.manifestBytes + 1024) bad("the document is too large");
   const v = parseBounded(doc);
   if (!Array.isArray(v) || v.length !== 2 || !isStr(v[1]) || !B64U_86.test(v[1])) return bad("a manifest document is [manifest, signature]");
-  const manifest = manifestFromValue(v[0]);
-  const manifestBytes = encodeManifest(manifest);
+  const manifest = manifestFromValue(v[0], kind, scope);
+  const manifestBytes = encodeManifest(manifest, scope);
   let ok = false;
   try {
     ok = cryptoVerify(
       null,
-      manifestSigMessage(manifest.fleet, manifest.incarnation, manifest.pushId, manifestBytes),
+      manifestSigMessageFor(manifestScope(manifest, kind), manifest.pushId, manifestBytes),
       publicKeyFromRaw(Buffer.from(manifest.callerSpub, "base64url")),
       Buffer.from(v[1], "base64url"),
     );
@@ -540,6 +624,48 @@ const refusePlan = (message: string): never => {
   throw new PlanAnswerError("bad-plan-answer", message);
 };
 
+/** Every index 0..entries-1 appears exactly once in `verdicts`, with a known verdict. */
+function checkVerdicts(a: Record<string, unknown>, plan: Plan): PlanAnswer["verdicts"] {
+  const n = plan.entries.length;
+  if (!Array.isArray(a.verdicts) || a.verdicts.length !== n) return refusePlan("verdicts do not cover every entry exactly once");
+  const covered = new Array<boolean>(n).fill(false);
+  const verdicts: PlanAnswer["verdicts"] = [];
+  for (const row of a.verdicts) {
+    if (!Array.isArray(row) || row.length !== 3) return refusePlan("a verdict is [index, verdict, sha256]");
+    const [index, verdict, sha] = row as unknown[];
+    if (!isInt(index, 0, n - 1) || covered[index]) return refusePlan("a verdict index is out of range or repeated");
+    if (!(VERDICTS as readonly unknown[]).includes(verdict)) return refusePlan("an unknown verdict");
+    if (sha !== null && !isHex64(sha)) return refusePlan("a verdict's sha256");
+    covered[index] = true;
+    verdicts.push([index, verdict as Verdict, sha as string | null]);
+  }
+  return verdicts;
+}
+
+/** Every `deletes` path is a valid dest-relative path, appears once, is inside no other delete, and is not one of the plan's entries or above or below one. */
+function checkDeletes(a: Record<string, unknown>, plan: Plan): PlanAnswer["deletes"] {
+  if (!Array.isArray(a.deletes)) return refusePlan("deletes");
+  const seen = new Set<string>();
+  const deletes: PlanAnswer["deletes"] = [];
+  for (const row of a.deletes) {
+    if (!Array.isArray(row) || row.length !== 2 || !isStr(row[0]) || !isHex64(row[1])) return refusePlan("a delete is [path, sha256]");
+    const p = row[0];
+    // Paths are relative to `dest`, so "under dest" is exactly "a valid relative path": no `..`, nothing absolute, no `.git`.
+    if (!checkRelPath(p).ok) return refusePlan(`a delete is outside the destination: ${JSON.stringify(p)}`);
+    if (seen.has(p)) return refusePlan("a delete is listed twice");
+    seen.add(p);
+    deletes.push([p, row[1]]);
+  }
+  for (const [p] of deletes) {
+    for (let slash = p.indexOf("/"); slash >= 0; slash = p.indexOf("/", slash + 1)) {
+      if (seen.has(p.slice(0, slash))) return refusePlan(`a delete is inside another delete: ${JSON.stringify(p)}`);
+    }
+  }
+  const clash = findPathConflict(plan.entries.map((e) => e.path), deletes.map((d) => d[0]));
+  if (clash) return refusePlan(`a delete is one of the pushed entries or is above or below one: ${JSON.stringify(clash[1])}`);
+  return deletes;
+}
+
 /**
  * The checks the caller makes on a (signed) plan answer before it acts on it:
  *  - every index 0..entries-1 appears exactly once in `verdicts`, with a known verdict;
@@ -565,39 +691,8 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
   const limits = a.limits as { files?: unknown; bytes?: unknown; fileBytes?: unknown } | undefined;
   if (!limits || !isInt(limits.files) || !isInt(limits.bytes) || !isInt(limits.fileBytes)) refusePlan("the limits");
 
-  const n = ctx.plan.entries.length;
-  if (!Array.isArray(a.verdicts) || a.verdicts.length !== n) return refusePlan("verdicts do not cover every entry exactly once");
-  const covered = new Array<boolean>(n).fill(false);
-  const verdicts: PlanAnswer["verdicts"] = [];
-  for (const row of a.verdicts) {
-    if (!Array.isArray(row) || row.length !== 3) return refusePlan("a verdict is [index, verdict, sha256]");
-    const [index, verdict, sha] = row as unknown[];
-    if (!isInt(index, 0, n - 1) || covered[index]) return refusePlan("a verdict index is out of range or repeated");
-    if (!(VERDICTS as readonly unknown[]).includes(verdict)) return refusePlan("an unknown verdict");
-    if (sha !== null && !isHex64(sha)) return refusePlan("a verdict's sha256");
-    covered[index] = true;
-    verdicts.push([index, verdict as Verdict, sha as string | null]);
-  }
-
-  if (!Array.isArray(a.deletes)) return refusePlan("deletes");
-  const seen = new Set<string>();
-  const deletes: PlanAnswer["deletes"] = [];
-  for (const row of a.deletes) {
-    if (!Array.isArray(row) || row.length !== 2 || !isStr(row[0]) || !isHex64(row[1])) return refusePlan("a delete is [path, sha256]");
-    const p = row[0];
-    // Paths are relative to `dest`, so "under dest" is exactly "a valid relative path": no `..`, nothing absolute, no `.git`.
-    if (!checkRelPath(p).ok) return refusePlan(`a delete is outside the destination: ${JSON.stringify(p)}`);
-    if (seen.has(p)) return refusePlan("a delete is listed twice");
-    seen.add(p);
-    deletes.push([p, row[1]]);
-  }
-  for (const [p] of deletes) {
-    for (let slash = p.indexOf("/"); slash >= 0; slash = p.indexOf("/", slash + 1)) {
-      if (seen.has(p.slice(0, slash))) return refusePlan(`a delete is inside another delete: ${JSON.stringify(p)}`);
-    }
-  }
-  const clash = findPathConflict(ctx.plan.entries.map((e) => e.path), deletes.map((d) => d[0]));
-  if (clash) return refusePlan(`a delete is one of the pushed entries or is above or below one: ${JSON.stringify(clash[1])}`);
+  const verdicts = checkVerdicts(a, ctx.plan);
+  const deletes = checkDeletes(a, ctx.plan);
   // What the mirror leaves alone is only said to the person: it is checked for shape, and it changes nothing that is written.
   let kept: Array<[string, "kept-untracked"]> | undefined;
   if (a.kept !== undefined) {
@@ -624,6 +719,75 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
     ...(typeof a.held === "number" ? { held: a.held } : {}),
     projected: { wholeBytes: projected!.wholeBytes as number, limit: projected!.limit as number, ok: projected!.ok as boolean },
     limits: { files: limits!.files as number, bytes: limits!.bytes as number, fileBytes: limits!.fileBytes as number },
+  };
+}
+
+// ---- plan answer in a device scope -------------------------------------------------------------
+
+const OBJECT_NAME = /^[cd]-[0-9a-f]{64}$/;
+
+export interface DevicePlanAnswer {
+  v: 1;
+  pushId: string;
+  member: string;
+  dest: { kind: "dir" | "file" | null };
+  verdicts: PlanAnswer["verdicts"];
+  deletes: PlanAnswer["deletes"];
+  /** How many files and links the device holds under dest. */
+  held: number;
+  /** The objects already complete on the device for this push: `[name, bytes]`. */
+  have: Array<[name: string, bytes: number]>;
+  limits: { files: number; bytes: number; fileBytes: number; putBytes?: number };
+  /** The free bytes under the push root, or null when the device cannot say. */
+  free: number | null;
+}
+
+export interface DevicePlanCheckContext {
+  /** The plan the caller sent. */
+  plan: Plan;
+  /** The device that was called: the answer's `member`. */
+  deviceId: string;
+}
+
+/**
+ * The checks the caller makes on the (signed) answer to a device `plan` before it acts on it: the verdicts and deletes are checked as for a
+ * fleet's (`checkPlanAnswer`), the member is the device that was called, and `held`, `have`, `limits` and `free` have their shapes. There is no
+ * roster and no sequence number in a device scope.
+ */
+export function checkDevicePlanAnswer(value: unknown, ctx: DevicePlanCheckContext): DevicePlanAnswer {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return refusePlan("the answer is not an object");
+  const a = value as Record<string, unknown>;
+  if (a.v !== 1) refusePlan("unknown answer version");
+  if (a.pushId !== ctx.plan.pushId) refusePlan("the answer is for another push");
+  if (a.member !== ctx.deviceId) refusePlan("the answer is from another device than the one called");
+  const dest = a.dest as { kind?: unknown } | undefined;
+  if (!dest || (dest.kind !== "dir" && dest.kind !== "file" && dest.kind !== null)) refusePlan("dest.kind");
+  if (!isInt(a.held)) refusePlan("held");
+  const limits = a.limits as { files?: unknown; bytes?: unknown; fileBytes?: unknown; putBytes?: unknown } | undefined;
+  if (!limits || !isInt(limits.files) || !isInt(limits.bytes) || !isInt(limits.fileBytes) || (limits.putBytes !== undefined && !isInt(limits.putBytes))) refusePlan("the limits");
+  if (a.free !== null && !isInt(a.free)) refusePlan("free");
+  if (!Array.isArray(a.have) || a.have.length > LIMITS.chunks + 8) return refusePlan("have");
+  const names = new Set<string>();
+  const have: DevicePlanAnswer["have"] = [];
+  for (const row of a.have) {
+    if (!Array.isArray(row) || row.length !== 2 || !isStr(row[0]) || !OBJECT_NAME.test(row[0]) || !isInt(row[1])) return refusePlan("an object held is [name, bytes]");
+    if (names.has(row[0])) return refusePlan("an object is held twice");
+    names.add(row[0]);
+    have.push([row[0], row[1]]);
+  }
+  const verdicts = checkVerdicts(a, ctx.plan);
+  const deletes = checkDeletes(a, ctx.plan);
+  return {
+    v: 1,
+    pushId: a.pushId as string,
+    member: a.member as string,
+    dest: { kind: dest!.kind as "dir" | "file" | null },
+    verdicts,
+    deletes,
+    held: a.held as number,
+    have,
+    limits: { files: limits!.files as number, bytes: limits!.bytes as number, fileBytes: limits!.fileBytes as number, ...(limits!.putBytes !== undefined ? { putBytes: limits!.putBytes as number } : {}) },
+    free: a.free as number | null,
   };
 }
 

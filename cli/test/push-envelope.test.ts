@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { constants as zlibConstants, zstdCompressSync } from "node:zlib";
 import { keyIdOf } from "../src/fleet-crypto.ts";
-import { DOC_OBJECT_MAX, EnvelopeError, ENVELOPE_TAG, inlineEnvelope, INLINE_ENVELOPE_MAX, MAX_WRAPS, maxEnvelopeBytes, openEnvelope, readEnvelope, sealEnvelope, type Recipient } from "../src/push/envelope.ts";
-import { generateX25519Pair, openBase } from "../src/push/hpke.ts";
-import { LIMITS } from "../src/push/format.ts";
+import { DEV_ENVELOPE_TAG, DOC_OBJECT_MAX, EnvelopeError, ENVELOPE_TAG, inlineEnvelope, INLINE_ENVELOPE_MAX, MAX_WRAPS, maxEnvelopeBytes, openEnvelope, readEnvelope, sealEnvelope, type Recipient } from "../src/push/envelope.ts";
+import { generateX25519Pair, openBase, x25519PublicOf } from "../src/push/hpke.ts";
+import { LIMITS, type PushScope } from "../src/push/format.ts";
 
 const fleet = "acme";
 const incarnation = "inc1";
@@ -196,5 +196,120 @@ describe("document envelope", () => {
   test("two seals of the same document differ (fresh document key and nonce)", () => {
     expect(seal().equals(seal())).toBe(false);
     expect(createHash("sha256").update(seal()).digest("hex")).not.toBe(createHash("sha256").update(seal()).digest("hex"));
+  });
+});
+
+describe("device scope envelope", () => {
+  const dev = { deviceId: "anon-0123456789ab", pair: generateX25519Pair() };
+  const keyId = keyIdOf(dev.pair.public.toString("base64"));
+  const scope: PushScope = { kind: "device", deviceId: dev.deviceId, keyId };
+  const one: Recipient[] = [{ deviceId: dev.deviceId, xpub: dev.pair.public.toString("base64") }];
+  const sealD = (over: Partial<Parameters<typeof sealEnvelope>[0]> = {}) => sealEnvelope({ kind: "plan", scope, pushId, recipients: one, docBytes: doc, ...over } as Parameters<typeof sealEnvelope>[0]);
+  const openD = (bytes: Uint8Array, over: Partial<Parameters<typeof openEnvelope>[1]> = {}) =>
+    openEnvelope(bytes, { kind: "plan", scope, pushId, secrets: [dev.pair.secret], ...over } as Parameters<typeof openEnvelope>[1]);
+  const code = (f: () => unknown): string => {
+    try {
+      f();
+    } catch (e) {
+      expect(e).toBeInstanceOf(EnvelopeError);
+      return (e as EnvelopeError).code;
+    }
+    throw new Error("expected an EnvelopeError");
+  };
+
+  test("the layout: the device tag, the device id and key id in slots 1 and 2, exactly one wrap [deviceId, keyId, enc, wct]", () => {
+    const env = sealD();
+    const v = JSON.parse(env.toString());
+    expect(v.length).toBe(8);
+    expect(v.slice(0, 5)).toEqual([DEV_ENVELOPE_TAG, "plan", dev.deviceId, keyId, pushId]);
+    expect(DEV_ENVELOPE_TAG).toBe("prime-push-dev-env-v1");
+    expect(v[5].length).toBe(1);
+    expect(v[5][0].slice(0, 2)).toEqual([dev.deviceId, keyId]);
+    expect(keyId).toMatch(/^[A-Za-z0-9+/]{11}=$/);
+    expect(Buffer.from(v[5][0][2], "base64url").length).toBe(32);
+    expect(Buffer.from(v[5][0][3], "base64url").length).toBe(48);
+    const opened = openD(env);
+    expect(opened.docBytes.equals(doc)).toBe(true);
+    expect(opened.recipients).toEqual([{ deviceId: dev.deviceId, keyId }]);
+    for (const kind of ["plan", "manifest"] as const) expect(openD(sealD({ kind }), { kind }).docBytes.equals(doc)).toBe(true);
+  });
+
+  test("the associated data and the wrap's info are the documented device ones", () => {
+    const v = JSON.parse(sealD().toString());
+    const ad = Buffer.from(JSON.stringify(["prime-push-dev-env-v1", "plan", dev.deviceId, keyId, pushId, v[5]]));
+    const info = Buffer.from(`prime-push-dev-wrap-v1\n${dev.deviceId}\n${keyId}\n${pushId}\n${dev.deviceId}\n${keyId}`);
+    const dk = openBase(Buffer.from(v[5][0][2], "base64url"), dev.pair.secret, info, Buffer.from("plan"), Buffer.from(v[5][0][3], "base64url"));
+    const body = Buffer.from(v[7], "base64url");
+    const d = createDecipheriv("aes-256-gcm", dk, Buffer.from(v[6], "base64url"), { authTagLength: 16 });
+    d.setAAD(ad);
+    d.setAuthTag(body.subarray(body.length - 16));
+    expect(Buffer.concat([d.update(body.subarray(0, body.length - 16)), d.final()]).subarray(0, 4).toString("hex")).toBe("28b52ffd");
+    // the fleet's info does not open the device's wrap
+    const fleetInfo = Buffer.from(`prime-push-wrap-v1\n${dev.deviceId}\n${keyId}\n${pushId}\n${dev.deviceId}\n${keyId}`);
+    expect(() => openBase(Buffer.from(v[5][0][2], "base64url"), dev.pair.secret, fleetInfo, Buffer.from("plan"), Buffer.from(v[5][0][3], "base64url"))).toThrow();
+  });
+
+  test("a device envelope is bad-doc for a fleet reader and opener, and a fleet envelope for a device one", () => {
+    const device = sealD();
+    expect(code(() => readEnvelope(device, { kind: "plan", fleet: dev.deviceId, incarnation: keyId, pushId }))).toBe("bad-doc");
+    expect(code(() => openEnvelope(device, { kind: "plan", fleet: dev.deviceId, incarnation: keyId, pushId, deviceId: dev.deviceId, secrets: [dev.pair.secret] }))).toBe("bad-doc");
+    const fleetEnv = seal();
+    expect(code(() => readEnvelope(fleetEnv, { kind: "plan", scope, pushId }))).toBe("bad-doc");
+    expect(code(() => openD(fleetEnv))).toBe("bad-doc");
+  });
+
+  test("another device, another key, another push or kind is refused", () => {
+    const env = sealD();
+    expect(code(() => openD(env, { scope: { kind: "device", deviceId: "dev-2", keyId } }))).toBe("bad-doc");
+    expect(code(() => openD(env, { scope: { kind: "device", deviceId: dev.deviceId, keyId: "L".repeat(11) + "=" } }))).toBe("bad-doc");
+    expect(code(() => openD(env, { pushId: "Q".repeat(22) }))).toBe("bad-doc");
+    expect(code(() => openD(env, { kind: "manifest" }))).toBe("bad-doc");
+  });
+
+  test("the wrong key does not open it, even under the right device id", () => {
+    expect(code(() => openD(sealD(), { secrets: [generateX25519Pair().secret] }))).toBe("not-wrapped-for-me");
+  });
+
+  test("sealing needs exactly one recipient, and it must be the scope's device and key", () => {
+    const other = generateX25519Pair();
+    expect(code(() => sealD({ recipients: [] }))).toBe("bad-doc");
+    expect(code(() => sealD({ recipients: [...one, { deviceId: "dev-2", xpub: other.public.toString("base64") }] }))).toBe("bad-doc");
+    expect(code(() => sealD({ recipients: [{ deviceId: "dev-2", xpub: dev.pair.public.toString("base64") }] }))).toBe("bad-doc");
+    expect(code(() => sealD({ recipients: [{ deviceId: dev.deviceId, xpub: other.public.toString("base64") }] }))).toBe("bad-doc");
+    expect(code(() => sealD({ scope: { kind: "device", deviceId: "bad id", keyId } }))).toBe("bad-doc");
+    expect(code(() => sealD({ scope: { kind: "device", deviceId: dev.deviceId, keyId: "short" } }))).toBe("bad-doc");
+  });
+
+  test("a device envelope with two wraps, or a wrap for another device or key, is refused", () => {
+    const edit = (f: (v: any[]) => void): Buffer => {
+      const v = JSON.parse(sealD().toString());
+      f(v);
+      return Buffer.from(JSON.stringify(v));
+    };
+    expect(code(() => openD(edit((v) => v[5].push(["dev-2", keyId, v[5][0][2], v[5][0][3]]))))).toBe("bad-doc");
+    expect(code(() => openD(edit((v) => (v[5][0][0] = "dev-2"))))).toBe("bad-doc");
+    expect(code(() => openD(edit((v) => (v[5][0][1] = "L".repeat(11) + "="))))).toBe("bad-doc");
+    expect(code(() => openD(edit((v) => (v[5][0][1] = "AAAAAAAAAAA="))))).toBe("bad-doc");
+    expect(code(() => openD(edit((v) => (v[5] = []))))).toBe("bad-doc");
+    expect(code(() => openD(edit((v) => (v[7] = (v[7][0] === "A" ? "B" : "A") + v[7].slice(1)))))).toBe("bad-doc");
+  });
+
+  test("a fixed envelope, made once for a fixed push key, still opens: the device format does not drift", () => {
+    const fixed = '["prime-push-dev-env-v1","plan","anon-0123456789ab","RMmU/hIkdXk=","QQQQQQQQQQQQQQQQQQQQQQ",[["anon-0123456789ab","RMmU/hIkdXk=","Wlb7Wx4SwuSMnLKTCEzkx1g8sP55XNjCrHqhen2tk34","9XhTlYHBsu4ezkq56bHKvx2DWA89aMEM2mSUVkSq4pO2nvX2X-34xWMivne4aT3l"]],"jl49TbEENTrUqe4t","Gmnxq1ZZs-mexJ_1ABm2N8EsRQ7_ZuuGXaey9KXxYGG5gc4beMEapMZz"]';
+    const secret = Buffer.alloc(32, 6);
+    const fixedScope: PushScope = { kind: "device", deviceId: "anon-0123456789ab", keyId: "RMmU/hIkdXk=" };
+    expect(keyIdOf(Buffer.from(x25519PublicOf(secret)).toString("base64"))).toBe("RMmU/hIkdXk=");
+    const opened = openEnvelope(Buffer.from(fixed), { kind: "plan", scope: fixedScope, pushId: "Q".repeat(22), secrets: [secret] });
+    expect(opened.docBytes.toString()).toBe('["a device plan"]');
+    expect(code(() => readEnvelope(Buffer.from(fixed), { kind: "plan", fleet: "anon-0123456789ab", incarnation: "RMmU/hIkdXk=", pushId: "Q".repeat(22) }))).toBe("bad-doc");
+  });
+
+  test("a fleet wrap does not open under the device's info, and a device wrap does not open under the fleet's", () => {
+    const fleetEnv = JSON.parse(seal().toString());
+    const w = fleetEnv[5].find((x: string[]) => x[0] === "m1");
+    const deviceInfo = Buffer.from(`prime-push-dev-wrap-v1\n${fleet}\n${incarnation}\n${pushId}\nm1\n${w[1]}`);
+    expect(() => openBase(Buffer.from(w[2], "base64url"), members[1]!.pair.secret, deviceInfo, Buffer.from("plan"), Buffer.from(w[3], "base64url"))).toThrow();
+    const ok = Buffer.from(`prime-push-wrap-v1\n${fleet}\n${incarnation}\n${pushId}\nm1\n${w[1]}`);
+    expect(openBase(Buffer.from(w[2], "base64url"), members[1]!.pair.secret, ok, Buffer.from("plan"), Buffer.from(w[3], "base64url")).length).toBe(32);
   });
 });

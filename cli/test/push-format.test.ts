@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { createHash, createPrivateKey, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { callSigMessage, rawPublicKey } from "../src/caller-key.ts";
-import { decodeChunk, encodeChunk, type EncodedChunk, type NamingContext } from "../src/push/chunk.ts";
+import { keyIdOf as fleetKeyIdOf } from "../src/fleet-crypto.ts";
+import { chunkIdentity, decodeChunk, encodeChunk, type EncodedChunk, type NamingContext } from "../src/push/chunk.ts";
+import { answerSigMessage, sealAnswer } from "../src/push/answer.ts";
 import {
   canonicalBytes,
+  checkDevicePlanAnswer,
   checkPlanAnswer,
   computeRootHash,
   decodeManifest,
@@ -13,6 +16,7 @@ import {
   FormatError,
   LIMITS,
   manifestSigMessage,
+  manifestSigMessageFor,
   openManifestDoc,
   parseBounded,
   PlanAnswerError,
@@ -23,6 +27,8 @@ import {
   type ManifestEntry,
   type Plan,
   type PlanAnswer,
+  type PushScope,
+  ZERO_ROSTER_HASH,
 } from "../src/push/format.ts";
 
 const ctx: NamingContext = { secret: Buffer.alloc(32, 3), fleet: "acme", incarnation: "inc1" };
@@ -506,5 +512,334 @@ describe("projected size", () => {
     expect(wholeFits(Math.floor(limit / 1.1) + 10, limit)).toBe(false);
     expect(wholeFits(0, limit)).toBe(true);
     expect(wholeFits(limit, limit)).toBe(false);
+  });
+});
+
+/** The id of a push key (fleet-crypto's key id of its public half). */
+const pkId = (n: number): string => fleetKeyIdOf(Buffer.alloc(32, n).toString("base64"));
+
+// ---- device scope (D0) -----------------------------------------------------------------------
+
+/** The output of fleet code, made by the code of main before the scope existed, for the same fixed inputs: it must never change. */
+describe("fleet output is byte-identical to what it was before the scope", () => {
+  const seedKey = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.alloc(32, 5)]), format: "der", type: "pkcs8" });
+  const gctx: NamingContext = { secret: Buffer.alloc(32, 7), fleet: "acme", incarnation: "inc1" };
+  const gPush = "Q".repeat(22);
+  const gEpk = Buffer.alloc(32, 9).toString("base64url");
+
+  test("chunk name, key and object", () => {
+    const id = chunkIdentity(gctx, "raw", createHash("sha256").update("golden").digest());
+    expect(id.objectId).toBe("2b4de1a3d553ce588427e3348f15aff9f8959f0625645e0244e145223add6845");
+    expect(id.chunkKey.toString("hex")).toBe("2a0e3c21f0db85f3605ac3ea086468ecf2f87811330c4d8aafa40b97148cfdcb");
+    expect(sha(encodeChunk(gctx, Buffer.from("golden chunk\n".repeat(20)), { compress: false }).object)).toBe("f94451bc68841edcf754af6dd087875cca71641bd21bbe90c5b30bda83adc2ee");
+  });
+
+  test("plan bytes, manifest signature message, signed manifest, answer signature message and signature", () => {
+    const plan: Plan = { fleet: "acme", incarnation: "inc1", pushId: gPush, createdAt: 1_700_000_000_000, callerSpub: Buffer.alloc(32, 1).toString("base64url"), epk: gEpk, dest: "app", srcKind: "dir", delete: true, force: false, entries: [{ path: "a.txt", kind: "f", mode: 420, size: 3, sha256: sha("aaa") }], excluded: 2 };
+    expect(sha(encodePlan(plan))).toBe("e25752534c1c0e08dabb678db481549dae52e3eb2c9fb5c073f1134d1a158342");
+    expect(sha(manifestSigMessage("acme", "inc1", gPush, Buffer.from("m")))).toBe("1b1c27b56fcdd445e1d08c13f0cb1f3390b5c637fe1b3ca179386521bec18973");
+    const chunk = encodeChunk(gctx, Buffer.from("golden chunk\n".repeat(20)), { compress: false });
+    const plain = Buffer.from("golden chunk\n".repeat(20));
+    const m: Manifest = {
+      fleet: "acme",
+      incarnation: "inc1",
+      pushId: gPush,
+      nonce: "N".repeat(22),
+      createdAt: 1_700_000_000_000,
+      expiresAt: 1_700_000_000_000 + 3_600_000,
+      callerSpub: rawPublicKey(seedKey).toString("base64url"),
+      rosterN: 57,
+      rosterHash: sha("roster"),
+      dest: "app",
+      delete: false,
+      force: false,
+      chunks: [{ objectId: chunk.objectId, codec: chunk.codec, cipherSha256: chunk.cipherSha256, cipherLen: chunk.cipherLen, plainSha256: chunk.plainSha256, plainLen: chunk.plainLen, chunkKey: chunk.chunkKey.toString("base64url") }],
+      entries: [{ path: "a.txt", kind: "f", mode: 420, size: plain.length, sha256: sha(plain), target: null, parts: [[0, 0, plain.length]], ifMatch: "" }],
+      deletes: [],
+      rootHash: "",
+    };
+    m.rootHash = computeRootHash(m);
+    expect(sha(signManifest(seedKey, m))).toBe("85493d68acdfbffe63018057cecea13a9a3a69134ba8f63dc59c5d5dc5d9b664");
+    // and the same with the fleet scope given whole
+    const fleetScope: PushScope = { kind: "fleet", fleet: "acme", incarnation: "inc1" };
+    expect(sha(signManifest(seedKey, m, fleetScope))).toBe("85493d68acdfbffe63018057cecea13a9a3a69134ba8f63dc59c5d5dc5d9b664");
+    expect(openManifestDoc(signManifest(seedKey, m, fleetScope), fleetScope).manifest).toEqual(m);
+    const binding = { fleet: "acme", incarnation: "inc1", pushId: gPush, op: "apply" as const, member: "m1", callNonce: "N".repeat(22) };
+    expect(sha(answerSigMessage(binding, "published", 412, "{}"))).toBe("0a8455e39140b1ef9bec42b970410bdfec0d66cac5656d48bb411b661c4ff468");
+    expect(sealAnswer(binding, gEpk, { v: 1, status: "published", seq: 412, code: null }, seedKey).agentSig).toBe("ye6bNRMvk_IDC6YJPqVjaidapX4tOpCTxe3cu1Sd_TEsclD2qu4KfgXkf4-soQbMrc614Cfc6oI_lw-LaHRHCw");
+  });
+});
+
+describe("device scope: a fixed vector", () => {
+  test("the signed device manifest for a fixed push key, caller key and chunk is byte-for-byte the same", () => {
+    const seedKey = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.alloc(32, 5)]), format: "der", type: "pkcs8" });
+    const scope: PushScope = { kind: "device", deviceId: "anon-0123456789ab", keyId: "RMmU/hIkdXk=" };
+    const dctx: NamingContext = { secret: Buffer.alloc(32, 7), scope };
+    const plain = Buffer.from("golden chunk\n".repeat(20));
+    const chunk = encodeChunk(dctx, plain, { compress: false });
+    expect(chunk.objectId).toBe("cd95e8b26b69979fa3d38411a1e877025c0f8e66c588219c744c9e744c3b7e99");
+    expect(sha(chunk.object)).toBe("e3d9867136103ec20ea9c2144777d1ce9e14a109b8a13873e99eeb979eae0ba8");
+    const m: Manifest = {
+      fleet: "anon-0123456789ab",
+      incarnation: "RMmU/hIkdXk=",
+      pushId: "Q".repeat(22),
+      nonce: "N".repeat(22),
+      createdAt: 1_700_000_000_000,
+      expiresAt: 1_700_000_000_000 + 3_600_000,
+      callerSpub: rawPublicKey(seedKey).toString("base64url"),
+      rosterN: 0,
+      rosterHash: ZERO_ROSTER_HASH,
+      dest: "app",
+      delete: false,
+      force: false,
+      chunks: [{ objectId: chunk.objectId, codec: chunk.codec, cipherSha256: chunk.cipherSha256, cipherLen: chunk.cipherLen, plainSha256: chunk.plainSha256, plainLen: chunk.plainLen, chunkKey: chunk.chunkKey.toString("base64url") }],
+      entries: [{ path: "a.txt", kind: "f", mode: 420, size: plain.length, sha256: sha(plain), target: null, parts: [[0, 0, plain.length]], ifMatch: "" }],
+      deletes: [],
+      rootHash: "",
+    };
+    m.rootHash = computeRootHash(m);
+    expect(sha(encodeManifest(m, scope))).toBe("651e7269455f25c3e7478d16accae9ac871b8020fb281b360286be3ce49f7da2");
+    const doc = signManifest(seedKey, m, scope);
+    expect(sha(doc)).toBe("92345b5fa83e251cb8718c60dddd885d1f0f09c2824dc049350dd6a184e9a31b");
+    expect(openManifestDoc(doc, scope).manifest).toEqual(m);
+  });
+});
+
+describe("device scope: plan and manifest", () => {
+  const dev: PushScope = { kind: "device", deviceId: "anon-0123456789ab", keyId: pkId(4) };
+  const fleetScope: PushScope = { kind: "fleet", fleet: "acme", incarnation: "inc1" };
+  const devPlan: Plan = {
+    fleet: "anon-0123456789ab",
+    incarnation: dev.kind === "device" ? dev.keyId : "",
+    pushId,
+    createdAt: 1_700_000_000_000,
+    callerSpub,
+    epk,
+    dest: "app",
+    srcKind: "dir",
+    delete: false,
+    force: false,
+    entries: [{ path: "a.txt", kind: "f", mode: 420, size: 1, sha256: sha("a") }],
+    excluded: 0,
+  };
+  const fleetPlan: Plan = { ...devPlan, fleet: "acme", incarnation: "inc1" };
+  const devBuild = (): Manifest => {
+    const m = build({ fleet: devPlan.fleet, incarnation: devPlan.incarnation, rosterN: 0, rosterHash: ZERO_ROSTER_HASH }).manifest;
+    m.rootHash = computeRootHash(m);
+    return m;
+  };
+  const refusedDoc = (f: () => unknown, code: "bad-doc" | "bad-signature" = "bad-doc"): void => {
+    try {
+      f();
+    } catch (e) {
+      expect(e).toBeInstanceOf(FormatError);
+      expect((e as FormatError).code).toBe(code);
+      return;
+    }
+    throw new Error("expected a FormatError");
+  };
+
+  test("a device plan has its own tag and the device id and key id in slots 1 and 2, and round trips", () => {
+    const bytes = encodePlan(devPlan, dev);
+    const v = JSON.parse(bytes.toString());
+    expect(v.slice(0, 4)).toEqual(["prime-push-dev-plan-v1", "anon-0123456789ab", devPlan.incarnation, pushId]);
+    expect(v.length).toBe(12);
+    expect(decodePlan(bytes, dev)).toEqual(devPlan);
+    expect(encodePlan(decodePlan(bytes, dev), dev).equals(bytes)).toBe(true);
+  });
+
+  test("a device plan is bad-doc for the fleet decoder, and a fleet plan for the device decoder", () => {
+    refusedDoc(() => decodePlan(encodePlan(devPlan, dev)));
+    refusedDoc(() => decodePlan(encodePlan(devPlan, dev), fleetScope));
+    refusedDoc(() => decodePlan(encodePlan(fleetPlan), dev));
+    refusedDoc(() => decodePlan(encodePlan(fleetPlan, fleetScope), dev));
+  });
+
+  test("a plan for another device or key is refused when a scope is given", () => {
+    const bytes = encodePlan(devPlan, dev);
+    refusedDoc(() => decodePlan(bytes, { kind: "device", deviceId: "dev-2", keyId: devPlan.incarnation }));
+    refusedDoc(() => decodePlan(bytes, { kind: "device", deviceId: "anon-0123456789ab", keyId: pkId(5) }));
+  });
+
+  test("a device plan's slots are a device id and a key id; the encoder writes only the scope's", () => {
+    const mutate = (f: (v: any[]) => void): Buffer => {
+      const v = JSON.parse(encodePlan(devPlan, dev).toString());
+      f(v);
+      return Buffer.from(JSON.stringify(v));
+    };
+    refusedDoc(() => decodePlan(mutate((v) => (v[1] = "bad id")), { kind: "device", deviceId: "bad id", keyId: devPlan.incarnation }));
+    refusedDoc(() => decodePlan(mutate((v) => (v[2] = "short")), { kind: "device", deviceId: "anon-0123456789ab", keyId: "short" }));
+    refusedDoc(() => encodePlan({ ...devPlan, fleet: "other" }, dev));
+    refusedDoc(() => encodePlan(devPlan, { kind: "device", deviceId: "anon-0123456789ab", keyId: "A".repeat(22) }));
+  });
+
+  test("a device manifest: its own tag, a fixed roster slot, and a signed document that opens", () => {
+    const m = devBuild();
+    const bytes = encodeManifest(m, dev);
+    const arr = JSON.parse(bytes.toString());
+    expect(arr.slice(0, 4)).toEqual(["prime-push-dev-v1", "anon-0123456789ab", devPlan.incarnation, pushId]);
+    expect(arr[8]).toEqual([0, "0".repeat(64)]);
+    expect(decodeManifest(bytes, dev)).toEqual(m);
+    const doc = signManifest(caller, m, dev);
+    const opened = openManifestDoc(doc, dev);
+    expect(opened.manifest).toEqual(m);
+    expect(opened.manifestBytes.equals(bytes)).toBe(true);
+  });
+
+  test("the signature message is the device domain over device id, key id, push id and the manifest hash", () => {
+    const bytes = encodeManifest(devBuild(), dev);
+    const msg = manifestSigMessageFor(dev, pushId, bytes);
+    expect(msg.subarray(0, msg.length - 32).toString()).toBe(`prime-push-dev-manifest-v1\nanon-0123456789ab\n${devPlan.incarnation}\n${pushId}\n`);
+    expect(msg.subarray(msg.length - 32).toString("hex")).toBe(sha(bytes));
+    expect(msg.equals(manifestSigMessage("anon-0123456789ab", devPlan.incarnation, pushId, bytes))).toBe(false);
+  });
+
+  test("a device manifest never opens as a fleet manifest, and the reverse", () => {
+    const deviceDoc = signManifest(caller, devBuild(), dev);
+    refusedDoc(() => openManifestDoc(deviceDoc));
+    refusedDoc(() => openManifestDoc(deviceDoc, fleetScope));
+    const fleetDoc = signManifest(caller, build().manifest);
+    refusedDoc(() => openManifestDoc(fleetDoc, dev));
+    refusedDoc(() => decodeManifest(encodeManifest(devBuild(), dev)));
+    refusedDoc(() => decodeManifest(encodeManifest(build().manifest), dev));
+  });
+
+  test("a manifest signed for device X is refused for device Y and for key Z", () => {
+    const doc = signManifest(caller, devBuild(), dev);
+    refusedDoc(() => openManifestDoc(doc, { kind: "device", deviceId: "dev-2", keyId: devPlan.incarnation }));
+    refusedDoc(() => openManifestDoc(doc, { kind: "device", deviceId: "anon-0123456789ab", keyId: pkId(5) }));
+    // and a signature that is made for X, kept while the document is turned into one for Y, does not verify
+    const turned = JSON.parse(doc.toString());
+    turned[0][1] = "dev-2";
+    refusedDoc(() => openManifestDoc(Buffer.from(JSON.stringify(turned)), { kind: "device", deviceId: "dev-2", keyId: devPlan.incarnation }), "bad-signature");
+    const rekeyed = JSON.parse(doc.toString());
+    rekeyed[0][2] = pkId(5);
+    refusedDoc(() => openManifestDoc(Buffer.from(JSON.stringify(rekeyed)), { kind: "device", deviceId: "anon-0123456789ab", keyId: rekeyed[0][2] }), "bad-signature");
+  });
+
+  test("a device manifest signed in the fleet's signature domain does not verify", () => {
+    const m = devBuild();
+    const bytes = encodeManifest(m, dev);
+    const sig = cryptoSign(null, manifestSigMessage(m.fleet, m.incarnation, m.pushId, bytes), caller);
+    const doc = canonicalBytes([JSON.parse(bytes.toString()), sig.toString("base64url")]);
+    refusedDoc(() => openManifestDoc(doc, dev), "bad-signature");
+  });
+
+  test("a fleet manifest signed in the device's signature domain does not verify", () => {
+    const m = build().manifest;
+    const bytes = encodeManifest(m);
+    const sig = cryptoSign(null, manifestSigMessageFor({ kind: "device", deviceId: m.fleet, keyId: devPlan.incarnation }, m.pushId, bytes), caller);
+    refusedDoc(() => openManifestDoc(canonicalBytes([JSON.parse(bytes.toString()), sig.toString("base64url")])), "bad-signature");
+  });
+
+  test("a device manifest has no roster: only [0, zeros] is accepted, by the encoder and by the decoder", () => {
+    for (const bad of [{ rosterN: 1 }, { rosterHash: sha("roster") }]) {
+      const m = { ...devBuild(), ...bad };
+      refusedDoc(() => encodeManifest(m, dev));
+      refusedDoc(() => signManifest(caller, m, dev));
+    }
+    const v = JSON.parse(encodeManifest(devBuild(), dev).toString());
+    v[8] = [57, sha("roster")];
+    refusedDoc(() => decodeManifest(Buffer.from(JSON.stringify(v)), dev));
+  });
+});
+
+describe("device scope: the plan answer", () => {
+  const devId = "anon-0123456789ab";
+  const plan: Plan = {
+    fleet: devId,
+    incarnation: pkId(4),
+    pushId,
+    createdAt: 1,
+    callerSpub,
+    epk,
+    dest: "app",
+    srcKind: "dir",
+    delete: true,
+    force: false,
+    entries: [
+      { path: "a.txt", kind: "f", mode: 420, size: 1, sha256: sha("a") },
+      { path: "b.txt", kind: "f", mode: 420, size: 1, sha256: sha("b") },
+      { path: "c.txt", kind: "f", mode: 420, size: 1, sha256: sha("c") },
+    ],
+    excluded: 0,
+  };
+  const good = (): Record<string, any> => ({
+    v: 1,
+    pushId,
+    member: devId,
+    status: "planned",
+    code: null,
+    seq: null,
+    dest: { kind: "dir" },
+    verdicts: [[0, "new", null], [1, "same", sha("b")], [2, "changed", sha("old c")]],
+    deletes: [["old/x.js", sha("x")], ["old/y/z.js", sha("z")]],
+    held: 40,
+    have: [["c-" + "a".repeat(64), 1000], ["d-" + "b".repeat(64), 20]],
+    limits: { files: 20000, bytes: 536870912, fileBytes: 268435456, putBytes: 655360 },
+    free: 5_000_000_000,
+  });
+  const check = (a: unknown) => checkDevicePlanAnswer(a, { plan, deviceId: devId });
+  const refused = (mutate: (a: Record<string, any>) => void, why?: RegExp): void => {
+    const a = good();
+    mutate(a);
+    try {
+      check(a);
+    } catch (e) {
+      expect(e).toBeInstanceOf(PlanAnswerError);
+      expect((e as PlanAnswerError).code).toBe("bad-plan-answer");
+      if (why) expect((e as Error).message).toMatch(why);
+      return;
+    }
+    throw new Error("expected the answer to be refused");
+  };
+
+  test("a good answer passes and is typed; free may be null and putBytes is optional", () => {
+    const a = check(good());
+    expect(a.held).toBe(40);
+    expect(a.have).toEqual([["c-" + "a".repeat(64), 1000], ["d-" + "b".repeat(64), 20]]);
+    expect(a.deletes.length).toBe(2);
+    expect(a.limits.putBytes).toBe(655360);
+    const noFree = good();
+    noFree.free = null;
+    delete noFree.limits.putBytes;
+    expect(check(noFree).free).toBeNull();
+    expect("putBytes" in check(noFree).limits).toBe(false);
+  });
+
+  test("a missing, extra, repeated or out-of-range verdict", () => {
+    refused((a) => a.verdicts.pop(), /every entry/);
+    refused((a) => a.verdicts.push([2, "new", null]), /every entry/);
+    refused((a) => (a.verdicts[1][0] = 0), /repeated/);
+    refused((a) => (a.verdicts[1][0] = 3), /out of range/);
+    refused((a) => (a.verdicts[0][1] = "bogus"), /unknown verdict/);
+  });
+
+  test("a nested or repeated delete, and a delete that is, or is above or below, an entry", () => {
+    refused((a) => (a.deletes = [["old", sha("o")], ["old/x.js", sha("x")]]), /inside another delete/);
+    refused((a) => (a.deletes = [["old/x.js", sha("x")], ["old/x.js", sha("x")]]), /twice/);
+    refused((a) => (a.deletes = [["a.txt", sha("a")]]), /pushed entries/);
+    refused((a) => (a.deletes = [["a.txt/deeper", sha("a")]]), /pushed entries/);
+    refused((a) => (a.deletes = [["../escape", sha("a")]]), /outside/);
+    refused((a) => (a.deletes = [["/abs", sha("a")]]), /outside/);
+    refused((a) => (a.deletes = [["x", "nothex"]]), /\[path, sha256\]/);
+  });
+
+  test("member, push, version, shape of held, have, limits and free", () => {
+    refused((a) => (a.member = "dev-2"), /another device/);
+    refused((a) => (a.pushId = "R".repeat(22)), /another push/);
+    refused((a) => (a.v = 2));
+    refused((a) => delete a.held);
+    refused((a) => (a.held = -1));
+    refused((a) => (a.have = [["x-" + "a".repeat(64), 1]]), /\[name, bytes\]/);
+    refused((a) => (a.have = [["c-" + "a".repeat(64), 1], ["c-" + "a".repeat(64), 1]]), /twice/);
+    refused((a) => (a.have = "none"));
+    refused((a) => delete a.limits.fileBytes, /limits/);
+    refused((a) => (a.limits.putBytes = "big"), /limits/);
+    refused((a) => delete a.free, /free/);
+    refused((a) => (a.free = 1.5), /free/);
+    refused((a) => (a.dest = { kind: "link" }), /dest/);
+    expect(() => check([])).toThrow(PlanAnswerError);
+    expect(() => check(null)).toThrow(PlanAnswerError);
   });
 });

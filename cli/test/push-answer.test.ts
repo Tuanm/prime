@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { rawPublicKey } from "../src/caller-key.ts";
+import { keyIdOf } from "../src/fleet-crypto.ts";
 import { AnswerError, answerSigMessage, newEpk, newPushId, openAnswer, sealAnswer, type AnswerBinding, type AnswerBody } from "../src/push/answer.ts";
+import type { PushScope } from "../src/push/format.ts";
 import { sealBase } from "../src/push/hpke.ts";
 import { zstdPack } from "../src/push/zstd.ts";
 
@@ -143,3 +145,83 @@ describe("answer sealing and signature", () => {
 function epkLen(): number {
   return newEpk().publicB64u.length;
 }
+
+describe("device scope answers", () => {
+  const keyId = keyIdOf(Buffer.alloc(32, 4).toString("base64"));
+  const scopeOf = (k: string, id = "anon-0123456789ab"): PushScope => ({ kind: "device", deviceId: id, keyId: k });
+  const dbind = (over: Partial<AnswerBinding> = {}): AnswerBinding => ({ scope: scopeOf(keyId), pushId: "P".repeat(22), op: "plan", member: "anon-0123456789ab", callNonce: "N".repeat(22), ...over }) as AnswerBinding;
+  const dbody: AnswerBody = { v: 1, pushId: "P".repeat(22), member: "anon-0123456789ab", status: "planned", code: null, seq: null, held: 3 };
+  const dclear = { status: "planned", seq: null, code: null };
+  const dopen = (sealed: string, b: AnswerBinding, over: Partial<Parameters<typeof openAnswer>[1]> = {}) => openAnswer(sealed, { binding: b, epkSecret: epk.secret, memberSpub: spub, clear: dclear, ...over });
+
+  test("seal and open round trip", () => {
+    const b = dbind();
+    const s = sealAnswer(b, epk.publicB64u, dbody, agent);
+    expect(dopen(s.sealed, b).answer).toEqual(dbody);
+  });
+
+  test("the signed message is the documented array under the device domain", () => {
+    const msg = answerSigMessage(dbind(), "planned", null, '{"x":1}');
+    expect(msg.toString()).toBe(JSON.stringify(["prime-push-dev-answer-v1", "anon-0123456789ab", keyId, "P".repeat(22), "plan", "anon-0123456789ab", "N".repeat(22), "planned", null, createHash("sha256").update('{"x":1}').digest("hex")]));
+    // and it is not the fleet's for the same fields
+    expect(msg.equals(answerSigMessage({ fleet: "anon-0123456789ab", incarnation: keyId, pushId: "P".repeat(22), op: "plan", member: "anon-0123456789ab", callNonce: "N".repeat(22) }, "planned", null, '{"x":1}'))).toBe(false);
+  });
+
+  test("the answer is bound to the key id, the device, the push, the call and the op", () => {
+    const b = dbind();
+    const s = sealAnswer(b, epk.publicB64u, dbody, agent);
+    for (const other of [
+      dbind({ scope: scopeOf(keyIdOf(Buffer.alloc(32, 5).toString("base64"))) }),
+      dbind({ scope: scopeOf(keyId, "dev-2"), member: "dev-2" }),
+      dbind({ pushId: "Q".repeat(22) }),
+      dbind({ callNonce: "M".repeat(22) }),
+      dbind({ op: "apply" }),
+    ]) refused(() => dopen(s.sealed, other), /does not open/);
+    // the signature, too, is over the key id: the same sealed text with a body signed for another key
+    const forged = sealAnswer(dbind({ scope: scopeOf(keyIdOf(Buffer.alloc(32, 5).toString("base64"))) }), epk.publicB64u, dbody, agent);
+    refused(() => dopen(forged.sealed, b), /does not open/);
+  });
+
+  test("an answer bound to op plan will not open as apply", () => {
+    const s = sealAnswer(dbind({ op: "plan" }), epk.publicB64u, dbody, agent);
+    refused(() => dopen(s.sealed, dbind({ op: "apply" })), /does not open/);
+    refused(() => dopen(s.sealed, dbind({ op: "status" })), /does not open/);
+  });
+
+  test("a device answer does not open under a fleet binding, and the reverse", () => {
+    const s = sealAnswer(dbind(), epk.publicB64u, dbody, agent);
+    refused(() => dopen(s.sealed, { fleet: "anon-0123456789ab", incarnation: keyId, pushId: "P".repeat(22), op: "plan", member: "anon-0123456789ab", callNonce: "N".repeat(22) }), /does not open/);
+    const f = sealAnswer(binding, epk.publicB64u, answer, agent);
+    refused(() => dopen(f.sealed, dbind()), /does not open/);
+  });
+
+  test("hello has an empty key id, which does not open for the same call with a key id, and the reverse", () => {
+    const hello = dbind({ op: "hello", scope: scopeOf("") });
+    const s = sealAnswer(hello, epk.publicB64u, dbody, agent);
+    expect(dopen(s.sealed, hello).answer).toEqual(dbody);
+    refused(() => dopen(s.sealed, dbind({ op: "hello", scope: scopeOf(keyId) })), /does not open/);
+    const keyed = sealAnswer(dbind({ op: "hello" }), epk.publicB64u, dbody, agent);
+    refused(() => dopen(keyed.sealed, hello), /does not open/);
+  });
+
+  test("an empty key id is for hello only, the member is the device, and the key id is a 12-character base64 id", () => {
+    const bad = (b: AnswerBinding) => {
+      expect(() => sealAnswer(b, epk.publicB64u, dbody, agent)).toThrow(AnswerError);
+      refused(() => dopen("x.y", b));
+    };
+    for (const op of ["plan", "apply", "status", "abort", "prefetch"] as const) bad(dbind({ op, scope: scopeOf("") }));
+    bad(dbind({ member: "dev-2" }));
+    bad(dbind({ scope: scopeOf("short") }));
+    bad(dbind({ scope: scopeOf("K".repeat(22)) }));
+    bad(dbind({ scope: scopeOf(keyId, "bad id"), member: "bad id" }));
+  });
+
+  test("a signature by another key, and a changed clear status, still refuse", () => {
+    const b = dbind();
+    const s = sealAnswer(b, epk.publicB64u, dbody, agent);
+    refused(() => dopen(s.sealed, b, { memberSpub: rawPublicKey(generateKeyPairSync("ed25519").privateKey).toString("base64url") }), /signature/);
+    refused(() => dopen(s.sealed, b, { clear: { ...dclear, status: "applied" } }), /signature/);
+    refused(() => dopen(s.sealed, b, { clear: { ...dclear, seq: 1 } }), /signature/);
+    refused(() => dopen(sealAnswer(b, epk.publicB64u, { ...dbody, member: "dev-2" }, agent).sealed, b), /another member/);
+  });
+});
