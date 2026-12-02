@@ -33,6 +33,7 @@ import {
   devicesStatus,
 } from "./devices.ts";
 import { devicesPush } from "./device-push-cli.ts";
+import { DEVICE_PUSH_FLAGS, EXPECT_KEY_FLAG, SERVE_PUSH_ROOT_FLAG, SPACE_UPGRADE_FLAGS } from "./device-push-flags.ts";
 import { filesDownload, filesList, filesUpload } from "./files.ts";
 import { EXIT, exitCodeOf, hintOf, UsageError } from "./errors.ts";
 import { TOPIC_HINT, helpFor, rootHelp, usageLine } from "./help.ts";
@@ -78,6 +79,9 @@ const VERSION = process.env.MCP_CLI_VERSION ?? "26.12.1-dev";
 
 // ---- per-command flag sets -------------------------------------------------
 
+/** The most that the hidden worker route reads from stdin as its job. */
+const MAX_WORKER_JOB_BYTES = 64 * 1024;
+
 const GATEWAY_FLAGS: FlagSpec[] = [
   flag("gateway", "string", "Gateway origin, e.g. https://gw.example.dev", { placeholder: "<url>" }),
   flag("gateway-token", "string", "Gateway credential (Authorization: Bearer)", { placeholder: "<token>" }),
@@ -97,19 +101,7 @@ const CONNECT_FLAGS: FlagSpec[] = [
   flag("no-verify", "boolean", "Skip the reachability probe after saving"),
   flag("set-default", "boolean", "Also store the given values as defaults"),
   flag("fleet", "boolean", "The id is a fleet, reached with its fleet token (calls are signed for the fleet)"),
-  flag("expect-key", "string", "Pin only the reply key with this id (22 characters: the id the device shows); a device that answers with another key is refused", { placeholder: "<keyId>" }),
-];
-
-/** `prime devices push`: what `devicesPush` reads, and the gateway flags that pick the device's target. */
-const DEVICE_PUSH_FLAGS: FlagSpec[] = [
-  ...GATEWAY_FLAGS,
-  flag("delete", "boolean", "Mirror: remove the files under <dest> that the source does not have (a directory source only); this cannot be undone on the device"),
-  flag("dry-run", "boolean", "Show what would change and change nothing"),
-  flag("exclude", "string", "Leave out the paths that match this glob (a glob without a slash matches at any depth)", { placeholder: "<glob>", repeatable: true }),
-  flag("allow-secret", "string", "Send a file that looks like a secret, if its path matches this glob", { placeholder: "<glob>", repeatable: true }),
-  flag("force", "boolean", "Overwrite files that changed on the device since the plan, replace a directory with a file, and allow a mass delete or a file too large to check"),
-  flag("resume", "string", "Carry on with a push that was cut short (its id is printed to stderr when a push starts, and again when one is cut short)", { placeholder: "<pushId>" }),
-  flag("abort", "string", "Give up a push that was cut short; the device rolls back what it had written", { placeholder: "<pushId>" }),
+  EXPECT_KEY_FLAG,
 ];
 
 const LIST_FLAGS: FlagSpec[] = [
@@ -184,14 +176,6 @@ const SPACE_LIFECYCLE_FLAGS: FlagSpec[] = [
   flag("gateway-token", "string", "Gateway credential, only if the gateway needs one", { placeholder: "<token>" }),
 ];
 
-const SPACE_UPGRADE_FLAGS: FlagSpec[] = [
-  flag("yes", "boolean", "Recreate the container without asking (needed when there is no terminal; --json implies it)"),
-  flag("discard-work", "boolean", "For an ephemeral space whose container still exists: discard its /root/work too"),
-  flag("allow-rootful", "boolean", "Permit rootful docker (not recommended); added to the consent the space has"),
-  flag("allow-no-limits", "boolean", "Start even if cpu/memory limits cannot be enforced; added to the consent the space has"),
-  flag("gateway-token", "string", "Gateway credential, only if the gateway needs one", { placeholder: "<token>" }),
-];
-
 const SPACE_ENTER_FLAGS: FlagSpec[] = [
   flag("allow-rootful", "boolean", "Permit rootful docker (not recommended)"),
   flag("shell", "string", "Shell to open (default: /bin/bash)", { placeholder: "<path>" }),
@@ -244,7 +228,7 @@ const SERVE_FLAGS: FlagSpec[] = [
   flag("port", "number", "Serve Streamable HTTP on this port instead of stdio", { placeholder: "<n>" }),
   flag("host", "string", "Address for --port (default 127.0.0.1)", { placeholder: "<addr>" }),
   flag("allow-remote", "boolean", "Permit a non-loopback --host (no authentication!)"),
-  flag("push-root", "string", "A directory the push tools may READ from on this machine (repeatable): the fleet push tool uses the directory prime serve was started in when it is not given, and nothing when that is too broad; <device>__push (for the devices named on the command line) is offered only when it is given; needed with --port", { placeholder: "<dir>", repeatable: true }),
+  SERVE_PUSH_ROOT_FLAG,
 ];
 
 const UPDATE_FLAGS: FlagSpec[] = [
@@ -306,10 +290,24 @@ async function main(argv: string[]): Promise<void> {
       return;
     }
     const { deviceWorkerMain } = await import("./device-push-worker.ts");
+    // A host device's worker outlives code-mcp, and must still release the root lock and write its result when that has gone: the handlers above, which
+    // end the process quietly on a closed pipe (right for `prime tools list | head`), are replaced by ones that do nothing.
+    for (const stream of [process.stdout, process.stderr]) {
+      stream.removeAllListeners("error");
+      stream.on("error", () => undefined);
+    }
     const chunks: Buffer[] = [];
-    // A host device's worker outlives code-mcp: a closed stdout must not kill it.
-    process.stdout.on("error", () => undefined);
-    for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+    let size = 0;
+    for await (const chunk of process.stdin) {
+      size += (chunk as Buffer).length;
+      // a job is under 1 KiB
+      if (size > MAX_WORKER_JOB_BYTES) {
+        process.stderr.write("device push worker: the job is too large\n");
+        process.exitCode = EXIT.USAGE;
+        return;
+      }
+      chunks.push(chunk as Buffer);
+    }
     process.exitCode = await deviceWorkerMain(Buffer.concat(chunks).toString("utf8"));
     return;
   }
@@ -622,7 +620,7 @@ function flagsFor(topic: string, sub: string | undefined): FlagSpec[] {
     if (sub === "list") return LIST_FLAGS;
     if (sub === "status" || sub === "disconnect") return GATEWAY_FLAGS;
     if (sub === "rotate-code") return ROTATE_FLAGS;
-    if (sub === "push") return DEVICE_PUSH_FLAGS;
+    if (sub === "push") return [...GATEWAY_FLAGS, ...DEVICE_PUSH_FLAGS];
     if (sub === "allow-caller") return ALLOW_CALLER_FLAGS;
     if (sub === "callers") return CALLERS_LIST_FLAGS;
     if (sub === "revoke-caller") return CALLERS_FLAGS;
