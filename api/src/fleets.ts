@@ -602,3 +602,11 @@ export async function checkedInline(
     return undefined;
   }
 }
+
+/**
+ * How long the last whole read of the registry stands in for one that cannot be made: past it, a device that was removed (or a token that was revoked)
+ * in the meantime would still be let in, so the gateway answers 503 instead.
+ */
+export const LAST_GOOD_MAX_MS = 5 * 60_000;
+/** How long a failed read of the registry is remembered. */
+export const MAP_FAIL_CACHE_MS = 2_000;

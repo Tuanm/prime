@@ -203,6 +203,30 @@ describe("prime fleets delete", () => {
     expect(out.join("\n")).toContain("not revoked");
   });
 
+  test("--revoke-members says which devices it will revoke, and which are this machine's own spaces, before it deletes anything", async () => {
+    const sent = gateway((s) => {
+      if (s.method === "GET" && s.path.endsWith("/members")) return members;
+      if (s.method === "GET") return { mode: "open", entries: [] };
+      return { ok: true, deleted: "acme", revoked: ["dev-2", "dev-3"] };
+    });
+    const { ctx, out } = run("delete", ["acme"], { "revoke-members": true });
+    (ctx as { config: Config }).config.spaces = { buddy: { id: "s", runtime: "apple", image: "i", mode: "ephemeral", container: "c", token: "t", gateway: "https://g.example", gateway_device: "dev-3", remote_token: "r" } } as never;
+    const seen: number[] = [];
+    const print = (ctx as { out: (l: string) => void }).out;
+    (ctx as { out: (l: string) => void }).out = (l: string) => {
+      if (l.includes("revoking the devices")) seen.push(sent.filter((x) => x.method === "POST").length);
+      print(l);
+    };
+    await fleetsDelete(ctx);
+    const line = out.find((l) => l.includes("revoking the devices"))!;
+    expect(line).toContain("2 member(s)");
+    expect(line).toContain("dev-2");
+    expect(line).toContain("dev-3 (this machine's space buddy)");
+    // Not the owner's own device, and said before the delete was sent.
+    expect(line).not.toContain("owner");
+    expect(seen).toEqual([0]);
+  });
+
   test("--revoke-members by an owner device signs each device with the owner key", async () => {
     const key = ownerKeyFile();
     const sent = gateway((s) => {

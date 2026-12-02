@@ -1617,6 +1617,16 @@ export async function fleetsDelete(ctx: Ctx): Promise<void> {
     if (signed && !ownerKeyIfAny(ctx, fleetId, t.gateway)) {
       throw new CliError("this fleet's roster is signed by its owner key, and this machine has none for " + fleetId + ": the members' devices cannot be revoked from here", "Run it where the owner key is (--owner-key <file>), or delete without --revoke-members.");
     }
+    // Said before it is done: each device that will be cut off, and which of them are this machine's own spaces (their tokens stop working here too).
+    if (ids.length > 0) {
+      const named = ids.map((id) => {
+        const space = spaceOfDevice(ctx.config, id);
+        return space ? id + " (this machine's space " + space + ")" : id;
+      });
+      const line = yellow("revoking the devices of " + ids.length + " member(s) with the fleet: ") + named.join(", ");
+      if (ctx.json) ctx.note(line);
+      else ctx.out(line);
+    }
     revoke = ids.map((id) => revocationOf(ctx, t, fleetId, id));
   }
   const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/delete", revoke ? { revoke } : {});

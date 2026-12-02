@@ -21,6 +21,7 @@ const { default: worker, resetRegistryCache } = await import("../src/index");
 const { verifierFor } = await import("../src/token-hash");
 const { revokeDeviceBytes } = await import("../src/fleet-invite");
 const { FORMER_TTL_MS } = await import("../src/fleets");
+const { LAST_GOOD_MAX_MS, MAP_FAIL_CACHE_MS } = await import("../src/fleets");
 
 beforeEach(() => setSystemTime(new Date("2026-12-01T10:00:00Z")));
 afterEach(() => setSystemTime());
@@ -214,7 +215,7 @@ async function gateway(fleets: Record<string, World>, anonymous: string[], named
   const removed: string[] = [];
   // Which fleets keep an anonymous device as their caller's, and whether the registry can be read.
   const kept: Record<string, string[]> = {};
-  const down = { map: false, kept: false };
+  const down = { map: false, kept: false, malformed: false, reads: 0 };
   env.FLEET = { idFromName: (n: string) => n, get: (n: string) => ({ fetch: (i: Request | string, init?: RequestInit) => fleets[n]!.fleet.fetch(typeof i === "string" ? new Request(i, init) : i) }) };
   env.BUCKET = fleets.acme!.bucket;
   env.DEVICES = {
@@ -235,7 +236,9 @@ async function gateway(fleets: Record<string, World>, anonymous: string[], named
       fetch: async (input: string | Request, init?: RequestInit) => {
         const req = typeof input === "string" ? new Request(input, init) : input;
         const path = new URL(req.url).pathname;
+        if (path === "/map") down.reads++;
         if (path === "/map" && down.map) return new Response("registry unavailable", { status: 500 });
+        if (path === "/map" && down.malformed) return Response.json({ ok: true });
         if (path === "/anon/kept") return down.kept ? new Response("registry unavailable", { status: 500 }) : Response.json({ kept });
         if (path === "/map") return Response.json({ map, anonymous: [...anon], online: [], locked: {}, previous: {}, buddies: {}, paused: [], blocked: [], disabled: [] });
         if (path === "/usage") return Response.json({ spentUsd: 0, budgetUsd: 20, overBudget: false });
@@ -459,7 +462,7 @@ describe("a registry that cannot be read", () => {
     expect((await via(env, "/device/stranger", { "x-prime-device": "stranger", "x-device-token": "x", "cf-connecting-ip": "198.51.100.9" }, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(503);
   });
 
-  test("with an earlier read, that one stands: a known device is served, an unknown one is refused, and the failure is not cached", async () => {
+  test("with an earlier read, that one stands: a known device is served, an unknown one is refused, and the failure is not kept longer than a moment", async () => {
     const w = await openFleet(["owner", "dev-a"]);
     const { env, down, map } = await gateway({ acme: w }, ["owner", "dev-a"], []);
     expect((await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET")).status).toBe(200);
@@ -468,10 +471,53 @@ describe("a registry that cannot be read", () => {
     setSystemTime(new Date(Date.now() + 10_000));
     expect((await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET")).status).toBe(200);
     expect((await via(env, "/fleets/acme/me", asDevice("stranger"), {}, "GET")).status).toBe(401);
-    // The registry is back and says the device is gone: the next request knows, with no wait for a cache of the failure.
+    // The registry is back and says the device is gone: once the moment the failure is remembered for has passed, the next request knows.
     delete map["owner"];
     down.map = false;
+    setSystemTime(new Date(Date.now() + MAP_FAIL_CACHE_MS + 1));
     expect((await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET")).status).toBe(401);
+  });
+
+  test("the earlier read stands for five minutes, not longer: after that a device that was removed is not let in on it, and the answer is 503", async () => {
+    const w = await openFleet(["owner", "dev-a"]);
+    const { env, down, map } = await gateway({ acme: w }, ["owner", "dev-a"], []);
+    expect((await via(env, "/fleets/acme/me", asDevice("dev-a"), {}, "GET")).status).toBe(200);
+    delete map["dev-a"];
+    down.map = true;
+    setSystemTime(new Date(Date.now() + LAST_GOOD_MAX_MS - 1_000));
+    expect((await via(env, "/fleets/acme/me", asDevice("dev-a"), {}, "GET")).status).toBe(200);
+    setSystemTime(new Date(Date.now() + 2_000));
+    const late = await via(env, "/fleets/acme/me", asDevice("dev-a"), {}, "GET");
+    expect(late.status).toBe(503);
+    expect(late.headers.get("retry-after")).toBe("5");
+    // The registry back: the device is known to be gone.
+    down.map = false;
+    setSystemTime(new Date(Date.now() + MAP_FAIL_CACHE_MS + 1));
+    expect((await via(env, "/fleets/acme/me", asDevice("dev-a"), {}, "GET")).status).toBe(401);
+  });
+
+  test("a failed read is remembered for a moment: an outage costs the registry one read, not one for each request", async () => {
+    const w = await openFleet(["owner", "dev-a"]);
+    const { env, down } = await gateway({ acme: w }, ["owner", "dev-a"], []);
+    expect((await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET")).status).toBe(200);
+    down.map = true;
+    setSystemTime(new Date(Date.now() + 10_000));
+    const before = down.reads;
+    for (let i = 0; i < 6; i++) expect((await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET")).status).toBe(200);
+    expect(down.reads - before).toBe(1);
+    // After the moment it is asked again.
+    setSystemTime(new Date(Date.now() + MAP_FAIL_CACHE_MS + 1));
+    await via(env, "/fleets/acme/me", asDevice("owner"), {}, "GET");
+    expect(down.reads - before).toBe(2);
+  });
+
+  test("an answer that is not a device map (no `map`) is a failed read, not an empty registry", async () => {
+    const w = await openFleet(["owner", "dev-a"]);
+    const { env, down } = await gateway({ acme: w }, ["dev-a"], ["owner"]);
+    down.malformed = true;
+    // With no earlier read to go on: 503, where an empty registry would be an open gateway that lets any id in.
+    expect((await via(env, "/fleets/acme/me", { "x-prime-device": "stranger", "x-device-token": "x", "cf-connecting-ip": "198.51.100.9" }, {}, "GET")).status).toBe(503);
+    expect((await revoke(env, "acme", asOperator, { deviceId: "dev-a" })).status).toBe(503);
   });
 });
 

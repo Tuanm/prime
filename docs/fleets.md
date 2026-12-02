@@ -1363,7 +1363,9 @@ gateway's idle sweep removes it). The fleet's owner can cut a device off at the 
 The gateway revokes a device only if it is anonymous, is or was a member of this fleet, is in no other
 fleet (as a member, as the device that runs one, or as one's caller), and is neither the owner's device
 nor the device that asks. If the gateway cannot read its device registry or one of its fleets, it answers
-503 and revokes nothing. Where the roster is signed the
+503 and revokes nothing. (A gateway that cannot read its registry goes on for five minutes with the last
+whole read it made, so a device that was removed in the meantime is not let in for longer than that; after
+five minutes every request is answered 503 until the registry is read again.) Where the roster is signed the
 request carries the owner key's signature over `["prime-revoke-device-v1", fleet, deviceId, ts]`: the
 owner device's token alone is not enough. The operator's token needs none. The revocation is written
 to the fleet's log (`prime fleets log`) as `device-revoked`. `prime fleets revoke-device <fleet> --list`

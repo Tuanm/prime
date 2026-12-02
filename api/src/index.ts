@@ -37,7 +37,7 @@ import { SECURITY_HTML } from "./security-page";
 import { handleCloudMcp } from "./cloud-device";
 import { handleFiles } from "./files-routes";
 import { handleFleetRoutes, markSeen, operatorCredential } from "./fleets-routes";
-import { keyFingerprintLong, LEASE_LINK_GRACE_MS, onlineNow, validFleetId } from "./fleets";
+import { keyFingerprintLong, LAST_GOOD_MAX_MS, LEASE_LINK_GRACE_MS, MAP_FAIL_CACHE_MS, onlineNow, validFleetId } from "./fleets";
 import { sweepFleets } from "./fleet-sweep";
 import { sendUsage, takeFleetR2 } from "./usage";
 import { handleSandbox, handleSandboxDevicePage, verifyTicket } from "./sandbox";
@@ -77,9 +77,11 @@ interface RegistrySnapshot {
   disabled: Set<string>; // devices the operator switched off
 }
 let mapCache: { at: number; snap: RegistrySnapshot } | null = null;
-// The last registry read that was whole. A read that fails never replaces it, and is never cached: an empty snapshot is "no device is registered",
-// which is an open gateway, and a failed read must not open one.
-let lastGood: RegistrySnapshot | null = null;
+// The last registry read that was whole. A read that fails never replaces it, and never becomes an empty snapshot ("no device is registered" is an open
+// gateway, and a failed read must not open one); it stands in for a failed read for `LAST_GOOD_MAX_MS`.
+let lastGood: { at: number; snap: RegistrySnapshot } | null = null;
+// When the registry was last found unreadable (a failed read is remembered for a moment, so an outage is not asked about by every request).
+let failedAt: number | null = null;
 
 /** The registry could not be read, and this isolate has no earlier read to go on: nothing can be said of who a device is. */
 export class RegistryUnavailable extends Error {
@@ -195,6 +197,7 @@ function hasNonVirtualDevice(snap: RegistrySnapshot, env: Env): boolean {
 // Always read the authoritative registry snapshot, bypassing the TTL cache. A read that fails (the registry errors, answers something that is not a
 // device map, or cannot be reached) throws `RegistryUnavailable`, never an empty snapshot.
 async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
+  if (failedAt !== null && Date.now() - failedAt < MAP_FAIL_CACHE_MS) throw new RegistryUnavailable();
   const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
   const snap: RegistrySnapshot = {
     map: new Map(),
@@ -244,9 +247,11 @@ async function freshSnapshot(env: Env): Promise<RegistrySnapshot> {
       for (const id of j.disabled || []) if (validDeviceId(id)) snap.disabled.add(id);
     }
   } catch {
+    failedAt = Date.now();
     throw new RegistryUnavailable();
   }
-  lastGood = snap;
+  failedAt = null;
+  lastGood = { at: Date.now(), snap };
   return snap;
 }
 
@@ -257,7 +262,7 @@ async function readOrLastGood(env: Env): Promise<RegistrySnapshot> {
     mapCache = { at: Date.now(), snap };
     return snap;
   } catch (err) {
-    if (lastGood) return lastGood;
+    if (lastGood && Date.now() - lastGood.at <= LAST_GOOD_MAX_MS) return lastGood.snap;
     throw err;
   }
 }
@@ -269,6 +274,7 @@ async function readOrLastGood(env: Env): Promise<RegistrySnapshot> {
 export function resetRegistryCache(): void {
   mapCache = null;
   lastGood = null;
+  failedAt = null;
   usageCache = null;
   offlineAt.clear();
 }
