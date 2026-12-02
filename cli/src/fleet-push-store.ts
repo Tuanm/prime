@@ -10,8 +10,8 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { defaultConfigPath } from "./config.ts";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 
@@ -28,10 +28,11 @@ export const CACHE_MAX_LINES = 200_000;
 /** A file whose mtime is this close to the time it was hashed may still be being written: its hash is not kept. */
 const RACY_MS = 2000;
 
+/** PRIME_PUSH_DIR, else `push` beside the config file (PRIME_CONFIG), so a scratch config keeps its resume files and stat cache to itself; ~/.prime/push by default. */
 export function pushHome(): string {
   const override = process.env.PRIME_PUSH_DIR;
   if (override && override.trim().length > 0) return override.trim();
-  return join(homedir(), ".prime", "push");
+  return join(dirname(defaultConfigPath()), "push");
 }
 
 /** The origin as `new URL(origin).origin`, and the short id of it that names files. */
