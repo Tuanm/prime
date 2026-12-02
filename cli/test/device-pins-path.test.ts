@@ -1,6 +1,6 @@
 // Where the device pins file and the push store are: the env override, else beside the config file.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
@@ -187,6 +187,17 @@ describe("what is copied, and what is not", () => {
     expect(statSync(pins).mode & 0o777).toBe(0o600);
     expect(statSync(store).mode & 0o777).toBe(0o700);
     expect(statSync(join(store, "acme@0123456789abcdef.key")).mode & 0o777).toBe(0o600);
+  });
+
+  test("the copy does not follow a link: what one points at is not chmodded", () => {
+    if (process.platform === "win32") return;
+    const outside = join(home, "outside.txt");
+    writeFileSync(outside, "x", { mode: 0o644 });
+    symlinkSync(outside, join(home, ".prime", "push", "link"));
+    writeFileSync(join(scratch, "config.yaml"), "");
+    process.env.PRIME_CONFIG = join(scratch, "config.yaml");
+    pushHome();
+    expect(statSync(outside).mode & 0o777).toBe(0o644);
   });
 
   test("deleting the copy does not bring the old pins back: a marker records that it was made", () => {

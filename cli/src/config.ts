@@ -163,7 +163,10 @@ export function configDir(): string {
 /** The mode of what is copied: the directory for its owner only, and the files with no access for others. */
 function lockDown(path: string): void {
   if (process.platform === "win32") return;
-  if (lstatSync(path).isDirectory()) {
+  const stat = lstatSync(path);
+  // A link is left as it is: chmod would follow it to whatever it points at, which is not ours to change.
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
     chmodSync(path, 0o700);
     for (const entry of readdirSync(path)) lockDown(join(path, entry));
   } else {

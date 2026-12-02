@@ -893,6 +893,73 @@ describe("what the device and the transport can say", () => {
     expect((bug as PushError).message).toMatch(/Cannot read properties/);
   });
 
+  test("after the apply was sent, a gateway's refusal says nothing of what the device did: the push stays known, with a hint to ask the device", async () => {
+    // a 404 on a status poll after the apply
+    const b = setup({ runningPolls: 3 });
+    let n = 0;
+    b.caller.meddle.fail = (op) => (op === "status" && ++n === 1 ? new HttpError(404, "gateway endpoint not found (404)") : undefined);
+    const e = await fails(run(b, b.src("after-status", { "a.txt": "A\n" }), ""));
+    expect(e.code).toBe("gateway-refused");
+    expect(e.final).toBe(false);
+    expect(e.pushId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(e.hint).toContain(`--resume ${e.pushId}`);
+    expect(e.hint).toMatch(/apply may have run/);
+    expect(resumeFiles(b)).toEqual([e.pushId + ".json"]);
+    expect(b.caller.calls.map((x) => x.op)).not.toContain("abort");
+    // and the push is carried on from there, to the end
+    b.caller.meddle.fail = undefined;
+    expect((await pushToDevice(b.deps, { src: "", dest: "", resume: e.pushId! })).status).toBe("applied");
+    // a 400 on the apply itself: the gateway may well have forwarded it
+    const c = setup();
+    c.caller.meddle.fail = (op) => (op === "apply" ? new HttpError(400, "gateway error HTTP 400") : undefined);
+    const f = await fails(run(c, c.src("on-apply", { "a.txt": "A\n" }), ""));
+    expect(f.code).toBe("gateway-refused");
+    expect(f.final).toBe(false);
+    expect(f.pushId).toBeDefined();
+    expect(resumeFiles(c)).toEqual([f.pushId + ".json"]);
+    expect(c.caller.calls.map((x) => x.op)).not.toContain("abort");
+    // before the apply, the same refusal ends the push for good, and the device is told to let it go
+    const d = setup();
+    d.caller.meddle.fail = (op) => (op === "plan" ? new HttpError(400, "gateway error HTTP 400") : undefined);
+    const g = await fails(run(d, d.src("before", { "a.txt": "A\n" }), ""));
+    expect(g.code).toBe("gateway-refused");
+    expect(g.final).toBe(true);
+    expect(d.caller.calls.map((x) => x.op)).toContain("abort");
+    expect(resumeFiles(d)).toEqual([]);
+  });
+
+  test("408 and 425 from a gateway are a lost call, not a refusal: tried again; a put the gateway could not read all of (invalid body) too, but no other 400", async () => {
+    for (const status of [408, 425]) {
+      const c = setup();
+      let n = 0;
+      c.caller.meddle.fail = (op) => (op === "put" && ++n === 1 ? new HttpError(status, `gateway error HTTP ${status}`) : undefined);
+      expect((await run(c, c.src(`s${status}`, { "a.bin": randomBytes(300_000) }), "")).status).toBe("applied");
+      expect(n).toBeGreaterThan(1);
+    }
+    const cut = setup();
+    let m = 0;
+    cut.caller.meddle.fail = (op) => (op === "put" && ++m <= 2 ? new HttpError(400, "gateway error HTTP 400: invalid body") : undefined);
+    expect((await run(cut, cut.src("cut", { "a.bin": randomBytes(300_000) }), "")).status).toBe("applied");
+    expect(m).toBeGreaterThan(2);
+    // an "invalid body" on any other call, and any other 400 on a put, is a refusal
+    const hello = setup();
+    hello.caller.meddle.fail = (op) => (op === "hello" ? new HttpError(400, "gateway error HTTP 400: invalid body") : undefined);
+    expect((await fails(run(hello, hello.src("h", { "a.txt": "A\n" }), ""))).code).toBe("gateway-refused");
+    const json = setup();
+    json.caller.meddle.fail = (op) => (op === "put" ? new HttpError(400, "gateway error HTTP 400: invalid json") : undefined);
+    expect((await fails(run(json, json.src("j", { "a.bin": randomBytes(300_000) }), ""))).code).toBe("gateway-refused");
+  });
+
+  test("letting a push go does not wait for a busy device that says so sealed: one try", async () => {
+    const c = setup();
+    c.device.busyAborts = 5;
+    const before = c.clock.now;
+    const r = await run(c, c.src("sealedBusy", { "a.txt": "A\n" }), "", { dryRun: true });
+    expect(r.status).toBe("dry-run");
+    expect(c.device.busyAborts).toBe(4);
+    expect(c.clock.now - before).toBeLessThan(5000);
+  });
+
   test("letting a push go does not wait out a 429: one try", async () => {
     const c = setup();
     c.caller.meddle.fail = (op) => (op === "abort" ? new RateLimitedError("rate limited by the gateway (429)", 58_000, 30, 60_000) : undefined);

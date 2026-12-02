@@ -369,7 +369,7 @@ pdescribe("the hidden route when code-mcp is gone", () => {
       expect(await until(() => !existsSync(lockPathOf(w.root)))).toBe(true);
       expect(w.read("f149.txt")).toBe("new 149");
     } finally {
-      w.cleanup();
+      await w.cleanup();
     }
   }, 60_000);
 });

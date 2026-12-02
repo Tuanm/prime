@@ -76,6 +76,8 @@ export class FakeDevice {
   runningPolls: number;
   /** The first `n` hellos answer `busy` (another push holds the root). */
   busyHellos = 0;
+  /** The first `n` aborts answer `busy`, sealed as the device seals any answer. */
+  busyAborts = 0;
   /** With a busy hello: the time the device says is left before it frees the root of an idle push. */
   busyTakeoverInMs: number | undefined = undefined;
   /** Change the body of the hello answer (a device that lies). */
@@ -175,7 +177,10 @@ export class FakeDevice {
       else if (op === "plan") body = this.plan(p, args);
       else if (op === "apply") body = this.apply(p, args);
       else if (op === "status") body = this.status(p);
-      else if (op === "abort") body = this.abort(p);
+      else if (op === "abort" && this.busyAborts > 0) {
+        this.busyAborts--;
+        body = { status: "refused", code: "busy", retryAfterMs: 5000 };
+      } else if (op === "abort") body = this.abort(p);
       else body = { status: "refused", code: "bad-doc" };
       const binding: AnswerBinding = { scope: { kind: "device", deviceId: DEVICE, keyId: op === "hello" ? "" : this.keyId }, pushId, op: op as never, member: DEVICE, callNonce: nonce };
       const sealed = sealAnswer(binding, String(args.epk), { v: 1, pushId, member: DEVICE, ...body, code: body.code ?? null }, replyKey);

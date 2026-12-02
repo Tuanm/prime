@@ -19,8 +19,8 @@ function world(options: ConstructorParameters<typeof World>[0] = {}): World {
   worlds.push(w);
   return w;
 }
-afterAll(() => {
-  for (const w of worlds) w.cleanup();
+afterAll(async () => {
+  for (const w of worlds) await w.cleanup();
 });
 
 const old = (n: number): Record<string, string> => Object.fromEntries(Array.from({ length: n }, (_, i) => [`f${i}.txt`, `old ${i}`]));

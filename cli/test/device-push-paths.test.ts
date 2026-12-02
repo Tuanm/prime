@@ -23,8 +23,8 @@ function world(options: ConstructorParameters<typeof World>[0] = {}): World {
   worlds.push(w);
   return w;
 }
-afterAll(() => {
-  for (const w of worlds) w.cleanup();
+afterAll(async () => {
+  for (const w of worlds) await w.cleanup();
 });
 
 /** Is the scratch directory on a file system that folds case (macOS)? What only a folding file system shows is checked there. */

@@ -25,9 +25,9 @@ import { PushError } from "../src/fleet-push-messages.ts";
 import { abortDevicePush, pushToDevice, type DeviceCallResult, type DevicePushCaller, type DevicePushDeps } from "../src/device-push.ts";
 import { DEVICE, World, pdescribe } from "./helpers/device-push-world.ts";
 
-const cleanups: Array<() => void> = [];
-afterEach(() => {
-  for (const c of cleanups.splice(0)) c();
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0)) await c();
 });
 
 /** A base64url string with one byte in the middle changed (the last character can carry bits that decode to nothing, so it is not the one to change). */
@@ -76,8 +76,8 @@ function rig(files: Record<string, string> = {}, over: Partial<DevicePushDeps> =
   let slept = 0;
   const w = new World({ files, now: () => Date.now() + slept });
   const dir = mkdtempSync(join(tmpdir(), "dpush-e2e-"));
-  cleanups.push(() => {
-    w.cleanup();
+  cleanups.push(async () => {
+    await w.cleanup();
     rmSync(dir, { recursive: true, force: true });
   });
   const through = new Through(w);

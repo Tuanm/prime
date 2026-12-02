@@ -570,6 +570,8 @@ export class DevicePush {
     return this.recovered;
   }
 
+  private readonly folding = new Set<Promise<void>>();
+
   close(): void {
     this.closed = true;
     if (this.timer) clearInterval(this.timer);
@@ -775,7 +777,13 @@ export class DevicePush {
     }
     if (st.phase !== was) {
       this.touch(s);
-      this.writeState(s);
+      // Called from a worker's exit as much as from a call: a state that cannot be written now (the root is gone, the disk is full) is logged, not thrown. The
+      // phase is held in memory, and the next write or the next scan of the root repairs the file.
+      try {
+        this.writeState(s);
+      } catch (err) {
+        this.o.log(`push: the state of ${s.state.pushId} could not be written: ${errText(err)}`);
+      }
     }
   }
 
@@ -1150,17 +1158,33 @@ export class DevicePush {
       s.progress = p;
     });
     s.job = handle;
-    void handle.done.then(async (out) => {
-      await s.mu.run(() => {
-        if (s.job === handle) s.job = undefined;
-        this.fold(s, { code: out.code, hadResult: out.result !== undefined });
+    // Nothing waits for this chain, so nothing may leave it as a rejection: an unhandled one ends the process (a host's `prime serve`, or a space's PID 1).
+    const folding: Promise<void> = handle.done
+      .then(async (out) => {
+        // After close() (a test, a shutdown) the root may be gone: nothing is written for a job that was killed.
+        if (this.closed) return;
+        await s.mu.run(() => {
+          if (s.job === handle) s.job = undefined;
+          this.fold(s, { code: out.code, hadResult: out.result !== undefined });
+        });
+        // An apply that died with a journal that is not at its end is recovered by a worker of its own.
+        if (job.job === "apply" && s.state.phase === "applying" && readJournal(gitDirOf(this.root!), s.state.pushId)) {
+          await this.recover();
+          await s.mu.run(() => this.fold(s));
+        }
+      })
+      .catch((err: unknown) => {
+        this.o.log(`push: after the worker of ${job.job} ${s.state.pushId}: ${errText(err)}`);
+      })
+      .finally(() => {
+        this.folding.delete(folding);
       });
-      // An apply that died with a journal that is not at its end is recovered by a worker of its own.
-      if (job.job === "apply" && s.state.phase === "applying" && readJournal(gitDirOf(this.root!), s.state.pushId)) {
-        await this.recover();
-        await s.mu.run(() => this.fold(s));
-      }
-    });
+    this.folding.add(folding);
+  }
+
+  /** Resolves when what was left to do after the workers that ended has been done (a test removes the root after this, not before). */
+  async settled(): Promise<void> {
+    while (this.folding.size > 0) await Promise.allSettled([...this.folding]);
   }
 
   // ---- apply ----------------------------------------------------------------------------------------------------------------------------------------------------

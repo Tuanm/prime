@@ -838,10 +838,17 @@ export class DevicePushRun {
         }
         if (err instanceof McpError) throw this.rpcFailure(err);
         // A gateway that answers with a refusal of the request itself (not found, a method it does not take, a body too large) says the same to every attempt:
-        // that is the end of this push, which is not resumable into it; the device was never reached and keeps what it has.
-        if (err instanceof HttpError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 425) {
-          const e = new PushError("gateway-refused", err.message, err.hint ?? "The gateway did not accept the request.");
-          e.final = true;
+        // that is the end of this push, which is not resumable into it. Before the apply was sent, the device is told to let the push go (it keeps nothing of it).
+        // After it, a gateway's word is not the device's: the apply may have run, so the push stays known here, for --resume to ask the device.
+        // A put the gateway says has an "invalid body" was cut on its way in (the gateway could not read all of it): that is a lost connection, and is tried again.
+        const cut = op === "put" && err instanceof HttpError && err.status === 400 && /: invalid body$/.test(err.message);
+        if (err instanceof HttpError && !cut && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 425) {
+          const e = new PushError(
+            "gateway-refused",
+            err.message,
+            this.applySent ? `The gateway refused a call after the apply was sent, so the apply may have run: run the push again with --resume ${this.pushId} to see its result.` : (err.hint ?? "The gateway did not accept the request."),
+          );
+          e.final = !this.applySent;
           throw e;
         }
         // 5xx (a failure of the gateway or of the leg to the device) and 408/425 are tried again like a lost connection.

@@ -16,8 +16,8 @@ function world(options: ConstructorParameters<typeof World>[0] = {}): World {
   worlds.push(w);
   return w;
 }
-afterAll(() => {
-  for (const w of worlds) w.cleanup();
+afterAll(async () => {
+  for (const w of worlds) await w.cleanup();
 });
 
 pdescribe("gates", () => {
@@ -882,4 +882,30 @@ pdescribe("more of put, the plan and the keys", () => {
     expect(await c.call("apply", { doc: { inline: m.envelope.toString("base64url") } })).toMatchObject({ status: "refused", code: "device-rekeyed" });
     expect(w.tree()).toEqual({ "a.txt": sha256Hex("old") });
   });
+});
+
+pdescribe("a worker that ends after the root is gone", () => {
+  test("is logged and the process and the device carry on: the fold of what it left is not an unhandled rejection", async () => {
+    const seen: unknown[] = [];
+    const onRejection = (err: unknown): void => void seen.push(err);
+    process.on("unhandledRejection", onRejection);
+    const w = world({ files: {}, env: { PRIME_DEVICE_PUSH_TEST_SLOW_MS: "300" } });
+    try {
+      const c = w.client();
+      const files: Record<string, string> = {};
+      for (let i = 0; i < 4; i++) files[`f${i}.txt`] = `content ${i}\n`;
+      await c.plan(files);
+      expect((await c.applyPlanned({ waitMs: 0 } as never)).status).toBe("running");
+      // the push's directory goes (a volume that was unmounted, a disk that is full): the worker ends, and what it left cannot be written down
+      rmSync(pushDirOf(w.root, c.pushId), { recursive: true, force: true });
+      await w.push.settled();
+      await sleep(50);
+      expect(seen).toEqual([]);
+      expect(w.logs.some((l) => /state of \S+ could not be written|after the worker of/.test(l))).toBe(true);
+      // the device still answers
+      expect((await c.call("hello", {})).status).toBe("ready");
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
+  }, 20_000);
 });

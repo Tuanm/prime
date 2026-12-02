@@ -176,8 +176,10 @@ export class World implements Device {
     return new Client(this, this, callerKey);
   }
 
-  cleanup(): void {
+  /** Stops the device and removes its directory, after what a worker that ended still had to do has been done there. */
+  async cleanup(): Promise<void> {
     this.push.close();
+    await this.push.settled();
     rmSync(this.dir, { recursive: true, force: true });
   }
 }
