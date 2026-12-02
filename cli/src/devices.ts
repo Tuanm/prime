@@ -15,11 +15,11 @@ import {
 import { GatewayClient } from "./client.ts";
 import { type Ctx, overridesFrom, targetFor } from "./context.ts";
 import { saveConfig, updateConfig } from "./config.ts";
-import { UsageError, exitCodeOf } from "./errors.ts";
+import { CliError, UsageError, exitCodeOf } from "./errors.ts";
 import { bold, dim, green, printJson, red, table, yellow } from "./output.ts";
 import { RotateRefusedError, formatDuration, newDeviceCode, rotateAnonymousCode, type RotatedCode } from "./connect.ts";
-import { DEFAULT_GATEWAY, ENV, assertDeviceId, entryFromOverrides, normalizeGateway } from "./target.ts";
-import { forgetDeviceKey, PinsFileError, pinnedDeviceKey } from "./device-pins.ts";
+import { DEFAULT_GATEWAY, ENV, assertDeviceId, entryFromOverrides, normalizeGateway, resolveGateway } from "./target.ts";
+import { expectDeviceKey, forgetDeviceKey, PinsFileError, pinnedDeviceKey, type ExpectVerdict } from "./device-pins.ts";
 import { dirname, join } from "node:path";
 import { requireSpace, spaceCallerStateDir, spaceCallersFile } from "./spaces.ts";
 
@@ -53,10 +53,34 @@ async function probe(
   }
 }
 
+/** `connect --expect-key <keyId>`: name the reply key the device must answer with (see `expectDeviceKey`). A different key already pinned is `key-mismatch`, and nothing is written. */
+function expectKeyOf(ctx: Ctx, deviceId: string, gatewayFlag: string | undefined): ExpectVerdict | undefined {
+  const keyId = str(ctx.parsed, "expect-key");
+  if (keyId === undefined) return undefined;
+  const gateway = resolveGateway(ctx.config, gatewayFlag, ctx.config.devices[deviceId]?.gateway);
+  let verdict: ExpectVerdict;
+  try {
+    verdict = expectDeviceKey(gateway, deviceId, keyId);
+  } catch (err) {
+    if (err instanceof PinsFileError) throw new UsageError(err.message);
+    throw err;
+  }
+  if (verdict.status === "key-mismatch") {
+    throw Object.assign(
+      new CliError(
+        `another key is pinned for ${deviceId} (${verdict.pinnedKeyId}), not ${keyId}; nothing was changed`,
+        `If the device really has a new key: prime devices callers --device ${deviceId} --forget, then connect again with --expect-key.`,
+      ),
+      { jsonFields: { code: "key-mismatch" } },
+    );
+  }
+  return verdict;
+}
+
 export async function devicesConnect(ctx: Ctx): Promise<void> {
   const positionals = ctx.parsed.positionals.slice(2); // drop "devices connect"
   if (positionals.length === 0) {
-    throw new UsageError("missing <device-id>", "Usage: prime devices connect <device-id> [--token <t>] [--gateway <url>]");
+    throw new UsageError("missing <device-id>", "Usage: prime devices connect <device-id> [--token <t>] [--gateway <url>] [--expect-key <keyId>]");
   }
   if (positionals.length > 1) throw new UsageError(`unexpected argument "${positionals[1]}"`);
   const deviceId = assertDeviceId(positionals[0]!);
@@ -66,6 +90,8 @@ export async function devicesConnect(ctx: Ctx): Promise<void> {
   const verify = !bool(ctx.parsed, "no-verify");
 
   const { entry, defaults } = entryFromOverrides(overrides, new Date().toISOString());
+  // `--expect-key` is judged first, and written (or refused) before the config is touched: a key that conflicts with the one pinned changes nothing.
+  const expected = expectKeyOf(ctx, deviceId, overrides.gateway);
   // Merge rather than replace: re-running connect without --token must keep the
   // credentials already stored for this device.
   ctx.config.devices[deviceId] = { ...(ctx.config.devices[deviceId] ?? {}), ...entry };
@@ -85,6 +111,7 @@ export async function devicesConnect(ctx: Ctx): Promise<void> {
       configured: true,
       config_path: ctx.configPath,
       set_default: setDefault,
+      ...(expected ? { expect_key: expected.status } : {}),
       ...(result ? { online: result.online, latency_ms: result.latencyMs, ...(result.error ? { error: result.error } : {}) } : {}),
     });
     return;
@@ -94,6 +121,7 @@ export async function devicesConnect(ctx: Ctx): Promise<void> {
   ctx.out(`  config    ${dim(ctx.configPath)}`);
   if (gateway) ctx.out(`  gateway   ${gateway}`);
   ctx.out(`  token     ${token ? dim("set") : yellow("not set")}`);
+  if (expected) ctx.out(`  key       ${expected.status === "already-pinned" ? dim("already pinned") : dim("pinned at its first reply, only if its id is " + str(ctx.parsed, "expect-key"))}`);
   if (!result) return;
   if (result.online) {
     ctx.out(`  status    ${green("online")} ${dim(`${result.latencyMs} ms`)}`);

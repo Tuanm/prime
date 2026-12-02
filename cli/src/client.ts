@@ -64,6 +64,14 @@ export interface CallOptions {
    * signature. `fresh` reads the roster again for the check. A reply that is not certified is refused: `UnauthenticatedReplyError`.
    */
   requireCertified?: { fresh: boolean; /** The call only reads: nothing ran that a repeat could do twice, so an error may say that nothing was acted on. */ readOnly?: boolean };
+  /**
+   * For a call to a device whose answer is acted on (device push): the reply must carry a good signature of the device's reply key, and that key must be the
+   * one pinned for the device (or be pinned now, or be the one `connect --expect-key` named). A reply with none, a bad one, another key, or a pins file
+   * that cannot be read is refused, pinned or not: `DeviceReplyError`. The key that signed is returned as `DetailedResult.replyKey`.
+   */
+  requireSignedReply?: boolean;
+  /** `"throw"`: a 429 of the gateway is not retried here but thrown as a `RateLimitedError`, for a caller that paces itself. */
+  rateLimit?: "throw";
 }
 
 /** What a call returns when its caller needs more than the result: the call's nonce and the member it was signed for. */
@@ -73,6 +81,46 @@ export interface DetailedResult {
   nonce: string | undefined;
   /** The member of the fleet the call was signed for (and so the one whose answer this is), when the call named one. */
   member: string | undefined;
+  /** With `requireSignedReply`: the raw 32-byte public key of the device's reply key that signed the reply (the one pinned for the device). */
+  replyKey?: Buffer;
+}
+
+/** The gateway said 429 and the caller asked to be told (`rateLimit: "throw"`). */
+export class RateLimitedError extends CliError {
+  /** What the gateway said about its limit, when it said: the requests allowed per window and the window. */
+  constructor(
+    message: string,
+    readonly retryAfterMs: number,
+    readonly max?: number,
+    readonly windowMs?: number,
+  ) {
+    super(message, "The gateway allows a fixed number of calls to an anonymous device in each window.");
+    this.name = "RateLimitedError";
+  }
+}
+
+/** What a 429 says: `retry-after` (seconds), and the limit in the hint of an anonymous device ("allow 30 requests per 60s"). */
+export function parseRateLimit(retryAfter: string | null, text: string): { retryAfterMs: number; max?: number; windowMs?: number } {
+  const secs = retryAfter !== null && /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter.trim()) : undefined;
+  let max: number | undefined;
+  let windowMs: number | undefined;
+  const m = /allow (\d{1,6}) requests per (\d{1,6})s/.exec(text);
+  if (m) {
+    max = Number(m[1]);
+    windowMs = Number(m[2]) * 1000;
+  }
+  const retryAfterMs = Math.min(secs !== undefined ? secs * 1000 : (windowMs ?? 60_000), 15 * 60_000);
+  return { retryAfterMs, ...(max !== undefined ? { max } : {}), ...(windowMs !== undefined ? { windowMs } : {}) };
+}
+
+/** A reply that `requireSignedReply` refused: nothing vouches for it, so the gateway may have made it. */
+export class DeviceReplyError extends CliError {
+  readonly reason: "unsigned" | "bad-signature" | "key-changed" | "key-unexpected" | "pins-unreadable" | "call-unsigned";
+  constructor(reason: DeviceReplyError["reason"], message: string, hint?: string) {
+    super(message, hint);
+    this.reason = reason;
+    this.name = "DeviceReplyError";
+  }
 }
 
 /** A reply that `requireCertified` refused: no member of the owner's roster vouches for it. */
@@ -339,6 +387,10 @@ export class GatewayClient {
       const text = await response.text();
 
       if (!response.ok) {
+        if (response.status === 429 && opts.rateLimit === "throw") {
+          const said = parseRateLimit(response.headers.get("retry-after"), text);
+          throw new RateLimitedError("rate limited by the gateway (429)", said.retryAfterMs, said.max, said.windowMs);
+        }
         const error = this.httpError(response.status, text);
         if (attempt >= MAX_ATTEMPTS || !isSafeToRetry(response.status, text)) throw error;
         const backoffMs = backoffFor(attempt);
@@ -346,10 +398,10 @@ export class GatewayClient {
         await sleep(backoffMs);
         continue;
       }
-      this.checkReply(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text);
+      const replyKey = this.checkReply(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text, opts.requireSignedReply === true);
       if (opts.requireCertified) await this.requireCertified(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text, member, opts.requireCertified.fresh, opts.requireCertified.readOnly === true);
       try {
-        return { result: this.parseBody(response.status, text), nonce: parseCallSig(headers[CALL_SIG_HEADER] ?? "")?.nonce, member };
+        return { result: this.parseBody(response.status, text), nonce: parseCallSig(headers[CALL_SIG_HEADER] ?? "")?.nonce, member, ...(replyKey ? { replyKey } : {}) };
       } catch (err) {
         if (err instanceof McpError && err.code === CALLER_REFUSED_CODE) {
           // Refused: the member that was named may not be the one the fleet sends calls to any more, so the next call asks again.
@@ -416,12 +468,19 @@ export class GatewayClient {
    * may be an older build. A fleet is answered by whichever member holds the lease, so its replies are checked
    * for a good signature only; their keys come from the fleet's roster, not from a first use.
    */
-  private checkReply(callSig: string | undefined, requestBody: string, replySig: string | null, text: string): void {
-    if (!callSig) return;
-    const nonce = parseCallSig(callSig)?.nonce;
-    if (!nonce) return;
+  private checkReply(callSig: string | undefined, requestBody: string, replySig: string | null, text: string, strict = false): Buffer | undefined {
     const { gateway, deviceId: device } = this.target;
     const pooled = Boolean(this.target.fleet || this.target.fleetBuddy);
+    if (strict && pooled) throw new DeviceReplyError("unsigned", `${device} is a fleet: its replies are not checked as a device's`, "Use prime fleets push for a fleet.");
+    if (!callSig) {
+      if (strict) throw new DeviceReplyError("call-unsigned", "this call was not signed, so its reply cannot be checked", "This machine needs a caller key: prime devices callers");
+      return undefined;
+    }
+    const nonce = parseCallSig(callSig)?.nonce;
+    if (!nonce) {
+      if (strict) throw new DeviceReplyError("call-unsigned", "this call's signature could not be read, so its reply cannot be checked");
+      return undefined;
+    }
     let pinned: string | undefined;
     let pinsBroken = false;
     if (!pooled) {
@@ -429,32 +488,42 @@ export class GatewayClient {
         pinned = pinnedDeviceKey(gateway, device);
       } catch (err) {
         pinsBroken = true;
+        // A push does not go on without the pins: the key of the device cannot be told from the key of a gateway that answers for it.
+        if (strict) throw new DeviceReplyError("pins-unreadable", `cannot check the keys pinned for devices: ${err instanceof Error ? err.message : String(err)}`, "Nothing was acted on by this answer. Fix or delete the pins file, then run it again.");
         this.once(`cannot check the keys pinned for devices: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    const refuse = (what: string): never => {
-      throw new CliError(
-        `${device} ${what}; the answer is not shown because the gateway may have made it. The call may or may not have run: do not repeat it before checking`,
-        `The key pinned for ${device} is ${deviceKeyLabel(Buffer.from(pinned!, "base64"))}. If the device really changed its key, run: prime devices callers --device ${device} --forget`,
-      );
+    const refuse = (what: string, reason: DeviceReplyError["reason"] = "key-changed"): never => {
+      const message = `${device} ${what}; the answer is not shown because the gateway may have made it. The call may or may not have run: do not repeat it before checking`;
+      const hint = pinned
+        ? `The key pinned for ${device} is ${deviceKeyLabel(Buffer.from(pinned, "base64"))}. If the device really changed its key, run: prime devices callers --device ${device} --forget`
+        : `No key is pinned for ${device} yet: ask its host for its reply key (prime devices callers --space <name>) and pin it: prime devices connect ${device} --expect-key <keyId>`;
+      throw strict ? new DeviceReplyError(reason, message, hint) : new CliError(message, hint);
     };
     if (replySig === null) {
-      if (pinned) refuse("answered a signed call without signing its reply, as it has before");
-      return;
+      if (pinned || strict) refuse("answered a signed call without signing its reply" + (pinned ? ", as it has before" : ""), "unsigned");
+      return undefined;
     }
     const pub = verifyReplySig(replySig, nonce, requestBody, text);
     if (!pub) {
-      if (pinned) refuse("answered with a signature that does not match the reply");
+      if (pinned || strict) refuse("answered with a signature that does not match the reply", "bad-signature");
       this.once(`the reply from ${device} carries a signature that does not match it; the gateway may have changed the answer`);
-      return;
+      return undefined;
     }
-    if (pooled || pinsBroken) return;
+    if (pooled || pinsBroken) return pub;
     try {
-      if (checkDeviceKey(gateway, device, pub) === "changed") refuse(`answered with a different key (${deviceKeyLabel(pub)}) from the one it first used`);
+      const verdict = checkDeviceKey(gateway, device, pub);
+      if (verdict === "changed") refuse(`answered with a different key (${deviceKeyLabel(pub)}) from the one it first used`);
+      if (verdict === "unexpected") refuse(`answered with a key (${deviceKeyLabel(pub)}) that is not the one named with --expect-key`, "key-unexpected");
+      if (verdict === "pinned" && strict) {
+        this.notice(`prime: pinned ${deviceKeyLabel(pub)} for ${device}; compare it with \`prime devices callers --space <name>\` on the space's host`);
+      }
     } catch (err) {
       if (err instanceof CliError) throw err;
+      if (strict) throw new DeviceReplyError("pins-unreadable", `cannot pin the key of ${device}: ${err instanceof Error ? err.message : String(err)}`, "Nothing was acted on by this answer. Fix the pins file, then run it again.");
       this.once(`cannot pin the key of ${device}: ${err instanceof Error ? err.message : String(err)}`);
     }
+    return pub;
   }
 
   private once(text: string): void {
