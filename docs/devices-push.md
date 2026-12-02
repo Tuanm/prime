@@ -14,6 +14,7 @@ Only the files are sent, encrypted. The gateway sees sizes and timing, never pat
 - [`prime devices push`: every flag](#prime-devices-push-every-flag)
 - [`<device>__push` in `prime serve`](#device__push-in-prime-serve)
 - [`--delete`](#--delete)
+- [Unfinished pushes and anomaly](#unfinished-pushes-and-anomaly)
 - [Recover backups by hand](#recover-backups-by-hand)
 - [Speed and rate limits](#speed-and-rate-limits)
 - [`prime spaces upgrade`](#prime-spaces-upgrade)
@@ -97,7 +98,7 @@ prime devices push <device> --resume <pushId> | --abort <pushId>
 | `--allow-secret <glob>` | Send a secret-looking file whose path matches. Repeatable. Secret-named files are otherwise left out and never deleted. CLI only (not in `prime serve`). |
 | `--force` | Overwrite files that changed since the plan; replace a directory with a file; allow a mass delete; delete a file too large to check; hash a file on the device that is too large to hash. |
 | `--resume <pushId>` | Carry on with a push that was cut short. The id is printed on stderr. |
-| `--abort <pushId>` | Give up a cut-short push. The device rolls back what it had written. |
+| `--abort <pushId>` | Give up a cut-short push. The device rolls back what it had written. For a push that ended as `anomaly`, it clears the block on the root and keeps the backups in `b/` (see [Unfinished pushes](#unfinished-pushes-and-anomaly)). |
 | `--json` | Machine-readable result. |
 | `--gateway`, `--gateway-token`, `--token`, `--timeout` | As for `connect`. `--timeout` is per request, in ms. |
 
@@ -155,7 +156,7 @@ prime serve dev --push-root ~/projects
 | Files the push leaves out (excluded, a rule, something this machine could not send) | They are not part of the push, so they are not mirrored. |
 | Secret-named files that exist only on the device (for example `.env`) | Counted as `kept: secret`. Only `--force` could delete them. |
 | Files on the device too large to check | Kept as `kept: too large to check`. `--force` deletes them. |
-| `.git`, nested repositories, and `.prime-push` | Never listed as deletes. |
+| `.git` paths, nested repositories under `<dest>`, and `.prime-push` | Never listed as deletes. |
 
 ### The mass-delete rule
 
@@ -173,11 +174,28 @@ prime devices push dev ./site site --delete --dry-run   # read what would go
 prime devices push dev ./site site --delete             # then the real run
 ```
 
+### Repositories and `--delete`
+
+Repository boundaries are judged relative to `<dest>`, not to the push root:
+
+- A `<dest>` inside a git checkout (for example `/root/work/repo/src`) works, `--delete` included.
+- Writing into or through any `.git` path is refused.
+- A directory under `<dest>` that holds its own `.git` is a nested repository. It is refused (`nested-repo`), and `--delete` skips it.
+
+## Unfinished pushes and anomaly
+
+A push that stops part way leaves its backups on the device and blocks new pushes to that root:
+
+- A new `hello` answers `busy` with `unfinished-push`. It names the push id and the backups path (`.prime-push/push/<pushId>/b`).
+- Clear it with `prime devices push <device> --abort <pushId>`.
+- For an `anomaly` (the root changed under the apply), `--abort` marks the push `acknowledged` and **keeps `b/`**. The next hourly recovery does not purge those backups. The device removes acknowledged backups only after 7 days.
+- Anything left unfinished is reported by `prime devices push` as `holds an unfinished push`, with the same backups path.
+
 ## Recover backups by hand
 
 Before an apply writes, the device moves each file it will overwrite or delete into `<root>/.prime-push/push/<pushId>/b/`. A normal apply finishes or rolls back by itself. You only need this when a push ends as `anomaly`, `host-write-anomaly`, or stays unfinished.
 
-Use `prime devices push <device> --abort <pushId>` first. It reruns recovery for unfinished pushes. Do it by hand only when that fails.
+Use `prime devices push <device> --abort <pushId>` first. It reruns recovery for unfinished pushes and keeps `b/` for an anomaly. Do it by hand only when that fails.
 
 1. **Stop the device's code-mcp first** (for a space, `prime spaces stop <name>`, which keeps a persistent space's volume). Nothing else should write to the root while you work.
 2. **Read the journal**: `<root>/.prime-push/push/<pushId>.journal`. It is JSON. Its `phase` tells you what happened. Each entry in `items` has:
@@ -333,7 +351,8 @@ Documents are sealed to the device's push key. Answers are sealed to a per-push 
 | `clock-skew` | The clocks differ by more than 10 minutes. | Fix the clock on one side. |
 | `bad-doc` / `bad-signature` | A document or signature is wrong. | Check that both sides run the same `prime` version. |
 | `rolled-back` (with `code`) | The apply was undone. `code` says why (for example `interrupted`, `timeout`, `no-space`). | Look at the code, then run again. |
-| `host-write-anomaly` | The root changed under the apply. Backups are kept. | See [Recover backups by hand](#recover-backups-by-hand). |
+| `host-write-anomaly` | The root changed under the apply. Backups are kept. | See [Unfinished pushes](#unfinished-pushes-and-anomaly), then [Recover backups by hand](#recover-backups-by-hand). |
+| `unfinished-push` | An earlier push on this root has not been cleared. | `prime devices push <device> --abort <pushId>`, then push again. |
 | `interrupted` | The device restarted during an apply, and it was rolled back. | Run again. |
 | `timeout` | The device did not answer in time. | Run again; it resumes where it stopped. |
 | `rate-limited` | The gateway kept limiting for 10 minutes. | Run later, with `--resume`. |
