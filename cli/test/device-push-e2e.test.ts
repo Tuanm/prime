@@ -30,6 +30,13 @@ afterEach(() => {
   for (const c of cleanups.splice(0)) c();
 });
 
+/** A base64url string with one byte in the middle changed (the last character can carry bits that decode to nothing, so it is not the one to change). */
+function flipMiddleByte(text: string): string {
+  const bytes = Buffer.from(text, "base64url");
+  bytes[bytes.length >> 1] ^= 1;
+  return bytes.toString("base64url");
+}
+
 /** What `prime devices push` has of a device: the call crosses to the device side and its answer comes back, signed by its reply key. */
 class Through implements DevicePushCaller {
   calls: Array<Record<string, unknown>> = [];
@@ -216,7 +223,7 @@ pdescribe("push to a device, end to end", () => {
 
 // ---- a push the device holds, cleared from this side ----------------------------------------------------------------------
 
-/** What D1's recovery leaves after an apply that found its root changing: the session in applying, a journal in anomaly, and the originals in b/. */
+/** What the device's recovery leaves after an apply that found its root changing: the session in applying, a journal in anomaly, and the originals in b/. */
 function plantAnomaly(r: Rig, pushId: string): void {
   r.w.push.close();
   mkdirSync(join(pushDirOf(r.w.root, pushId), "b"), { recursive: true });
@@ -324,7 +331,7 @@ pdescribe("a gateway between the caller and the device", () => {
   test("an answer altered on its way back is refused as unauthenticated: nothing is acted on", async () => {
     const r = rig({ "site/keep.txt": "k" });
     const before = r.w.tree();
-    r.through.alter = (op, sc) => (op === "plan" ? { ...sc, sealed: String(sc.sealed).replace(/.$/, (c) => (c === "A" ? "B" : "A")) } : sc);
+    r.through.alter = (op, sc) => (op === "plan" ? { ...sc, sealed: flipMiddleByte(String(sc.sealed)) } : sc);
     const e = await pushToDevice(r.deps, { src: r.src({ "a.txt": "A\n" }), dest: "site" }).then(() => undefined, (x: unknown) => x as PushError);
     expect(e?.code).toBe("unauthenticated");
     expect(r.w.tree()).toEqual(before);
