@@ -195,7 +195,7 @@ A push that stops part way can leave its original files in `<root>/.prime-push/p
 
 What you see:
 
-- A new `hello` to a blocked root answers `busy` with `unfinished-push`. The answer names the push id and the backups path. It is final: the CLI does not retry.
+- A new `hello` to a blocked root is answered `refused` with `unfinished-push` (no retry-after). The answer names the push id and the backups path. It is final: the CLI does not retry.
 - `prime devices push` lists unfinished pushes and their backups path, so you can find them.
 
 What to do:
@@ -203,6 +203,8 @@ What to do:
 1. Check the files in `b/` against the journal (see [Recover backups by hand](#recover-backups-by-hand)).
 2. Clear the push with `prime devices push <device> --abort <pushId>`. For `anomaly` and `rolled-back-kept` this marks it `acknowledged` and **keeps `b/` and the journal**. Running it again is harmless and says `acknowledged` again.
 3. Push again. The root is free once the push is acknowledged or has no unfinished phase.
+
+If the anomaly has no `state.json` (the device quarantined it), `--abort` cannot clear it over the wire. Then, on the device, after copying anything you need out of `b/`, remove `<root>/.prime-push/push/<pushId>/` and `<root>/.prime-push/push/<pushId>.journal` by hand.
 
 Acknowledged backups are kept for **7 days** and then removed by the device's prune. Copy anything you need out of `b/` before then.
 
@@ -355,6 +357,7 @@ Documents are sealed to the device's push key. Answers are sealed to a per-push 
 | `key-mismatch` | The pinned reply key differs from the one you expected. | Check `prime devices callers --space <name>` on the host. To re-pin: `prime devices callers --device <id> --forget`. Nothing was saved. |
 | `unauthenticated` | An answer could not be verified. | Nothing was acted on, unless the message says it was applied. Check the device's root before you push again, or `--resume`. |
 | `outside-root` | `<dest>` is an absolute path outside the root. | Use a relative `<dest>`. |
+| `invalid-path` (folder names) | A folder whose name is stored in NFD (common on macOS) makes the entries under it `invalid`. Rename the folder to NFC. Names that collide once case is folded (for example `ß` and `ss`) are refused on Mac targets, for device and fleet push. |
 | `invalid-path` | The path is reserved (`.prime-push`), links out of the root, or two names differ only by case on a case-folding file system. | Rename the source path. |
 | `type-conflict` | A file would replace a directory, or the reverse. | Remove the conflicting path, or use `--force`. |
 | `limits` | A mass delete without `--force`; a file too large to hash; too many files for one plan; or an answer too large. | Use a narrower `<dest>`, or `--force` if the delete is intended. |
@@ -369,7 +372,7 @@ Documents are sealed to the device's push key. Answers are sealed to a per-push 
 | `host-write-anomaly` | The root changed under the apply. Backups are kept. | See [Unfinished pushes](#unfinished-pushes-and-anomaly), then [Recover backups by hand](#recover-backups-by-hand). |
 | `unpinned-device` | The device's reply key is not pinned yet, so the push refuses before uploading anything. | On the device's host: `prime devices callers --space <name>` for the key id. Then run the push with `--expect-key <keyId>`. |
 | `not-owner` | `--abort` or `--resume` for a push that another caller key made. | Use the key that started the push. |
-| `unfinished-push` | An earlier push on this root is `anomaly` or unfinished, so the root is blocked. | Check its backups, run `prime devices push <device> --abort <pushId>`, then push again. |
+| `unfinished-push` | An earlier push on this root is `anomaly` or unfinished, so the root is blocked (answered `refused`, not `busy`). | Check its backups, run `prime devices push <device> --abort <pushId>`, then push again. |
 | `interrupted` | The device restarted during an apply, and it was rolled back. | Run again. |
 | `timeout` | The device did not answer in time. | Run again; it resumes where it stopped. |
 | `rate-limited` | The gateway kept limiting for 10 minutes. | Run later, with `--resume`. |
