@@ -306,11 +306,38 @@ pdescribe("hello", () => {
     expect(busy.status).toBe("refused");
     expect(busy.code).toBe("busy");
     expect(busy.body!.retryAfterMs).toBe(5000);
-    now += 11 * 60_000;
+    // an open push that is idle says how long the device holds the root for it
+    expect(busy.body!.takeoverInMs).toBe(10 * 60_000);
+    now += 4 * 60_000;
+    expect((await b.call("hello")).body!.takeoverInMs).toBe(6 * 60_000);
+    now += 7 * 60_000;
     expect((await b.hello()).status).toBe("ready");
     // a is gone: its directory was purged
     expect(existsSync(pushDirOf(w.root, a.pushId))).toBe(false);
     expect((await a.call("status")).code).toBe("unknown-push");
+  });
+
+  test("a put that takes over five seconds from receipt to reply is logged with its time and no path or name; a quick one is not", async () => {
+    let step = 0;
+    let t = Date.now();
+    const w = world({ now: () => (t += step) });
+    const c = w.client();
+    await c.hello();
+    const objName = "c-" + "a".repeat(64);
+    step = 100;
+    expect((await c.call("put", { name: objName, offset: 0, total: 3, data: "AAAA" })).status).toBe("ok");
+    expect(w.logs.filter((l) => /a put took/.test(l))).toEqual([]);
+    step = 6000;
+    expect((await c.call("put", { name: "c-" + "b".repeat(64), offset: 0, total: 3, data: "AAAA" })).status).toBe("ok");
+    const slow = w.logs.filter((l) => /a put took/.test(l));
+    expect(slow.length).toBe(1);
+    expect(slow[0]).toMatch(/a put took \d{4,} ms from receipt to reply/);
+    expect(slow[0]).not.toContain("b".repeat(10));
+    expect(slow[0]).not.toContain(w.dir);
+    // other ops are not logged this way
+    step = 6000;
+    await c.call("status");
+    expect(w.logs.filter((l) => /a put took/.test(l)).length).toBe(1);
   });
 
   test("a hello again for the same push is the same answer", async () => {

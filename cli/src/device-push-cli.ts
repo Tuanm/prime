@@ -150,7 +150,7 @@ export function renderDeviceResult(r: DevicePushResult): string {
   } else {
     lines.push(green("pushed") + ` to ${bold(where)}   ${dim("(push " + short(r.pushId) + ")")}`);
     lines.push("  " + counts);
-    lines.push(dim(`  ${mib(r.bytes.changedPlain)} of changes, ${mib(r.bytes.sent)} sent, ${r.objects.total} objects (${r.objects.resumed} resumed), ${(r.durationMs / 1000).toFixed(1)} s`));
+    lines.push(dim(`  ${mib(r.bytes.changedPlain)} of changes, ${mib(r.bytes.sent)} sent, ${r.objects.total} objects (${r.objects.resumed} resumed), ${(r.durationMs / 1000).toFixed(1)} s` + (r.timing.puts > 0 ? `, ${r.timing.mibPerMin.toFixed(1)} MiB/min, slowest put ${r.timing.slowestPutMs} ms` + (r.timing.failedAttempts > 0 ? `, ${r.timing.failedAttempts} failed attempts (slowest ${r.timing.slowestFailureMs} ms)` : "") : "")));
   }
   if (r.skipped.length > 0) {
     lines.push(dim("  left out:"));

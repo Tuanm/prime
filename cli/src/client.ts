@@ -7,6 +7,7 @@
 import {
   AuthError,
   CliError,
+  NetworkError,
   McpError,
   OfflineError,
   TimeoutError,
@@ -384,7 +385,14 @@ export class GatewayClient {
       this.lastMs = Math.round(performance.now() - started);
 
       if (response.status === 204) return { result: undefined, nonce: undefined, member: undefined }; // notification acknowledged
-      const text = await response.text();
+      let text: string;
+      try {
+        text = await response.text();
+      } catch (err) {
+        // The connection dropped while the answer was coming: a transport failure like any other, not a raw error.
+        this.lastMs = Math.round(performance.now() - started);
+        throw this.transportError(err, timeoutMs);
+      }
 
       if (!response.ok) {
         if (response.status === 429 && opts.rateLimit === "throw") {
@@ -623,7 +631,7 @@ export class GatewayClient {
       );
     }
     const where = this.isLocal ? `the space's MCP server at ${this.target.localUrl}` : `the gateway at ${this.target.gateway}`;
-    return new CliError(
+    return new NetworkError(
       `cannot reach ${where}: ${message}`,
       this.isLocal
         ? "Check that the space is running ('prime spaces list') and retry."

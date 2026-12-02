@@ -66,6 +66,8 @@ const FREE_MARGIN = 1024 * 1024 * 1024;
 const TAKEOVER_IDLE_MS = 10 * 60_000;
 const CLOCK_SKEW_MS = 10 * 60_000;
 const STATE_FLUSH_MS = 2000;
+/** A put that took longer than this from its receipt to its reply is logged (the time only: no path, no name). */
+const SLOW_PUT_MS = 5000;
 
 // JSON-RPC codes of the clear refusals (gates 1 to 5). `-32001` is the one every caller refusal uses.
 export const RPC_NOT_A_CALLER = -32001;
@@ -801,6 +803,7 @@ export class DevicePush {
     // 5. The arguments.
     const args = parseArgs(request);
     if (!args) return rpcError(request, RPC_INVALID_ARGS, `invalid arguments for ${DEVICE_PUSH_TOOL}`, { code: "bad-args" });
+    const received = this.now();
     try {
       return await this.dispatch(call as DevicePushCall & { keyId: string; nonce: string }, args);
     } catch (err) {
@@ -811,6 +814,9 @@ export class DevicePush {
       } catch {
         return rpcError(request, RPC_INTERNAL, "internal error", { code: "internal" });
       }
+    } finally {
+      const took = this.now() - received;
+      if (args.op === "put" && took > SLOW_PUT_MS) this.o.log(`push: a put took ${took} ms from receipt to reply`);
     }
   }
 
@@ -959,7 +965,9 @@ export class DevicePush {
         this.sessions.delete(id);
         continue;
       }
-      return this.sealed(call, args, { status: "refused", code: "busy", retryAfterMs: 5000 });
+      // An open or planned push that is idle is released by the next hello after ten minutes of silence; the caller is told how long that is.
+      const takeoverInMs = (eff.phase === "open" || eff.phase === "planned") && !eff.journal && !other.job ? Math.max(0, TAKEOVER_IDLE_MS - idle) : undefined;
+      return this.sealed(call, args, { status: "refused", code: "busy", retryAfterMs: 5000, ...(takeoverInMs !== undefined ? { takeoverInMs } : {}) });
     }
     const now = this.now();
     const state: PushState = { v: 1, pushId: args.pushId, keyId: call.keyId, epk: args.epk, pushKeyId: key.keyId, phase: "open", budget: BUDGET_BASE, objects: {}, lastAt: now, createdAt: now };

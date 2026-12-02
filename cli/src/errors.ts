@@ -82,6 +82,14 @@ export class CliError extends Error {
   }
 }
 
+/** The request did not get an answer because the connection failed (reset, closed, refused, DNS): the call may or may not have reached the other end. */
+export class NetworkError extends CliError {
+  constructor(message: string, hint?: string) {
+    super(message, hint);
+    this.name = "NetworkError";
+  }
+}
+
 export function exitCodeOf(err: unknown): number {
   if (err && typeof err === "object" && "exitCode" in err) {
     const code = (err as { exitCode?: unknown }).exitCode;

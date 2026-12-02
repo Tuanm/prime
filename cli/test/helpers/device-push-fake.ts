@@ -76,6 +76,8 @@ export class FakeDevice {
   runningPolls: number;
   /** The first `n` hellos answer `busy` (another push holds the root). */
   busyHellos = 0;
+  /** With a busy hello: the time the device says is left before it frees the root of an idle push. */
+  busyTakeoverInMs: number | undefined = undefined;
   /** Change the body of the hello answer (a device that lies). */
   tweakHello: ((body: Record<string, unknown>) => Record<string, unknown>) | undefined;
   /** The first apply finds one object missing (the caller must send it again). */
@@ -165,7 +167,7 @@ export class FakeDevice {
         } else if (this.busyHellos > 0) {
           this.busyHellos--;
           this.pushes.delete(pushId);
-          body = { status: "refused", code: "busy", retryAfterMs: 5000 };
+          body = { status: "refused", code: "busy", retryAfterMs: 5000, ...(this.busyTakeoverInMs !== undefined ? { takeoverInMs: this.busyTakeoverInMs } : {}) };
         } else
         body = { status: "ready", code: null, deviceId: DEVICE, pushKey: this.pushKey, keyId: this.keyId, root: ROOT, caps: ["push-dev1"], limits: { files: LIMITS.entries, bytes: LIMITS.bytes, fileBytes: LIMITS.fileBytes, putBytes: 655_360 }, free: 10 ** 12, unfinished: this.unfinished };
         if (this.tweakHello && body.status === "ready") body = this.tweakHello(body) as typeof body;
@@ -396,7 +398,7 @@ export interface Meddle {
   /** Make the call fail (the transport, the gateway, a clear refusal). */
   fail?: (op: string, args: Record<string, unknown>, n: number) => Error | undefined;
   /** Change what the device answered (the gateway's hand), before the caller sees it. */
-  answer?: (op: string, result: DeviceCallResult) => DeviceCallResult;
+  answer?: (op: string, result: DeviceCallResult, args: Record<string, unknown>) => DeviceCallResult;
 }
 
 export class FakeCaller implements DevicePushCaller {
@@ -429,7 +431,7 @@ export class FakeCaller implements DevicePushCaller {
         if ((err as { message?: string }).message === "not-a-caller") throw new McpError(-32001, "not-a-caller", { reason: "invalid" });
         throw err;
       }
-      return this.meddle.answer ? this.meddle.answer(op, out) : out;
+      return this.meddle.answer ? this.meddle.answer(op, out, args) : out;
     } finally {
       this.inflight--;
     }

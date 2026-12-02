@@ -23,8 +23,8 @@ import {
 import { ClientDeviceCaller, deviceTargetProblem, openDevicePushDeps, renderAbort, renderDeviceResult, requirePinnedDevice, resumeHintOf } from "../src/device-push-cli.ts";
 import { checkDeviceKey, expectDeviceKey, expectedDeviceKey } from "../src/device-pins.ts";
 import { UsageError } from "../src/errors.ts";
-import { DeviceReplyError, RateLimitedError } from "../src/client.ts";
-import { McpError, OfflineError, TimeoutError } from "../src/errors.ts";
+import { DeviceReplyError, GatewayClient as RealGatewayClient, RateLimitedError } from "../src/client.ts";
+import { McpError, NetworkError, OfflineError, TimeoutError } from "../src/errors.ts";
 import type { GatewayClient } from "../src/client.ts";
 import { DEVICE_PUSH_TOOL_DEF, DEVICE_RUNNER, PUSH_TOOL, PushTool } from "../src/fleet-push-tool.ts";
 import { AggregateServer, devicePushSetup, makeDevicePushOpen } from "../src/serve.ts";
@@ -639,17 +639,47 @@ describe("what the device and the transport can say", () => {
     }
   });
 
-  test("a device that is busy is waited for, up to two minutes, and then it is busy", async () => {
+  test("a device that is busy is waited for, up to two minutes (not a count of tries), and then it is busy", async () => {
     const c = setup();
     c.device.busyHellos = 2;
     const r = await run(c, dir(c), "");
     expect(r.status).toBe("applied");
     expect(c.clock.slept.filter((s) => s === 5000).length).toBe(2);
+    // a root held by a push that was left: 5-second answers are waited for until the two minutes are spent, which is more than 5 of them
     const d = setup();
     d.device.busyHellos = 100;
+    const waits: string[] = [];
+    d.deps.onProgress = (p) => waits.push(p.message);
     const e = await fails(run(d, dir(d), ""));
     expect(e.code).toBe("busy");
-    expect(d.clock.slept.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(2 * 60_000);
+    const slept = d.clock.slept.reduce((a, b) => a + b, 0);
+    expect(slept).toBeLessThanOrEqual(2 * 60_000);
+    expect(slept).toBeGreaterThanOrEqual(2 * 60_000 - 5000);
+    expect(d.clock.slept.length).toBeGreaterThan(5);
+    expect(waits.filter((m) => /busy with another push, waiting/.test(m)).length).toBe(d.clock.slept.length);
+  });
+
+  test("a busy that says an idle push holds the root tells when the device frees it", async () => {
+    const d = setup();
+    d.device.busyHellos = 100;
+    d.device.busyTakeoverInMs = 7 * 60_000 - 1000;
+    const e = await fails(run(d, dir(d), ""));
+    expect(e.code).toBe("busy");
+    expect(e.hint).toMatch(/idle/);
+    expect(e.hint).toMatch(/in about 7 min/);
+    // with nothing said of the holder, the old wording
+    const f = setup();
+    f.device.busyHellos = 100;
+    expect((await fails(run(f, dir(f), ""))).hint).toBe("Try again in about 5 seconds.");
+  });
+
+  test("a clear -32004 busy is waited for as long as the two minutes allow, not for 5 tries", async () => {
+    const c = setup();
+    c.caller.meddle.fail = (op) => (op === "hello" ? new McpError(-32004, "busy", { code: "busy", retryAfterMs: 5000 }) : undefined);
+    const e = await fails(run(c, dir(c), ""));
+    expect(e.code).toBe("busy");
+    expect(c.clock.slept.length).toBeGreaterThan(5);
+    expect(c.clock.slept.reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(2 * 60_000 - 5000);
   });
 
   test("a clear -32004 from the device's own gate is waited for as well", async () => {
@@ -658,6 +688,257 @@ describe("what the device and the transport can say", () => {
     c.caller.meddle.fail = () => (++n === 1 ? new McpError(-32004, "busy", { code: "busy", retryAfterMs: 2000 }) : undefined);
     expect((await run(c, dir(c), "")).status).toBe("applied");
     expect(c.clock.slept).toContain(2000);
+  });
+
+  test("a connection that is reset on one put is tried again, and the push ends applied with every object sent once", async () => {
+    const c = setup();
+    const files: Record<string, Buffer> = {};
+    for (let i = 0; i < 6; i++) files[`f${i}.bin`] = randomBytes(300_000);
+    let puts = 0;
+    c.caller.meddle.fail = (op) => (op === "put" && ++puts === 3 ? new NetworkError("cannot reach the gateway at https://gw.acme.test: read ECONNRESET") : undefined);
+    const r = await run(c, c.src("reset", files), "");
+    expect(r.status).toBe("applied");
+    expect(r.objects.sent).toBe(r.objects.total);
+    expect(Object.keys(files).every((n) => c.device.files.get(n)!.equals(files[n]!))).toBe(true);
+    expect(c.clock.slept).toContain(2000);
+    expect(resumeFiles(c)).toEqual([]);
+  });
+
+  test("a connection that fails on hello, plan, status or apply is tried again too (every call is idempotent on the device)", async () => {
+    for (const bad of ["hello", "plan", "apply"]) {
+      const c = setup({ runningPolls: 1 });
+      let n = 0;
+      c.caller.meddle.fail = (op) => (op === bad && ++n === 1 ? new NetworkError("cannot reach the gateway: fetch failed") : undefined);
+      const r = await run(c, c.src(`n-${bad}`, { "a.txt": "A\n" }), "");
+      expect(r.status).toBe("applied");
+      expect(c.device.applies).toBe(1);
+    }
+    const s = setup({ runningPolls: 2 });
+    let polls = 0;
+    s.caller.meddle.fail = (op) => (op === "status" && ++polls === 1 ? new NetworkError("cannot reach the gateway: socket closed") : undefined);
+    expect((await run(s, s.src("n-status", { "a.txt": "A\n" }), "")).status).toBe("applied");
+  });
+
+  test("a link that drops half of the attempts: the push completes, nothing is aborted, a retried slice is counted once, and the failures are shown", async () => {
+    const c = setup({}, { concurrency: 2 });
+    const files: Record<string, Buffer> = {};
+    for (let i = 0; i < 12; i++) files[`d${i}.bin`] = randomBytes(300_000);
+    // a fixed sequence of drops (about one attempt in two), the same on every run
+    let seed = 12345;
+    const drop = (): boolean => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) >> 16) % 2 === 0;
+    let failed = 0;
+    c.caller.meddle.fail = (op) => {
+      if ((op === "put" || op === "status") && drop()) {
+        failed++;
+        return new NetworkError("cannot reach the gateway: ECONNRESET");
+      }
+      return undefined;
+    };
+    const lines: string[] = [];
+    c.deps.onProgress = (p) => lines.push(p.message);
+    const r = await run(c, c.src("lossy", files), "");
+    expect(r.status).toBe("applied");
+    expect(failed).toBeGreaterThan(5);
+    expect(c.caller.calls.map((x) => x.op)).not.toContain("abort");
+    expect(Object.keys(files).every((n) => c.device.files.get(n)!.equals(files[n]!))).toBe(true);
+    // every byte of every object was counted once: the sum of the objects, not of the attempts
+    const objects = new Map<string, number>();
+    for (const x of c.caller.calls) if (x.op === "put") objects.set(String(x.args.name), Number(x.args.total));
+    expect(r.bytes.sent).toBe([...objects.values()].reduce((n, t) => n + t, 0));
+    expect(putsOf(c)).toBeGreaterThan(objects.size);
+    expect(r.timing.failedAttempts).toBeGreaterThan(0);
+    expect(lines.filter((l) => /failed attempts \(slowest \d+ ms\)/.test(l)).length).toBeGreaterThan(0);
+    expect(renderDeviceResult(r)).toMatch(/failed attempts/);
+  });
+
+  test("resets in a row do not use the tries up: the retries go on for ten minutes without an answer, counting only attempts that made no progress", async () => {
+    const c = setup();
+    const files: Record<string, Buffer> = {};
+    for (let i = 0; i < 3; i++) files[`r${i}.bin`] = randomBytes(300_000);
+    // 40 resets in a row on one put (more than any count of tries), then it goes through
+    let n = 0;
+    c.caller.meddle.fail = (op) => (op === "put" && n < 40 && ++n > 0 ? new NetworkError("cannot reach the gateway: ECONNRESET") : undefined);
+    const r = await run(c, c.src("runs", files), "");
+    expect(r.status).toBe("applied");
+    expect(n).toBe(40);
+    // the back-off is 2 s, 4 s, 6 s, then 8 s
+    expect(c.clock.slept.slice(0, 5)).toEqual([2000, 4000, 6000, 8000, 8000]);
+    // a run that lasts past ten minutes with no call answered is given up
+    const d = setup();
+    d.caller.meddle.fail = (op) => (op === "put" ? new NetworkError("cannot reach the gateway: ECONNRESET") : undefined);
+    const e = await fails(run(d, d.src("gone", files), ""));
+    expect(e.code).toBe("network");
+    const waited = d.clock.slept.reduce((a, b) => a + b, 0);
+    expect(waited).toBeGreaterThanOrEqual(10 * 60_000);
+    expect(waited).toBeLessThan(10 * 60_000 + 20_000);
+  });
+
+  test("a connection that never comes back ends as network; the device is NOT told to let the push go, and --resume keeps the id and what was sent", async () => {
+    const c = setup();
+    const files: Record<string, Buffer> = {};
+    for (let i = 0; i < 6; i++) files[`f${i}.bin`] = randomBytes(300_000);
+    let puts = 0;
+    let down = false;
+    let healed = false;
+    c.caller.meddle.fail = (op) => {
+      if (op === "put" && !healed && ++puts > 3) down = true;
+      return down && op === "put" ? new NetworkError("cannot reach the gateway: ECONNRESET") : undefined;
+    };
+    const e = await fails(run(c, c.src("down", files), ""));
+    expect(e.code).toBe("network");
+    expect(e.pushId).toBeDefined();
+    // the push is still on the device, planned, with its objects: it was not aborted
+    expect(c.caller.calls.map((x) => x.op)).not.toContain("abort");
+    expect(c.device.pushes.get(e.pushId!)!.phase).toBe("planned");
+    expect(resumeFiles(c)).toEqual([e.pushId + ".json"]);
+    down = false;
+    healed = true;
+    const r = await pushToDevice(c.deps, { src: "", dest: "", resume: e.pushId! });
+    expect(r.status).toBe("applied");
+    expect(r.pushId).toBe(e.pushId!);
+    expect(r.objects.resumed).toBeGreaterThanOrEqual(1);
+    expect(c.device.pushes.size).toBe(1);
+    expect(Object.keys(files).every((n) => c.device.files.get(n)!.equals(files[n]!))).toBe(true);
+  });
+
+  test("the client says a failed connection is a NetworkError, before the answer and in the middle of it", async () => {
+    const real = globalThis.fetch;
+    try {
+      const target = { deviceId: "acme", gateway: "https://gw.acme.test", deviceToken: "tok", timeoutMs: 5000 };
+      globalThis.fetch = (async () => {
+        throw new Error("read ECONNRESET");
+      }) as unknown as typeof fetch;
+      const err1 = await new RealGatewayClient(target).callTool("bash", {}, { handshake: "never" }).catch((e: unknown) => e);
+      expect(err1).toBeInstanceOf(NetworkError);
+      expect((err1 as Error).message).toMatch(/ECONNRESET/);
+      globalThis.fetch = (async () => {
+        const res = new Response("{}", { status: 200 });
+        (res as { text: () => Promise<string> }).text = async () => {
+          throw new Error("socket closed");
+        };
+        return res;
+      }) as unknown as typeof fetch;
+      const err2 = await new RealGatewayClient(target).callTool("bash", {}, { handshake: "never" }).catch((e: unknown) => e);
+      expect(err2).toBeInstanceOf(NetworkError);
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+
+  test("the progress line and the result carry the upload rate and the slowest put, measured per call", async () => {
+    const c = setup({}, { concurrency: 1 });
+    const files: Record<string, Buffer> = {};
+    for (let i = 0; i < 4; i++) files[`t${i}.bin`] = randomBytes(600_000);
+    // every put takes 2 s, the third one 31 s, on the clock the caller reads
+    let puts = 0;
+    c.caller.meddle.answer = (op, out) => {
+      if (op === "put") c.clock.now += ++puts === 3 ? 31_000 : 2000;
+      return out;
+    };
+    const lines: string[] = [];
+    c.deps.onProgress = (p) => lines.push(p.message);
+    const r = await run(c, c.src("timing", files), "");
+    expect(r.status).toBe("applied");
+    expect(r.timing.puts).toBe(putsOf(c));
+    expect(r.timing.slowestPutMs).toBe(31_000);
+    expect(r.timing.mibPerMin).toBeGreaterThan(0);
+    const last = lines.filter((l) => /^sent \d+ objects/.test(l)).pop()!;
+    expect(last).toMatch(/^sent \d+ objects, \d+\.\d MiB\/min, slowest put 31000 ms$/);
+    // the same shape in JSON and in the text a person reads
+    expect(JSON.parse(JSON.stringify(r)).timing).toEqual(r.timing);
+    expect(renderDeviceResult(r)).toMatch(/MiB\/min, slowest put 31000 ms/);
+    // nothing was put: no rate to show
+    const again = await run(c, c.src("timing", files), "");
+    expect(again.timing).toEqual({ puts: 0, slowestPutMs: 0, mibPerMin: 0, slicesReduced: 0, failedAttempts: 0, slowestFailureMs: 0 });
+  });
+
+  /** A link that carries `bps` bytes a second: a put takes its bytes' share of that, on the clock the caller reads. Records the size and the start of every put, and what is in the air. */
+  const slowLink = (c: CallerWorld, bps: number) => {
+    const seen = { sizes: [] as number[], starts: [] as number[], maxBytes: 0, maxPuts: 0 };
+    let bytes = 0;
+    let puts = 0;
+    const call = c.caller.call.bind(c.caller);
+    c.caller.call = async (args) => {
+      if (args.op !== "put") return call(args);
+      const n = Buffer.from(String(args.data), "base64url").length;
+      seen.sizes.push(n);
+      seen.starts.push(c.clock.now);
+      bytes += n;
+      puts++;
+      seen.maxBytes = Math.max(seen.maxBytes, bytes);
+      seen.maxPuts = Math.max(seen.maxPuts, puts);
+      try {
+        return await call(args);
+      } finally {
+        bytes -= n;
+        puts--;
+      }
+    };
+    c.caller.meddle.answer = (op, out, args) => {
+      if (op === "put") c.clock.now += Math.round((Buffer.from(String(args.data), "base64url").length / bps) * 1000);
+      return out;
+    };
+    return seen;
+  };
+  const bigFiles = (n: number): Record<string, Buffer> => Object.fromEntries([...Array(n).keys()].map((i) => [`s${i}.bin`, randomBytes(900_000)]));
+
+  test("on a slow link the slice follows the goodput (what the link carries in 2 s, 128 KiB at least), and the push still ends applied", async () => {
+    const c = setup({}, { concurrency: 1 });
+    const files = bigFiles(4);
+    const seen = slowLink(c, 70_000);
+    const notes: string[] = [];
+    c.deps.note = (t) => notes.push(t);
+    const r = await run(c, c.src("slow", files), "");
+    expect(r.status).toBe("applied");
+    expect(Object.keys(files).every((n) => c.device.files.get(n)!.equals(files[n]!))).toBe(true);
+    expect(r.timing.slicesReduced).toBeGreaterThan(0);
+    // the first slice is a whole one, then it settles between 128 and 256 KiB (a link of 70 KB/s carries 140 KB in 2 s); the last slice of an object may be shorter
+    expect(seen.sizes[0]).toBe(655_360);
+    const after = seen.sizes.slice(1);
+    expect(Math.max(...after)).toBeLessThanOrEqual(262_144);
+    expect(after.filter((n) => n >= 131_072 && n <= 262_144).length).toBeGreaterThan(after.length / 2);
+    expect(notes.filter((n) => /looks slow/.test(n)).length).toBe(1);
+  });
+
+  test("on a slow link no more than 2 puts and 512 KiB (one slice at least) are in the air, and the calls stay under 27 a minute", async () => {
+    const c = setup({}, { concurrency: 4 });
+    c.caller.delayMs = 40;
+    const seen = slowLink(c, 70_000);
+    const r = await run(c, c.src("slow2", bigFiles(10)), "");
+    expect(r.status).toBe("applied");
+    expect(seen.maxPuts).toBeLessThanOrEqual(2);
+    expect(seen.maxBytes).toBeLessThanOrEqual(655_360);
+    // in any minute of the clock the caller reads, once the slow link was seen (the first puts, in the air before the first answer, are not held back)
+    const paced = seen.starts.slice(2);
+    const worst = Math.max(...paced.map((t) => paced.filter((u) => u >= t && u < t + 60_000).length));
+    expect(seen.starts.length).toBeGreaterThan(27);
+    expect(worst).toBeLessThanOrEqual(27);
+  });
+
+  test("a slice that is slower than the link was is not a reason to go under 128 KiB, and a device that takes less is believed", async () => {
+    const c = setup({}, { concurrency: 1 });
+    const seen = slowLink(c, 5_000);
+    const r = await run(c, c.src("crawl", bigFiles(1)), "");
+    expect(r.status).toBe("applied");
+    expect(Math.max(...seen.sizes.slice(1))).toBeLessThanOrEqual(131_072);
+    expect(seen.sizes.slice(1, -1).every((n) => n === 131_072)).toBe(true);
+  });
+
+  test("on a fast link the slice stays at 640 KiB, no more than the device takes, and more than two objects are in flight", async () => {
+    const c = setup();
+    const files: Record<string, Buffer> = {};
+    for (let i = 0; i < 8; i++) files[`q${i}.bin`] = randomBytes(900_000);
+    const sizes: number[] = [];
+    c.caller.meddle.fail = (op, args) => {
+      if (op === "put") sizes.push(Buffer.from(String(args.data), "base64url").length);
+      return undefined;
+    };
+    const r = await run(c, c.src("fast", files), "");
+    expect(r.status).toBe("applied");
+    expect(r.timing.slicesReduced).toBe(0);
+    expect(Math.max(...sizes)).toBe(655_360);
+    expect(c.caller.maxInflight).toBeGreaterThanOrEqual(3);
+    expect(c.caller.maxInflight).toBeLessThanOrEqual(4);
   });
 
   test("a device that is offline is tried a few times, then offline, and the push can be resumed", async () => {
@@ -912,7 +1193,7 @@ describe("the result", () => {
     const c = setup({ files: { "site/old.txt": "o\n", "site/node_modules/y.js": "y\n" } });
     const dir = c.src("fmt", { "a.txt": "A\n", ".env": "S=1\n", "node_modules/x.js": "x\n" });
     const r = await run(c, dir, "site", { delete: true, exclude: ["node_modules/"] });
-    expect(Object.keys(r).sort()).toEqual(["bytes", "dest", "device", "dryRun", "durationMs", "files", "kept", "notes", "objects", "ok", "pushId", "skipped", "status", "unfinished", "verified"]);
+    expect(Object.keys(r).sort()).toEqual(["bytes", "dest", "device", "dryRun", "durationMs", "files", "kept", "notes", "objects", "ok", "pushId", "skipped", "status", "timing", "unfinished", "verified"]);
     expect(r.skipped.map((s) => s.reason).join(" ")).toMatch(/secret/);
     expect(r.kept).toEqual({ protected: 1, secret: 0, tooLarge: 0 });
     const text = renderDeviceResult(r);
