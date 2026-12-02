@@ -112,3 +112,17 @@ export function registerProofHolds(fleet: string, invitePub: string, ts: number,
   if (!B64URL_32.test(invitePub) || fromB64url(proof, 64) === null) return Promise.resolve(false);
   return verifyBytes(registerProofBytes(fleet, invitePub, ts), proof, invitePub);
 }
+
+// ---- the revocation of a device ----------------------------------------------------------------------
+
+/**
+ * What the owner key signs to have a device of its fleet revoked at the gateway (its token stops working): `["prime-revoke-device-v1", fleet,
+ * deviceId, ts]`. A fleet whose roster the owner key signs takes a revocation only on it: the owner device's token alone is not enough.
+ */
+export const revokeDeviceBytes = (fleet: string, deviceId: string, ts: number): Uint8Array => formBytes(["prime-revoke-device-v1", fleet, deviceId, ts]);
+
+/** Whether `sig` is the signature of the owner key `ownerPub` over the revocation of this device from this fleet at this time. */
+export function revokeDeviceHolds(fleet: string, deviceId: string, ts: number, sig: string, ownerPub: string): Promise<boolean> {
+  if (!B64URL_32.test(ownerPub) || fromB64url(sig, 64) === null) return Promise.resolve(false);
+  return verifyBytes(revokeDeviceBytes(fleet, deviceId, ts), sig, ownerPub);
+}

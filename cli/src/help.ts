@@ -564,11 +564,12 @@ USAGE
   prime fleets witness set|status|clear <fleet-id> --space <name> [--witness <url>] [--check]   The witness that holds each member's newest checkpoint, outside the gateway
   prime fleets push <fleet-id> --clear <pushId> [--space <name>] [--discard]   On the host of a member that 'status' shows as held by a push: run its rollback again, or (--discard) drop only its journal and keep the backups
   prime fleets members <fleet-id>                Show the roster
-  prime fleets remove <fleet-id> --member <id> [--key-change]  Remove a member (or decline its request for a new key)
+  prime fleets remove <fleet-id> --member <id> [--key-change|--revoke]  Remove a member (or decline its request for a new key); --revoke also cuts its device off at the gateway
   prime fleets leave <fleet-id>                  Leave the fleet
   prime fleets revoke <fleet-id>                 Take back every open invite (an uninvite entry, or a held invite deleted)
   prime fleets set <fleet-id> --lease <time>      How long a place in the fleet lasts (30s to 180s; "default" for the gateway's)
-  prime fleets delete <fleet-id>                  Remove the fleet and everything in it
+  prime fleets delete <fleet-id> [--revoke-members]  Remove the fleet and everything in it; --revoke-members also cuts the members' devices off at the gateway
+  prime fleets revoke-device <fleet-id> <device-id>  Cut a device of the fleet (or of one deleted less than 7 days ago) off at the gateway: its token stops working
   prime fleets sync <fleet-id> --space <name>     One round: publish if primary; if replica, fetch and apply what is missing
   prime fleets sync ... --watch [--interval <s>]  Keep going, so the space stays in step on its own
   prime fleets sync ... --full                    Primary only: publish the whole tree now, so a member that cannot follow the chain of snapshots can catch up
@@ -813,7 +814,8 @@ export function usageLine(topic: string, sub?: string): string {
     if (sub === "invite") return "Usage: prime fleets invite <fleet-id> [--caller | --viewer | --role <member|viewer>] [--label <text>] [--ttl <time>] [--approve] [--wait | --no-wait] [--list]";
     if (sub === "join") return "Usage: prime fleets join --code - [--space <name>] [--label <label>] [--no-service] [--no-enrol] [--new-caller-key]      (the old kind of code: prime fleets join <fleet-id> --code <code>)";
     if (sub === "approve") return "Usage: prime fleets approve <fleet-id> --member <id> [--viewer | --role <member|viewer>] [--key <fingerprint>] [--signing-key <fingerprint>]";
-    if (sub === "remove") return "Usage: prime fleets remove <fleet-id> --member <id> [--key-change]";
+    if (sub === "remove") return "Usage: prime fleets remove <fleet-id> --member <id> [--key-change|--revoke]";
+    if (sub === "revoke-device") return "Usage: prime fleets revoke-device <fleet-id> <device-id> [--owner-key <file>]      (an anonymous device that was in this fleet and in no other; its owner key signs it where the roster is signed)";
     if (sub === "rotate-key") return "Usage: prime fleets rotate-key <fleet-id> --space <name>";
     if (sub === "push") return "Usage: prime fleets push <fleet-id> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--force] [--allow-secret <glob>]... [--resume <pushId>] [--abort <pushId>]      |  prime fleets push <fleet-id> --clear <pushId> [--space <name>] [--discard]      (--clear: what to do when 'prime fleets status' says a push holds the space; local to the member's host, and only an anomaly is cleared by hand: the other holds clear themselves)";
     if (sub === "witness") return "Usage: prime fleets witness <set|status|clear> <fleet-id> --space <name> [--witness <url> | --clear] [--check]";

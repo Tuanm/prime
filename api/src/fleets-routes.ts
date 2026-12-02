@@ -60,6 +60,7 @@ const ALLOWED_ACTIONS = new Set([
   "claim",
   "claims",
   "owner-device",
+  "revoke-device",
   "push-urls",
   "push-missing",
   "push-obj",
@@ -684,6 +685,11 @@ export interface FleetDeps {
   authorizeFleetToken?: (fleetId: string) => Promise<{ ok: true } | { ok: false; response: Response }>;
   /** whether a device holds a tunnel right now, as the registry sees it. */
   deviceOnline?: (deviceId: string, since?: number) => Promise<boolean>;
+  /**
+   * Revoke an anonymous device at the gateway (the registry forgets it, so its token stops working, and its tunnel is dropped), after the fleet
+   * has said its owner may. Refuses a device that is not anonymous, or that another fleet counts.
+   */
+  revokeAnonymous?: (deviceId: string, fleetId: string) => Promise<{ ok: true; already?: true; tunnelDropped: boolean } | { ok: false; status: number; error: string }>;
   /** whether the operator has paused this fleet, from the registry's copy. */
   fleetPaused?: (fleetId: string) => Promise<boolean>;
   /** when the operator's roll-call window of a paused fleet ends, from the registry's copy; 0 (or absent) for none. */
@@ -1109,7 +1115,42 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
     body = JSON.stringify({ leaseMs });
   }
 
+  // A device of the fleet is revoked at the gateway: the fleet says whether the caller may, the gateway cuts the device off.
+  if (action === "revoke-device" && method === "POST") {
+    const asked = parseRevocation(body);
+    if (asked === null) return Response.json({ error: "say the device: {deviceId, ts, sig}" }, { status: 400 });
+    const done = await revokeOne(deps, stub, headers, { admin: caller.admin, deviceId: caller.deviceId ?? "" }, asked);
+    if (!done.ok) return Response.json({ error: done.error, ...(done.signed ? { signed: true } : {}) }, { status: done.status });
+    return Response.json({ ok: true, revoked: asked.deviceId, ...(done.already ? { already: true } : {}), tunnelDropped: done.tunnelDropped });
+  }
+
   let response = await stub.fetch(target.toString(), { method, headers, body });
+
+  // A fleet that is deleted can take its devices with it: the owner names them (with the owner key's signature on each, where the roster was
+  // signed), and each is revoked as `revoke-device` does it, against what the fleet kept of itself. One that is refused is said, and the fleet
+  // is deleted all the same.
+  if (action === "delete" && response.ok && method === "POST") {
+    let list: unknown;
+    try {
+      list = (JSON.parse(body ?? "{}") as { revoke?: unknown } | null)?.revoke;
+    } catch {
+      list = undefined;
+    }
+    if (Array.isArray(list) && list.length > 0) {
+      const revoked: string[] = [];
+      const refused: Array<{ deviceId: string; error: string }> = [];
+      for (const raw of list.slice(0, 64)) {
+        const asked = parseRevocation(JSON.stringify(raw));
+        if (asked === null) continue;
+        const done = await revokeOne(deps, stub, headers, { admin: caller.admin, deviceId: caller.deviceId ?? "" }, asked);
+        if (done.ok) revoked.push(asked.deviceId);
+        // A device that runs the fleet is the owner's own: it is left alone, and not a refusal.
+        else if (!done.runs) refused.push({ deviceId: asked.deviceId, error: done.error });
+      }
+      const said = (await response.clone().json().catch(() => ({}))) as Record<string, unknown>;
+      response = Response.json({ ...said, revoked, ...(refused.length > 0 ? { refused } : {}) });
+    }
+  }
 
   // A member that asks to take its place is told that the lease is held. If the one holding it is not connected, the object is told
   // so: it stamps when the link was first found down, and takes the lease from the holder once that is past the grace, with the reason
@@ -1226,4 +1267,41 @@ async function withLeaseView(
     };
   }
   return Response.json({ ...(mine as object), lease }, { status: response.status });
+}
+
+/** What a revocation says: the device, and (for a fleet whose roster the owner key signs) the time and the owner key's signature. */
+function parseRevocation(text: string | undefined): { deviceId: string; ts?: number; sig?: string } | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text ?? "{}");
+  } catch {
+    return null;
+  }
+  const r = raw as { deviceId?: unknown; ts?: unknown; sig?: unknown } | null;
+  if (!r || typeof r.deviceId !== "string" || !/^[A-Za-z0-9._~:+=/-]{1,128}$/.test(r.deviceId)) return null;
+  return { deviceId: r.deviceId, ...(typeof r.ts === "number" ? { ts: r.ts } : {}), ...(typeof r.sig === "string" ? { sig: r.sig.slice(0, 200) } : {}) };
+}
+
+/** One revocation: the fleet says the caller may, the gateway revokes the device, the fleet writes it down. */
+async function revokeOne(
+  deps: FleetDeps,
+  stub: DurableObjectStub,
+  headers: Headers,
+  caller: { admin: boolean; deviceId: string },
+  asked: { deviceId: string; ts?: number; sig?: string },
+): Promise<{ ok: true; already?: true; tunnelDropped: boolean } | { ok: false; status: number; error: string; signed?: boolean; runs?: boolean }> {
+  if (!deps.revokeAnonymous) return { ok: false, status: 501, error: "this gateway does not revoke devices for a fleet's owner" };
+  const checked = await stub.fetch("https://fleet/revoke-device", { method: "POST", headers, body: JSON.stringify(asked) });
+  if (!checked.ok) {
+    const said = (await checked.json().catch(() => ({}))) as { error?: string; signed?: boolean; runs?: boolean };
+    return { ok: false, status: checked.status, error: said.error ?? "refused", ...(said.signed ? { signed: true } : {}), ...(said.runs ? { runs: true } : {}) };
+  }
+  const gone = await deps.revokeAnonymous(asked.deviceId, headers.get("x-prime-fleet") ?? "");
+  if (!gone.ok) return gone;
+  // Written down as who asked: the operator's own entry says so, an owner device's names it.
+  const noted = new Headers(headers);
+  noted.set("x-prime-caller", "admin");
+  if (!caller.admin) noted.set("x-prime-actor", "device:" + caller.deviceId);
+  await stub.fetch("https://fleet/revoked", { method: "POST", headers: noted, body: JSON.stringify({ deviceId: asked.deviceId }) }).catch(() => null);
+  return gone;
 }

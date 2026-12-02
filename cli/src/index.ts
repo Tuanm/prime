@@ -55,6 +55,7 @@ import {
   fleetsWitness,
   prepareFleetCredentials,
   fleetsRevoke,
+  fleetsRevokeDevice,
   fleetsSet,
   fleetsDelete,
   fleetsStatus,
@@ -414,6 +415,8 @@ async function main(argv: string[]): Promise<void> {
           return fleetsLeave(ctx);
         case "revoke":
           return fleetsRevoke(ctx);
+        case "revoke-device":
+          return fleetsRevokeDevice(ctx);
         case "status":
           return fleetsStatus(ctx);
         case "sync":
@@ -443,7 +446,7 @@ async function main(argv: string[]): Promise<void> {
         case "push":
           return fleetsPush(ctx);
         default:
-          throw new UsageError(`unknown fleets command "${sub}"`, "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|roster|witness|push|log|secrets|snapshots|status> [args]");
+          throw new UsageError(`unknown fleets command "${sub}"`, "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|revoke-device|rotate-key|set|roster|witness|push|log|secrets|snapshots|status> [args]");
       }
     case "vaults":
       return vaultsCommand(ctx);

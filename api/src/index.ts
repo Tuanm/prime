@@ -445,25 +445,57 @@ async function tokenMatches(env: Env, request: Request, url: URL, verifier: stri
  * enumerated, so the registry's list of fleets is walked.
  */
 async function fleetsWithMember(env: Env, deviceId: string): Promise<string[]> {
+  return (await fleetsWithMemberOrNull(env, deviceId)) ?? [];
+}
+
+/** The same, or null when the fleets could not all be asked (a decision that must not be made on a partial answer is not made). */
+async function fleetsWithMemberOrNull(env: Env, deviceId: string): Promise<string[] | null> {
   if (!env.FLEET) return [];
   try {
     const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
     const listed = await reg.fetch("https://registry/fleets");
-    if (!listed.ok) return [];
+    if (!listed.ok) return null;
     const ids = ((await listed.json()) as { fleets?: string[] }).fleets ?? [];
     const found: string[] = [];
     for (const id of ids) {
       const headers = new Headers({ "x-prime-caller": "admin", "x-prime-fleet": id });
       const stub = env.FLEET.get(env.FLEET.idFromName(id));
       const roster = await stub.fetch("https://fleet/members", { method: "GET", headers }).catch(() => null);
-      if (!roster || !roster.ok) continue;
+      if (!roster || !roster.ok) return null;
       const body = (await roster.json().catch(() => ({}))) as { members?: Array<{ deviceId?: string }> };
       if ((body.members ?? []).some((m) => m.deviceId === deviceId)) found.push(id);
     }
     return found;
   } catch {
-    return [];
+    return null;
   }
+}
+
+/**
+ * Revoke a fleet's anonymous device at the gateway, as the operator's delete of it does: it is taken out of the registry, so its token stops
+ * working at once, and its open tunnel is dropped. Only an anonymous device that no other fleet counts as a member is (the fleet's owner may not
+ * cut off a device that another fleet, or a person, relies on); a device the gateway no longer knows is already revoked.
+ */
+async function revokeAnonymousDevice(
+  env: Env,
+  deviceId: string,
+  fleetId: string,
+): Promise<{ ok: true; already?: true; tunnelDropped: boolean } | { ok: false; status: number; error: string }> {
+  const snap = await freshSnapshot(env);
+  if (!snap.map.has(deviceId)) return { ok: true, already: true, tunnelDropped: false };
+  if (!snap.anon.has(deviceId)) {
+    return { ok: false, status: 409, error: "that device is not an anonymous one: a fleet's owner revokes only the devices that joined it by an invite; the operator removes the others" };
+  }
+  const others = await fleetsWithMemberOrNull(env, deviceId);
+  if (others === null) return { ok: false, status: 503, error: "the gateway could not look at its other fleets: try again in a moment" };
+  const elsewhere = others.filter((f) => f !== fleetId);
+  if (elsewhere.length > 0) return { ok: false, status: 409, error: "that device is also a member of another fleet: only the operator revokes it" };
+  const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
+  const removed = await reg.fetch(new Request("https://registry/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ deviceId }) })).catch(() => null);
+  if (!removed || !removed.ok) return { ok: false, status: 503, error: "the registry did not take the revocation: try again" };
+  mapCache = null;
+  invalidateDisabledCache();
+  return { ok: true, tunnelDropped: await kickDeviceTunnel(env, deviceId) };
 }
 
 /** Take a switched-off device out of the running in every fleet it is in. */
@@ -1193,6 +1225,7 @@ export default {
           return { ok: false as const, response: (await limitAsk(env, "unknown-device", request)) ?? unauthorized() };
         },
         deviceOnline: (deviceId: string, since?: number) => deviceOnline(env, deviceId, since),
+        revokeAnonymous: (deviceId: string, fleetId: string) => revokeAnonymousDevice(env, deviceId, fleetId),
         fleetPaused: async (fleetId: string) => (await effectiveSnapshot(env)).paused.has(fleetId),
         fleetRollCall: async (fleetId: string) => (await effectiveSnapshot(env)).rollCall.get(fleetId) ?? 0,
         registryChanged: invalidateBlockedCache,

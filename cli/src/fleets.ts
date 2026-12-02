@@ -98,6 +98,7 @@ export function useAccessRunner(run: AccessRunner | undefined): void {
 
 import { readAllow, secretGateMode, writeAllow } from "./fleet-secrets.ts";
 import { leaseLines, readLeaseView } from "./fleet-lease-view.ts";
+import { signRevokeDevice } from "./fleet-invite.ts";
 
 const FLEET_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
@@ -1360,14 +1361,76 @@ export async function fleetsRemove(ctx: Ctx): Promise<void> {
   const t = target(ctx, spaceArg(ctx));
   // `--key-change` declines a member's request for another key and keeps the member.
   const keyChange = bool(ctx.parsed, "key-change");
+  const revoke = bool(ctx.parsed, "revoke");
+  if (revoke && keyChange) throw new UsageError("--revoke and --key-change do not go together", "--key-change keeps the member; --revoke cuts its device off.");
+  // The device is cut off after the member is out: its token is what is revoked, and the roster is what takes it out of the fleet.
+  const after = revoke ? () => revokeDevices(ctx, t, fleetId, [deviceId]) : undefined;
   const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/remove", { deviceId, ...(keyChange ? { keyChange: true } : {}) });
-  if (res.status === 409 && res.json?.rosterSigned === true) return removeSigned(ctx, t, fleetId, deviceId);
+  if (res.status === 409 && res.json?.rosterSigned === true) return removeSigned(ctx, t, fleetId, deviceId, after);
   failOn(res.status, res.json, keyChange ? "could not decline the new key" : "could not remove the member");
+  const revoked = after ? await after() : undefined;
   if (ctx.json) {
-    printJson({ fleet: fleetId, ...(keyChange ? { declined: deviceId } : { removed: res.json.removed }) });
-    return;
+    printJson({ fleet: fleetId, ...(keyChange ? { declined: deviceId } : { removed: res.json.removed }), ...(revoked ? { revoked: revoked.revoked, ...(revoked.refused.length > 0 ? { refused: revoked.refused } : {}) } : {}) });
+  } else {
+    ctx.out(keyChange ? green("declined the new key of") + " " + deviceId + dim("  (it stays a member, with the key it had)") : green("removed") + " " + deviceId + " from " + fleetId);
+    if (revoked) for (const line of revokedLines(revoked)) ctx.out(line);
   }
-  ctx.out(keyChange ? green("declined the new key of") + " " + deviceId + dim("  (it stays a member, with the key it had)") : green("removed") + " " + deviceId + " from " + fleetId);
+  if (revoked && revoked.refused.length > 0) throw new CliError("the member was removed, but its device was not revoked: " + revoked.refused[0]!.error);
+}
+
+/** What a run of revocations did: the devices that are cut off, and those the gateway refused (with its reason). */
+interface Revoked {
+  revoked: string[];
+  refused: Array<{ deviceId: string; error: string }>;
+}
+
+/**
+ * The owner's revocation of one device: the gateway cuts an anonymous device of the fleet off, so its token stops working at once. Where this machine holds
+ * the fleet's owner key the revocation is signed with it (a fleet whose roster is signed takes no other); the operator's own credential needs none.
+ */
+function revocationOf(ctx: Ctx, t: FleetTarget, fleetId: string, deviceId: string): { deviceId: string; ts?: number; sig?: string } {
+  if (t.operatorToken || t.sso) return { deviceId };
+  const key = ownerKeyIfAny(ctx, fleetId, t.gateway);
+  if (!key) return { deviceId };
+  const ts = Date.now();
+  return { deviceId, ts, sig: signRevokeDevice(key, fleetId, deviceId, ts) };
+}
+
+async function revokeDevices(ctx: Ctx, t: FleetTarget, fleetId: string, ids: string[]): Promise<Revoked> {
+  const out: Revoked = { revoked: [], refused: [] };
+  for (const deviceId of ids) {
+    const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/revoke-device", revocationOf(ctx, t, fleetId, deviceId));
+    if (res.status < 400) out.revoked.push(deviceId);
+    else out.refused.push({ deviceId, error: revokeRefusal(res.status, res.json, fleetId) });
+  }
+  return out;
+}
+
+function revokeRefusal(status: number, json: { error?: unknown; signed?: unknown } | undefined, fleetId: string): string {
+  const said = typeof json?.error === "string" ? json.error : "status " + status;
+  return json?.signed === true ? said + " (this machine has no owner key for " + fleetId + ": run it where the owner key is, or pass --owner-key)" : said;
+}
+
+function revokedLines(r: Revoked): string[] {
+  return [
+    ...r.revoked.map((d) => green("revoked") + " " + d + dim("  its token no longer works at the gateway")),
+    ...r.refused.map((x) => yellow("not revoked") + " " + x.deviceId + dim("  " + x.error)),
+  ];
+}
+
+/**
+ * `prime fleets revoke-device <fleet> <device>`: the fleet's owner cuts one of the fleet's devices off at the gateway (its token stops working, its open tunnel is
+ * dropped). The device must be an anonymous one that is, or was, a member of this fleet - a fleet deleted less than seven days ago included - and in no other.
+ */
+export async function fleetsRevokeDevice(ctx: Ctx): Promise<void> {
+  const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
+  const deviceId = ctx.parsed.positionals[3] ?? "";
+  if (!deviceId) throw new UsageError("missing the device", "Usage: prime fleets revoke-device <fleet-id> <device-id>");
+  const t = target(ctx, spaceArg(ctx));
+  const done = await revokeDevices(ctx, t, fleetId, [deviceId]);
+  if (ctx.json) printJson({ fleet: fleetId, revoked: done.revoked, ...(done.refused.length > 0 ? { refused: done.refused } : {}) });
+  else for (const line of revokedLines(done)) ctx.out(line);
+  if (done.refused.length > 0) throw new CliError("could not revoke the device: " + done.refused[0]!.error);
 }
 
 export async function fleetsLeave(ctx: Ctx): Promise<void> {
@@ -1519,7 +1582,23 @@ export async function fleetsAgent(ctx: Ctx): Promise<void> {
 export async function fleetsDelete(ctx: Ctx): Promise<void> {
   const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
   const t = target(ctx, spaceArg(ctx));
-  const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/delete", {});
+  const revokeMembers = bool(ctx.parsed, "revoke-members");
+  let revoke: Array<{ deviceId: string; ts?: number; sig?: string }> | undefined;
+  if (revokeMembers) {
+    // The devices are named before the fleet goes (the roster goes with it): every member but the ones that run the fleet and this device.
+    const listed = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/members");
+    failOn(listed.status, listed.json, "could not read the members");
+    const ids = ((listed.json?.members ?? []) as Array<{ deviceId?: unknown; role?: unknown }>)
+      .filter((m) => typeof m.deviceId === "string" && m.role !== "owner" && m.deviceId !== t.device)
+      .map((m) => m.deviceId as string);
+    // A fleet whose roster is signed takes the revocations only signed by the owner key: found out before anything is deleted.
+    const signed = !t.operatorToken && !t.sso && ids.length > 0 && (await getRosterState(t, fleetId).catch(() => undefined))?.mode === "signed";
+    if (signed && !ownerKeyIfAny(ctx, fleetId, t.gateway)) {
+      throw new CliError("this fleet's roster is signed by its owner key, and this machine has none for " + fleetId + ": the members' devices cannot be revoked from here", "Run it where the owner key is (--owner-key <file>), or delete without --revoke-members.");
+    }
+    revoke = ids.map((id) => revocationOf(ctx, t, fleetId, id));
+  }
+  const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/delete", revoke ? { revoke } : {});
   failOn(res.status, res.json, "could not delete the fleet");
   // The fleet was deleted by this command, so what this machine kept of it for the spaces it had in it (on this gateway) is of a fleet that is gone: their
   // identities are marked stale and their own keys and positions removed, space by space (a fleet made again under the name must start from nothing here, and
@@ -1531,12 +1610,23 @@ export async function fleetsDelete(ctx: Ctx): Promise<void> {
     // The fleet is deleted whatever this machine could not clean: it is said, and the next join of the name checks the identity again (fleet-identity.ts).
     ctx.note(yellow("the fleet is deleted, but this machine's record of it could not be cleaned: " + (err instanceof Error ? err.message : String(err))));
   }
+  const devices: string[] = Array.isArray(res.json?.devices) ? (res.json.devices as unknown[]).filter((d): d is string => typeof d === "string") : [];
+  const revoked: string[] = Array.isArray(res.json?.revoked) ? (res.json.revoked as unknown[]).filter((d): d is string => typeof d === "string") : [];
+  const refused: Array<{ deviceId: string; error: string }> = Array.isArray(res.json?.refused) ? (res.json.refused as Array<{ deviceId: string; error: string }>) : [];
+  // Still holding a token: the devices that were in the fleet and were not revoked here.
+  const alive = devices.filter((d) => !revoked.includes(d));
   if (ctx.json) {
-    printJson({ fleet: fleetId, deleted: true, identitiesDropped: dropped });
-    return;
+    printJson({ fleet: fleetId, deleted: true, identitiesDropped: dropped, ...(revokeMembers ? { revoked, ...(refused.length > 0 ? { refused } : {}) } : {}), ...(alive.length > 0 ? { devicesWithTokens: alive } : {}) });
+  } else {
+    ctx.out(green("deleted fleet ") + " " + bold(fleetId));
+    if (dropped > 0) ctx.out(dim("this machine's " + dropped + " identit" + (dropped === 1 ? "y" : "ies") + " for it " + (dropped === 1 ? "is" : "are") + " dropped: a fleet made again under this name starts with new ones"));
+    for (const line of revokedLines({ revoked, refused })) ctx.out(line);
+    if (alive.length > 0 && refused.length === 0 && !revokeMembers) {
+      ctx.out(yellow(alive.length + " device(s) of the fleet still hold their tokens") + dim("  (they have no right in any fleet now, and work as devices of their own): " + alive.join(", ")));
+      ctx.out(dim("  cut them off: prime fleets revoke-device " + fleetId + " <device-id>   (within 7 days)  - or delete with --revoke-members next time"));
+    }
   }
-  ctx.out(green("deleted fleet ") + " " + bold(fleetId));
-  if (dropped > 0) ctx.out(dim("this machine's " + dropped + " identit" + (dropped === 1 ? "y" : "ies") + " for it " + (dropped === 1 ? "is" : "are") + " dropped: a fleet made again under this name starts with new ones"));
+  if (refused.length > 0) throw new CliError("the fleet was deleted, but " + refused.length + " device(s) were not revoked: " + refused.map((r) => r.deviceId + " (" + r.error + ")").join("; "), "Try again with: prime fleets revoke-device " + fleetId + " <device-id>");
 }
 
 /**
@@ -2642,7 +2732,7 @@ const FENCE_SLACK = 1;
  * and no further), so it is checked against the head read before the fence and after it: a gateway that names a later one would
  * keep a removed key publishing under the owner's signature.
  */
-async function removeSigned(ctx: Ctx, t: FleetTarget, fleetId: string, deviceId: string): Promise<void> {
+async function removeSigned(ctx: Ctx, t: FleetTarget, fleetId: string, deviceId: string, after?: () => Promise<Revoked>): Promise<void> {
   const owner = requireOwnerKey(ctx, fleetId, t.gateway);
   const state = await getRosterState(t, fleetId);
   const v = verifiedForOwner(state.entries, fleetId, owner, state.incarnation);
@@ -2665,14 +2755,18 @@ async function removeSigned(ctx: Ctx, t: FleetTarget, fleetId: string, deviceId:
   const witness = witnessUrl(ctx);
   let posted: string | undefined;
   if (witness) posted = await postRemoveToWitness(witness, v.entries[0]!, done.signed).then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
+  const revoked = after ? await after() : undefined;
   if (ctx.json) {
-    printJson({ fleet: fleetId, removed: deviceId, entry: done.n, seqAt, head: headAfter, ...(witness ? { witness: posted === undefined ? "posted" : "failed: " + posted } : {}) });
+    printJson({ fleet: fleetId, removed: deviceId, entry: done.n, seqAt, head: headAfter, ...(witness ? { witness: posted === undefined ? "posted" : "failed: " + posted } : {}), ...(revoked ? { revoked: revoked.revoked, ...(revoked.refused.length > 0 ? { refused: revoked.refused } : {}) } : {}) });
+    if (revoked && revoked.refused.length > 0) throw new CliError("the member was removed, but its device was not revoked: " + revoked.refused[0]!.error);
     return;
   }
   ctx.out(green("removed") + " " + deviceId + " from " + fleetId + dim("  entry " + done.n + " of the roster, as of snapshot " + seqAt + " (the head is " + headAfter + ")"));
   if (!witness) ctx.out(yellow("the witness was not told") + dim(": prime fleets roster witness " + fleetId + " --witness <url>   (or --witness / PRIME_FLEET_WITNESS on this command)"));
   else if (posted !== undefined) ctx.out(yellow("the witness did not take the removal (" + posted + ")") + dim(": prime fleets roster witness " + fleetId + " --witness " + witness));
   else ctx.out(dim("the witness was told"));
+  if (revoked) for (const line of revokedLines(revoked)) ctx.out(line);
+  if (revoked && revoked.refused.length > 0) throw new CliError("the member was removed, but its device was not revoked: " + revoked.refused[0]!.error);
 }
 
 /** Where the witness is: --witness, or PRIME_FLEET_WITNESS. */

@@ -123,7 +123,16 @@ const FLEET_REMOVE_FLAGS: FlagSpec[] = [
   OWNER_KEY_FLAG,
   flag("member", "string", "The member to remove", { placeholder: "<id>" }),
   flag("key-change", "boolean", "Decline the member's request for a new key, and keep the member"),
+  flag("revoke", "boolean", "Also revoke the member's device at the gateway, so that its token stops working (an anonymous device that joined by invite, in no other fleet)"),
 ];
+
+const FLEET_DELETE_FLAGS: FlagSpec[] = [
+  ...FLEET_FLAGS,
+  OWNER_KEY_FLAG,
+  flag("revoke-members", "boolean", "Also revoke the devices of every member (but the owner's own) at the gateway, so that their tokens stop working"),
+];
+
+const FLEET_REVOKE_DEVICE_FLAGS: FlagSpec[] = [...FLEET_FLAGS, OWNER_KEY_FLAG];
 
 const FLEET_SYNC_FLAGS: FlagSpec[] = [
   ...FLEET_FLAGS,
@@ -162,6 +171,8 @@ export function fleetFlagsFor(sub: string | undefined): FlagSpec[] {
   if (sub === "join") return FLEET_JOIN_FLAGS;
   if (sub === "approve") return FLEET_APPROVE_FLAGS;
   if (sub === "remove") return FLEET_REMOVE_FLAGS;
+  if (sub === "delete") return FLEET_DELETE_FLAGS;
+  if (sub === "revoke-device") return FLEET_REVOKE_DEVICE_FLAGS;
   if (sub === "sync") return FLEET_SYNC_FLAGS;
   if (sub === "log") return FLEET_LOG_FLAGS;
   if (sub === "push") return FLEET_PUSH_FLAGS;

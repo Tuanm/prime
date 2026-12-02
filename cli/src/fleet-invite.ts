@@ -406,3 +406,14 @@ export function verifyRegisterProof(fleet: string, invitePub: string, ts: number
 
 /** The fingerprint a code carries for an owner key (as the chain's genesis names it). */
 export const codeFingerprint = (genesisOwnerPub: string): string => normalizeFingerprint(ownerFingerprint(genesisOwnerPub));
+
+// ---- the revocation of a device ----------------------------------------------------------------------
+
+/** What the owner key signs to have a device of its fleet revoked at the gateway: `["prime-revoke-device-v1", fleet, deviceId, ts]` (the gateway checks the same bytes). */
+export function revokeDeviceBytes(fleet: string, deviceId: string, ts: number): Buffer {
+  return formBytes(["prime-revoke-device-v1", fleet, deviceId, ts]);
+}
+
+export function signRevokeDevice(ownerKey: OwnerKey, fleet: string, deviceId: string, ts: number): string {
+  return b64u(cryptoSign(null, revokeDeviceBytes(fleet, deviceId, ts), createPrivateKey(ownerKey.privateKeyPem)));
+}

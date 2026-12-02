@@ -248,6 +248,15 @@ export const CLAIM_AHEAD_MS = 60_000;
 export const INVITE_REGISTRATIONS_MAX = 3;
 /** How far a registration proof's own time may be from the gateway's. */
 export const REGISTER_PROOF_WINDOW_MS = 10 * 60_000;
+/** How far the owner key's signature on a device's revocation may be, in its own time, from the gateway's. */
+export const REVOKE_PROOF_WINDOW_MS = 10 * 60_000;
+/**
+ * How long a fleet that was deleted, or a member that left it, can still have its devices revoked by the owner: the object keeps the
+ * names of the devices and who ran the fleet, and nothing else of it.
+ */
+export const FORMER_TTL_MS = 7 * 24 * 3_600_000;
+/** The most former members the object remembers (the oldest are dropped). */
+export const FORMER_MAX = 64;
 /** The most owner-signed entries (and claims) one device may post in a minute. */
 export const OWNER_POSTS_PER_MINUTE = 10;
 /** How long a held invite lasts at most from when it was made (the same as an invite of the chain). */

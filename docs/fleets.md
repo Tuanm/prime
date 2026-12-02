@@ -795,7 +795,7 @@ Everything above does these steps for you, so most fleets need none of them. The
 | Run the agent by hand | `prime fleets agent install` | runs the agent as a login service | an existing member, or a join made with `--no-service` |
 | Join with an old code | `prime fleets join <fleet> --code <code>` | the old kind of code: the owner admits the request (`prime fleets pending`, `prime fleets approve`) | a fleet whose roster is still open |
 | Invite on an open roster | `prime fleets invite <fleet>` | the old kind of code, held until approved | the same |
-| Remove a member | `prime fleets remove <fleet> --member <id> [--key-change]` | fences the member and signs its `remove`; `--key-change` declines a waiting new key and keeps the member | any signed fleet |
+| Remove a member | `prime fleets remove <fleet> --member <id> [--key-change \| --revoke]` | fences the member and signs its `remove`; `--key-change` declines a waiting new key and keeps the member; `--revoke` also cuts its device off at the gateway | any signed fleet |
 | Tell the witness of removals | `prime fleets roster witness <fleet> --witness <url>` | posts every removal in the chain again | the witness was down when a member was removed |
 | Check the chain | `prime fleets roster show <fleet> [--space <name>]` | verifies the chain, and says whether the owner is the one this member pinned | after changes, or to compare fingerprints |
 
@@ -1346,6 +1346,24 @@ loses it. `prime fleets status <fleet>` says who holds the lease, whether the ga
 link, since when it has not, and why the lease last moved (`holder-offline`, `released`,
 `expired`, `vacated`, `left`). Spaces always have a tunnel (`prime code-mcp --gateway ...`); an
 agent started on its own, without one, is never given the lease. Run it beside a tunnel, or not at all.
+
+### Revoking a fleet's devices
+
+A space joins a fleet as an anonymous device. Removing the member or deleting the fleet takes it out
+of the fleet but leaves the device and its token alive (it works as a device of its own until the
+gateway's idle sweep removes it). The fleet's owner can cut a device off at the gateway:
+
+- `prime fleets remove <fleet> --member <id> --revoke` removes the member, then revokes its device.
+- `prime fleets delete <fleet> --revoke-members` deletes the fleet and revokes every member's device
+  but the owner's own. Without the flag the command names the devices that still hold tokens.
+- `prime fleets revoke-device <fleet> <id>` revokes one device of the fleet, or of one deleted less
+  than seven days ago (the object keeps only who ran the fleet and the names of its devices, for that long).
+
+The gateway revokes a device only if it is anonymous, is or was a member of this fleet, is in no other
+fleet, and is neither the owner's device nor the device that asks. Where the roster is signed the
+request carries the owner key's signature over `["prime-revoke-device-v1", fleet, deviceId, ts]`: the
+owner device's token alone is not enough. The operator's token needs none. The revocation is written
+to the fleet's log (`prime fleets log`) as `device-revoked`.
 
 ## What it costs
 
