@@ -261,12 +261,12 @@ A space in a fleet is not exposed, because the fleet is how it is reached. Only 
 `prime devices push` copies a file or directory from this machine into a device's push root: `/root/work` for an exposed space. Only changed files are sent, encrypted, and a re-push of an unchanged tree sends nothing.
 
 ```bash
-prime devices push dev ./site site --dry-run     # show what would change
-prime devices push dev ./site site               # copy it
+prime devices push <device-id> ./site site --dry-run     # show what would change
+prime devices push <device-id> ./site site               # copy it
 prime spaces upgrade dev --yes                   # a space from before push: move it to this build
 ```
 
-A grant on the space's host allows the key to push: `prime devices allow-caller <key> --space dev --tools prime.push`. `--delete` removes files under the destination that are not in the source, and that cannot be undone. Anonymous spaces are paced to about 17 MiB a minute. The full guide, with every flag, the error codes and the rules for host devices, is in [docs/devices-push.md](../docs/devices-push.md).
+A grant on the space's host allows the key to push: `prime devices allow-caller <key> --space dev --tools prime.push`. `--delete` removes files under the destination that are not in the source, and that cannot be undone. Anonymous spaces run at about 17 MiB a minute. The full guide, with every flag, the error codes and the rules for host devices, is in [docs/devices-push.md](../docs/devices-push.md).
 
 ## Things people do with it
 
