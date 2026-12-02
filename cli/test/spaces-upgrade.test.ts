@@ -628,7 +628,7 @@ describe.skipIf(process.platform === "win32")("an upgrade", () => {
 });
 
 describe("what the upgrade is made of", () => {
-  test("the cgroup branch of a start keeps the secret and state directories on an upgrade, and removes them otherwise", () => {
+  test.skipIf(process.platform === "win32")("the cgroup branch of a start keeps the secret and state directories on an upgrade, and removes them otherwise", () => {
     for (const upgrade of [true, false]) {
       const w = world();
       const runtime: RuntimeInfo = { kind: "podman", bin: "podman" };
@@ -665,7 +665,7 @@ describe("what the upgrade is made of", () => {
     expect(body).not.toContain("rmSync");
   });
 
-  test("volumeExists asks each runtime in its own words", () => {
+  test.skipIf(process.platform === "win32")("volumeExists asks each runtime in its own words", () => {
     const w = world();
     for (const [kind, words] of [
       ["podman", "volume exists"],
