@@ -122,7 +122,7 @@ export function renderDeviceResult(r: DevicePushResult): string {
   const kept = r.kept.protected + r.kept.secret + r.kept.tooLarge;
   if (kept > 0) lines.push(dim(`  kept (not deleted: left out of this push, secret-named, or too large to check): ${kept}`));
   for (const n of r.notes ?? []) lines.push(yellow("  " + n));
-  for (const u of r.unfinished) lines.push(yellow(`  ${r.device} holds an unfinished push ${u.pushId} (${u.phase}): the files it overwrote are in ${u.backups} under the push root`));
+  for (const u of r.unfinished) lines.push(yellow(`  ${r.device} holds an unfinished push ${u.pushId} (${u.phase}): the files it overwrote are in ${u.backups} under the push root`) + (!u.acknowledged && (u.phase === "anomaly" || u.phase === "rolled-back-kept") ? dim(`  (prime devices push ${r.device} --abort ${u.pushId})`) : ""));
   return lines.join("\n");
 }
 
@@ -170,7 +170,8 @@ export async function devicesPush(ctx: Ctx): Promise<void> {
       if (ctx.json) printJson({ ok: true, ...done });
       else if (done.status === "applied") ctx.out(`push ${abort} had been applied already`);
       else if (done.status === "running") ctx.out(yellow(`push ${abort} could not be stopped: ${device} is applying it`) + dim(`  (prime devices push ${device} --resume ${abort} waits for it)`));
-      else if (done.status === "anomaly") ctx.out(yellow(`push ${abort} was stopped part way: ${device} found its root changing under it`) + (done.backups ? dim(`  (the files it overwrote are in ${done.backups} under the push root)`) : ""));
+      else if (done.status === "acknowledged") ctx.out(yellow(`push ${abort} acknowledged, backups kept at ${done.backups ?? "the push's backups directory"} under the push root`) + dim(`  (${device} takes pushes again${done.pruneAfter !== undefined ? `; it removes them after ${String(done.pruneAfter)}` : ""})`));
+      else if (done.status === "anomaly") ctx.out(yellow(`push ${abort} was stopped part way: ${device} found its root changing under it`) + (done.backups ? dim(`  (the files it overwrote are in ${done.backups} under the push root)`) : "") + dim(`  (prime devices push ${device} --abort ${abort} again, once you have looked)`));
       else if (done.status === "rolled-back") ctx.out(`push ${abort} was rolled back`);
       else ctx.out(`push ${abort} aborted`);
       return;

@@ -118,6 +118,8 @@ export interface UnfinishedPush {
   phase: string;
   backups: string;
   items: number;
+  /** Someone cleared it with `--abort`: its backups are kept until the device prunes them. */
+  acknowledged: boolean;
 }
 
 export interface DevicePushResult {
@@ -298,13 +300,28 @@ export function describeDeviceRefusal(code: string, body: Record<string, unknown
       return { message: `${device} does not accept this push's signature` };
     case "host-write-anomaly": {
       const backups = typeof body.backups === "string" ? body.backups : "";
+      const abort = typeof body.pushId === "string" && body.pushId !== "" ? ` Then clear it with \`prime devices push ${device} --abort ${body.pushId}\`: until then the device takes no other push.` : "";
       return {
         message: `${device} found its root changing under the push; the push was stopped part way`,
-        hint: backups ? `The files it had overwritten are in ${backups} under the root: look at the device before you push again.` : "Look at the device before you push again.",
+        hint: (backups ? `The files it had overwritten are in ${backups} under the root: look at the device before you push again.` : "Look at the device before you push again.") + abort,
       };
     }
-    case "interrupted":
-      return { message: `the push was interrupted on ${device} and rolled back` };
+    case "unfinished-push": {
+      const held = Array.isArray(body.unfinished) ? (body.unfinished as unknown[]).filter((u): u is Record<string, unknown> => typeof u === "object" && u !== null && typeof (u as { pushId?: unknown }).pushId === "string") : [];
+      const first = held[0];
+      if (!first) return { message: `a push on ${device} did not finish: after checking what it left, run \`prime devices push ${device} --abort <pushId>\`` };
+      const id = String(first.pushId).slice(0, 64);
+      const phase = typeof first.phase === "string" && first.phase !== "" ? ` (${first.phase.slice(0, 32)})` : "";
+      const where = typeof first.backups === "string" && first.backups !== "" ? `: its originals are in ${first.backups.slice(0, 200)} under the push root;` : ";";
+      return { message: `a push on ${device} did not finish${phase}${where} after checking them, run \`prime devices push ${device} --abort ${id}\`${held.length > 1 ? ` (${held.length - 1} more push${held.length === 2 ? "" : "es"} did not finish either)` : ""}` };
+    }
+    case "interrupted": {
+      const backups = typeof body.backups === "string" ? body.backups : "";
+      const abort = typeof body.pushId === "string" && body.pushId !== "" ? `, then \`prime devices push ${device} --abort ${body.pushId}\`` : "";
+      return backups
+        ? { message: `the push was interrupted on ${device} and rolled back, but some originals could not be put back`, hint: `They are in ${backups} under the push root: look at them${abort}. The device keeps them for 7 days after that.` }
+        : { message: `the push was interrupted on ${device} and rolled back` };
+    }
     case "internal":
       return { message: `${device} failed to apply the push` };
     default:
@@ -539,7 +556,9 @@ export class DevicePushRun {
       // What ended for good (a refusal, a conflict, a file that changed) leaves nothing to resume. What was cut short keeps its file, so that `--resume`
       // carries on from where it stopped. After the apply was sent, only a verified answer that ends the push forgets it: an answer that cannot be
       // believed says nothing about whether the device applied it, so --resume and --abort must still know the push.
-      if (!RESUMABLE.has(e.code) && (e.final || !this.applySent)) removeResume(deps.storeDir, this.pushId);
+      // A push that stopped on an anomaly stays known on this machine too: its --abort is how the device is cleared, and the device only takes it from the caller that made the push.
+      const keepsBackups = e.code === "host-write-anomaly" || (typeof e.detail?.backups === "string" && e.detail.backups !== "");
+      if (!RESUMABLE.has(e.code) && !keepsBackups && (e.final || !this.applySent)) removeResume(deps.storeDir, this.pushId);
       else if (this.pushId !== "" && this.safeReadResume() !== undefined) e.pushId = this.pushId;
       throw e;
     } finally {
@@ -593,7 +612,7 @@ export class DevicePushRun {
     for (const u of Array.isArray(b.unfinished) ? b.unfinished : []) {
       const x = u as Record<string, unknown>;
       if (x && typeof x.pushId === "string" && typeof x.phase === "string" && typeof x.backups === "string") {
-        unfinished.push({ pushId: x.pushId.slice(0, 64), phase: x.phase.slice(0, 32), backups: x.backups.slice(0, 200), items: typeof x.items === "number" ? x.items : 0 });
+        unfinished.push({ pushId: x.pushId.slice(0, 64), phase: x.phase.slice(0, 32), backups: x.backups.slice(0, 200), items: typeof x.items === "number" ? x.items : 0, acknowledged: x.acknowledged === true });
       }
     }
     return {
@@ -614,7 +633,7 @@ export class DevicePushRun {
   private fail(r: Verified, op: string): never {
     if (r.status === "refused" || r.status === "rolled-back" || r.code !== null) {
       const code = r.code ?? (r.status === "rolled-back" ? "interrupted" : "refused");
-      const d = describeDeviceRefusal(code, r.retryAfterMs !== undefined ? { ...r.body, retryAfterMs: r.retryAfterMs } : r.body, this.deps.deviceId);
+      const d = describeDeviceRefusal(code, { ...r.body, ...(r.retryAfterMs !== undefined ? { retryAfterMs: r.retryAfterMs } : {}), ...(code === "host-write-anomaly" || code === "interrupted" ? { pushId: this.pushId } : {}) }, this.deps.deviceId);
       const err = new PushError(code, d.message, d.hint, r.body);
       err.final = true;
       throw err;
@@ -755,6 +774,9 @@ export class DevicePushRun {
         clear,
       });
       const body = opened.answer as Record<string, unknown>;
+      // A device held by a push that did not finish says `busy`, with no time to wait: that one is never waited for.
+      const unfinished = clear.code === "unfinished-push" || (clear.code === "busy" && body.retryAfterMs === null && Array.isArray(body.unfinished));
+      if (unfinished) return { status, code: "unfinished-push", body };
       if (body.pushId !== undefined && body.pushId !== this.pushId) bad("it is for another push");
       if (body.member !== undefined && body.member !== device) bad("it names another device than the one called");
       const retryAfterMs = typeof body.retryAfterMs === "number" && Number.isFinite(body.retryAfterMs) && body.retryAfterMs >= 0 ? Math.min(body.retryAfterMs, MAX_RETRY_AFTER_MS) : undefined;
@@ -1001,7 +1023,7 @@ export class DevicePushRun {
         unchanged: sorted.unchanged,
         skipped: sorted.skipped.length,
       },
-      skipped: sorted.skipped,
+      skipped: sorted.skipped.map((k) => (k.reason === "nested repository" ? { ...k, reason: "nested repository on the device" } : k)),
       kept: { protected: sorted.protectedDeletes, secret: answer.keptSecret, tooLarge: sorted.tooLarge },
       changes,
       bytes: { total: collected.entries.reduce((n, e) => n + e.size, 0), changedPlain: sorted.send.reduce((n, s) => n + s.entry.size, 0) },
@@ -1256,9 +1278,17 @@ export class DevicePushRun {
     this.expiresAt = file.expiresAt;
     this.applySent = file.phase === "applying";
     try {
-      const ready = await this.hello();
-      this.useDevice(ready);
-      if (file.incarnation !== ready.keyId) {
+      let ready: Ready | undefined;
+      try {
+        ready = await this.hello();
+      } catch (err) {
+        // A device held by a push that did not finish refuses every hello, this push's own too. The abort is how it is cleared, so it goes on with the key
+        // this push was made under (it is the one every answer to it is sealed for); the answer is checked as any other.
+        if (!(err instanceof PushError && err.code === "unfinished-push")) throw err;
+        this.keyId = file.incarnation;
+      }
+      if (ready) this.useDevice(ready);
+      if (ready && file.incarnation !== ready.keyId) {
         // The device has another push key: it is not the device that held this push, and holds nothing of it.
         removeResume(deps.storeDir, pushId);
         return { pushId, status: "aborted", device: deps.deviceId };
@@ -1273,10 +1303,15 @@ export class DevicePushRun {
         return { pushId, status: "applied", device: deps.deviceId };
       }
       if (r.status === "running") return { pushId, status: "running", device: deps.deviceId };
-      if (r.status === "anomaly" || (r.status === "refused" && r.code === "host-write-anomaly")) {
+      const backups = typeof r.body.backups === "string" ? { backups: r.body.backups.slice(0, 200) } : {};
+      // The device took note of the anomaly and lets the push go; the files it had overwritten stay where they are.
+      if (r.status === "acknowledged") {
         removeResume(deps.storeDir, pushId);
-        return { pushId, status: "anomaly", device: deps.deviceId, ...(typeof r.body.backups === "string" ? { backups: r.body.backups } : {}) };
+        const pa = r.body.pruneAfter;
+        return { pushId, status: "acknowledged", device: deps.deviceId, ...backups, ...(typeof pa === "string" || typeof pa === "number" ? { pruneAfter: pa } : {}) };
       }
+      // Recovery found an anomaly just now: nothing is acknowledged yet, so the push stays known here, and aborting again acknowledges it.
+      if (r.status === "anomaly" || (r.status === "refused" && r.code === "host-write-anomaly")) return { pushId, status: "anomaly", device: deps.deviceId, ...backups };
       if (r.status === "rolled-back") {
         removeResume(deps.storeDir, pushId);
         return { pushId, status: "rolled-back", device: deps.deviceId };
@@ -1295,6 +1330,6 @@ export async function pushToDevice(deps: DevicePushDeps, req: DevicePushRequest)
   return new DevicePushRun(deps, req).run();
 }
 
-export async function abortDevicePush(deps: DevicePushDeps, pushId: string): Promise<{ pushId: string; status: string; device: string; backups?: string }> {
+export async function abortDevicePush(deps: DevicePushDeps, pushId: string): Promise<{ pushId: string; status: string; device: string; backups?: string; pruneAfter?: string | number }> {
   return new DevicePushRun(deps, { src: "", dest: "" }).abort(pushId);
 }

@@ -900,6 +900,96 @@ describe("the result", () => {
     expect(renderDeviceResult(r)).toMatch(/unfinished push .*\.prime-push\/push\/x+\/b/);
   });
 
+  test("a device held by a push that stopped on an anomaly refuses a new one with the push id, the backups and the way to clear it", async () => {
+    const id = "y".repeat(22);
+    const backups = `.prime-push/push/${id}/b`;
+    const c = setup();
+    c.device.blocked = [{ pushId: id, phase: "anomaly", backups, items: 4 }];
+    const e = await fails(run(c, c.src("blk", { "a.txt": "A\n" }), ""));
+    expect(e.code).toBe("unfinished-push");
+    expect(e.message).toBe(`a push on ${DEVICE} did not finish (anomaly): its originals are in ${backups} under the push root; after checking them, run \`prime devices push ${DEVICE} --abort ${id}\``);
+    expect(e.final).toBe(true);
+    expect(c.device.list()).toEqual([]);
+    expect(resumeFiles(c)).toEqual([]);
+    expect(c.caller.calls.map((x) => x.op)).toEqual(["hello"]);
+    // a second held push is counted, and nothing is waited for
+    c.device.blocked.push({ pushId: "z".repeat(22), phase: "writing", backups: "b2", items: 1 });
+    expect((await fails(run(c, c.src("blk2", { "a.txt": "A\n" }), ""))).message).toContain("(1 more push did not finish either)");
+    expect(c.clock.slept).toEqual([]);
+    // the device may word it as a busy with no time to wait: it is the same, and is not waited for either
+    c.device.blockedAs = "busy";
+    const again = await fails(run(c, c.src("blk3", { "a.txt": "A\n" }), ""));
+    expect(again.code).toBe("unfinished-push");
+    expect(c.clock.slept).toEqual([]);
+    expect(c.caller.calls.filter((x) => x.op === "hello")).toHaveLength(3);
+  });
+
+  test("a rolled-back push that left originals behind keeps its resume file; --abort acknowledges it", async () => {
+    const c = setup();
+    c.device.keptOnApply = true;
+    const e = await fails(run(c, c.src("kept", { "a.txt": "A\n" }), ""));
+    expect(e.code).toBe("interrupted");
+    expect(e.hint).toContain(`.prime-push/push/${e.pushId}/b`);
+    expect(e.hint).toContain(`--abort ${e.pushId}`);
+    expect(resumeFiles(c)).toEqual([e.pushId + ".json"]);
+    expect((await abortDevicePush(c.deps, e.pushId!)).status).toBe("acknowledged");
+    expect(resumeFiles(c)).toEqual([]);
+  });
+
+  test("a nested repository on the device is listed as skipped, not written, and not an error", async () => {
+    const c = setup();
+    c.device.nested = new Set(["sub/x.txt"]);
+    const r = await run(c, c.src("nest", { "a.txt": "A\n", "sub/x.txt": "X\n" }), "site");
+    expect(r.status).toBe("applied");
+    expect(r.skipped).toEqual([{ path: "site/sub/x.txt", reason: "nested repository on the device" }]);
+    expect(c.device.list()).toEqual(["site/a.txt"]);
+  });
+
+  test("a push that stops on an anomaly keeps its resume file and says how to clear it; --abort acknowledges, keeps the backups and forgets it", async () => {
+    const c = setup({ files: { "site/old.txt": "o\n" } });
+    c.device.anomalyOnApply = true;
+    const e = await fails(run(c, c.src("anom", { "a.txt": "A\n" }), "site"));
+    expect(e.code).toBe("host-write-anomaly");
+    expect(e.pushId).toBeDefined();
+    expect(e.hint).toContain(`prime devices push ${DEVICE} --abort ${e.pushId}`);
+    expect(e.hint).toContain(`.prime-push/push/${e.pushId}/b`);
+    expect(resumeFiles(c)).toEqual([e.pushId + ".json"]);
+    // nothing else gets through meanwhile
+    expect((await fails(run(c, c.src("anom2", { "b.txt": "B\n" }), "site"))).code).toBe("unfinished-push");
+    const out = await abortDevicePush(c.deps, e.pushId!);
+    expect(out).toMatchObject({ pushId: e.pushId, status: "acknowledged", backups: `.prime-push/push/${e.pushId}/b` });
+    expect(resumeFiles(c)).toEqual([]);
+    // and the device takes pushes again
+    expect((await run(c, c.src("anom3", { "b.txt": "B\n" }), "site")).status).toBe("applied");
+    expect(c.device.read("site/b.txt")).toBe("B\n");
+  });
+
+  test("an abort that finds another anomaly is not an acknowledgement: the push stays known here, and aborting again acknowledges", async () => {
+    const c = setup();
+    c.device.anomalyOnApply = true;
+    const e = await fails(run(c, c.src("anom4", { "a.txt": "A\n" }), ""));
+    c.device.anomalyOnAbort = true;
+    expect((await abortDevicePush(c.deps, e.pushId!)).status).toBe("anomaly");
+    expect(resumeFiles(c)).toEqual([e.pushId + ".json"]);
+    expect((await abortDevicePush(c.deps, e.pushId!)).status).toBe("acknowledged");
+    expect(resumeFiles(c)).toEqual([]);
+  });
+
+  test("an unfinished push in anomaly is listed with its abort command", async () => {
+    const id = "x".repeat(22);
+    const kept = "k".repeat(22);
+    const done = "d".repeat(22);
+    const c = setup({ unfinished: [{ pushId: id, phase: "anomaly", backups: `.prime-push/push/${id}/b`, items: 3 }, { pushId: kept, phase: "rolled-back-kept", backups: `.prime-push/push/${kept}/b`, items: 1 }, { pushId: done, phase: "anomaly", backups: `.prime-push/push/${done}/b`, items: 1, acknowledged: true } as never] });
+    const r = await run(c, c.src("unf2", { "a.txt": "A\n" }), "");
+    // a rolled-back push that kept originals does not block, so the push went through
+    expect(r.status).toBe("applied");
+    const text = renderDeviceResult(r);
+    expect(text).toContain(`prime devices push ${DEVICE} --abort ${id}`);
+    expect(text).toContain(`prime devices push ${DEVICE} --abort ${kept}`);
+    expect(text).not.toContain(`--abort ${done}`);
+    expect(text).toContain(done);
+  });
+
   test("a dry run changes nothing on the device, says what would change, and lets the device purge", async () => {
     const c = setup({ files: { "site/old.txt": "o\n" } });
     const r = await run(c, c.src("dry", { "a.txt": "A\n" }), "site", { dryRun: true, delete: true });

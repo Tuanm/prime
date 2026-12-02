@@ -34,7 +34,7 @@ interface Push {
   pushId: string;
   keyId: string;
   epk: string;
-  phase: "open" | "planned" | "applying" | "done" | "rolled-back" | "aborted";
+  phase: "open" | "planned" | "applying" | "done" | "rolled-back" | "aborted" | "anomaly" | "acknowledged";
   objects: Map<string, Obj>;
   plan?: Plan;
   planSha?: string;
@@ -81,6 +81,19 @@ export class FakeDevice {
   /** The first apply finds one object missing (the caller must send it again). */
   dropOnce = false;
   unfinished: NonNullable<FakeOptions["unfinished"]>;
+  /** A push in phase `anomaly` blocks every hello with `unfinished-push` until it is acknowledged. */
+  blocked: Array<{ pushId: string; phase: string; backups: string; items: number }> = [];
+  /** How the device words the answer that a push did not finish: `busy` with no time to wait, or `unfinished-push`. */
+  blockedAs: "busy" | "unfinished-push" = "unfinished-push";
+  /** Paths (relative to dest) that are inside a repository below dest: their verdict is `nested-repo`. */
+  nested = new Set<string>();
+  /** The next apply is rolled back, with originals it could not put back. */
+  keptOnApply = false;
+  kept = false;
+  /** The next apply finds the root changing under it. */
+  anomalyOnApply = false;
+  /** The next abort of a push that stopped on an anomaly finds another one (it is not acknowledged). */
+  anomalyOnAbort = false;
 
   constructor(
     readonly allowed: CallerKey,
@@ -128,11 +141,15 @@ export class FakeDevice {
       let p = this.pushes.get(pushId);
       let body: { status: string; code?: string | null; [k: string]: unknown };
       if (op === "hello") {
+        const fresh = !p;
         if (!p) {
           p = { pushId, keyId: callerKeyId, epk: String(args.epk), phase: "open", objects: new Map(), runningPolls: 0 };
           this.pushes.set(pushId, p);
         }
-        if (this.busyHellos > 0) {
+        if (this.blocked.length > 0) {
+          if (fresh) this.pushes.delete(pushId);
+          body = this.blockedAs === "busy" ? { status: "refused", code: "busy", retryAfterMs: null, unfinished: this.blocked } : { status: "busy", code: "unfinished-push", retryAfterMs: null, unfinished: this.blocked };
+        } else if (this.busyHellos > 0) {
           this.busyHellos--;
           this.pushes.delete(pushId);
           body = { status: "refused", code: "busy", retryAfterMs: 5000 };
@@ -207,6 +224,7 @@ export class FakeDevice {
     const verdicts: DevicePlanAnswer["verdicts"] = plan.entries.map((e, i) => {
       const path = at(e);
       if (this.under(path).some((f) => f !== path)) return [i, "type-conflict", null];
+      if (this.nested.has(e.path)) return [i, "nested-repo", null];
       const cur = this.files.get(path);
       if (cur === undefined) return [i, "new", null];
       if (this.big.has(path)) return [i, "limits", null];
@@ -243,6 +261,19 @@ export class FakeDevice {
       return { status: "refused", code: "bad-doc" };
     }
     if (callerKeyIdOf(Buffer.from(manifest.callerSpub, "base64url")) !== p.keyId) return { status: "refused", code: "not-a-caller" };
+    if (this.anomalyOnApply) {
+      this.anomalyOnApply = false;
+      p.phase = "anomaly";
+      const backups = `.prime-push/push/${p.pushId}/b`;
+      this.blocked.push({ pushId: p.pushId, phase: "anomaly", backups, items: 2 });
+      return { status: "refused", code: "host-write-anomaly", backups };
+    }
+    if (this.keptOnApply) {
+      this.keptOnApply = false;
+      p.phase = "rolled-back";
+      this.kept = true;
+      return { status: "rolled-back", code: "interrupted", backups: `.prime-push/push/${p.pushId}/b`, kept: ["a.txt"] };
+    }
     if (this.dropOnce) {
       this.dropOnce = false;
       const first = [...p.objects.keys()].find((n) => n.startsWith("c-"));
@@ -318,6 +349,21 @@ export class FakeDevice {
   }
 
   private abort(p: Push): { status: string; code?: string | null; [k: string]: unknown } {
+    if (p.phase === "anomaly") {
+      const held = this.blocked.find((b) => b.pushId === p.pushId);
+      if (this.anomalyOnAbort) {
+        this.anomalyOnAbort = false;
+        return { status: "anomaly", code: null, backups: held?.backups ?? "" };
+      }
+      this.blocked = this.blocked.filter((b) => b.pushId !== p.pushId);
+      p.phase = "acknowledged";
+      return { status: "acknowledged", code: null, backups: held?.backups ?? "", pruneAfter: "7 days" };
+    }
+    if (p.phase === "acknowledged") return { status: "acknowledged", code: null, backups: `.prime-push/push/${p.pushId}/b`, pruneAfter: "7 days" };
+    if (p.phase === "rolled-back" && this.kept) {
+      p.phase = "acknowledged";
+      return { status: "acknowledged", code: null, backups: `.prime-push/push/${p.pushId}/b`, pruneAfter: "7 days" };
+    }
     if (p.phase === "done") return this.terminal(p);
     if (p.phase === "applying") return { status: "running", code: null, phase: "writing", done: 0, total: 0 };
     p.phase = "aborted";
