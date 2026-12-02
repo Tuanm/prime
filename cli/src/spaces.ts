@@ -1668,9 +1668,9 @@ export async function refreshFleetSpaceImages(ctx: Ctx, version: string): Promis
 
 /**
  * Whether a persistent space on Apple's runtime is known to keep its volume across `container rm` (checked on a real machine before a release). It is
- * the ship condition for upgrading such a space; if the check fails, this goes to false and `prime spaces upgrade` refuses them (an ephemeral space has no volume to lose).
+ * the ship condition for upgrading such a space: it is false until a live check shows the volume survives, and `prime spaces upgrade` refuses these spaces (an ephemeral space has no volume to lose).
  */
-export const APPLE_PERSISTENT_UPGRADE = true;
+export const APPLE_PERSISTENT_UPGRADE = false;
 
 /** A refusal or a failed check of `prime spaces upgrade`: nothing was changed (the `code` says which check). */
 export class UpgradeError extends CliError {
