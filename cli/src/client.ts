@@ -680,7 +680,8 @@ export class GatewayClient {
             : `No live tunnel for "${this.target.deviceId}". Start the device (e.g. the Browser MCP extension) and confirm it shows Connected, then retry.`,
         );
       case 502:
-        return new CliError("device send failed (502)", "The tunnel dropped mid-request; retry.");
+        // The leg to the device dropped: a transport failure like a reset one (a push does not give up on it, and does not tell the device to let go).
+        return new NetworkError("device send failed (502)", "The tunnel dropped mid-request; retry.");
       case 504:
         return new TimeoutError("gateway timed out waiting for the device (504)");
       default:

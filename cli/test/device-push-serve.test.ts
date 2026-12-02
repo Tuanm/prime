@@ -70,8 +70,30 @@ pdescribe("gates", () => {
   test("a root that fails a check turns push off, logs one line, and the reason in the reply is not the root", async () => {
     const w = world({ root: "/" });
     const r = await w.client().call("hello");
-    expect(r.rpc?.data.reason).toBe("no-push-root");
+    // a root that was given and refused is not "no root": the reply says why, in a word, and never the path
+    expect(r.rpc?.data).toEqual({ code: "push-off", reason: "root-refused", rootRefusal: "too-broad" });
     expect(w.logs.filter((l) => l.includes("device push is off")).length).toBe(1);
+    expect(JSON.stringify(r.raw)).not.toContain(w.dir);
+  });
+
+  test("every refusal of a root has its own word in the reply: empty, missing, not a directory, too broad, a dot-directory, the device's trust", async () => {
+    const dir = homeDir();
+    const file = join(dir, "a-file");
+    writeFileSync(file, "x");
+    const cases: Array<[string, string]> = [
+      ["   ", "empty"],
+      [join(dir, "nowhere"), "missing"],
+      [file, "not-a-directory"],
+      ["/", "too-broad"],
+    ];
+    for (const [root, kind] of cases) {
+      const w = world({ root });
+      const r = await w.client().call("hello");
+      expect(r.rpc?.data).toEqual({ code: "push-off", reason: "root-refused", rootRefusal: kind });
+      expect(JSON.stringify(r.raw)).not.toContain(dir);
+    }
+    // no root at all stays no-push-root
+    expect((await world({ root: undefined }).client().call("hello")).rpc?.data).toEqual({ code: "push-off", reason: "no-push-root" });
   });
 
   test("until recovery has finished every call is busy with retryAfterMs 2000", async () => {

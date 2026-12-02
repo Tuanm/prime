@@ -241,11 +241,11 @@ pdescribe("through the real code-mcp", () => {
     expect(JSON.stringify(r.raw)).not.toContain(none.dir);
   }, 120_000);
 
-  test("a root that holds the callers file is refused with one log line, and the reply says only no-push-root", async () => {
+  test("a root that holds the callers file is refused with one log line, and the reply says that it was refused, in a word, and never where", async () => {
     // the root is the directory the callers file and the caller state are in
     const d = await device({ pushRoot: "config" });
     const r = await client(d).call("hello");
-    expect(r.rpc?.data).toEqual({ code: "push-off", reason: "no-push-root" });
+    expect(r.rpc?.data).toEqual({ code: "push-off", reason: "root-refused", rootRefusal: "trust-directory" });
     expect(JSON.stringify(r.raw)).not.toContain(d.dir);
     const lines = d.stderr.join("").split("\n").filter((l) => l.includes("device push is off"));
     expect(lines.length).toBe(1);

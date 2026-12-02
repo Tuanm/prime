@@ -397,6 +397,8 @@ export class FakeDevice {
 export interface Meddle {
   /** Make the call fail (the transport, the gateway, a clear refusal). */
   fail?: (op: string, args: Record<string, unknown>, n: number) => Error | undefined;
+  /** Lose the answer: the device has acted on the call (it ran against the device), and then the transport fails. */
+  lose?: (op: string, args: Record<string, unknown>, n: number) => Error | undefined;
   /** Change what the device answered (the gateway's hand), before the caller sees it. */
   answer?: (op: string, result: DeviceCallResult, args: Record<string, unknown>) => DeviceCallResult;
 }
@@ -431,6 +433,8 @@ export class FakeCaller implements DevicePushCaller {
         if ((err as { message?: string }).message === "not-a-caller") throw new McpError(-32001, "not-a-caller", { reason: "invalid" });
         throw err;
       }
+      const lost = this.meddle.lose?.(op, args, this.calls.length);
+      if (lost) throw lost;
       return this.meddle.answer ? this.meddle.answer(op, out, args) : out;
     } finally {
       this.inflight--;

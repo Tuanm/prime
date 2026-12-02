@@ -16,6 +16,7 @@ Only the files are sent, encrypted. The gateway sees sizes and timing, never pat
 - [`--delete`](#--delete)
 - [Unfinished pushes and anomaly](#unfinished-pushes-and-anomaly)
 - [Recover backups by hand](#recover-backups-by-hand)
+- [Where this machine keeps its files](#where-this-machine-keeps-its-files)
 - [Speed and rate limits](#speed-and-rate-limits)
 - [`prime spaces upgrade`](#prime-spaces-upgrade)
 - [Host devices and `--push-root`](#host-devices-and---push-root)
@@ -110,6 +111,7 @@ Other rules:
 - `--delete` cannot be used with a single-file `<src>` (`usage`).
 - `--dry-run` cannot be combined with `--resume`.
 - `PRIME_DEVICE_PUSH=off` turns the command off on this machine (`push-off-here`).
+- With `--json`, `timing` has `puts` (calls that put a slice), `slowestPutMs`, `mibPerMin` (MiB sent per minute, 0 if nothing was sent), `slicesReduced` (how often the slice was made smaller because the link looked slow), `failedAttempts` (calls whose connection failed or timed out) and `slowestFailureMs` (how long the slowest of them took to fail: a connect that waits for lost SYNs shows here). The progress line shows the same while uploading: `sent 3 objects, 4.1 MiB/min, slowest put 31000 ms, 2 failed attempts (slowest 7000 ms)`.
 - Files left out (secret names, special files, too big, outside links, ignored by `.gitignore`) are listed as `left out` with a reason, for example `secret: an environment file` or `too big`. Paths removed by `--exclude` are counted, not listed.
 
 Example output:
@@ -117,7 +119,7 @@ Example output:
 ```text
 pushed to anon-…:site   (push q3F…9w)
   added 41, changed 3, deleted 2, unchanged 812, skipped 3
-  2.1 MiB of changes, 1.4 MiB sent, 6 objects (1 resumed), 7.9 s
+  2.1 MiB of changes, 1.4 MiB sent, 6 objects (1 resumed), 7.9 s, 10.7 MiB/min, slowest put 1830 ms
   left out:
     .env  secret: an environment file
   kept (not deleted: left out of this push, secret-named, or too large to check): 5
@@ -225,19 +227,27 @@ Use `prime devices push <device> --abort <pushId>` first. It reruns recovery for
 
 Do not guess. If `rel` is outside the root, or a file has changed since the journal was written, stop and keep `b/` intact.
 
+## Where this machine keeps its files
+
+The pins of the devices' reply keys (`device-keys.json`) and the push store (`push/`: resume files, the caller's secret for chunk names, the upload and stat caches) are kept beside the config file: in `~/.prime` for the default config, and in the config's directory for another one (`--config`, `PRIME_CONFIG`), so a scratch config keeps its own. The first time a config elsewhere is used, whatever is in `~/.prime` is copied there once, so pins and the secret are kept and no device is pinned afresh; `~/.prime` is never written for such a config. `PRIME_DEVICE_KEYS` and `PRIME_PUSH_DIR` name the files directly. The caller key (`PRIME_CALLER_KEY`) and the fleet owners' pins are not moved.
+
 ## Speed and rate limits
 
 | Item | Value |
 | --- | --- |
 | Anonymous device budget | 30 calls per minute per IP, per device (a fixed window). Other calls to the device share it, `tools/list` included. |
 | Registered (non-anonymous) device | 100 calls per minute. |
-| One upload slice | 640 KiB (655,360 bytes, compressed) |
-| Ceiling at 30 calls/min | 30 × 640 KiB ≈ **19 MiB/min** |
-| After the first `429` | The CLI paces to 90 % of the window, about **17 MiB/min** |
-| Objects in flight | At most 4; slices of one object go in order |
+| One upload slice | Up to 640 KiB (655,360 bytes, compressed); at least 128 KiB. It follows the link: what the last puts carried in 2 seconds, so about 128–256 KiB on a link of 70 KB/s. |
+| Ceiling at 30 calls/min | 30 × 640 KiB ≈ **19 MiB/min** on a fast link; about **3.4 MiB/min** (27 × 128 KiB) on the slowest slices |
+| After the first `429`, or once the link looks slow, or a call was lost | The CLI paces to 90 % of the window (27 calls/min). Retries count as calls. A fast link with no 429 is not paced: **about 17 MiB/min** |
+| Objects in flight | Up to 4 on a fast link, slices of one object in order. Until a put has shown the link to be fast, after a lost call, and on a slow link: at most 2 puts and 512 KiB (one slice at least) |
+| Put timeout | 300 s. A slice that is not answered is sent again (the device answers by offset) |
 | Give-up after `429`s | 10 minutes with no progress (`rate-limited`) |
+| Give-up after lost connections or timeouts | 10 minutes without any call answered (`network`, or `timeout`); 60 s until the first call has been answered (a gateway that cannot be reached is said so soon). Each retry says so on the progress line; back-off 2, 4, 6, then 8 s |
 
 Plan on about **17 MiB/min** to an anonymous space. Unchanged files cost nothing, so a re-push of an unchanged tree sends no data. A push that is cut short resumes where it stopped (`--resume`).
+
+**A lossy path.** If the path to the gateway loses packets, puts take minutes and connections are reset. A failed connection (reset, closed, a `502` from the gateway) never aborts the push: the device keeps what it was sent, the push ends as `network` with its resume file, and `--resume <pushId>` carries on under the same id. Every call the CLI makes is idempotent on the device, so a call whose answer was lost is made again. A fresh push to a device that an earlier, cut-short push of this machine still holds is told `busy` with `--resume <id>` and `--abort <id>` in the hint; the device frees the root of an idle push by itself after 10 minutes (the busy answer says `takeoverInMs`, shown as "in about N min").
 
 Today, without push, you can copy with the space's `write` tool or with base64 slices run through `bash`. That is signed and pinned, but the gateway carries every byte at about 15 MiB/min, and it has no skip or resume. Push replaces it.
 
@@ -313,7 +323,7 @@ prime connect -- --push-root /srv/push-target
 
 - Without `--push-root`, push is off.
 - `--push-root` is the directory a push may **write** into. Choose a dedicated directory.
-- The root is checked when code-mcp starts. A refused root turns push off; code-mcp still starts. The reason goes to the code-mcp log, never to the caller. Callers then see `push-off` with reason `no-push-root`.
+- The root is checked when code-mcp starts. A refused root turns push off; code-mcp still starts. The reason goes to the code-mcp log, never to the caller. Callers then see `push-off`: with reason `no-push-root` if no root was given, and with reason `root-refused` and a one-word class if one was (`empty`, `missing`, `not-a-directory`, `unreadable`, `too-broad`, `dot-directory`, `trust-directory`, `no-key`). The class never holds a path.
 
 ### Roots that are refused
 
@@ -353,10 +363,10 @@ Documents are sealed to the device's push key. Answers are sealed to a per-push 
 | `tool-not-allowed` | The key is listed, but not for `prime.push`. | Add `prime.push` to `--tools`. |
 | `use-fleet-push` | The target is a fleet. | `prime fleets push <fleet> <src> <dest>`. |
 | `push-needs-gateway` | The device is reached by a local URL. | Connect the device through the gateway. |
-| `push-off` | Push is off on the device. `reason` says why: `windows`, `no-push-root`, `disallowed`, `switched-off`. | See [Host devices](#host-devices-and---push-root). |
+| `push-off` | Push is off on the device. `reason` says why: `windows`, `no-push-root`, `root-refused` (with `rootRefusal`: why, in a word), `disallowed`, `switched-off`. | See [Host devices](#host-devices-and---push-root). |
 | `push-off-here` | `PRIME_DEVICE_PUSH=off` on this machine. | Unset it. |
 | `device-too-old` | The device does not offer push. | For a space: `prime spaces upgrade <name>` on its host. For a host device: update, and start it with `--push-root`. |
-| `busy` | Another push is planning or applying, or recovery has not finished. The CLI waited up to 2 minutes for it. | Run the command again later. |
+| `busy` | Another push holds the root (planning, applying, or open and idle), or recovery has not finished. The CLI waited up to 2 minutes for it. For an idle push the answer says `takeoverInMs`: the device frees the root once the push has been idle for 10 minutes and holds no journal. If the push is this machine's, the hint names it. | `prime devices push <device> --resume <pushId>` or `--abort <pushId>` (as the hint says), or run again later. |
 | `no-such-push` | `--resume` has no local record of the push, or `--resume`/`--abort` names a push made for another device or gateway, or neither this machine nor the device knows it. | Start a new push. |
 | `unknown-push` | The device no longer knows the push (done, aborted, or pruned). | Run the push again. |
 | `device-rekeyed` | The device's push key changed. | The push restarts once under a new id. |
@@ -380,7 +390,8 @@ Documents are sealed to the device's push key. Answers are sealed to a per-push 
 | `not-a-caller` (on `--abort` or `--resume`) | The push was made by another caller key. | Use the key that started the push. |
 | `unfinished-push` | An earlier push on this root is `anomaly` or unfinished, so the root is blocked (answered `refused`, not `busy`). | Check its backups, run `prime devices push <device> --abort <pushId>`, then push again. |
 | `interrupted` | The device restarted during an apply, and it was rolled back. | Run again. |
-| `timeout` | The device did not answer in time. | Run again; it resumes where it stopped. |
+| `timeout` | The device did not answer in time, for 10 minutes (60 s before any call was answered). | Run again; it resumes where it stopped. |
+| `network` | The connection to the gateway kept failing (reset, closed, a `502` or any other gateway failure) for 10 minutes without a call answered. The push was **not** aborted: the device keeps what it was sent. | Check the network, then `prime devices push <device> --resume <pushId>`. |
 | `rate-limited` | The gateway kept limiting for 10 minutes. | Run later, with `--resume`. |
 | `offline` | The device is not reachable. | Start it, then run again with `--resume`. |
 | `internal` | An unexpected error on the device. Detail is in the device's log. | Look at the device's log. |

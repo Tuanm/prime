@@ -77,7 +77,14 @@ export const RPC_BUSY = -32004;
 export const RPC_INVALID_ARGS = -32602;
 export const RPC_INTERNAL = -32603;
 
-export type PushOff = "windows" | "no-push-root" | "disallowed" | "switched-off";
+export type PushOff = "windows" | "no-push-root" | "root-refused" | "disallowed" | "switched-off";
+
+/**
+ * Why a `--push-root` was refused, as a word a caller may be told (never the path): it is empty, missing, not a directory, unreadable, too broad (a filesystem root,
+ * the home directory or a directory that holds it), a dot-directory or ~/Library, or one that holds the device's trust (its callers file, keys, config, state, binary,
+ * activity log or channel dirs); `no-key` is a root that was fine but the push key could not be made.
+ */
+export type RootRefusal = "empty" | "missing" | "not-a-directory" | "unreadable" | "too-broad" | "dot-directory" | "trust-directory" | "no-key";
 
 // ---- --push-root ------------------------------------------------------------------------------------------------------------------------------------
 
@@ -124,29 +131,29 @@ function scriptPathOfBun(): string | undefined {
  * is the one place a push writes, so it may not be a place that holds the device's trust: its callers file, keys, config, activity log, the channel dirs of
  * a fleet space, or the binary that runs.
  */
-export function checkPushRoot(raw: string, ctx: RootContext): { ok: true; root: string } | { ok: false; why: string } {
-  if (raw.trim() === "") return { ok: false, why: "--push-root is empty" };
+export function checkPushRoot(raw: string, ctx: RootContext): { ok: true; root: string } | { ok: false; why: string; kind: RootRefusal } {
+  if (raw.trim() === "") return { ok: false, why: "--push-root is empty", kind: "empty" };
   let root: string;
   try {
     root = realpathSync(resolve(raw));
   } catch {
-    return { ok: false, why: "--push-root does not exist" };
+    return { ok: false, why: "--push-root does not exist", kind: "missing" };
   }
   try {
-    if (!statSync(root).isDirectory()) return { ok: false, why: "--push-root is not a directory" };
+    if (!statSync(root).isDirectory()) return { ok: false, why: "--push-root is not a directory", kind: "not-a-directory" };
   } catch {
-    return { ok: false, why: "--push-root cannot be read" };
+    return { ok: false, why: "--push-root cannot be read", kind: "unreadable" };
   }
   const home = realish(ctx.home);
-  if (resolve(root, "..") === root) return { ok: false, why: "--push-root is a filesystem root" };
-  if (!defaultRootAllowed(root, home)) return { ok: false, why: "--push-root is the home directory or contains it" };
+  if (resolve(root, "..") === root) return { ok: false, why: "--push-root is a filesystem root", kind: "too-broad" };
+  if (!defaultRootAllowed(root, home)) return { ok: false, why: "--push-root is the home directory or contains it", kind: "too-broad" };
   if (isInside(home, root)) {
     const first = root.slice(home.length + 1).split(sep)[0] ?? "";
-    if (first.startsWith(".")) return { ok: false, why: "--push-root is a dot-directory of the home directory, or inside one" };
-    if (first === "Library") return { ok: false, why: "--push-root is inside ~/Library" };
+    if (first.startsWith(".")) return { ok: false, why: "--push-root is a dot-directory of the home directory, or inside one", kind: "dot-directory" };
+    if (first === "Library") return { ok: false, why: "--push-root is inside ~/Library", kind: "dot-directory" };
   }
   for (const dir of [join(home, ".prime"), join(home, ".ssh"), join(home, ".gnupg")]) {
-    if (isInside(dir, root)) return { ok: false, why: `--push-root is inside ${dir}` };
+    if (isInside(dir, root)) return { ok: false, why: `--push-root is inside ${dir}`, kind: "trust-directory" };
   }
   const guarded: Array<[string, string]> = [
     ["the callers file's directory", dirname(ctx.callersFile)],
@@ -159,7 +166,7 @@ export function checkPushRoot(raw: string, ctx: RootContext): { ok: true; root: 
   if (ctx.pushIn) guarded.push(["--push-in", ctx.pushIn]);
   if (ctx.pushOut) guarded.push(["--push-out", ctx.pushOut]);
   for (const [what, path] of guarded) {
-    if (overlaps(root, realish(path))) return { ok: false, why: `--push-root equals, contains or is inside ${what}` };
+    if (overlaps(root, realish(path))) return { ok: false, why: `--push-root equals, contains or is inside ${what}`, kind: "trust-directory" };
   }
   return { ok: true, root };
 }
@@ -497,6 +504,8 @@ export class DevicePush {
   /** The real push root, or undefined when push is off for want of a good one. */
   readonly root: string | undefined;
   private readonly rootProblem: string | undefined;
+  /** Why the root that was given was refused, in the words a caller may be told. */
+  private readonly rootRefusal: RootRefusal | undefined;
   private readonly sessions = new Map<string, Session>();
   private readonly rootMutex = new Mutex();
   private key: PushKey | undefined;
@@ -528,6 +537,7 @@ export class DevicePush {
       if (checked.ok) this.root = checked.root;
       else {
         this.rootProblem = checked.why;
+        this.rootRefusal = checked.kind;
         this.root = undefined;
         options.log(`push: device push is off: ${checked.why}`);
       }
@@ -538,6 +548,7 @@ export class DevicePush {
       } catch (err) {
         options.log(`push: the push key cannot be made (${errText(err)}); device push is off`);
         this.rootProblem = "no push key";
+        this.rootRefusal = "no-key";
         this.root = undefined;
       }
     }
@@ -798,7 +809,7 @@ export class DevicePush {
     }
     // 4. Push is on.
     const off = this.pushOff();
-    if (off) return rpcError(request, RPC_PUSH_OFF, "push-off", { code: "push-off", reason: off });
+    if (off) return rpcError(request, RPC_PUSH_OFF, "push-off", { code: "push-off", reason: off, ...(off === "root-refused" ? { rootRefusal: this.rootRefusal } : {}) });
     if (!this.recovered) return rpcError(request, RPC_BUSY, "busy", { code: "busy", retryAfterMs: 2000 });
     // 5. The arguments.
     const args = parseArgs(request);
@@ -824,7 +835,7 @@ export class DevicePush {
     if (this.platform === "win32") return "windows";
     if (this.env.PRIME_DEVICE_PUSH === "off") return "switched-off";
     if (this.o.disallowedTools?.includes(DEVICE_PUSH_TOOL)) return "disallowed";
-    if (this.root === undefined) return "no-push-root";
+    if (this.root === undefined) return this.rootRefusal !== undefined ? "root-refused" : "no-push-root";
     return undefined;
   }
 

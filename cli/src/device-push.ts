@@ -15,7 +15,7 @@
 // device are behind one small interface (`DevicePushCaller`) so that the whole of it runs in-process against a device engine in tests.
 
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { basename } from "node:path";
 
 import type { CallerKey } from "./caller-key.ts";
@@ -170,6 +170,8 @@ const MAX_TRIES = 5;
 const MAX_RETRY_AFTER_MS = 60_000;
 /** No call of the push answered for this long, and the connection keeps failing: the push is given up (it can be resumed, and nothing was aborted). */
 const NETWORK_GIVE_UP_MS = 10 * 60_000;
+/** Until the first call of a run has been answered, a failing connection is tried for this long only: a gateway that cannot be reached at all is said so soon. */
+const FIRST_ANSWER_MS = 60_000;
 /** All the waiting for a device that is busy, in one call: two minutes. */
 const MAX_BUSY_WAIT_MS = 2 * 60_000;
 /** No progress for this long, under a gateway that keeps saying 429: the push is given up (it can be resumed). */
@@ -270,11 +272,27 @@ export function describeDeviceRefusal(code: string, body: Record<string, unknown
       const why: Record<string, string> = {
         windows: "a Windows device does not take pushes",
         "no-push-root": "it was started without a push root",
+        "root-refused": "the push root it was started with was refused",
         disallowed: "its tools list leaves out prime.push",
         "switched-off": "it was started with PRIME_DEVICE_PUSH=off",
       };
       const message = `${device} does not take pushes${why[reason] ? ": " + why[reason] : ""}`;
-      return reason === "no-push-root" ? { message, hint: "A host device takes pushes only when started with --push-root <dir>; a space takes them after prime spaces upgrade." } : { message };
+      if (reason === "no-push-root") return { message, hint: "A host device takes pushes only when started with --push-root <dir>; a space takes them after prime spaces upgrade." };
+      if (reason === "root-refused") {
+        const kinds: Record<string, string> = {
+          empty: "it is empty",
+          missing: "it does not exist",
+          "not-a-directory": "it is not a directory",
+          unreadable: "it cannot be read",
+          "too-broad": "it is a filesystem root, the home directory, or a directory that holds it",
+          "dot-directory": "it is a dot-directory or the Library directory of the home directory, or inside one",
+          "trust-directory": "it is, holds or is inside a directory that holds the device's trust (its callers file, keys, config, state or program)",
+          "no-key": "the device could not make its push key",
+        };
+        const kind = typeof body.rootRefusal === "string" ? kinds[body.rootRefusal] : undefined;
+        return { message: `${message}${kind ? ": " + kind : ""}`, hint: "On the device's host: its log says `push: device push is off` and why. Start it with another --push-root <dir> (a plain directory that is not the config, callers or state dir)." };
+      }
+      return { message };
     }
     case "device-too-old":
       return {
@@ -345,6 +363,15 @@ export function describeDeviceRefusal(code: string, body: Record<string, unknown
 }
 
 /** One at a time, in the order asked. */
+interface CallOptions {
+  /** A call that is not worth waiting for (letting a push go): two attempts, and a busy device is not waited for. */
+  bestEffort?: boolean;
+}
+
+function progressPhase(op: PushOp | "put"): PushProgress["phase"] {
+  return op === "put" ? "upload" : op === "apply" || op === "status" ? "apply" : "plan";
+}
+
 /** The puts that are in the air: a put waits until it fits under the caps (bytes and number), and the only put that is in the air always goes. */
 class ByteGate {
   private bytes = 0;
@@ -460,6 +487,10 @@ export class DevicePushRun {
   private failedAttempts = 0;
   private slowestFailureMs = 0;
   private slicesReduced = 0;
+  /** Whether any call of this run has been answered. */
+  private answered = false;
+  /** A call was lost on this run (reset, 502, timeout): little is in the air from then on. */
+  private lossy = false;
   private readonly putGate = new ByteGate();
   private scope: DeviceScope | undefined;
   private secret!: NamingContext;
@@ -699,6 +730,30 @@ export class DevicePushRun {
     this.fail(r, op);
   }
 
+  /** The pushes this machine started to this device and has not finished (their resume files), newest first: a busy device may be held by one of them. */
+  private ownUnfinished(): string[] {
+    try {
+      const out: Array<{ id: string; at: number }> = [];
+      for (const name of readdirSync(this.deps.storeDir)) {
+        const id = /^([A-Za-z0-9_-]{22})\.json$/.exec(name)?.[1];
+        if (!id || id === this.pushId) continue;
+        const file = readResume(this.deps.storeDir, id);
+        if (file && file.fleet === this.fleetName && file.origin === originOf(this.deps.gatewayOrigin)) out.push({ id, at: file.createdAt });
+      }
+      return out.sort((a, b) => b.at - a.at).map((x) => x.id);
+    } catch {
+      return [];
+    }
+  }
+
+  /** The hint of a busy device, with the push of this machine that may be holding it: carry it on, or let it go. */
+  private busyHint(hint: string | undefined): string | undefined {
+    const [id] = this.ownUnfinished();
+    if (id === undefined) return hint;
+    const d = this.deps.deviceId;
+    return [hint, `This machine has an unfinished push to ${d} (${id}): \`prime devices push ${d} --resume ${id}\` carries it on, or \`prime devices push ${d} --abort ${id}\` lets it go and frees the root.`].filter((x): x is string => x !== undefined && x !== "").join(" ");
+  }
+
   /** An answer that is not the one expected: say why. Every answer here is signed and verified, so a refusal ends the push. */
   private fail(r: Verified, op: string): never {
     if (r.status === "refused" || r.status === "rolled-back" || r.code !== null) {
@@ -707,6 +762,7 @@ export class DevicePushRun {
       // A rollback that left originals behind (whatever stopped the push: a timeout, an internal error, an interruption) says where they are, which, and how to clear it.
       const backups = r.status === "rolled-back" && typeof r.body.backups === "string" && r.body.backups !== "" ? r.body.backups.slice(0, 200) : "";
       let { message, hint } = d;
+      if (code === "busy" && op === "hello") hint = this.busyHint(hint);
       if (backups) {
         const kept = Array.isArray(r.body.kept) ? r.body.kept.filter((k): k is string => typeof k === "string") : [];
         message += ", but some originals could not be put back";
@@ -729,23 +785,39 @@ export class DevicePushRun {
 
   // ---- the call to the device -------------------------------------------------------------------------------------------------
 
-  /** One call, with the pacing, the 429 policy and the mapping of what a device or the transport says. Calls are idempotent on the device, so a timeout is tried again. */
-  private async callDevice(args: Record<string, unknown>, timeoutMs: number, op: PushOp | "put"): Promise<DeviceCallResult> {
+  /** One call, with the pacing, the 429 policy and the mapping of what a device or the transport says. */
+  private async callDevice(args: Record<string, unknown>, timeoutMs: number, op: PushOp | "put", options: CallOptions = {}): Promise<DeviceCallResult> {
+    return (await this.callTimed(args, timeoutMs, op, options)).reply;
+  }
+
+  /**
+   * One call, and how long the attempt that answered took (on the wire: not the pacer's wait, a 429's sleep or a back-off).
+   *
+   * Calls are idempotent on the device (a put by its offset, the rest by §4.7: a repeat of hello, plan, apply, status or abort answers what the first did), so a call
+   * whose answer was lost (a reset, a closed socket, a 502 or a timeout) is made again. On a lossy path these come in runs, so the retries are bounded by time and
+   * not by a count: until `NETWORK_GIVE_UP_MS` have passed without any call answered, counted from the start of this call at the earliest (a long scan is not a stall);
+   * until a first call was answered at all, only `FIRST_ANSWER_MS` (a gateway that cannot be reached at all is said so soon); a best-effort call (letting a push go) twice.
+   */
+  private async callTimed(args: Record<string, unknown>, timeoutMs: number, op: PushOp | "put", options: CallOptions = {}): Promise<{ reply: DeviceCallResult; attemptMs: number }> {
+    const began = this.now();
     let tries = 0;
-    let netFails = 0;
+    let lost = 0;
     for (;;) {
       await this.pacer.take();
       const sentAt = this.now();
       try {
         if (op === "put") this.firstPutAt ??= sentAt;
         const reply = await this.deps.caller.call(args, { timeoutMs });
-        this.lastProgressAt = this.now();
+        const done = this.now();
+        this.lastProgressAt = done;
+        this.answered = true;
         if (op === "put") {
           this.putCalls++;
-          this.slowestPutMs = Math.max(this.slowestPutMs, this.lastProgressAt - sentAt);
+          this.slowestPutMs = Math.max(this.slowestPutMs, done - sentAt);
         }
-        return reply;
+        return { reply, attemptMs: done - sentAt };
       } catch (err) {
+        const quiet = (): number => Math.max(this.lastProgressAt, began);
         if (err instanceof RateLimitedError) {
           this.pacer.limited(err);
           const wait = Math.min(Math.max(err.retryAfterMs, 1000), RATE_LIMIT_GIVE_UP_MS);
@@ -762,42 +834,50 @@ export class DevicePushRun {
           throw new PushError(keyProblem ? "key-mismatch" : "unauthenticated", err.message, keyProblem ? err.hint : (err.hint ?? unverifiedHint(op, this.applySent)));
         }
         if (err instanceof McpError) throw this.rpcFailure(err);
-        if (err instanceof TimeoutError) {
-          if (++tries <= MAX_TRIES) continue;
-          throw new PushError("timeout", `${this.deps.deviceId} did not answer in time`, "Run the push again; it resumes where it stopped.");
+        if (err instanceof NetworkError || err instanceof TimeoutError) {
+          const timedOut = err instanceof TimeoutError;
+          this.failedAttempts++;
+          // Retries take places of the gateway's limit as any call does, and a link that drops calls is not given more than a little in the air.
+          this.lossy = true;
+          this.pacer.arm();
+          this.slowestFailureMs = Math.max(this.slowestFailureMs, this.now() - sentAt);
+          const budget = this.answered ? NETWORK_GIVE_UP_MS : FIRST_ANSWER_MS;
+          if (!options.bestEffort || lost < 1) {
+            if (this.now() - quiet() <= budget) {
+              const wait = Math.min(2000 * Math.min(++lost, 4), 8000);
+              this.progress(progressPhase(op), timedOut ? `${this.deps.deviceId} did not answer in time (${lost}), trying again in ${wait / 1000} s` : `the connection failed (${lost}), trying again in ${wait / 1000} s`);
+              await this.sleep(wait);
+              continue;
+            }
+          }
+          if (timedOut) throw new PushError("timeout", `${this.deps.deviceId} did not answer in time`, "Run the push again; it resumes where it stopped.");
+          throw new PushError("network", err.message, err.hint ?? "Check your network, and run the push again; it resumes where it stopped.");
         }
         if (err instanceof OfflineError) {
-          if (++tries <= MAX_TRIES) {
+          if (++tries <= MAX_TRIES && !options.bestEffort) {
             await this.sleep(Math.min(2000 * tries, 8000));
             continue;
           }
           throw new PushError("offline", err.message || `${this.deps.deviceId} is not reachable right now`, err.hint ?? "Start the device, and run the push again; it resumes where it stopped.");
         }
-        // The connection failed (reset, closed, refused): every call is idempotent on the device (a put by its offset, hello/plan/apply/status/abort by §4.7), so it is made again.
-        if (err instanceof NetworkError) {
-          this.failedAttempts++;
-          this.slowestFailureMs = Math.max(this.slowestFailureMs, this.now() - sentAt);
-          // On a lossy path resets come in runs: the retries are bounded by time, not by a count. Only attempts that made no progress count: any answered call
-          // (this one's flight-mates too) restarts the clock. The same slice is sent again; the device answers ok or gap by its offset.
-          if (this.now() - this.lastProgressAt <= NETWORK_GIVE_UP_MS) {
-            await this.sleep(Math.min(2000 * Math.min(++netFails, 4), 8000));
-            continue;
-          }
-          throw new PushError("network", err.message, err.hint ?? "Check your network, and run the push again; it resumes where it stopped.");
-        }
         if (err instanceof AuthError) throw new PushError("unauthorized", err.message, err.hint);
-        throw err;
+        if (err instanceof PushError || err instanceof Busy) throw err;
+        // Anything else that a call to the gateway fails with is the gateway's, not a verdict of the device: the push is not given up for it (the device keeps what
+        // it was sent, and --resume carries on), and the device is not told to let it go.
+        throw new PushError("network", err instanceof Error ? err.message : String(err), "Run the push again; it resumes where it stopped.");
       }
     }
   }
 
   /** What may be in the air: all the flights' worth once a put has come back fast, a little until then. */
   private inFlightCap(): { bytes: number; puts: number } {
-    return this.goodput !== undefined && this.slice >= this.putBytes ? { bytes: Number.POSITIVE_INFINITY, puts: Number.POSITIVE_INFINITY } : { bytes: SLOW_IN_FLIGHT_BYTES, puts: SLOW_IN_FLIGHT_PUTS };
+    return !this.lossy && this.goodput !== undefined && this.slice >= this.putBytes ? { bytes: Number.POSITIVE_INFINITY, puts: Number.POSITIVE_INFINITY } : { bytes: SLOW_IN_FLIGHT_BYTES, puts: SLOW_IN_FLIGHT_PUTS };
   }
 
   /** The slice follows the goodput of the puts (a smoothed value): what the link carries in two seconds, never under 128 KiB or over what the device takes. */
   private adaptSlice(ms: number, bytes: number): void {
+    // A short slice (the end of an object) says how long a call takes, not what the link carries: it is not taken for the goodput once there is one.
+    if (bytes < Math.min(MIN_SLICE_BYTES, this.putBytes) && this.goodput !== undefined) return;
     const goodput = bytes / (Math.max(ms, 1) / 1000);
     this.goodput = this.goodput === undefined ? goodput : (this.goodput + goodput) / 2;
     const next = Math.min(this.putBytes, Math.max(MIN_SLICE_BYTES, Math.floor(this.goodput * SLICE_SECONDS)));
@@ -834,7 +914,7 @@ export class DevicePushRun {
     if (err.code === -32001) return refuse(data.reason === "tool-not-allowed" ? "tool-not-allowed" : "not-a-caller");
     if (err.code === -32601 || /unknown tool/i.test(err.message)) return refuse("device-too-old");
     if (err.code === -32002) return refuse("use-fleet-push");
-    if (err.code === -32003) return refuse("push-off", { reason: data.reason });
+    if (err.code === -32003) return refuse("push-off", { reason: data.reason, rootRefusal: (data as { rootRefusal?: unknown }).rootRefusal });
     // A device held by a push that did not finish: nothing to wait for.
     if (err.code === -32004 && (data.code === "unfinished-push" || data.reason === "unfinished-push")) {
       const d = describeDeviceRefusal("unfinished-push", err.data as Record<string, unknown>, device);
@@ -853,7 +933,7 @@ export class DevicePushRun {
   }
 
   /** Make one call and verify its answer. A busy device is waited for, a few times. */
-  private async exchange(op: PushOp, extra: Record<string, unknown>, options: { waitMs?: number } = {}): Promise<Verified> {
+  private async exchange(op: PushOp, extra: Record<string, unknown>, options: CallOptions & { waitMs?: number } = {}): Promise<Verified> {
     // From here on the device may have the push: what ends it unclearly is not forgotten (its resume file stays).
     if (op === "apply") this.applySent = true;
     if (op === "plan") this.sessionOpened = true;
@@ -865,25 +945,25 @@ export class DevicePushRun {
       const args = { v: 1, op, pushId: this.pushId, epk: this.epk.publicB64u, ...(waits ? { waitMs } : {}), ...extra };
       let reply: DeviceCallResult;
       try {
-        reply = await this.callDevice(args, waitMs + CALL_SLACK_MS, op);
+        reply = await this.callDevice(args, waitMs + CALL_SLACK_MS, op, { bestEffort: options.bestEffort });
       } catch (err) {
         if (err instanceof Busy) {
           const wait = Math.min(Math.max(1000, err.retryAfterMs ?? 2000), MAX_RETRY_AFTER_MS);
-          if (busyWaited + wait <= MAX_BUSY_WAIT_MS) {
+          if (!options.bestEffort && busyWaited + wait <= MAX_BUSY_WAIT_MS) {
             busyWaited += wait;
             this.progress("plan", `${this.deps.deviceId} is busy with another push, waiting`);
             await this.sleep(wait);
             continue;
           }
           const d = describeDeviceRefusal("busy", { retryAfterMs: err.retryAfterMs }, this.deps.deviceId);
-          throw new PushError("busy", d.message, d.hint);
+          throw new PushError("busy", d.message, op === "hello" ? this.busyHint(d.hint) : d.hint);
         }
         throw err;
       }
       const v = this.verify(op, reply);
       if (v.status === "refused" && v.code === "busy") {
         const wait = Math.min(Math.max(1000, v.retryAfterMs ?? 2000), MAX_RETRY_AFTER_MS);
-        if (busyWaited + wait <= MAX_BUSY_WAIT_MS) {
+        if (!options.bestEffort && busyWaited + wait <= MAX_BUSY_WAIT_MS) {
           busyWaited += wait;
           this.progress("plan", `${this.deps.deviceId} is busy with another push, waiting`);
           await this.sleep(wait);
@@ -1266,17 +1346,17 @@ export class DevicePushRun {
     while (offset < total) {
       const slice = bytes.subarray(offset, Math.min(total, offset + this.slice));
       await this.putGate.acquire(slice.length, () => this.inFlightCap());
-      const sentAt = this.now();
       let reply: DeviceCallResult;
+      let attemptMs: number;
       try {
-        reply = await this.callDevice({ v: 1, op: "put", pushId: this.pushId, epk: this.epk.publicB64u, name, offset, total, data: slice.toString("base64url") }, PUT_TIMEOUT_MS, "put").catch((err: unknown) => {
+        ({ reply, attemptMs } = await this.callTimed({ v: 1, op: "put", pushId: this.pushId, epk: this.epk.publicB64u, name, offset, total, data: slice.toString("base64url") }, PUT_TIMEOUT_MS, "put").catch((err: unknown) => {
           if (err instanceof Busy) throw new PushError("busy", `${this.deps.deviceId} is busy with this push's plan or apply: no objects can be put now`);
           throw err;
-        });
+        }));
       } finally {
         this.putGate.release(slice.length);
       }
-      this.adaptSlice(this.now() - sentAt, slice.length);
+      this.adaptSlice(attemptMs, slice.length);
       const r = this.verifyPut(reply);
       if (r.status === "refused") {
         if (r.code === "unknown-push") throw new Restart("unknown-push");
@@ -1400,7 +1480,7 @@ export class DevicePushRun {
     if (!this.sessionOpened) return;
     this.sessionOpened = false;
     try {
-      await this.exchange("abort", {});
+      await this.exchange("abort", {}, { bestEffort: true });
     } catch {
       // not worth failing for
     }

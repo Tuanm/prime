@@ -72,7 +72,9 @@ interface Rig {
 }
 
 function rig(files: Record<string, string> = {}, over: Partial<DevicePushDeps> = {}): Rig {
-  const w = new World({ files });
+  // A call that is cut is tried again until ten minutes have passed: the wait is not real, the clock of both sides runs on by what was slept.
+  let slept = 0;
+  const w = new World({ files, now: () => Date.now() + slept });
   const dir = mkdtempSync(join(tmpdir(), "dpush-e2e-"));
   cleanups.push(() => {
     w.cleanup();
@@ -84,7 +86,20 @@ function rig(files: Record<string, string> = {}, over: Partial<DevicePushDeps> =
     w,
     through,
     storeDir,
-    deps: { deviceId: DEVICE, gatewayOrigin: "https://gw.acme.test", caller: through, callerKey: w.caller, storeDir, resolveSrc: (s: string) => s, waitMs: { initial: 5000, max: 5000 }, ...over },
+    deps: {
+      deviceId: DEVICE,
+      gatewayOrigin: "https://gw.acme.test",
+      caller: through,
+      callerKey: w.caller,
+      storeDir,
+      resolveSrc: (s: string) => s,
+      waitMs: { initial: 5000, max: 5000 },
+      now: () => Date.now() + slept,
+      sleep: async (ms: number) => {
+        slept += ms;
+      },
+      ...over,
+    },
     src(f: Record<string, string | Buffer>): string {
       const root = join(dir, "src" + Math.random().toString(36).slice(2));
       mkdirSync(root, { recursive: true });
