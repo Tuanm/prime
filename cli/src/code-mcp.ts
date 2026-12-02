@@ -20,6 +20,7 @@
 import { loadRunVault, runCodeInChild } from "./run-tool.ts";
 import { ActivityJournal } from "./activity-journal.ts";
 import { isPushCall, runPushCall, type PushChannelDirs } from "./push-inbox-writer.ts";
+import { DevicePush, isDevicePushCall } from "./device-push-serve.ts";
 import { CALL_RAW_ONLY, CallerAuth, type ReplyBinding, parseCallerAuthMode } from "./caller-auth.ts";
 import { callersPath } from "./caller-key.ts";
 import { spawn, spawnSync, file, write } from "bun";
@@ -165,6 +166,9 @@ Options:
   --push-in <dir>        Where the tool server writes the jobs of a fleet push for its host
                          (a directory only the two of them can use)
   --push-out <dir>       Where the host's answers to those jobs are read from (read-only here)
+  --push-root <dir>      Accept 'prime devices push' into this directory (what a push WRITES; not
+                         the same as 'prime serve --push-root', which limits what is read). Off
+                         without it; refused for a directory that holds this device's own keys or binary
   -h, --help             Show this help and exit`;
 
 // Bare --gateway (no value) connects to the default managed gateway.
@@ -199,6 +203,7 @@ try {
       "activity-log": { type: "string" },
       "push-in": { type: "string" },
       "push-out": { type: "string" },
+      "push-root": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
     strict: true,
@@ -6215,10 +6220,11 @@ function gatewayConnectHint(error: string): string {
 if (gatewayDomain) {
   const deviceId = assignedDeviceId ?? randomUUID();
   // Which tool calls the gateway tunnels in are signed by a key this device trusts (see caller-auth.ts).
+  const callersFile = typeof args.callers === "string" ? resolve(args.callers) : callersPath();
   const callerAuth = new CallerAuth({
     ...(callerAuthMode ? { mode: callerAuthMode } : {}),
     deviceId,
-    callersFile: typeof args.callers === "string" ? resolve(args.callers) : callersPath(),
+    callersFile,
     ...(typeof args["caller-state"] === "string" && args["caller-state"] ? { stateDir: resolve(args["caller-state"]) } : {}),
     parse: (text) => parseMcpJson(text),
     log: (text) => console.error(`[${deviceId}] ${text}`),
@@ -6230,6 +6236,18 @@ if (gatewayDomain) {
     typeof args["push-in"] === "string" && args["push-in"] && typeof args["push-out"] === "string" && args["push-out"]
       ? { inDir: resolve(args["push-in"]), outDir: resolve(args["push-out"]) }
       : undefined;
+  // A push to this device (`prime devices push`): only into --push-root, and answered below, in the tunnel handler, with its own gates (device-push-serve.ts).
+  const devicePush = new DevicePush({
+    deviceId,
+    root: typeof args["push-root"] === "string" ? args["push-root"] : undefined,
+    callersFile,
+    stateDir: typeof args["caller-state"] === "string" && args["caller-state"] ? resolve(args["caller-state"]) : resolve(dirname(callersFile), "caller-auth"),
+    ...(typeof args["activity-log"] === "string" && args["activity-log"] ? { activityLog: resolve(args["activity-log"]) } : {}),
+    ...(pushDirs ? { pushIn: pushDirs.inDir, pushOut: pushDirs.outDir } : {}),
+    disallowedTools,
+    replyKey: () => callerAuth.replySigningKey(),
+    log: (text) => console.error(`[${deviceId}] ${text}`),
+  });
   const BASE_DELAY_MS = 1000;
   const MAX_DELAY_MS = 60_000;
   let retries = 0;
@@ -6322,6 +6340,11 @@ if (gatewayDomain) {
         const admission = callerAuth.admit(msg);
         if (admission.action === "refuse") {
           reply(admission.response, admission.reply);
+          return;
+        }
+        if (isDevicePushCall(admission.request)) {
+          activityJournal?.record("prime.push", admission.keyId ?? "unsigned");
+          reply(await devicePush.handle({ request: admission.request, keyId: admission.keyId, fleet: admission.reply?.fleet === true, nonce: admission.reply?.nonce }), admission.reply);
           return;
         }
         // A push to the fleet this member is primary of: the job goes to the host's agent, which opens it, and the answer is the host's.

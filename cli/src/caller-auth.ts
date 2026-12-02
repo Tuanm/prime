@@ -14,7 +14,7 @@
 // lists none: a device that nobody has enrolled a key on keeps working, and one that has been told whom to trust
 // does not run what anybody else sends.
 
-import { createHash, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
+import { createHash, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -631,6 +631,15 @@ export class CallerAuth {
         this.opts.log?.(`caller-auth: replies are not signed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+  }
+
+  /**
+   * The reply key the sealed answers of a device push are signed with: `warmReplyKey`'s own instance, so the PEM is never read a second time (a second read
+   * would race the first creation). undefined when the key cannot be had.
+   */
+  replySigningKey(): KeyObject | undefined {
+    this.warmReplyKey();
+    return this.replyKey?.privateKey;
   }
 
   /** Sign a reply so the caller knows this device (and not the gateway) answered. undefined if the key cannot be had. */

@@ -30,6 +30,7 @@ export const CODE_MCP_OPTIONS: Readonly<Record<string, OptionType>> = {
   "activity-log": "string",
   "push-in": "string",
   "push-out": "string",
+  "push-root": "string",
 };
 
 /** Options whose values are credentials: never echoed back in full. */
