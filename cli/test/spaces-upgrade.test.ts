@@ -14,6 +14,7 @@ import type { Ctx } from "../src/context.ts";
 import { usePrompts } from "../src/prompt.ts";
 import { useScopeProbe } from "../src/space-runtime.ts";
 import {
+  APPLE_PERSISTENT_UPGRADE,
   ENTRYPOINT_VERSION,
   UpgradeError,
   dropUnlimitedContainer,
@@ -365,6 +366,14 @@ describe.skipIf(process.platform === "win32")("what is refused or fails before a
     const e = world({ runtime: "apple", container: "none", space: { port: undefined, mode: "ephemeral", volume: undefined } });
     const err = await e.upgrade(["--yes"], { applePersistent: false }).catch((x: unknown) => x);
     expect((err as UpgradeError | undefined)?.code).not.toBe("apple-persistent");
+  });
+
+  test("as shipped, a persistent space on Apple's runtime is refused an upgrade until its volume is known to survive", async () => {
+    expect(APPLE_PERSISTENT_UPGRADE).toBe(false);
+    const w = world({ runtime: "apple", space: { port: undefined } });
+    const before = snapshot(w);
+    await refusal(w, ["--yes"], "apple-persistent");
+    untouched(w, before);
   });
 
   test("the image cannot be had: image-unavailable, nothing removed", async () => {
