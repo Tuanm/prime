@@ -2,10 +2,13 @@
 // an altered or replayed frame is refused, the tunnel keeps answering during a push, and the gates are the same in the real stack.
 
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
 
 import { addCaller, loadOrCreateCallerKey } from "../src/caller-key.ts";
+import { gitDirOf, pushDirOf } from "../src/device-push-worker.ts";
+import { newPushId } from "../src/push/answer.ts";
+import { writeJournal } from "../src/push/apply-fs.ts";
 import { sha256Hex } from "../src/push/format.ts";
 import { Client, pdescribe, sleep } from "./helpers/device-push-world.ts";
 import { TunnelDevice, writeTree } from "./helpers/device-push-tunnel.ts";
@@ -64,8 +67,7 @@ pdescribe("through the real code-mcp", () => {
     // error paths: a file changed since the plan (conflict), an expired manifest, a missing object, a bad document, an unknown push, a stranger
     const c2 = client(d);
     await c2.plan({ ...FILES, "extra-secret-plan.txt": "delta-sample-zyxwvutsrqponmlk" }, { dest: "site2" });
-    const conflict = await c2.applyPlanned();
-    expect(conflict.status).toBe("applied");
+    expect((await c2.applyPlanned()).status).toBe("applied");
     const c3 = client(d);
     await c3.plan({ "plans/q3-budget-final.txt": "epsilon-sample-0000111122223333-changed" }, { dest: "site" });
     writeTree(d.root, { "site/plans/q3-budget-final.txt": "someone else changed it meanwhile 1234567890" });
@@ -95,6 +97,63 @@ pdescribe("through the real code-mcp", () => {
     expect(leaks(wire, allFiles, ["site2", "inner-handler"])).toEqual([]);
     // and the device's log says what the gateway never hears, without the people on the wire hearing it
     expect(d.stderr.join("")).not.toContain("CONTENT-SAMPLE");
+  }, 120_000);
+
+  test("the error paths that carry a path or a name in their answer stay sealed too: invalid-path, type-conflict, a mass delete, an internal error that names a path, an unfinished push's backups, and hello's root", async () => {
+    const d = await device();
+    const files: Record<string, string> = {
+      "blocker-dir/inner-file-name.txt": "INNER-CONTENT-0123456789-abcdef",
+      "bulk-mirror/keep-this-one.txt": "KEEP-CONTENT-0123456789-abcdef",
+      "forged-target.txt": "FORGED-CONTENT-0123456789-abcdef",
+    };
+    for (let i = 0; i < 201; i++) files[`bulk-mirror/surplus-${String(i).padStart(3, "0")}.txt`] = `surplus ${i}`;
+    writeTree(d.root, files);
+    const wireStart = d.wire.length;
+    const end = async (c: Client): Promise<void> => void (await c.call("abort"));
+
+    // invalid-path: a forged manifest for the reserved area
+    const a = client(d);
+    await a.plan({ "fine-name.txt": "FINE-CONTENT-0123456789-abcdef" });
+    const forged = a.buildManifest({ mutate: (x) => (x.entries[0]!.path = ".prime-push/forged-journal-name.json") });
+    await a.upload(forged.objects);
+    expect((await a.call("apply", { doc: { inline: forged.envelope.toString("base64url") }, waitMs: 20_000 })).code).toBe("invalid-path");
+    await end(a);
+
+    // type-conflict: a file planned where a directory is
+    const b = client(d);
+    const pb = await b.plan({ "blocker-dir": "NOW-A-FILE-0123456789-abcdef" }, { force: true });
+    expect(pb.body!.verdicts[0][1]).toBe("type-conflict");
+    expect((await b.applyPlanned()).code).toBe("type-conflict");
+    await end(b);
+
+    // a mass delete the device refuses
+    const m = client(d);
+    await m.plan({ "bulk-mirror/keep-this-one.txt": files["bulk-mirror/keep-this-one.txt"]! }, { delete: true });
+    expect((await m.applyPlanned()).code).toBe("limits");
+    await end(m);
+
+    // an internal error whose own text names a path of the device
+    const e = client(d);
+    await e.hello();
+    rmSync(pushDirOf(d.root, e.pushId), { recursive: true });
+    const internal = await e.plan({ "any-name.txt": "ANY-CONTENT-0123456789-abcdef" });
+    expect(internal).toMatchObject({ status: "refused", code: "internal" });
+    expect(String(internal.body!.detail)).toContain(d.root);
+
+    // an unfinished push: hello says where its originals are (relative to the root), sealed
+    const planted = newPushId();
+    mkdirSync(join(pushDirOf(d.root, planted), "b"), { recursive: true });
+    writeJournal(gitDirOf(d.root), { v: 1, pushId: planted, phase: "anomaly", exp: Date.now() + 1e9, root: "0".repeat(32), publisher: "", builtOn: 0, docs: [], items: [], startedAt: Date.now() });
+    await sleep(50);
+    const h = await client(d).call("hello");
+    expect(h).toMatchObject({ status: "refused", code: "unfinished-push" });
+    expect(h.body!.unfinished[0].backups).toContain(planted);
+
+    const wire = d.wire.slice(wireStart);
+    expect(wire.length).toBeGreaterThan(20);
+    const probes = [d.root, d.dir, basename(d.dir), basename(d.root), planted, "forged-journal-name", ".prime-push/", "backups"];
+    expect(leaks(wire, { ...files, "fine-name.txt": "FINE-CONTENT-0123456789-abcdef", "any-name.txt": "ANY-CONTENT-0123456789-abcdef" }, probes)).toEqual([]);
+    expect(d.stderr.join("")).not.toContain("INNER-CONTENT");
   }, 120_000);
 
   test("an outsider changes nothing: -32001, no .prime-push, the same listing; so does an unsigned call, an altered frame, and a replayed one", async () => {

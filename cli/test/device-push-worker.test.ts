@@ -6,8 +6,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, tru
 import { join } from "node:path";
 
 import { loadOrCreateCallerKey } from "../src/caller-key.ts";
-import { effectivePhase } from "../src/device-push-serve.ts";
-import { PUSH_DIR, gitDirOf, lockPathOf, pushDirOf, resultFileOf, stateFileOf, writeJson } from "../src/device-push-worker.ts";
+import { ACK_KEEP_MS, PUSH_DIR, gitDirOf, lockPathOf, pushDirOf, resultFileOf, stateFileOf, writeJson } from "../src/device-push-worker.ts";
 import { writeJournal, readJournal, type Journal } from "../src/push/apply-fs.ts";
 import { newPushId } from "../src/push/answer.ts";
 import { LIMITS, sha256Hex } from "../src/push/format.ts";
@@ -491,30 +490,172 @@ pdescribe("recovery and prune", () => {
     expect(report?.pruned).toEqual([]);
   });
 
-  test("hello and status list what is unfinished, with where the originals are; abort of an anomaly says anomaly with the backups", async () => {
+  test("an anomaly blocks hello with busy/unfinished-push (not retried), naming the push and its backups; the owner's abort acknowledges it and keeps b/; then a new push may start", async () => {
+    const w = world();
+    const first = w.client();
+    await first.hello();
+    w.push.close();
+    mkdirSync(join(pushDirOf(w.root, first.pushId), "b"), { recursive: true });
+    writeFileSync(join(pushDirOf(w.root, first.pushId), "b", "b0"), "the original");
+    const state = JSON.parse(readFileSync(stateFileOf(w.root, first.pushId), "utf8"));
+    writeJson(stateFileOf(w.root, first.pushId), { ...state, phase: "applying", jobAt: Date.now() });
+    writeJournal(gitDirOf(w.root), { ...craftJournal(first.pushId, "anomaly"), note: "a parent was replaced" });
+    w.start({ noAutoRecover: true });
+
+    const blocked = w.client();
+    const h = await blocked.call("hello");
+    expect(h).toMatchObject({ status: "refused", code: "unfinished-push" });
+    expect(h.body!.retryAfterMs).toBeNull();
+    expect(h.body!.unfinished).toEqual([{ pushId: first.pushId, phase: "anomaly", backups: `${PUSH_DIR}/push/${first.pushId}/b`, items: 0, acknowledged: false }]);
+    // the caller can abort it with what the refusal said, even without the epk of the push (it lost its resume file)
+    const again = w.client();
+    again.pushId = first.pushId;
+    again.pushKey = h.body!.pushKey;
+    again.pushKeyId = h.body!.keyId;
+    const st = await again.call("status");
+    expect(st).toMatchObject({ status: "refused", code: "host-write-anomaly" });
+    expect(st.body!.backups).toBe(`${PUSH_DIR}/push/${first.pushId}/b`);
+    const ack = await again.call("abort");
+    expect(ack).toMatchObject({ status: "acknowledged", code: null });
+    expect(ack.body!.backups).toBe(`${PUSH_DIR}/push/${first.pushId}/b`);
+    const ackedAt = JSON.parse(readFileSync(stateFileOf(w.root, first.pushId), "utf8")).acknowledgedAt as number;
+    expect(ack.body!.pruneAfter).toBe(ackedAt + ACK_KEEP_MS);
+    // a second abort answers the same, and writes nothing new
+    const twice = await again.call("abort");
+    expect(twice).toMatchObject({ status: "acknowledged" });
+    expect(twice.body!.pruneAfter).toBe(ack.body!.pruneAfter);
+    expect(readFileSync(join(pushDirOf(w.root, first.pushId), "b", "b0"), "utf8")).toBe("the original");
+    expect(readJournal(gitDirOf(w.root), first.pushId)?.phase).toBe("anomaly");
+    // now a push may start, and it still lists the acknowledged one
+    const next = w.client();
+    const ready = await next.hello();
+    expect(ready.status).toBe("ready");
+    expect(ready.body!.unfinished).toEqual([{ pushId: first.pushId, phase: "anomaly", backups: `${PUSH_DIR}/push/${first.pushId}/b`, items: 0, acknowledged: true }]);
+  });
+
+  test("a journal left half done that recovery could not finish blocks hello the same way; a push that is applying does not (it is just busy)", async () => {
+    const w = world();
+    const first = w.client();
+    await first.hello();
+    w.push.close();
+    writeJournal(gitDirOf(w.root), craftJournal(first.pushId, "writing"));
+    w.start({ noAutoRecover: true });
+    const h = await w.client().call("hello");
+    expect(h).toMatchObject({ status: "refused", code: "unfinished-push" });
+    expect(h.body!.unfinished[0]).toMatchObject({ pushId: first.pushId, phase: "writing", acknowledged: false });
+    const live = world();
+    await live.client().hello();
+    expect(await live.client().call("hello")).toMatchObject({ status: "refused", code: "busy", body: { retryAfterMs: 5000 } });
+  });
+
+  test("abort and status work from the same caller key with another epk, and open with that epk; put, plan and apply still need the epk; another key gets -32001", async () => {
+    const w = world({ files: { "a.txt": "old" } });
+    const c = w.client();
+    await c.plan({ "a.txt": "new" });
+    const m = c.buildManifest();
+    await c.upload(m.objects);
+    const lost = w.client();
+    lost.pushId = c.pushId;
+    lost.pushKey = c.pushKey;
+    lost.pushKeyId = c.pushKeyId;
+    expect((await lost.call("status")).status).toBe("planned");
+    expect((await lost.call("put", { name: "c-" + "a".repeat(64), offset: 0, total: 3, data: "AAAA" })).rpc?.code).toBe(-32001);
+    expect((await lost.call("plan", { doc: { inline: "AAAA" } })).rpc?.code).toBe(-32001);
+    expect((await lost.call("apply", { doc: { inline: m.envelope.toString("base64url") } })).rpc?.code).toBe(-32001);
+    const stranger = loadOrCreateCallerKey(join(w.dir, "stranger.pem"));
+    const other = w.client(stranger);
+    other.pushId = c.pushId;
+    other.pushKey = c.pushKey;
+    other.pushKeyId = c.pushKeyId;
+    expect((await other.call("status")).rpc?.code).toBe(-32001);
+    expect((await other.call("abort")).rpc?.code).toBe(-32001);
+    expect((await lost.call("abort")).status).toBe("aborted");
+    expect(w.tree()).toEqual({ "a.txt": sha256Hex("old") });
+  });
+
+  test("an abort that reruns recovery and meets an anomaly answers anomaly (news to the caller); the next abort acknowledges it", async () => {
+    const w = world();
+    const c = w.client();
+    await c.hello();
+    w.push.close();
+    const state = JSON.parse(readFileSync(stateFileOf(w.root, c.pushId), "utf8"));
+    writeJson(stateFileOf(w.root, c.pushId), { ...state, phase: "applying", jobAt: Date.now() });
+    // the push wrote under a directory that has since gone, and its original waits in b/
+    mkdirSync(join(pushDirOf(w.root, c.pushId), "b"), { recursive: true });
+    writeFileSync(join(pushDirOf(w.root, c.pushId), "b", "b0"), "the original");
+    const j = craftJournal(c.pushId, "writing");
+    j.items.push({ rel: "gone-dir/x.txt", kind: "f", newSha256: sha256Hex("new"), target: null, mode: 0o644, backup: "b0", staged: null, old: null, stagedId: null } as never);
+    writeJournal(gitDirOf(w.root), j);
+    w.start({ noAutoRecover: true });
+    const first = await c.call("abort");
+    expect(first).toMatchObject({ status: "anomaly", code: "host-write-anomaly" });
+    expect(first.body!.backups).toBe(`${PUSH_DIR}/push/${c.pushId}/b`);
+    expect(readJournal(gitDirOf(w.root), c.pushId)?.phase).toBe("anomaly");
+    expect(JSON.parse(readFileSync(stateFileOf(w.root, c.pushId), "utf8")).acknowledgedAt).toBeUndefined();
+    expect(await c.call("abort")).toMatchObject({ status: "acknowledged" });
+    expect(readFileSync(join(pushDirOf(w.root, c.pushId), "b", "b0"), "utf8")).toBe("the original");
+  });
+
+  test("a rollback that leaves originals (a path changed after the push wrote it) keeps b/ through every later recovery, is listed but does not block, and is removed only a week after an abort acknowledged it", async () => {
+    // the child writes an item every 300 ms and runs out of time after about two: somebody edits the first file in between, so the rollback cannot put it back
+    const w = world({ files: old(4), env: testEnv({ PRIME_DEVICE_PUSH_TEST_SLOW_MS: "300", PRIME_DEVICE_PUSH_TEST_DEADLINE_MS: "700" }) });
+    const c = w.client();
+    await c.plan(fresh(4));
+    const m = c.buildManifest();
+    await c.upload(m.objects);
+    expect((await c.call("apply", { doc: { inline: m.envelope.toString("base64url") }, waitMs: 0 })).status).toBe("running");
+    await until(() => w.exists("f0.txt") && w.read("f0.txt") === "new 0");
+    const mine = "f0.txt";
+    w.write(mine, "someone else's work");
+    expect((await c.call("status", { waitMs: 20_000 })).status).toBe("rolled-back");
+    expect(w.read(mine)).toBe("someone else's work");
+    const result = JSON.parse(readFileSync(resultFileOf(w.root, c.pushId), "utf8"));
+    expect(result).toMatchObject({ phase: "rolled-back-kept", status: "rolled-back", code: "timeout", kept: [mine] });
+    const report = await w.push.recover();
+    expect(report?.recovered).toEqual([]);
+    const backups = join(pushDirOf(w.root, c.pushId), "b");
+    expect(readdirSync(backups).length).toBeGreaterThan(0);
+    // the hourly recovery runs again: b/ is still there
+    await w.push.recover();
+    expect(readdirSync(backups).length).toBeGreaterThan(0);
+    // status says so, and hello lists it without being blocked
+    const st = await c.call("status");
+    expect(st).toMatchObject({ status: "rolled-back", code: "timeout" });
+    expect(st.body!.kept).toEqual([mine]);
+    const next = w.client();
+    const h = await next.hello();
+    expect(h.status).toBe("ready");
+    expect(h.body!.unfinished).toEqual([{ pushId: c.pushId, phase: "rolled-back-kept", backups: `${PUSH_DIR}/push/${c.pushId}/b`, items: expect.any(Number), acknowledged: false }]);
+    // not acknowledged: not pruned, however old
+    age(w, c.pushId, 24 * 100);
+    expect((await w.push.recover())?.pruned).toEqual([]);
+    expect(existsSync(backups)).toBe(true);
+    // acknowledged: kept for a week
+    expect(await c.call("abort")).toMatchObject({ status: "acknowledged" });
+    const state = JSON.parse(readFileSync(stateFileOf(w.root, c.pushId), "utf8"));
+    w.push.close();
+    writeJson(stateFileOf(w.root, c.pushId), { ...state, acknowledgedAt: Date.now() - 6 * 24 * 3_600_000 });
+    w.start({ noAutoRecover: true });
+    expect((await w.push.recover())?.pruned).toEqual([]);
+    expect(existsSync(backups)).toBe(true);
+    w.push.close();
+    writeJson(stateFileOf(w.root, c.pushId), { ...state, acknowledgedAt: Date.now() - 8 * 24 * 3_600_000 });
+    w.start({ noAutoRecover: true });
+    expect((await w.push.recover())?.pruned).toEqual([c.pushId]);
+    expect(existsSync(pushDirOf(w.root, c.pushId))).toBe(false);
+    expect(readJournal(gitDirOf(w.root), c.pushId)).toBeUndefined();
+  }, 60_000);
+
+  test("an acknowledged anomaly is kept 7 days and then goes with its backups; an unacknowledged one never goes", async () => {
     const w = world();
     ensureDirs(w);
-    const id = newPushId();
-    mkdirSync(join(pushDirOf(w.root, id), "b"), { recursive: true });
-    writeJournal(gitDirOf(w.root), { ...craftJournal(id, "anomaly"), note: "a parent was replaced" });
-    const c = w.client();
-    const h = await c.hello();
-    expect(h.body!.unfinished).toEqual([{ pushId: id, phase: "anomaly", backups: `${PUSH_DIR}/push/${id}/b`, items: 0 }]);
-    expect((await c.call("abort")).status).toBe("aborted");
-    // the push that hit it
-    const victim = w.client();
-    await victim.hello();
-    w.push.close();
-    const vs = JSON.parse(readFileSync(stateFileOf(w.root, victim.pushId), "utf8"));
-    writeJson(stateFileOf(w.root, victim.pushId), { ...vs, phase: "applying", jobAt: Date.now() });
-    writeJournal(gitDirOf(w.root), { ...craftJournal(victim.pushId, "anomaly"), note: "x" });
-    w.start({ noAutoRecover: true });
-    const st = await victim.call("status");
-    expect(st).toMatchObject({ status: "refused", code: "host-write-anomaly" });
-    expect(st.body!.backups).toBe(`${PUSH_DIR}/push/${victim.pushId}/b`);
-    const ab = await victim.call("abort");
-    expect(ab).toMatchObject({ status: "anomaly", code: "host-write-anomaly" });
-    expect(effectivePhase(w.root, JSON.parse(readFileSync(stateFileOf(w.root, victim.pushId), "utf8"))).phase).toBe("anomaly");
+    const keep = craft(w, "anomaly", 24 * 400, { b: true });
+    const acked = craft(w, "anomaly", 24 * 400, { b: true });
+    writeJson(stateFileOf(w.root, keep), { v: 1, pushId: keep });
+    writeJson(stateFileOf(w.root, acked), { v: 1, pushId: acked, acknowledgedAt: Date.now() - 8 * 24 * 3_600_000 });
+    const report = await w.push.recover();
+    expect(report?.pruned).toEqual([acked]);
+    expect(existsSync(join(pushDirOf(w.root, keep), "b", "b0"))).toBe(true);
   });
 });
 

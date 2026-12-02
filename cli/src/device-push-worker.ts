@@ -56,6 +56,8 @@ export const CHILD_DEADLINE_MS = 30 * 60_000;
 export const PARENT_KILL_MS = 35 * 60_000;
 /** A finished push's files, and a push that went nowhere, are kept this long before the prune. */
 export const KEEP_MS = 24 * 60 * 60_000;
+/** How long an acknowledged anomaly (its backups) is kept. */
+export const ACK_KEEP_MS = 7 * 24 * 3_600_000;
 /** The most entries a scan looks at. */
 const WALK_BUDGET = 2_000_000;
 
@@ -69,8 +71,11 @@ export const planAnswerOf = (root: string, pushId: string): string => join(pushD
 export const resultFileOf = (root: string, pushId: string): string => join(pushDirOf(root, pushId), "result.json");
 export const objectsDirOf = (root: string, pushId: string): string => join(pushDirOf(root, pushId), "o");
 
-/** `.prime-push` is reserved, whatever the case. */
-export const isReservedSegment = (segment: string): boolean => segment.toLowerCase() === PUSH_DIR;
+/**
+ * `.prime-push` is reserved under any name a file system takes for it: any case, and the letters it folds to (the long s is `s` on APFS, the Kelvin sign
+ * is `k`): the compatibility form is lower-cased, as the file system folds.
+ */
+export const isReservedSegment = (segment: string): boolean => segment.normalize("NFKC").toLowerCase() === PUSH_DIR;
 export const isReservedPath = (rel: string): boolean => isReservedSegment(rel.split("/")[0] ?? "");
 
 /** Make `.prime-push` (0700, with a `.gitignore` of `*` so that no enclosing repo takes the staging) and `push/` in it. */
@@ -121,7 +126,8 @@ export type PlanFile =
  * written and the push may be applied again: an object was missing or damaged, or the lock was busy).
  */
 export interface ResultFile {
-  phase: "done" | "rolled-back" | "anomaly" | "planned";
+  /** `rolled-back-kept`: rolled back, and the originals of paths somebody changed since stay in `b/` (listed in `kept`). */
+  phase: "done" | "rolled-back" | "rolled-back-kept" | "anomaly" | "planned";
   status: "applied" | "refused" | "rolled-back" | "anomaly";
   code?: string;
   files?: { written: number; deleted: number; unchanged: number };
@@ -134,7 +140,12 @@ export interface ResultFile {
   retryAfterMs?: number;
   /** The unexpected error's text: it goes into the sealed answer and the log only. */
   detail?: string;
+  /** For `rolled-back-kept`: the paths whose originals stay (at most `KEPT_LISTED`). */
+  kept?: string[];
 }
+
+/** At most this many kept paths are named in a result. */
+export const KEPT_LISTED = 1000;
 
 export interface RecoverReport {
   recovered: Array<{ pushId: string; outcome: "rolled-back" | "done" | "anomaly" }>;
@@ -158,6 +169,8 @@ export interface WorkerOptions {
   afterWritten?: () => void;
   /** Tests: called after each file or entry of a scan (a slow file system). */
   scanTick?: () => void;
+  /** Tests: the plan scan's own time limit. */
+  planDeadlineMs?: number;
   /** Tests: the free bytes and the file system check. */
   free?: () => number | undefined;
   crossFs?: boolean;
@@ -193,11 +206,22 @@ function look(abs: string): Look {
 const absOf = (root: string, rel: string): string => (rel === "" ? root : join(root, ...rel.split("/")));
 
 /** Caches of what is on disk, per scan: a directory with a real chain, and a directory that holds a `.git`. */
-class Tree {
+export class Tree {
   private readonly chains = new Map<string, boolean>();
   private readonly repos = new Map<string, boolean>();
   private readonly listings = new Map<string, Set<string> | undefined>();
-  constructor(readonly root: string) {}
+  /** `exists` says whether the file system finds a path at all (tests: a file system that folds case, on one that does not). */
+  constructor(
+    readonly root: string,
+    private readonly exists: (abs: string) => boolean = (abs) => {
+      try {
+        lstatSync(abs);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  ) {}
 
   /** The parents of `rel` are real directories inside the root (no link on the way). A parent that does not exist is fine. */
   chainOk(rel: string): boolean {
@@ -216,13 +240,17 @@ class Tree {
     return ok;
   }
 
-  /** Some directory below the root, on the way to `rel` (not `rel` itself), holds a `.git`: a repository of its own. */
-  inNestedRepo(rel: string): boolean {
+  /**
+   * `rel`, or some directory strictly below `dest` on the way to it, holds a `.git`: a repository of its own. The repository that holds dest
+   * (or that dest is the top of) is the one being pushed into, not a nested one.
+   */
+  inNestedRepo(rel: string, dest: string): boolean {
     const segments = rel.split("/");
+    const from = dest === "" ? 0 : dest.split("/").length;
     let prefix = "";
-    for (let i = 0; i < segments.length - 1; i++) {
+    for (let i = 0; i < segments.length; i++) {
       prefix = prefix === "" ? segments[i]! : prefix + "/" + segments[i]!;
-      if (this.hasGit(prefix)) return true;
+      if (i + 1 > from && this.hasGit(prefix)) return true;
     }
     return false;
   }
@@ -248,25 +276,31 @@ class Tree {
     return names;
   }
 
-  /** On a file system that folds case: the path is there with exactly these letters (a path found with other letters is another file's name). */
+  /**
+   * On a file system that folds case: every part of the path that exists has exactly these letters. A part that is found under another spelling (`Site` for
+   * `site`, `.prime-puſh` for `.prime-push`) is another file's name, and nothing is written below it; where a part is not there, the rest is new.
+   */
   exactCase(rel: string): boolean {
     const segments = rel.split("/");
     let dir = "";
     for (const seg of segments) {
+      const here = dir === "" ? seg : dir + "/" + seg;
       const names = this.names(dir);
-      if (!names || !names.has(seg)) return false;
-      dir = dir === "" ? seg : dir + "/" + seg;
+      if (names?.has(seg) !== true) {
+        // Not listed under this spelling: if the file system finds it all the same, it is listed under another.
+        return !this.exists(absOf(this.root, here));
+      }
+      dir = here;
     }
     return true;
   }
 }
 
 /**
- * Every regular file and link under `destRel`, as root-relative paths, without entering `.git`, a nested repository or `.prime-push` (at the root).
+ * Every regular file and link under `destRel`, as root-relative paths, without entering `.git`, a repository below dest or `.prime-push` (at the root).
  * Nothing is followed. `onFile` returns nothing; at most `WALK_BUDGET` entries are looked at (`Limits` after that).
  */
 function walkFiles(root: string, destRel: string, onFile: (rel: string) => void, tick?: () => void): void {
-  if (destRel !== "" && existsSync(join(absOf(root, destRel), ".git"))) return;
   const stack: string[] = [destRel];
   let visited = 0;
   while (stack.length > 0) {
@@ -307,23 +341,26 @@ function planScan(job: WorkerJob, plan: Plan, o: WorkerOptions): PlanFile {
   const tree = new Tree(root);
   // The destination may be a file; what is above it is real directories.
   if (dest !== "" && !tree.chainOk(dest)) return { ok: false, code: "invalid-path", reason: "a link or a file is in the way of the destination" };
+  if (job.foldsCase === true && dest !== "" && !tree.exactCase(dest)) return { ok: false, code: "invalid-path", reason: "the destination is there under other letters" };
+  const planDeadline = nowOf(o) + (o.planDeadlineMs ?? CHILD_DEADLINE_MS);
   const rel = (p: string): string => joinDest(dest, p);
   const folded = job.foldsCase === true ? new Set(findFoldCollisions(plan.entries.map((e) => rel(e.path))).flat()) : new Set<string>();
   const verdicts: Array<[number, DeviceVerdict, string | null]> = [];
   o.emit?.({ progress: { phase: "scanning", done: 0, total: plan.entries.length } });
   plan.entries.forEach((e, i) => {
     o.scanTick?.();
+    if (nowOf(o) > planDeadline) throw new Limits("the scan took too long: push a narrower dest");
     if (i > 0 && i % 500 === 0) o.emit?.({ progress: { phase: "scanning", done: i, total: plan.entries.length } });
     const path = rel(e.path);
     let verdict: DeviceVerdict;
     let current: string | null = null;
     try {
       if (isReservedPath(path) || !checkRelPath(path).ok || folded.has(path) || !tree.chainOk(path)) verdict = "invalid";
-      else if (tree.inNestedRepo(path)) verdict = "nested-repo";
+      else if (job.foldsCase === true && !tree.exactCase(path)) verdict = "invalid";
+      else if (tree.inNestedRepo(path, dest)) verdict = "nested-repo";
       else {
         const now = look(absOf(root, path));
         if (now.kind === "absent") verdict = "new";
-        else if (job.foldsCase === true && !tree.exactCase(path)) verdict = "invalid";
         else if (now.big === true) verdict = e.kind === "f" ? "limits" : "type-conflict";
         else {
           const sameKind = (e.kind === "f" && now.kind === "file") || (e.kind === "l" && now.kind === "link") || (e.kind === "d" && now.kind === "dir");
@@ -351,14 +388,15 @@ function planScan(job: WorkerJob, plan: Plan, o: WorkerOptions): PlanFile {
   let keptSecret = 0;
   let held = 0;
   if (plan.delete && kind === "dir") {
-    const entryPaths = plan.entries.map((e) => e.path);
-    const entrySet = new Set(entryPaths);
+    const entrySet = new Set(plan.entries.map((e) => e.path));
+    // The directories above entries, once: a file is "above" an entry only if it is one of these.
+    const above = new Set<string>();
+    for (const p of entrySet) for (let slash = p.lastIndexOf("/"); slash > 0; slash = p.lastIndexOf("/", slash - 1)) above.add(p.slice(0, slash));
     // A path is the plan's own when it is an entry, is inside one, or is above one: `checkDevicePlanAnswer` refuses a delete that is any of those.
     const covered = (local: string): boolean => {
       if (entrySet.has(local)) return true;
       for (let slash = local.indexOf("/"); slash >= 0; slash = local.indexOf("/", slash + 1)) if (entrySet.has(local.slice(0, slash))) return true;
-      const prefix = local + "/";
-      return entryPaths.some((p) => p.startsWith(prefix));
+      return above.has(local);
     };
     const prefix = dest === "" ? "" : dest + "/";
     let seen = 0;
@@ -386,6 +424,7 @@ function planScan(job: WorkerJob, plan: Plan, o: WorkerOptions): PlanFile {
       },
       () => {
         o.scanTick?.();
+        if (nowOf(o) > planDeadline) throw new Limits("the scan took too long: push a narrower dest");
         if (++seen % 1000 === 0) o.emit?.({ progress: { phase: "scanning", done: seen, total: 0 } });
       },
     );
@@ -512,7 +551,7 @@ const filesOfJournal = (j: Journal): { written: number; deleted: number } => ({ 
  * Put a push's files back. `rolling-back` is written first so that a crash in the middle is never taken for a push waiting to be finished. `anomaly`: it
  * could not be done (the journal says so). `kept`: some paths were changed after the push wrote them, so their originals stay in `b/`.
  */
-function undo(root: string, journal: DeviceJournal, log: (text: string) => void): "ok" | "kept" | "anomaly" {
+function undo(root: string, journal: DeviceJournal, log: (text: string) => void): { outcome: "ok" | "kept" | "anomaly"; kept: string[] } {
   const gitDir = gitDirOf(root);
   try {
     if (journal.phase !== "rolling-back") {
@@ -523,10 +562,10 @@ function undo(root: string, journal: DeviceJournal, log: (text: string) => void)
     if (out.kept.length > 0) log(`device push ${journal.pushId}: left ${out.kept.length} path(s) that were changed after the push wrote them`);
     journal.phase = "rolled-back";
     writeJournal(gitDir, journal);
-    return out.kept.length > 0 ? "kept" : "ok";
+    return { outcome: out.kept.length > 0 ? "kept" : "ok", kept: out.kept.slice(0, KEPT_LISTED) };
   } catch (err) {
     holdAnomaly(root, journal, "the push could not be put back: " + errText(err), log);
-    return "anomaly";
+    return { outcome: "anomaly", kept: [] };
   }
 }
 
@@ -579,6 +618,11 @@ export async function runApplyJob(job: WorkerJob, o: WorkerOptions = {}, log: (t
     );
   } catch (err) {
     if (err instanceof LockBusyError) return finish({ phase: "planned", status: "refused", code: "busy", retryAfterMs: 5000 });
+    if (err instanceof Deadline) {
+      // Past the deadline before the journal: nothing was written; the staging goes and the push is rolled back as one that ran out of time.
+      purgeStaging(root, pushId);
+      return finish({ phase: "rolled-back", status: "rolled-back", code: "timeout" });
+    }
     log(`device push ${pushId}: apply: ${errText(err)}`);
     return finish({ phase: "rolled-back", status: "refused", code: "internal", detail: errText(err) });
   }
@@ -633,7 +677,7 @@ function applyLocked(job: WorkerJob, o: WorkerOptions, log: (text: string) => vo
   if (free !== undefined && free < 2 * total) throw new Refusal({ code: "no-space" });
   const allRels = [...manifest.entries.map((e) => rel(e.path)), ...manifest.deletes.map((d) => rel(d.path))];
   if (job.foldsCase === true && findFoldCollisions(allRels).length > 0) throw new Refusal({ code: "invalid-path", reason: "two paths are one name on this file system" });
-  const badPaths = allRels.filter((p) => isReservedPath(p) || !checkRelPath(p).ok || tree.inNestedRepo(p) || !tree.chainOk(p));
+  const badPaths = allRels.filter((p) => isReservedPath(p) || !checkRelPath(p).ok || tree.inNestedRepo(p, dest) || !tree.chainOk(p) || (job.foldsCase === true && !tree.exactCase(p)));
   if (badPaths.length > 0) throw new Refusal({ code: "invalid-path", paths: badPaths.slice(0, 50) });
 
   // Every delete: a file or a link, still under dest, not secret-named unless forced; what is there is the file the caller saw.
@@ -786,12 +830,12 @@ function applyLocked(job: WorkerJob, o: WorkerOptions, log: (text: string) => vo
       return finish(anomalyResult(pushId));
     }
     const undone = undo(root, journal, log);
-    if (undone === "anomaly") return finish(anomalyResult(pushId));
-    purgeStaging(root, pushId, undone === "kept");
+    if (undone.outcome === "anomaly") return finish(anomalyResult(pushId));
+    purgeStaging(root, pushId, undone.outcome === "kept");
     const code =
       err instanceof Deadline ? "timeout" : err instanceof PushConflict ? (err.code === "conflict" ? "invalid-path" : err.code) : (err as NodeJS.ErrnoException).code === "ENOSPC" ? "no-space" : /outside|escape|resolves/.test(errText(err)) ? "invalid-path" : "internal";
     log(`device push ${pushId}: rolled back (${errText(err)})`);
-    return finish({ phase: "rolled-back", status: "rolled-back", code, ...(code === "internal" ? { detail: errText(err) } : {}) });
+    return finish({ phase: undone.outcome === "kept" ? "rolled-back-kept" : "rolled-back", status: "rolled-back", code, ...(undone.outcome === "kept" ? { kept: undone.kept } : {}), ...(code === "internal" ? { detail: errText(err) } : {}) });
   }
   journal.phase = "written";
   writeJournal(gitDir, journal);
@@ -835,12 +879,12 @@ function recoverOne(root: string, journal: DeviceJournal, log: (text: string) =>
   };
   if (journal.phase === "writing" || journal.phase === "rolling-back") {
     const undone = undo(root, journal, log);
-    if (undone === "anomaly") {
+    if (undone.outcome === "anomaly") {
       write(anomalyResult(pushId));
       return "anomaly";
     }
-    purgeStaging(root, pushId, undone === "kept");
-    write({ phase: "rolled-back", status: "rolled-back", code: "interrupted" });
+    purgeStaging(root, pushId, undone.outcome === "kept");
+    write(undone.outcome === "kept" ? { phase: "rolled-back-kept", status: "rolled-back", code: "interrupted", kept: undone.kept } : { phase: "rolled-back", status: "rolled-back", code: "interrupted" });
     return "rolled-back";
   }
   if (journal.phase === "written") {
@@ -852,6 +896,27 @@ function recoverOne(root: string, journal: DeviceJournal, log: (text: string) =>
     return "done";
   }
   return journal.phase === "anomaly" ? "anomaly" : journal.phase === "published" ? "done" : "rolled-back";
+}
+
+/** Was the push rolled back with originals left in `b/` (the result says so, or `b/` is not empty when a rolled-back push has no result)? */
+function keptOf(root: string, pushId: string): boolean {
+  const result = readJson<ResultFile>(resultFileOf(root, pushId));
+  if (result !== undefined) return result.phase === "rolled-back-kept";
+  try {
+    return readdirSync(join(pushDirOf(root, pushId), "b")).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** A path in a journal that no push of this device writes: not a valid relative path, in the reserved area, or inside a repository below dest. */
+function oddJournalPath(journal: DeviceJournal, tree: Tree): string | undefined {
+  const dest = journal.dest ?? "";
+  if (dest !== "" && (isReservedPath(dest) || !checkRelPath(dest).ok)) return dest;
+  for (const item of journal.items) {
+    if (isReservedPath(item.rel) || !checkRelPath(item.rel).ok || tree.inNestedRepo(item.rel, dest)) return item.rel;
+  }
+  return undefined;
 }
 
 /** The ids of pushes under `push/`. */
@@ -889,15 +954,31 @@ export async function runRecoverJob(job: WorkerJob, o: WorkerOptions = {}, log: 
     lockPathOf(root),
     () => {
       const { journals, unreadable } = listJournals(gitDir);
+      const tree = new Tree(root);
       for (const journal of journals) {
         if (journal.phase === "published" || journal.phase === "rolled-back" || journal.phase === "anomaly") {
-          // A crash between `published` and the purge leaves staging and no result: both are made good.
+          // A crash between `published` and the purge leaves staging and no result: both are made good. Backups of paths that were changed after the push wrote
+          // them stay until the prune: they are the originals.
           if (journal.phase !== "anomaly" && existsSync(pushDirOf(root, journal.pushId))) {
-            purgeStaging(root, journal.pushId);
+            const kept = journal.phase === "rolled-back" && keptOf(root, journal.pushId);
+            purgeStaging(root, journal.pushId, kept);
             if (!existsSync(resultFileOf(root, journal.pushId))) {
-              writeJson(resultFileOf(root, journal.pushId), journal.phase === "published" ? ({ phase: "done", status: "applied", files: { ...filesOfJournal(journal), unchanged: 0 } } satisfies ResultFile) : ({ phase: "rolled-back", status: "rolled-back", code: "interrupted" } satisfies ResultFile));
+              writeJson(resultFileOf(root, journal.pushId), journal.phase === "published" ? ({ phase: "done", status: "applied", files: { ...filesOfJournal(journal), unchanged: 0 } } satisfies ResultFile) : ({ phase: kept ? "rolled-back-kept" : "rolled-back", status: "rolled-back", code: "interrupted" } satisfies ResultFile));
             }
           }
+          continue;
+        }
+        // A journal is what this device wrote; one that names a path it never writes (a reserved or nested one) was put there by someone else, and is
+        // held as it is, not carried out.
+        const odd = oddJournalPath(journal as DeviceJournal, tree);
+        if (odd !== undefined) {
+          holdAnomaly(root, journal as DeviceJournal, "the journal names a path that no push writes", log);
+          try {
+            writeJson(resultFileOf(root, journal.pushId), anomalyResult(journal.pushId));
+          } catch (err) {
+            log(`device push ${journal.pushId}: the result could not be written (${errText(err)})`);
+          }
+          report.recovered.push({ pushId: journal.pushId, outcome: "anomaly" });
           continue;
         }
         const outcome = recoverOne(root, journal as DeviceJournal, log);
@@ -917,7 +998,16 @@ export async function runRecoverJob(job: WorkerJob, o: WorkerOptions = {}, log: 
           }
           continue;
         }
-        if ((journal.phase === "published" || journal.phase === "rolled-back") && journalAt !== undefined && now - journalAt > KEEP_MS) {
+        // An anomaly is kept for good; one the caller has acknowledged (an abort) is kept for a week more, and then goes with its backups.
+        const kept = journal.phase === "anomaly" || (journal.phase === "rolled-back" && keptOf(root, pushId));
+        const acked = kept ? readJson<{ acknowledgedAt?: unknown }>(stateFileOf(root, pushId))?.acknowledgedAt : undefined;
+        if (typeof acked === "number" && now - acked > ACK_KEEP_MS) {
+          rmSync(dir, { recursive: true, force: true });
+          rmSync(join(gitDir, "push", pushId + ".journal"), { force: true });
+          report.pruned.push(pushId);
+          continue;
+        }
+        if ((journal.phase === "published" || (journal.phase === "rolled-back" && !kept)) && journalAt !== undefined && now - journalAt > KEEP_MS) {
           rmSync(dir, { recursive: true, force: true });
           rmSync(join(gitDir, "push", pushId + ".journal"), { force: true });
           report.pruned.push(pushId);
@@ -954,6 +1044,7 @@ export function testOptions(env: Record<string, string | undefined> = process.en
   }
   if (env.PRIME_DEVICE_PUSH_TEST_DIE_AT === "written") o.afterWritten = () => process.kill(process.pid, "SIGKILL");
   if (env.PRIME_DEVICE_PUSH_TEST_DEADLINE_MS) o.deadlineMs = Number(env.PRIME_DEVICE_PUSH_TEST_DEADLINE_MS);
+  if (env.PRIME_DEVICE_PUSH_TEST_PLAN_DEADLINE_MS) o.planDeadlineMs = Number(env.PRIME_DEVICE_PUSH_TEST_PLAN_DEADLINE_MS);
   if (env.PRIME_DEVICE_PUSH_TEST_FREE) o.free = () => Number(env.PRIME_DEVICE_PUSH_TEST_FREE);
   if (env.PRIME_DEVICE_PUSH_TEST_CROSSFS === "1") o.crossFs = true;
   if (env.PRIME_DEVICE_PUSH_TEST_LOCK_WAIT_MS) o.lockWaitMs = Number(env.PRIME_DEVICE_PUSH_TEST_LOCK_WAIT_MS);

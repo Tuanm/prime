@@ -369,7 +369,7 @@ export class Client {
     for (const path of sortedPaths) {
       const e = built.plan.entries.find((x) => x.path === path)!;
       const [verdict, current] = verdicts.get(path)!;
-      if (verdict === "same") continue;
+      if (verdict === "same" || verdict === "nested-repo") continue;
       const f = built.files[path]!;
       const p = parts.get(path);
       const remapped: Array<[number, number, number]> | null = e.kind === "l" ? null : (p ?? []).map(([ci, off, len]) => {
@@ -387,7 +387,7 @@ export class Client {
         sha256: e.sha256,
         target: e.kind === "l" ? (f as { link: string }).link : null,
         parts: remapped,
-        ifMatch: built.plan.force && verdict !== "new" ? null : verdict === "new" ? "" : current,
+        ifMatch: built.plan.force && verdict !== "new" ? null : verdict === "new" || verdict === "invalid" ? "" : current,
       });
     }
     const chunks = order.map((i) => rows[i]!);
@@ -414,6 +414,8 @@ export class Client {
     };
     manifest.rootHash = computeRootHash(manifest);
     o.mutate?.(manifest);
+    // a forged path may change the order the format needs
+    manifest.entries.sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
     manifest.rootHash = computeRootHash(manifest);
     const signed = signManifest((o.signer ?? this.key).privateKey, manifest, this.scope);
     const needed = new Map<string, Buffer>();

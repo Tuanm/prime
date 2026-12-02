@@ -1,15 +1,14 @@
 // The code-mcp side of a device push: gates, the root checks, keys, put, plan, apply and their idempotency, with the worker child run for real.
 
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { homedir } from "node:os";
 
 import { loadOrCreateCallerKey } from "../src/caller-key.ts";
-import { DevicePush, PUT_BYTES, checkPushRoot, loadOrCreatePushKey, type RootContext } from "../src/device-push-serve.ts";
-import { ensureGitDir, gitDirOf, objectsDirOf, pushDirOf } from "../src/device-push-worker.ts";
+import { PUT_BYTES, checkPushRoot, defaultWorkerCommand, loadOrCreatePushKey, workerEnv, type RootContext } from "../src/device-push-serve.ts";
+import { ensureGitDir, gitDirOf, objectsDirOf, pushDirOf, testOptions } from "../src/device-push-worker.ts";
 import { LIMITS, sha256Hex } from "../src/push/format.ts";
-import { DEVICE, WORKER_CMD, World, pdescribe, sleep } from "./helpers/device-push-world.ts";
+import { DEVICE, World, pdescribe, sleep } from "./helpers/device-push-world.ts";
 
 const worlds: World[] = [];
 function world(options: ConstructorParameters<typeof World>[0] = {}): World {
@@ -108,7 +107,7 @@ pdescribe("gates", () => {
     const other = loadOrCreateCallerKey(join(w.dir, "other.pem"));
     const stolen = await c.call("status", {}, { keyId: other.keyId });
     expect(stolen.rpc?.code).toBe(-32001);
-    const wrongEpk = await c.raw({ op: "status", epk: "A".repeat(43) });
+    const wrongEpk = await c.raw({ op: "plan", epk: "A".repeat(43), doc: { inline: "AAAA" } });
     expect(wrongEpk.response.error.code).toBe(-32001);
     // and the hello of another key for the same push id
     const hijack = await c.call("hello", {}, { keyId: other.keyId });
@@ -188,6 +187,33 @@ pdescribe("the root", () => {
     refuse(dir(join(homeDir(), "chan")), /--push-in|--push-out/);
     refuse(dir(join(homeDir(), "bin")), /binary/);
     refuse(dir(homeDir()), /binary|contains|equals/);
+  });
+
+  test("each of the device's trust directories is guarded on its own: the callers file's, the caller state and the config, kept in three different places, each as the root, containing the root's place, and above it", () => {
+    const top = dir(join(homeDir(), "trust"));
+    const callers = dir(join(top, "x", "a"));
+    const state = dir(join(top, "y", "b"));
+    const config = dir(join(top, "z", "c"));
+    const ctx = base({ callersFile: join(callers, "callers.json"), stateDir: state, configDir: config });
+    expect(checkPushRoot(dir(join(top, "free")), ctx).ok).toBe(true);
+    for (const [what, guarded] of [["callers", callers], ["state", state], ["config", config]] as const) {
+      expect([what, checkPushRoot(guarded, ctx).ok]).toEqual([what, false]); // the root is it
+      expect([what, checkPushRoot(dirname(guarded), ctx).ok]).toEqual([what, false]); // the root holds it
+      expect([what, checkPushRoot(dir(join(guarded, "sub", "deep")), ctx).ok]).toEqual([what, false]); // the root is inside it
+    }
+  });
+
+  test("the directory of the program is guarded too: the compiled binary's, and the script a non-compiled run executes", () => {
+    const top = dir(join(homeDir(), "prog"));
+    const bin = dir(join(top, "bin"));
+    const script = dir(join(top, "app", "src"));
+    const ctx = base({ execPath: join(bin, "bun"), scriptPath: join(script, "code-mcp.js") });
+    expect(checkPushRoot(dir(join(top, "free")), ctx).ok).toBe(true);
+    for (const guarded of [bin, script]) {
+      expect(checkPushRoot(guarded, ctx).ok).toBe(false);
+      expect(checkPushRoot(dirname(guarded), ctx).ok).toBe(false);
+      expect(checkPushRoot(dir(join(guarded, "sub")), ctx).ok).toBe(false);
+    }
   });
 
   test("a root that is a link to a refused place is judged by where it leads", () => {
@@ -705,4 +731,106 @@ const scratchHome = (() => {
   mkdirSync(d, { recursive: true });
   return d;
 })();
-void [homedir, chmodSync, utimesSync, DevicePush, WORKER_CMD];
+
+pdescribe("the test hooks are test-only, and the child's environment holds no secrets", () => {
+  const hooks = { PRIME_DEVICE_PUSH_TEST_SLOW_MS: "5", PRIME_DEVICE_PUSH_TEST_DIE_AFTER: "1", PRIME_DEVICE_PUSH_TEST_FREE: "1", PATH: "/usr/bin", HOME: "/h", NODE_ENV: "production" };
+
+  test("without NODE_ENV=test no hook reaches the child, and the worker's own options are empty", () => {
+    for (const mode of [undefined, "production", "development"]) {
+      const env = { ...hooks, NODE_ENV: mode, PRIME_GATEWAY_TOKEN: "secret-token", PRIME_DEVICE_PUSH_WORKER_CMD: '["x"]' };
+      const out = workerEnv(env);
+      expect(Object.keys(out).filter((k) => k.startsWith("PRIME_"))).toEqual([]);
+      expect(out.PATH).toBe("/usr/bin");
+      expect(testOptions(env)).toEqual({});
+    }
+  });
+
+  test("with NODE_ENV=test only the listed keys and the test hooks pass, and never another PRIME_ variable", () => {
+    const out = workerEnv({ ...hooks, NODE_ENV: "test", PRIME_GATEWAY_TOKEN: "secret-token", PRIME_FLEET_KEY: "k", PRIME_DEVICE_PUSH_WORKER_CMD: '["x"]', EDITOR: "vi", AWS_SECRET_ACCESS_KEY: "s" });
+    expect(Object.keys(out).sort()).toEqual(["HOME", "NODE_ENV", "PATH", "PRIME_DEVICE_PUSH_TEST_DIE_AFTER", "PRIME_DEVICE_PUSH_TEST_FREE", "PRIME_DEVICE_PUSH_TEST_SLOW_MS"]);
+    expect(Object.keys(testOptions({ ...hooks, NODE_ENV: "test" })).length).toBeGreaterThan(0);
+  });
+
+  test("the worker command comes from the hook only under test; otherwise it is this program's own hidden route", async () => {
+    const hook = { PRIME_DEVICE_PUSH_WORKER_CMD: JSON.stringify(["/bin/echo", "x"]) };
+    expect(await defaultWorkerCommand({ ...hook, NODE_ENV: "test" })).toEqual(["/bin/echo", "x"]);
+    for (const mode of [undefined, "production"]) {
+      const cmd = await defaultWorkerCommand({ ...hook, NODE_ENV: mode });
+      expect(cmd[cmd.length - 1]).toBe("__device-push-worker");
+      expect(cmd).not.toContain("/bin/echo");
+    }
+  });
+});
+
+pdescribe("more of put, the plan and the keys", () => {
+  const name = (n: string): string => "c-" + n.repeat(64).slice(0, 64);
+
+  test("a slice that overlaps what is held is a gap that says how much is held, appends nothing, and the next in-order slice completes the object", async () => {
+    const w = world();
+    const c = w.client();
+    await c.hello();
+    const bytes = Buffer.from(Array.from({ length: 200 }, (_, i) => i));
+    const slice = (from: number, to: number) => ({ name: name("e"), offset: from, total: 200, data: bytes.subarray(from, to).toString("base64url") });
+    const first = await c.call("put", slice(0, 100));
+    expect(first).toMatchObject({ status: "ok", have: 100 });
+    const overlap = await c.call("put", slice(50, 150));
+    expect(overlap).toMatchObject({ status: "gap", have: 100 });
+    expect(statSync(join(objectsDirOf(w.root, c.pushId), name("e") + ".part")).size).toBe(100);
+    expect((await c.call("put", slice(100, 200))).have).toBe(200);
+    expect(readFileSync(join(objectsDirOf(w.root, c.pushId), name("e"))).equals(bytes)).toBe(true);
+  });
+
+  test("the plan needs the free space: the root's free bytes minus 1 GiB must cover the budget, otherwise the plan is refused no-space and the push stays open", async () => {
+    const GIB = 1024 * 1024 * 1024;
+    const w = world({ free: () => GIB + 1024 * 1024 });
+    const c = w.client();
+    const p = await c.plan({ "a.txt": "a" });
+    expect(p).toMatchObject({ status: "refused", code: "no-space" });
+    expect((await c.call("status")).code).toBe("no-space");
+    const ok = world({ free: () => 2 * GIB });
+    expect((await ok.client().plan({ "a.txt": "a" })).status).toBe("planned");
+  });
+
+  test("the key file is made 0600 from its first byte, and a loser of the race that cannot link reads the winner's key and does not overwrite it", () => {
+    const dir = join(world().dir, "keyrace");
+    const file = join(dir, "push-x25519.pem");
+    let winnerPub = "";
+    let winnerBytes = "";
+    const a = loadOrCreatePushKey(file, {
+      link: (existing) => {
+        // while this process is between its scratch file and the name: what it wrote is private already
+        expect(statSync(existing).mode & 0o777).toBe(0o600);
+        // another process makes the key first, and this process cannot link (no hard links here)
+        winnerPub = loadOrCreatePushKey(file + ".w").pubB64;
+        writeFileSync(file, readFileSync(file + ".w"), { mode: 0o600 });
+        winnerBytes = readFileSync(file, "utf8");
+        throw Object.assign(new Error("no links"), { code: "EPERM" });
+      },
+    });
+    expect(a.pubB64).toBe(winnerPub);
+    expect(readFileSync(file, "utf8")).toBe(winnerBytes);
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("a binding fault that is not size (a device id the answer format refuses) is an internal error, once, not a loop", async () => {
+    const w = world({ deviceId: "not a device id!" });
+    const t = Date.now();
+    const r = await w.client().call("hello");
+    expect(r.rpc?.code).toBe(-32603);
+    expect(r.rpc?.data).toEqual({ code: "internal" });
+    expect(Date.now() - t).toBeLessThan(5000);
+  });
+
+  test("a push whose key file was made again since hello answers device-rekeyed to put, plan and apply, and nothing is stored", async () => {
+    const w = world({ files: { "a.txt": "old" } });
+    const c = w.client();
+    await c.plan({ "a.txt": "new" });
+    const m = c.buildManifest();
+    rmSync(join(w.stateDir, "push-x25519.pem"));
+    const put = await c.call("put", { name: [...m.objects.keys()][0]!, offset: 0, total: 10, data: "AAAA" });
+    expect(put).toMatchObject({ status: "refused", code: "device-rekeyed" });
+    expect(await c.call("plan", { doc: { inline: c.last!.planEnvelope.toString("base64url") } })).toMatchObject({ status: "refused", code: "device-rekeyed" });
+    expect(await c.call("apply", { doc: { inline: m.envelope.toString("base64url") } })).toMatchObject({ status: "refused", code: "device-rekeyed" });
+    expect(w.tree()).toEqual({ "a.txt": sha256Hex("old") });
+  });
+});

@@ -14,7 +14,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { open as openFile, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 import { keyIdOf as callerKeyIdOf } from "./caller-key.ts";
 import { fleetCallersPathFor } from "./fleet-callers.ts";
@@ -33,6 +33,7 @@ import {
   PUSH_DIR,
   ensureGitDir,
   gitDirOf,
+  ACK_KEEP_MS,
   isReservedPath,
   manifestBinOf,
   objectsDirOf,
@@ -87,6 +88,8 @@ export interface RootContext {
   pushIn?: string | undefined;
   pushOut?: string | undefined;
   execPath: string;
+  /** The script that runs, when this is not a compiled binary (`bun code-mcp.js`): its directory is the program's too. */
+  scriptPath?: string;
 }
 
 /** The real path of `p`, or of its nearest existing ancestor with the rest put back: a path that does not exist yet is still compared. */
@@ -106,6 +109,13 @@ function realish(p: string): string {
 }
 
 const overlaps = (a: string, b: string): boolean => isInside(a, b) || isInside(b, a);
+
+/** The script a non-compiled run executes (`Bun.main`), none in a compiled binary (its path is a virtual one) or outside Bun. */
+function scriptPathOfBun(): string | undefined {
+  const main = typeof Bun !== "undefined" ? Bun.main : undefined;
+  if (!main || main.includes("$bunfs") || main.includes("~BUN") || !isAbsolute(main)) return undefined;
+  return main;
+}
 
 /**
  * Whether `raw` may be a push root, and if so its real path. A refusal says why in words for the device's own log; it never reaches a caller. The root
@@ -142,6 +152,7 @@ export function checkPushRoot(raw: string, ctx: RootContext): { ok: true; root: 
     ["the config directory", ctx.configDir],
     ["the binary's directory", dirname(ctx.execPath)],
   ];
+  if (ctx.scriptPath) guarded.push(["the program's directory", dirname(ctx.scriptPath)]);
   if (ctx.activityLog) guarded.push(["the activity log", ctx.activityLog]);
   if (ctx.pushIn) guarded.push(["--push-in", ctx.pushIn]);
   if (ctx.pushOut) guarded.push(["--push-out", ctx.pushOut]);
@@ -216,6 +227,14 @@ export type PushPhase = "open" | "planning" | "planned" | "applying" | "done" | 
 const TERMINAL = new Set<PushPhase>(["done", "rolled-back", "aborted"]);
 const PHASES = new Set<string>(["open", "planning", "planned", "applying", "done", "rolled-back", "aborted", "anomaly"]);
 
+export interface UnfinishedPush {
+  pushId: string;
+  phase: string;
+  backups: string;
+  items: number;
+  acknowledged: boolean;
+}
+
 interface Refused {
   op: "plan" | "apply";
   code: string;
@@ -245,6 +264,10 @@ export interface PushState {
   /** When the child of the current phase was started. */
   jobAt?: number;
   lastRefusal?: Refused;
+  /** The rollback left originals in `b/` (paths changed after the push wrote them): they stay until the push is acknowledged and a week has passed. */
+  kept?: boolean;
+  /** When the caller acknowledged an anomaly or kept backups (`abort`): only code-mcp writes this. */
+  acknowledgedAt?: number;
 }
 
 function readState(root: string, pushId: string): PushState | undefined {
@@ -289,6 +312,8 @@ interface Effective {
   plan?: PlanFile;
   /** The apply was refused with nothing written, and may be applied again. */
   retry?: boolean;
+  /** The push was rolled back and some originals stay in `b/`. */
+  kept?: boolean;
 }
 
 /**
@@ -303,7 +328,7 @@ export function effectivePhase(root: string, state: PushState): Effective {
       case "published":
         return { phase: "done", journal, ...(result ? { result } : {}) };
       case "rolled-back":
-        return { phase: "rolled-back", journal, ...(result ? { result } : {}) };
+        return { phase: "rolled-back", journal, ...(result ? { result } : {}), ...(result?.phase === "rolled-back-kept" ? { kept: true } : {}) };
       case "anomaly":
         return { phase: "anomaly", journal, ...(result ? { result } : {}) };
       default:
@@ -313,7 +338,7 @@ export function effectivePhase(root: string, state: PushState): Effective {
   const result = readJson<ResultFile>(resultFileOf(root, state.pushId));
   if (result && (state.phase === "applying" || state.phase === "planned")) {
     if (result.phase === "planned") return { phase: "planned", result, retry: true };
-    if (state.phase === "applying") return { phase: result.phase, result };
+    if (state.phase === "applying") return result.phase === "rolled-back-kept" ? { phase: "rolled-back", result, kept: true } : { phase: result.phase, result };
   }
   if (state.phase === "planning") {
     const plan = readJson<PlanFile>(planAnswerOf(root, state.pushId));
@@ -342,7 +367,7 @@ export function workerEnv(env: Record<string, string | undefined>): Record<strin
   return out;
 }
 
-async function defaultWorkerCommand(env: Record<string, string | undefined>): Promise<string[]> {
+export async function defaultWorkerCommand(env: Record<string, string | undefined>): Promise<string[]> {
   const hook = env.PRIME_DEVICE_PUSH_WORKER_CMD;
   if (hook && env.NODE_ENV === "test") {
     const argv = JSON.parse(hook) as unknown;
@@ -374,6 +399,9 @@ export interface DevicePushOptions {
   platform?: NodeJS.Platform;
   home?: string;
   execPath?: string;
+  scriptPath?: string;
+  /** Tests: the free bytes of the root's file system. */
+  free?: () => number | undefined;
   configDir?: string;
   workerCmd?: string[];
   foldsCase?: boolean;
@@ -493,6 +521,7 @@ export class DevicePush {
         pushIn: options.pushIn,
         pushOut: options.pushOut,
         execPath: options.execPath ?? process.execPath,
+        ...(options.scriptPath !== undefined || scriptPathOfBun() !== undefined ? { scriptPath: options.scriptPath ?? scriptPathOfBun()! } : {}),
       });
       if (checked.ok) this.root = checked.root;
       else {
@@ -688,7 +717,7 @@ export class DevicePush {
       if (eff.phase === "planned" && eff.plan?.ok === true) {
         const body = eff.plan.body;
         const budget = Math.max(st.budget, Math.ceil(1.02 * body.changedBytes) + BUDGET_BASE);
-        const free = freeBytes(root);
+        const free = this.freeOf(root);
         if (free !== undefined && free - FREE_MARGIN < budget) {
           st.phase = "open";
           st.lastRefusal = { op: "plan", code: "no-space" };
@@ -720,6 +749,7 @@ export class DevicePush {
         this.rescan(s);
       } else if (eff.phase === "done" || eff.phase === "rolled-back" || eff.phase === "anomaly") {
         st.phase = eff.phase;
+        if (eff.kept === true) st.kept = true;
       } else if (exited && !s.job && eff.phase === "applying" && !eff.journal) {
         st.phase = "planned";
         st.lastRefusal = { op: "apply", code: "internal", detail: `the apply ended without a result (exit ${exited.code})` };
@@ -800,7 +830,10 @@ export class DevicePush {
       return this.sealed(call, args, { status: "refused", code: "unknown-push" });
     }
     // 6. Ownership: the caller key and the epk recorded at hello.
-    if (s.state.keyId !== call.keyId || s.state.epk !== args.epk) return rpcError(call.request, RPC_NOT_A_CALLER, "not-a-caller", { code: "not-a-caller" });
+    // An abort or a status of a push from an earlier run (`--abort <pushId>`) may come from a caller that lost that run's `epk`: it is the caller's key that owns the
+    // push, and the answer is sealed to the `epk` this call brings. Everything that changes what the push holds needs the epk too.
+    const keyOnly = args.op === "abort" || args.op === "status";
+    if (s.state.keyId !== call.keyId || (s.state.epk !== args.epk && !keyOnly)) return rpcError(call.request, RPC_NOT_A_CALLER, "not-a-caller", { code: "not-a-caller" });
     switch (args.op) {
       case "put":
         return this.put(call, args, s);
@@ -839,13 +872,16 @@ export class DevicePush {
     const s = this.sessions.get(args.pushId);
     const keyId = args.op === "hello" ? "" : (scopeKeyId ?? s?.state.pushKeyId ?? this.key?.keyId ?? "");
     const binding: AnswerBinding = { scope: { kind: "device", deviceId: this.o.deviceId, keyId }, pushId: args.pushId, op: args.op as PushOp, member: this.o.deviceId, callNonce: call.nonce };
-    const full = { v: 1, pushId: args.pushId, member: this.o.deviceId, ...body, code: body.code ?? null };
+    // `status` also says what else is left on this root (never for the push that is the subject).
+    const left = args.op === "status" && body.unfinished === undefined ? this.unfinished().filter((u) => u.pushId !== args.pushId) : [];
+    const full = { v: 1, pushId: args.pushId, member: this.o.deviceId, ...body, ...(left.length > 0 ? { unfinished: left } : {}), code: body.code ?? null };
     let out;
     try {
       out = sealAnswer(binding, args.epk, full, replyKey);
     } catch (err) {
-      // An answer over the cap (`MAX_ANSWER_BYTES`) is a refusal for being too much: the plan names too many files.
-      if (!(err instanceof AnswerError)) throw err;
+      // An answer over the cap (`MAX_ANSWER_BYTES`) is a refusal for being too much: the plan names too many files. Any other fault of the binding is an
+      // internal error (answered sealed, if it can be, by the caller of this).
+      if (!(err instanceof AnswerError) || !/too large/.test(err.message)) throw err;
       return this.sealed(call, args, { status: "refused", code: "limits", reason: "dest has too many files for one plan: push a narrower dest" }, scopeKeyId);
     }
     const code = full.code;
@@ -858,15 +894,36 @@ export class DevicePush {
 
   // ---- hello ------------------------------------------------------------------------------------------------------------------------------------------------
 
-  private unfinished(): Array<{ pushId: string; phase: string; backups: string; items: number }> {
-    const { journals, unreadable } = listJournals(gitDirOf(this.root!));
-    const out: Array<{ pushId: string; phase: string; backups: string; items: number }> = [];
+  /**
+   * The pushes on this root that did not end cleanly: a journal that is not at its end, an anomaly, and a rolled-back push whose originals stay in `b/`.
+   * `acknowledged` says the caller has seen it (an abort); an acknowledged one no longer blocks a new push.
+   */
+  private unfinished(): UnfinishedPush[] {
+    const root = this.root!;
+    const { journals, unreadable } = listJournals(gitDirOf(root));
+    const out: UnfinishedPush[] = [];
+    const entry = (pushId: string, phase: string, items: number): UnfinishedPush => ({
+      pushId,
+      phase,
+      backups: `${PUSH_DIR}/push/${pushId}/b`,
+      items,
+      acknowledged: typeof readJson<{ acknowledgedAt?: unknown }>(stateFileOf(root, pushId))?.acknowledgedAt === "number",
+    });
     for (const j of journals) {
-      if (j.phase === "published" || j.phase === "rolled-back") continue;
-      out.push({ pushId: j.pushId, phase: j.phase, backups: `${PUSH_DIR}/push/${j.pushId}/b`, items: j.items.length });
+      if (j.phase === "published") continue;
+      if (j.phase === "rolled-back") {
+        if (readJson<ResultFile>(resultFileOf(root, j.pushId))?.phase === "rolled-back-kept") out.push(entry(j.pushId, "rolled-back-kept", j.items.length));
+        continue;
+      }
+      out.push(entry(j.pushId, j.phase, j.items.length));
     }
-    for (const id of unreadable) out.push({ pushId: id, phase: "unreadable", backups: `${PUSH_DIR}/push/${id}/b`, items: 0 });
+    for (const id of unreadable) out.push(entry(id, "unreadable", 0));
     return out;
+  }
+
+  /** What stops a new push: an anomaly or a journal that is not at its end (and has no child at work), until it is acknowledged. */
+  private blockers(): UnfinishedPush[] {
+    return this.unfinished().filter((u) => (u.phase === "anomaly" || u.phase === "writing" || u.phase === "written" || u.phase === "rolling-back") && !u.acknowledged && !this.sessions.get(u.pushId)?.job);
   }
 
   private ensureKey(): PushKey {
@@ -884,6 +941,9 @@ export class DevicePush {
       if (known.state.keyId !== call.keyId || known.state.epk !== args.epk) return rpcError(call.request, RPC_NOT_A_CALLER, "not-a-caller", { code: "not-a-caller" });
       return this.sealed(call, args, this.helloBody(key));
     }
+    // A push that did not end (an anomaly, a journal left half done) holds the root until the caller has looked at it: it is not retried.
+    const stuck = this.blockers().filter((u) => u.pushId !== args.pushId);
+    if (stuck.length > 0) return this.sealed(call, args, { status: "refused", code: "unfinished-push", retryAfterMs: null, pushKey: key.pubB64, keyId: key.keyId, unfinished: stuck });
     // One push per root: another that is open (or applying) holds it. One that was never planned (or planned and left) and has been idle for ten minutes with no
     // journal is taken over; nothing else is.
     for (const id of readdirSync(join(gitDirOf(root), "push"))) {
@@ -910,7 +970,7 @@ export class DevicePush {
   }
 
   private helloBody(key: PushKey): { status: string; code: null; [k: string]: unknown } {
-    const free = freeBytes(this.root!);
+    const free = this.freeOf(this.root!);
     return {
       status: "ready",
       code: null,
@@ -933,6 +993,7 @@ export class DevicePush {
       const phase = s.state.phase;
       if (phase === "planning" || phase === "applying") return this.clear(call, { status: "refused", code: "busy", have: 0 });
       if (phase !== "open" && phase !== "planned") return this.clear(call, { status: "refused", code: "unknown-push", have: 0 });
+      if (this.rekeyed(s)) return this.clear(call, { status: "refused", code: "device-rekeyed", have: 0 });
       const name = args.name!;
       const offset = args.offset!;
       const total = args.total!;
@@ -994,6 +1055,15 @@ export class DevicePush {
     return body;
   }
 
+  private freeOf(dir: string): number | undefined {
+    return this.o.free ? this.o.free() : freeBytes(dir);
+  }
+
+  /** The push key was made again since this push said hello: the documents sealed to the old one cannot be opened. */
+  private rekeyed(s: Session): boolean {
+    return s.state.pushKeyId !== this.ensureKey().keyId;
+  }
+
   private scope(s: Session): DeviceScope {
     return { kind: "device", deviceId: this.o.deviceId, keyId: s.state.pushKeyId };
   }
@@ -1012,6 +1082,7 @@ export class DevicePush {
       if (phase === "aborted") return this.sealed(call, args, { status: "refused", code: "unknown-push" });
       if (phase === "done" || phase === "rolled-back" || phase === "anomaly") return this.terminalAnswer(call, args, s);
       if (phase === "applying") return this.sealed(call, args, { status: "refused", code: "busy", retryAfterMs: 5000 });
+      if (this.rekeyed(s)) return this.sealed(call, args, { status: "refused", code: "device-rekeyed" });
       let docBytes: Buffer;
       try {
         docBytes = await this.docBytes(s, args.doc!);
@@ -1094,6 +1165,7 @@ export class DevicePush {
         case "planned":
           break;
       }
+      if (this.rekeyed(s)) return this.sealed(call, args, { status: "refused", code: "device-rekeyed" });
       let docBytes: Buffer;
       try {
         docBytes = await this.docBytes(s, args.doc!);
@@ -1151,7 +1223,9 @@ export class DevicePush {
       return !s.job && eff.journal !== undefined && (eff.journal.phase === "writing" || eff.journal.phase === "written" || eff.journal.phase === "rolling-back");
     });
     // A journal that is not at its end, with no child running: recovery runs again, and says what became of it.
+    let rerun = false;
     if (unfinished) {
+      rerun = true;
       await this.recover();
       await this.run(s, () => this.fold(s));
     }
@@ -1178,7 +1252,7 @@ export class DevicePush {
         case "aborted":
           return this.sealed(call, args, { status: "aborted", code: null });
         default:
-          return this.terminalAnswer(call, args, s);
+          return this.terminalAnswer(call, args, s, rerun);
       }
     });
   }
@@ -1190,7 +1264,7 @@ export class DevicePush {
   }
 
   /** The recorded end of a push that is over: applied, or why not. */
-  private terminalAnswer(call: { request: unknown; nonce: string }, args: Args, s: Session): unknown {
+  private terminalAnswer(call: { request: unknown; nonce: string }, args: Args, s: Session, newlyRecovered = false): unknown {
     const root = this.root!;
     const eff = effectivePhase(root, s.state);
     const r = eff.result ?? readJson<ResultFile>(resultFileOf(root, s.state.pushId));
@@ -1200,8 +1274,24 @@ export class DevicePush {
       const files = r?.files ?? (j ? { written: j.items.filter((i) => i.kind !== "x").length, deleted: j.items.filter((i) => i.kind === "x").length, unchanged: 0 } : { written: 0, deleted: 0, unchanged: 0 });
       return this.sealed(call, args, { status: "applied", code: null, files, rootHash: r?.rootHash ?? (j ? j.root : ""), dirsRemoved: r?.dirsRemoved ?? 0 });
     }
-    if (s.state.phase === "anomaly" || eff.phase === "anomaly") {
-      return this.sealed(call, args, { status: abortOp ? "anomaly" : "refused", code: "host-write-anomaly", backups: `${PUSH_DIR}/push/${s.state.pushId}/b`, ...(j?.note ? {} : {}) });
+    const backups = `${PUSH_DIR}/push/${s.state.pushId}/b`;
+    const anomaly = s.state.phase === "anomaly" || eff.phase === "anomaly";
+    const kept = !anomaly && (s.state.kept === true || eff.kept === true);
+    // An anomaly the recovery of this very abort has just found is news to the caller: it is told, and acknowledges it with the next abort.
+    if (abortOp && anomaly && newlyRecovered && s.state.acknowledgedAt === undefined) {
+      return this.sealed(call, args, { status: "anomaly", code: "host-write-anomaly", backups });
+    }
+    if (abortOp && (anomaly || kept)) {
+      // The caller has looked at it: the push stops blocking the root, and its originals stay for a week more. Only this process writes the time.
+      if (s.state.acknowledgedAt === undefined) {
+        s.state.acknowledgedAt = this.now();
+        this.touch(s);
+        this.writeState(s);
+      }
+      return this.sealed(call, args, { status: "acknowledged", code: null, backups, pruneAfter: s.state.acknowledgedAt + ACK_KEEP_MS });
+    }
+    if (anomaly) {
+      return this.sealed(call, args, { status: "refused", code: "host-write-anomaly", backups, ...(s.state.acknowledgedAt !== undefined ? { acknowledged: true } : {}) });
     }
     if (s.state.phase === "aborted") return this.sealed(call, args, { status: "aborted", code: null });
     const code = r?.code ?? "interrupted";
@@ -1213,6 +1303,7 @@ export class DevicePush {
       ...(r?.paths ? { paths: r.paths } : {}),
       ...(r?.reason ? { reason: r.reason } : {}),
       ...(r?.detail ? { detail: r.detail } : {}),
+      ...(kept ? { backups, kept: r?.kept ?? [], ...(s.state.acknowledgedAt !== undefined ? { acknowledged: true } : {}) } : {}),
     });
   }
 
@@ -1246,7 +1337,7 @@ export class DevicePush {
         const plan = readJson<PlanFile>(planAnswerOf(root, st.pushId));
         if (!plan || !plan.ok) return this.sealed(call, args, { status: "refused", code: "internal" });
         const b = plan.body;
-        const free = freeBytes(root);
+        const free = this.freeOf(root);
         return this.sealed(call, args, {
           status: "planned",
           code: null,
