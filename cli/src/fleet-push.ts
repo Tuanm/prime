@@ -16,7 +16,6 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
-import { open } from "node:fs/promises";
 import { basename } from "node:path";
 
 import type { CallerKey } from "./caller-key.ts";
@@ -39,8 +38,8 @@ import {
 import { entryHash, liveMembers, type VerifiedRoster } from "./fleet-roster.ts";
 import { rosterHeadWire } from "./fleet-push-apply.ts";
 import { AnswerError, newEpk, newPushId, openAnswer, type AnswerBody, type Epk, type PushOp } from "./push/answer.ts";
-import { encodeChunk, isCompressedExtension, type EncodedChunk, type NamingContext } from "./push/chunk.ts";
-import { chunkFile } from "./push/cdc.ts";
+import { destinationOf, planObjects, readChunkSource, sortAnswer, type ChunkSource, type KeptPath, type PartRef, type PlannedObject } from "./push/build.ts";
+import { encodeChunk, type EncodedChunk, type NamingContext } from "./push/chunk.ts";
 import { inlineEnvelope, sealEnvelope, type Recipient } from "./push/envelope.ts";
 import {
   LIMITS,
@@ -49,7 +48,6 @@ import {
   computeRootHash,
   encodePlan,
   openManifestDoc,
-  sha256Hex,
   signManifest,
   type ChunkRow,
   type Manifest,
@@ -60,8 +58,7 @@ import {
   type PlanEntry,
 } from "./push/format.ts";
 import { PushGateway, PushGatewayError, PushTransportError, type MintedPut } from "./push/gateway.ts";
-import { SMALL_FILE_BYTES, comparePaths, planPacks, readExact, type PackPlan } from "./push/pack.ts";
-import { checkDest } from "./push/paths.ts";
+import { comparePaths, type PackPlan } from "./push/pack.ts";
 
 export { PushError } from "./fleet-push-messages.ts";
 
@@ -143,11 +140,7 @@ export interface PushRequest {
   resume?: string;
 }
 
-/** A file of the fleet that a mirror left alone: `kept-untracked` is a file the fleet does not track (design §2.10). */
-export interface KeptPath {
-  path: string;
-  reason: "kept-untracked";
-}
+export type { KeptPath } from "./push/build.ts";
 
 export interface PushResult {
   ok: true;
@@ -216,19 +209,10 @@ interface Verified {
   signed: boolean;
 }
 
-interface ChunkSource {
-  kind: "pack" | "range";
-  /** pack: the files in it, in order. range: the file and the byte range. */
-  pack?: { index: number; files: Array<{ entry: LocalEntry; offset: number }>; length: number };
-  range?: { abs: string; offset: number; length: number };
-}
-
 interface UploadedChunk {
   row: ChunkRow;
   source: ChunkSource;
 }
-
-type PartRef = [objectId: string, offset: number, length: number];
 
 // ---- the push ----------------------------------------------------------------------------------------------------------------
 
@@ -445,23 +429,6 @@ export class PushRun {
     return out;
   }
 
-  // ---- the destination --------------------------------------------------------------------------------------------------------
-
-  /** `dest` and the entry name for a source, as `cp` would map them (design §2.6). */
-  private destination(srcKind: "file" | "dir", typed: string, srcBase: string): { dest: string; entry: string | null; alt?: { dest: string } } {
-    // A person on Windows writes the destination as the system does: `site\img` is `site/img` (a backslash is never part of a name on the fleet).
-    if (process.platform === "win32") typed = typed.replace(/\\/g, "/");
-    const slash = typed.endsWith("/");
-    let d = typed.replace(/^(\.\/)+/, "").replace(/^\/+/, "").replace(/\/+$/, "");
-    if (d === ".") d = "";
-    const check = checkDest(d);
-    if (!check.ok) throw new PushError("usage", `the destination ${JSON.stringify(typed)} is not a path inside the work dir: ${check.reason}`);
-    if (srcKind === "dir") return { dest: d, entry: null };
-    if (slash || d === "") return { dest: d, entry: srcBase };
-    const at = d.lastIndexOf("/");
-    return { dest: at < 0 ? "" : d.slice(0, at), entry: d.slice(at + 1), alt: { dest: d } };
-  }
-
   // ---- the whole push ---------------------------------------------------------------------------------------------------------
 
   private async attempt(srcReal: string, destTyped: string): Promise<PushResult> {
@@ -505,7 +472,7 @@ export class PushRun {
     for (const n of collected.notes) this.note(n);
 
     // 3. plan.
-    const dest = this.destination(kind, destTyped, kind === "file" ? basename(srcReal) : "");
+    const dest = destinationOf(kind, destTyped, kind === "file" ? basename(srcReal) : "");
     let entries = this.localEntries(collected, dest.entry);
     this.checkLimits(entries, limits);
     this.progress("plan", `planning ${entries.length} files`);
@@ -518,7 +485,7 @@ export class PushRun {
 
     // 4. what the primary said.
     const byRule = req.delete === true ? await protectedByRules({ src: srcReal, exclude: req.exclude ?? [], paths: planned.answer.deletes.map(([p]) => p) }) : new Set<string>();
-    const sorted = this.sortOut(planned.plan, planned.answer, entries, collected, byRule);
+    const sorted = sortAnswer(planned.plan, planned.answer, entries, collected, { force: req.force === true, delete: req.delete === true, byRule, member: this.member });
     this.bytesTotal = sorted.send.reduce((n, e) => n + e.entry.size, 0);
     const summary = this.summaryOf(sorted, collected, planned.answer.dest.kind);
     // A push that deletes most of the fleet's files is only sent with --force (the primary refuses it otherwise): said now, before anything is uploaded.
@@ -835,78 +802,6 @@ export class PushRun {
     }
   }
 
-  /** What the primary's verdicts make of the plan: what is sent, what is the same, what is left out and why, what a mirror deletes. */
-  private sortOut(
-    plan: Plan,
-    answer: PlanAnswer,
-    entries: LocalEntry[],
-    collected: Collected,
-    byRule: ReadonlySet<string>,
-  ): { send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: KeptPath[]; keptMore: number; protectedDeletes: number; unchanged: number; skipped: SkippedPath[]; conflicts: string[] } {
-    const force = this.req.force === true;
-    const send: Array<{ entry: LocalEntry; ifMatch: string | null; action: "add" | "change" }> = [];
-    const skipped: SkippedPath[] = [...collected.skipped];
-    const conflicts: string[] = [];
-    let unchanged = 0;
-    const verdicts = new Map(answer.verdicts.map(([i, v, sha]) => [i, { v, sha }] as const));
-    entries.forEach((entry, i) => {
-      const { v, sha } = verdicts.get(i)!;
-      const shown = (plan.dest === "" ? "" : plan.dest + "/") + entry.path;
-      switch (v) {
-        case "same":
-          unchanged++;
-          break;
-        case "new":
-          send.push({ entry, ifMatch: force ? null : "", action: "add" });
-          break;
-        case "changed":
-          if (sha === null && !force) throw new PushError("unauthenticated", `unauthenticated answer from ${this.member}: a changed file with no current hash`);
-          send.push({ entry, ifMatch: force ? null : sha, action: "change" });
-          break;
-        case "ignored":
-          skipped.push({ path: shown, reason: "ignored by the fleet" });
-          break;
-        case "secret":
-          skipped.push({ path: shown, reason: "secret: the fleet's secret rules" });
-          break;
-        case "nested-repo":
-          skipped.push({ path: shown, reason: "nested repository" });
-          break;
-        case "invalid":
-          skipped.push({ path: shown, reason: "invalid path for the fleet" });
-          break;
-        case "type-conflict":
-          if (force) send.push({ entry, ifMatch: null, action: "change" });
-          else conflicts.push(shown);
-          break;
-      }
-    });
-    if (conflicts.length > 0) {
-      throw new PushError(
-        "type-conflict",
-        `${conflicts.length === 1 ? conflicts[0] : conflicts.length + " paths"} exist${conflicts.length === 1 ? "s" : ""} on the fleet as something of another kind (a file where a directory is, or the reverse)${conflicts.length > 1 ? ": " + conflicts.slice(0, 5).join(", ") : ""}`,
-        "Pass --force to replace them (a replaced directory is backed up on the primary's host).",
-      );
-    }
-    let deletes: ManifestDelete[] = [];
-    let protectedDeletes = 0;
-    if (this.req.delete === true) {
-      // The primary says what is tracked under dest and is not in the plan; the plan holds only what this machine sent. A path this machine left out
-      // (excluded, ignored, unreadable, too big ...) is not "gone from the source", so it is not deleted: the signed manifest names the deletes, and
-      // these are not among them.
-      const guarded = collected.protectedPaths;
-      const isProtected = (path: string): boolean => byRule.has(path) || guarded.some((g) => g === "" || path === g || path.startsWith(g + "/"));
-      const wanted = answer.deletes.filter(([path]) => !isProtected(path));
-      protectedDeletes = answer.deletes.length - wanted.length;
-      deletes = wanted.map(([path, sha]) => ({ path, ifMatch: force ? null : sha })).sort((a, b) => comparePaths(a.path, b.path));
-    }
-    // What a mirror leaves alone because the fleet does not track it (the primary says so; it is not a decision of this machine).
-    const keptPrefix = plan.dest === "" ? "" : plan.dest + "/";
-    const kept: KeptPath[] = this.req.delete === true ? (answer.kept ?? []).map(([path, reason]) => ({ path: keptPrefix + path, reason })) : [];
-    const keptMore = this.req.delete === true ? (answer.keptMore ?? 0) : 0;
-    return { send, deletes, kept, keptMore, protectedDeletes, unchanged, skipped, conflicts };
-  }
-
   private summaryOf(
     sorted: { send: Array<{ entry: LocalEntry; action: "add" | "change" }>; deletes: ManifestDelete[]; kept: KeptPath[]; keptMore: number; protectedDeletes: number; unchanged: number; skipped: SkippedPath[] },
     collected: Collected,
@@ -979,13 +874,6 @@ export class PushRun {
 
   private async upload(entries: LocalEntry[]): Promise<{ rows: Map<string, UploadedChunk>; parts: Map<string, PartRef[]>; packPlan: PackPlan }> {
     const rows = new Map<string, UploadedChunk>();
-    const parts = new Map<string, PartRef[]>();
-    const files = entries.filter((e) => e.kind === "f");
-    const small = files.filter((e) => e.size < SMALL_FILE_BYTES);
-    const big = files.filter((e) => e.size >= SMALL_FILE_BYTES);
-    for (const e of files) parts.set(e.path, []);
-    const packPlan = planPacks(small.map((e) => ({ path: e.path, size: e.size })));
-    const byPath = new Map(entries.map((e) => [e.path, e]));
     this.bytesDone = 0;
     this.progress("upload", "preparing the upload");
 
@@ -1000,7 +888,7 @@ export class PushRun {
       await this.sendBatch(todo.map((t) => ({ chunk: t.chunk, plain: t.plain })));
       await this.deps.hooks?.afterBatch?.(++batches);
     };
-    const add = async (chunk: EncodedChunk, plain: Buffer, source: ChunkSource): Promise<void> => {
+    const add = async ({ chunk, plain, source }: PlannedObject): Promise<void> => {
       if (!rows.has(chunk.objectId)) {
         rows.set(chunk.objectId, {
           row: { objectId: chunk.objectId, codec: chunk.codec, cipherSha256: chunk.cipherSha256, cipherLen: chunk.cipherLen, plainSha256: chunk.plainSha256, plainLen: chunk.plainLen, chunkKey: chunk.chunkKey.toString("base64url") },
@@ -1012,78 +900,10 @@ export class PushRun {
       }
     };
 
-    // Small files, in packs.
-    const filesOfPack = new Map<number, Array<{ entry: LocalEntry; offset: number }>>();
-    for (const pf of packPlan.files) {
-      if (pf.parts.length === 0) continue;
-      const [index, offset] = pf.parts[0]!;
-      const list = filesOfPack.get(index) ?? [];
-      list.push({ entry: byPath.get(pf.path)!, offset });
-      filesOfPack.set(index, list);
-    }
-    for (let index = 0; index < packPlan.packs.length; index++) {
-      const members = filesOfPack.get(index) ?? [];
-      const plain = await this.readPack(members, packPlan.packs[index]!);
-      const chunk = encodeChunk(this.secret, plain, { compress: true });
-      for (const m of members) {
-        const list = parts.get(m.entry.path)!;
-        list.push([chunk.objectId, m.offset, m.entry.size]);
-      }
-      await add(chunk, plain, { kind: "pack", pack: { index, files: members, length: packPlan.packs[index]! } });
-    }
-    // Empty files have no parts; a link has none either.
-    // Big files, cut by content.
-    for (const e of big) {
-      const hash = createHash("sha256");
-      let offset = 0;
-      for await (const piece of chunkFile(e.abs)) {
-        hash.update(piece);
-        const plain = Buffer.from(piece);
-        const chunk = encodeChunk(this.secret, plain, { compress: !isCompressedExtension(e.path) });
-        parts.get(e.path)!.push([chunk.objectId, 0, plain.length]);
-        await add(chunk, plain, { kind: "range", range: { abs: e.abs, offset, length: plain.length } });
-        offset += plain.length;
-      }
-      if (offset !== e.size || hash.digest("hex") !== e.sha256) throw new PushError("changed", `${e.path} changed while it was being pushed`, "Run the push again.");
-    }
+    const { parts, packPlan } = await planObjects(entries, this.secret, add);
     await flush();
     await this.flushPrefetch(true);
     return { rows, parts, packPlan };
-  }
-
-  private async readPack(members: Array<{ entry: LocalEntry; offset: number }>, length: number): Promise<Buffer> {
-    const data = Buffer.allocUnsafe(length);
-    for (const m of members) {
-      let bytes: Buffer;
-      try {
-        bytes = await readExact(m.entry.abs, m.entry.size);
-      } catch (err) {
-        throw new PushError("changed", `${m.entry.path} changed while it was being pushed`, "Run the push again.", { cause: String(err) });
-      }
-      if (sha256Hex(bytes) !== m.entry.sha256) throw new PushError("changed", `${m.entry.path} changed while it was being pushed`, "Run the push again.");
-      data.set(bytes, m.offset);
-    }
-    return data;
-  }
-
-  /** The bytes of a chunk again, from where they came from (to re-send an object the primary could not use). */
-  private async rebuild(u: UploadedChunk): Promise<Buffer> {
-    const s = u.source;
-    if (s.kind === "pack") return this.readPack(s.pack!.files, s.pack!.length);
-    const r = s.range!;
-    const handle = await open(r.abs, "r");
-    try {
-      const out = Buffer.allocUnsafe(r.length);
-      let got = 0;
-      while (got < r.length) {
-        const { bytesRead } = await handle.read(out, got, r.length - got, r.offset + got);
-        if (bytesRead === 0) throw new PushError("changed", `${r.abs} changed while it was being pushed`, "Run the push again.");
-        got += bytesRead;
-      }
-      return out;
-    } finally {
-      await handle.close();
-    }
   }
 
   /** Put a batch of chunk objects in the store: those the store lacks (or holds stale) only. */
@@ -1414,7 +1234,7 @@ export class PushRun {
     for (const name of names) {
       const u = rows.get(name.slice(2));
       if (!u) throw new PushError("chunk-missing", "the primary asked for an object this push does not have");
-      const plain = await this.rebuild(u);
+      const plain = await readChunkSource(u.source);
       const chunk = encodeChunk(this.secret, plain, { compress: u.row.codec !== "raw" });
       if (chunk.plainSha256 !== u.row.plainSha256) throw new PushError("changed", "a file changed while it was being pushed", "Run the push again.");
       if (chunk.objectId !== u.row.objectId || chunk.cipherSha256 !== u.row.cipherSha256) {
