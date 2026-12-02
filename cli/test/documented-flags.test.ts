@@ -72,7 +72,7 @@ describe("the flags that the usage lines document", () => {
       ["fleets roster witness", ["witness", "register-owner", "reprove"]],
       ["fleets roster pin-caller", ["owner", "clear"]],
       ["fleets invite", ["caller", "viewer", "role", "label", "ttl", "approve", "wait", "no-wait", "list"]],
-      ["fleets join", ["code", "space", "label", "no-service", "no-enrol"]],
+      ["fleets join", ["code", "space", "label", "no-service", "no-enrol", "new-caller-key"]],
       ["fleets secure", ["yes", "expect", "wait", "without", "accept", "compare", "no-caller", "witness"]],
       ["fleets create", ["no-caller", "witness", "sso", "no-sso"]],
       ["spaces create", ["name", "persistent", "cpus", "memory", "expose", "fleet", "code", "vault", "vault-all"]],

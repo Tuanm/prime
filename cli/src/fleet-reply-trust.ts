@@ -69,6 +69,16 @@ function updatePins<T>(path: string, change: (pins: Record<string, OwnerPin>) =>
   );
 }
 
+/** The fleets this machine pinned an owner for on a gateway: the fleets it knows to call. */
+export function pinnedFleetsOf(gateway: string, path: string = fleetOwnersPath()): string[] {
+  const suffix = "@" + originOf(gateway);
+  try {
+    return Object.keys(readPins(path)).filter((n) => n.endsWith(suffix)).map((n) => n.slice(0, -suffix.length));
+  } catch {
+    return [];
+  }
+}
+
 export function pinnedFleetOwner(gateway: string, fleet: string, path: string = fleetOwnersPath()): OwnerPin | undefined {
   return readPins(path)[pinName(gateway, fleet)];
 }

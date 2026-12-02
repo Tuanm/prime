@@ -148,6 +148,14 @@ export function describeGateway(err: PushGatewayError, fleet: string): PushError
       return new PushError(err.code, named, undefined, { members });
     }
     case "not-a-caller":
+      // The key is in the roster but the gateway holds no device of this machine for it (the device was wiped): the owner has nothing to add, a join does.
+      if (/does not belong to the device/i.test(err.message)) {
+        return new PushError(
+          err.code,
+          `this machine's caller key is not a live caller of ${fleet}: it is in the roster, but no device of this machine is registered for it any more`,
+          `Join again with a new caller code from the owner (prime fleets invite ${fleet} --caller, then here: prime fleets join --code -): the join makes this machine a new caller key and a device for it.`,
+        );
+      }
       return new PushError(err.code, `this machine's caller key is not a live caller of ${fleet}`, `The owner adds it: prime fleets roster add-caller ${fleet} --key <this machine's caller key>`);
     case "bad-push-sig":
       return new PushError(err.code, "the gateway did not accept this machine's push signature", /skew|clock/i.test(err.message) ? "This machine's clock is off by more than five minutes: set it right and run the push again." : "If this machine's clock is right, the caller key may have been removed from the fleet.");

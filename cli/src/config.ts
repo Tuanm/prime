@@ -48,6 +48,10 @@ export interface DeviceEntry {
   space?: string;
   /** The fleet this device is a member of, when it is a fleet's identity. */
   fleet?: string;
+  /** Which fleet of that name the identity joined (the gateway's incarnation of it): a fleet made again under the name is another one. */
+  fleet_incarnation?: string;
+  /** This identity was found to have no place in its fleet (the fleet was deleted, or the device removed): it is not reused for a fleet, and a rejoin makes a new one. A mark only: nothing is deleted for it, and a fleet that later says the device is in it after all (and is the incarnation it joined) takes the mark off. */
+  fleet_stale?: boolean;
   /**
    * A new code the device has proposed to the gateway (`prime devices rotate-code`) and not yet been told
    * it has. Kept so that a call that was cut off can be repeated with the same code; it becomes `token`
@@ -197,6 +201,8 @@ export function parseConfig(text: string, source: string): Config {
       ...(asString(entry.local_url) ? { local_url: asString(entry.local_url) } : {}),
       ...(asString(entry.space) ? { space: asString(entry.space) } : {}),
       ...(asString(entry.fleet) ? { fleet: asString(entry.fleet) } : {}),
+      ...(asString(entry.fleet_incarnation) ? { fleet_incarnation: asString(entry.fleet_incarnation) } : {}),
+      ...(entry.fleet_stale === true ? { fleet_stale: true } : {}),
       ...(asString(entry.pending_token) ? { pending_token: asString(entry.pending_token) } : {}),
       ...(entry.fleet_token === true ? { fleet_token: true } : {}),
     };
@@ -325,6 +331,8 @@ export function serializeConfig(config: Config): string {
         ["local_url", entry.local_url],
         ["space", entry.space],
         ["fleet", entry.fleet],
+        ["fleet_incarnation", entry.fleet_incarnation],
+        ["fleet_stale", entry.fleet_stale === true ? true : undefined],
         ["pending_token", entry.pending_token],
         ["fleet_token", entry.fleet_token === true ? true : undefined],
       ] as const) {

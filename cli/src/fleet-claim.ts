@@ -53,6 +53,17 @@ export interface ClaimOptions {
   keysFor(role: "member" | "viewer" | "caller"): ClaimKeys;
   /** The name this machine goes by in the fleet (a space's name, or a caller's label). */
   label?: string;
+  /** Every device this machine has (its config's), with its token where it has one: a code used by one of them was used by this machine, whichever device the command speaks as; and any of them may be the one that holds this machine's caller key. */
+  ownDevices?: () => ReadonlyMap<string, string | undefined>;
+  /**
+   * Make this machine a new caller key (`--new-caller-key`): what a caller whose key the roster lists, but whose key no device of this machine is the live
+   * caller of, claims with. The old key is kept aside. Absent: such a machine is told, and nothing is claimed or changed.
+   */
+  renewCallerKey?: () => string | undefined;
+  /** The other fleets that list this caller key (the key is the machine's for all of them): said before the key is replaced or refused, so that nothing is cut off unknowingly. */
+  keyListedIn?: (spub: string) => Promise<string[]>;
+  /** Where a line goes that says what was done for the person (the key that was made anew). */
+  say?: (text: string) => void;
   now?: () => number;
 }
 
@@ -72,6 +83,8 @@ export interface ClaimOutcome {
   again?: boolean;
   /** A caller whose key the roster lists already: no claim was made (`n` is the entry that lists it). */
   alreadyCaller?: boolean;
+  /** The device of this machine that is the live caller of the key, when it is not the one the command spoke as. */
+  callerDevice?: string;
 }
 
 interface Answer {
@@ -110,12 +123,19 @@ async function ask(creds: FleetCredentials, method: string, path: string, body?:
 const when = (ms: unknown): string => (typeof ms === "number" && Number.isFinite(ms) ? new Date(ms).toISOString() : String(ms));
 
 /** The refusal of a read or a claim, in words, with the exit that says it was the code that is no good. */
-function refusedMessage(a: Answer, fleet: string): CliError {
+function refusedMessage(a: Answer, fleet: string, ours?: (device: string) => boolean): CliError {
   const j = a.json ?? {};
   switch (j.code) {
     case "no-such-invite":
       return new CliError("this code is not open: the fleet has no invite made by it", "It was never made for this fleet, or the owner took it back. Ask the operator for a new one: prime fleets invite " + fleet);
     case "invite-used":
+      // The device that used it is one of this machine's: the machine had it, not someone else (the command speaks as another of its devices than the one that claimed).
+      if (typeof j.by === "string" && ours?.(j.by) === true) {
+        return new CliError(
+          "this machine already joined with this code (as its device " + j.by + (typeof j.n === "number" ? ", entry " + j.n : "") + "): the code is spent, and there is nothing more to claim",
+          "Use the fleet from here: " + fleetCallExample(fleet) + ", or see where it stands: prime fleets status " + fleet + ". To join as another space or key, ask the operator for a new code: prime fleets invite " + fleet,
+        );
+      }
       return new CliError(
         "this code was used by " + (typeof j.by === "string" ? "device " + j.by : "a caller key") + (typeof j.n === "number" ? " at entry " + j.n : "") + ": someone else had it",
         typeof j.by === "string"
@@ -144,6 +164,11 @@ function refusedMessage(a: Answer, fleet: string): CliError {
   }
 }
 
+/** Whether a device is one of this machine's. */
+function isOwnDevice(opts: ClaimOptions, id: string): boolean {
+  return opts.ownDevices?.().has(id) === true;
+}
+
 /** Whether the device that used an invite is the one this machine speaks as (a member's claim names it). */
 function ownDevice(opts: ClaimOptions, by: string): boolean {
   // The device a member claims with is the one it speaks as: no key file is read or made to tell (a code that someone else used leaves nothing behind).
@@ -165,23 +190,38 @@ export function hostLabel(): string {
  * The outcome for a machine whose caller key the roster lists already. The fleet's own token is a way in of its own, and a device is let through as a
  * caller only when it presented the claim of its key (a key the owner added by hand has no device): then it is refused here, in words, and nothing is sent.
  */
-async function alreadyCaller(opts: ClaimOptions, fleet: string, n: number, incarnation: string, invitePub: string): Promise<ClaimOutcome> {
+async function alreadyCaller(opts: ClaimOptions, fleet: string, n: number, spub: string, incarnation: string, invitePub: string): Promise<ClaimOutcome | "renew"> {
   const { creds } = opts;
   if (creds.deviceId !== fleet) {
     const couldNotAsk = (why: string): CliError => new CliError("could not ask the gateway whether this machine gets through as a caller of " + fleet + " (" + why + "): the code was not used", "Run the command again.");
+    const standingOf = async (c: FleetCredentials): Promise<Answer> => ask(c, "GET", "/fleets/" + encodeURIComponent(fleet) + "/me");
     let me: Answer;
     try {
-      me = await ask(creds, "GET", "/fleets/" + encodeURIComponent(fleet) + "/me");
+      me = await standingOf(creds);
     } catch (err) {
       if (err instanceof CliError) throw couldNotAsk(err.message);
       throw err;
     }
     // Only an answer that says what this device is can refuse it: a failure, a limit or a route an older gateway lacks says nothing of it.
     if (me.status !== 200 || typeof me.json?.status !== "string") throw couldNotAsk("HTTP " + me.status);
-    if (me.json.status !== "caller" && me.json.status !== "member") {
+    // A member is no caller: a call signed with the caller key is let through only for the device that claimed that key (a member's own key is another).
+    if (me.json.status !== "caller") {
+      // The device the command speaks as is not it, but another device of this machine may be (the command picks one of several): then the machine is allowed.
+      for (const [id, token] of opts.ownDevices?.() ?? []) {
+        if (id === creds.deviceId || token === undefined) continue;
+        const other = await standingOf({ ...creds, deviceId: id, deviceToken: token }).catch(() => undefined);
+        if (other?.status === 200 && other.json?.status === "caller") {
+          return { mode: "chain", status: "member", role: "caller", fleet, incarnation, invitePub, n, again: true, alreadyCaller: true, callerDevice: id };
+        }
+      }
+      // No device of this machine is the key's caller device, and this code is still open. Only the person's own word (`--new-caller-key`) makes a new key: it is this
+      // machine's key for every fleet, and a fleet that lists the old one would no longer let the machine through.
+      if (opts.renewCallerKey !== undefined) return "renew";
+      const others = ((await opts.keyListedIn?.(spub).catch(() => [])) ?? []).filter((f) => f !== fleet);
       throw new CliError(
-        "this machine's caller key is listed in the roster (entry " + n + "), but the gateway does not let this machine's device (" + creds.deviceId + ") call " + fleet + " as that caller: the code was not used",
-        "A key is claimed once, so this key cannot claim this code. Give this machine another caller key (set PRIME_CALLER_KEY to a new file, which is made on first use, for this join and for every call) and run the join again with the same code; or call from the device that claimed the key.",
+        "this machine's caller key is listed in the roster (entry " + n + "), but no device of this machine is the live caller for it in " + fleet + ": the code was not used",
+        "A key is claimed once, and only by the device that claimed it, so this key cannot claim this code. Either call from the device that claimed the key, or give this machine a new caller key and join with this code: prime fleets join --code - --new-caller-key" +
+          " (the old key is kept aside; it stays the key of the fleets that list it" + (others.length > 0 ? ": " + others.join(", ") + ", which then need the new key added" : "") + "). Or set PRIME_CALLER_KEY to a new file for this join and every call.",
       );
     }
   }
@@ -214,7 +254,7 @@ export async function claimInvite(opts: ClaimOptions): Promise<ClaimOutcome> {
       // A held invite leaves no entry in the chain to check the claim against: what the gateway keeps of it is that it was used, and by whom.
       if (own && read.json?.held === true) return heldAgain(opts, read.json, pub);
       if (own) return finishChain(opts, { fleet, role: "member", invitePub: pub, inviteKey, again: true });
-      throw refusedMessage(read, fleet);
+      throw refusedMessage(read, fleet, (d) => isOwnDevice(opts, d));
     }
     const entries: unknown[] = Array.isArray(read.json?.entries) ? read.json.entries : [];
 
@@ -255,7 +295,18 @@ export async function claimInvite(opts: ClaimOptions): Promise<ClaimOutcome> {
     // times are looked at, so that a local clock that reads the invite as ended does not refuse a machine that is a caller already (an ended invite that the gateway reports is read before this).
     if (role === "caller") {
       const listed = v.callers.find((c) => c.spub === opts.keysFor(role).key.publicKey);
-      if (listed !== undefined) return alreadyCaller(opts, fleet, listed.n, v.incarnation, pub);
+      if (listed !== undefined) {
+        const done = await alreadyCaller(opts, fleet, listed.n, listed.spub, v.incarnation, pub);
+        if (done !== "renew") return done;
+        const others = ((await opts.keyListedIn?.(listed.spub).catch(() => [])) ?? []).filter((f) => f !== fleet);
+        const aside = opts.renewCallerKey!();
+        opts.say?.(
+          "this machine's caller key is in the roster of " + fleet + " (entry " + listed.n + "), but no device of this machine is its live caller, so a new caller key was made for this code (--new-caller-key)" +
+            (aside !== undefined ? "; the old one is kept at " + aside : "") +
+            (others.length > 0 ? ". The fleets that list the old key, and now need the new one added by their owners (prime fleets roster add-caller <fleet> --key <new key>): " + others.join(", ") : "") +
+            ". The owner of " + fleet + " may remove the old entry: prime fleets roster remove-caller " + fleet + " --key " + listed.spub,
+        );
+      }
     }
 
     const headSeq = typeof read.json?.headSeq === "number" ? read.json.headSeq : undefined;
@@ -300,7 +351,7 @@ export async function claimInvite(opts: ClaimOptions): Promise<ClaimOutcome> {
         return finishChain(opts, { fleet, role, invitePub: pub, inviteKey, witness, again: true });
       }
     }
-    if (posted.status >= 400) throw refusedMessage(posted, fleet);
+    if (posted.status >= 400) throw refusedMessage(posted, fleet, (d) => isOwnDevice(opts, d));
 
     if (inChain) {
       return finishChain(opts, { fleet, role, invitePub: pub, inviteKey, witness, signed: signed!, answer: j, chain: v });

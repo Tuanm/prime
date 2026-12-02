@@ -25,7 +25,7 @@ import { CliError } from "./errors.ts";
 import { loadOrCreateKeyPair, loadOrCreateSignKey, pull, publish, type MemberPaths } from "./fleet-agent.ts";
 import { FleetTrust } from "./fleet-trust.ts";
 import { capsBody, fetchRole, type FleetCredentials } from "./fleet-transport.ts";
-import { fleetKeyFile, fleetStateDir, openSelfJoin, readFleetState, recordedPosition, resetFleetState, writeFleetState, type SelfJoin } from "./fleets.ts";
+import { fleetKeyFile, fleetStateDir, openSelfJoin, ownDeviceTokens, readFleetState, recordedPosition, resetFleetState, writeFleetState, type SelfJoin } from "./fleets.ts";
 import { claimInvite, memberClaimKeys, noteRosterHead, recordJoin, registrationFor, type GivenCode } from "./fleet-claim.ts";
 import type { InviteCode } from "./fleet-invite.ts";
 import type { FleetRegistration } from "./connect.ts";
@@ -43,6 +43,8 @@ export interface FleetSpaceSetup {
   caughtUp: boolean;
   /** The sequence the space is at. */
   seq: number;
+  /** Which fleet of that name the space joined (the gateway's incarnation of it), once it is a member. */
+  incarnation?: string;
 }
 
 /** The host directory a fleet space keeps its work tree in. */
@@ -136,6 +138,8 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
   const code = opts.invite ?? opts.selfJoin?.code;
   // A claim in chain mode puts the member in the roster at once: there is nobody to wait for.
   let admittedAtOnce = false;
+  // Which fleet of the name a claim joined: the roster the code is for says it, so a space that waits for its admission is bound to it too.
+  let claimedIncarnation: string | undefined;
   if (!isMember) {
     if (code) {
       const claimed = await claimInvite({
@@ -146,6 +150,7 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
           return memberClaimKeys(paths.keyFile, opts.deviceId);
         },
         label: opts.spaceName,
+        ownDevices: () => ownDeviceTokens(ctx.config, opts.gateway),
       });
       // The owner's own space: its claim waits at the gateway for the owner key, which is here.
       if (opts.selfJoin && claimed.status === "pending") await opts.selfJoin.admit();
@@ -153,10 +158,20 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
       // fleet's), then the owner key the code named, which fleet of the name this is (the genesis's), and the witness the invite named.
       recordJoin(paths.keyFile, creds, code, claimed, { space: opts.spaceName, say: (text) => ctx.note(dim("  " + text)) });
       admittedAtOnce = claimed.status === "member";
+      claimedIncarnation = claimed.incarnation;
       // The same goes for where the member was in it.
       resetFleetState(ctx.configPath, opts.fleet, opts.spaceName);
     } else {
       if (opts.create) {
+        // A fleet is never made from here: only the operator makes one, and a device is no operator (the gateway answers it 403 whether the fleet exists or not,
+        // which reads as if it did not: "only the operator may create a fleet"). A gateway tells a device that is no member "none" for a fleet that exists
+        // and for one that does not, so a space with no code is not sent to create what may be there already.
+        if (already.status === 200) {
+          throw new CliError(
+            "the fleet " + opts.fleet + " has no place for this machine's device, and this machine has no code for it",
+            "If the fleet exists, ask its owner for a code ('prime fleets invite " + opts.fleet + "' on the owner's machine), then: prime spaces create --name " + opts.spaceName + " --fleet " + opts.fleet + " --code -. If it does not exist, the operator makes it: prime fleets create " + opts.fleet,
+          );
+        }
         const created = await fleetCall(creds, "POST", "/fleets/" + encodeURIComponent(opts.fleet), {
           pubkey: keys.publicKey,
           spub: loadOrCreateSignKey(paths.keyFile).publicKey,
@@ -199,7 +214,7 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
 
   const role = await fetchRole(creds, opts.fleet);
   if (!role.member) {
-    return { deviceId: opts.deviceId, deviceToken: opts.deviceToken, role: "pending", workDir, caughtUp: false, seq: 0 };
+    return { deviceId: opts.deviceId, deviceToken: opts.deviceToken, role: "pending", workDir, caughtUp: false, seq: 0, ...(claimedIncarnation ? { incarnation: claimedIncarnation } : {}) };
   }
   // Which fleet of this name this is, learnt now that the member is in it (see `FleetTrust.pinAtJoin`).
   FleetTrust.pinAtJoin(paths.keyFile, role.incarnation);
@@ -243,6 +258,7 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
       workDir,
       caughtUp: true,
       seq: published.seq,
+      ...(role.incarnation ?? claimedIncarnation ? { incarnation: (role.incarnation ?? claimedIncarnation)! } : {}),
     };
   }
 
@@ -291,6 +307,7 @@ export async function setupFleetSpace(ctx: Ctx, opts: FleetSpaceOptions): Promis
     workDir,
     caughtUp: pulled.applied || pulled.upToDate,
     seq: pulled.seq,
+    ...(role.incarnation ?? claimedIncarnation ? { incarnation: (role.incarnation ?? claimedIncarnation)! } : {}),
   };
 }
 

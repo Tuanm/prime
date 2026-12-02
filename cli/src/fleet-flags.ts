@@ -100,6 +100,7 @@ const FLEET_JOIN_FLAGS: FlagSpec[] = [
   flag("label", "string", "A name for this machine, shown to the operator", { placeholder: "<label>" }),
   flag("no-enrol", "boolean", "Do not let this machine's own caller key call the member's space (a callers file is left to the operator)"),
   flag("no-service", "boolean", "Do not install the fleet agent as a login service (PRIME_FLEET_AGENT_SERVICE=0 and defaults.fleet_agent_service: false say the same)"),
+  flag("new-caller-key", "boolean", "A caller whose key the roster lists but no device of this machine holds: make a new caller key for this code (the old one is kept aside; fleets that list it need the new one added)"),
 ];
 
 const FLEET_REVOKE_FLAGS: FlagSpec[] = [...FLEET_FLAGS, OWNER_KEY_FLAG];

@@ -25,7 +25,7 @@ import {
   verify as cryptoVerify,
   type KeyObject,
 } from "node:crypto";
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -180,6 +180,18 @@ export function loadOrCreateCallerKey(path: string = callerKeyPath(), hooks: Key
     chmodSync(path, 0o600);
   } catch {}
   return readKey(path);
+}
+
+/**
+ * Put this machine's caller key aside, so that the next `loadOrCreateCallerKey` makes a new one: for a key the roster lists but no device of this
+ * machine holds (a key can be claimed once, and only by the device that claimed it). The old key is kept beside it, not deleted. Returns where it was
+ * put, or undefined when there was no key file.
+ */
+export function setCallerKeyAside(path: string = callerKeyPath(), now: number = Date.now()): string | undefined {
+  if (!existsSync(path)) return undefined;
+  const aside = `${path}.replaced-${now}`;
+  renameSync(path, aside);
+  return aside;
 }
 
 // ---- signing -----------------------------------------------------------------

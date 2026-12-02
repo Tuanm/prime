@@ -17,7 +17,7 @@
 
 import { createHash } from "node:crypto";
 import { bool, num, str, strList } from "./args.ts";
-import { updateConfig, type Config, type SpaceEntry } from "./config.ts";
+import { loadConfig, updateConfig, type Config, type SpaceEntry } from "./config.ts";
 import type { Ctx } from "./context.ts";
 import { CliError, UsageError } from "./errors.ts";
 import { bold, dim, green, printJson, red, table, yellow } from "./output.ts";
@@ -28,6 +28,7 @@ import { loadOrCreateKeyPair, loadOrCreateSignKey, manifestIdOf, mapLimit, previ
 import { positions } from "./fleet-replica.ts";
 import { keyFingerprintOf, keyIdOf as sealingKeyIdOf, openSnapshotMeta, type PushLedgerState } from "./fleet-crypto.ts";
 import { actorFrom, type SnapshotActor } from "./fleet-actor.ts";
+import { deviceIsStale, fleetStanding, forgetDeletedFleet, markDeviceStale, recheckStaleDevice } from "./fleet-identity.ts";
 import { FleetTrust, metaBindingOf } from "./fleet-trust.ts";
 import { lookAtWitness, normalizeWitnessUrl, readWitnessState, updateWitnessState, witnessUrlOf } from "./fleet-witness.ts";
 import {
@@ -71,7 +72,7 @@ import {
 import { preserveLocalChange, snapshot, withApplyLock } from "./fleet-sync.ts";
 import { capsBody, fetchIndex, fetchManifest, fetchMemberKeys, fetchRole, fetchRoster, plainText, reportApplied, type FleetCredentials } from "./fleet-transport.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
-import { keyIdOf, loadOrCreateCallerKey, parsePublicKey } from "./caller-key.ts";
+import { keyIdOf, loadOrCreateCallerKey, parsePublicKey, setCallerKeyAside } from "./caller-key.ts";
 import { withDirLockSync, type HeldLock } from "./dir-lock.ts";
 import { fleetAgentServiceStatus } from "./fleet-service.ts";
 import { enrolFleetSpace, readyFleetMachine } from "./spaces.ts";
@@ -82,7 +83,7 @@ import { clearHeldPush } from "./fleet-push-resolve.ts";
 import type { LinkDown } from "./space-link.ts";
 import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, linkDownText, liveLinksDown, publishNotesOfSpaces, resetAgentSettings, rosterRefusals, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
 import { DEFAULT_GATEWAY, ENV, fleetCallExample, normalizeGateway } from "./target.ts";
-import { pinFleetOwner, pinnedFleetOwner, unpinFleetOwner } from "./fleet-reply-trust.ts";
+import { pinFleetOwner, pinnedFleetOwner, pinnedFleetsOf, unpinFleetOwner } from "./fleet-reply-trust.ts";
 import { accessToken, defaultAccessRunner, type AccessRunner } from "./access-login.ts";
 import { prompts } from "./prompt.ts";
 import { callerClaimKeys, claimInvite, memberClaimKeys, noteRosterHead, readCodeArg, recordJoin, registrationFor } from "./fleet-claim.ts";
@@ -468,10 +469,17 @@ export async function fleetsCreate(ctx: Ctx): Promise<void> {
     }
   }
   if (verified === undefined) {
-    const incarnation = state.incarnation;
+    let incarnation = state.incarnation;
     if (incarnation === undefined) throw new CliError("the gateway does not say which fleet of this name this is: deploy a gateway that has a signed roster first");
     owner ??= createOwnerKeyFile(file);
-    const g = await appendEntry(t, fleetId, owner, null, incarnation, { op: "genesis", seqAt: 0, extra: owner.publicKey });
+    let g = await appendEntry(t, fleetId, owner, null, incarnation, { op: "genesis", seqAt: 0, extra: owner.publicKey });
+    // "Taken" is the gateway's word; the roster is read back, and a genesis it does not show is posted once more (nothing was kept, so a new one is the same act).
+    if (!(await rosterHolds(t, fleetId, { n: g.n, hash: g.hash }))) {
+      const again = await getRosterState(t, fleetId);
+      incarnation = again.incarnation ?? incarnation;
+      g = await appendEntry(t, fleetId, owner, null, incarnation, { op: "genesis", seqAt: 0, extra: owner.publicKey });
+      if (!(await rosterHolds(t, fleetId, { n: g.n, hash: g.hash }))) throw rosterNotKept(fleetId, g.n, file);
+    }
     head = { n: g.n, hash: g.hash };
     verified = { head, incarnation, callers: [] } as unknown as VerifiedRoster;
   }
@@ -481,6 +489,8 @@ export async function fleetsCreate(ctx: Ctx): Promise<void> {
     head = done.head;
     callerAdded = done.added;
   }
+  // The fleet is "created" only once the roster that was signed is the one the gateway keeps: read back, entry for entry up to the head.
+  if (head !== null && !(await rosterHolds(t, fleetId, head))) throw rosterNotKept(fleetId, head.n, file);
   const fp = ownerFingerprint(owner!.publicKey);
   pinFleetOwner(t.gateway, fleetId, fp);
   const witness = await registerOwnerAtWitness(ctx, fleetId, owner!);
@@ -494,6 +504,20 @@ export async function fleetsCreate(ctx: Ctx): Promise<void> {
   if (callerAdded) ctx.out(green("this machine may call the fleet") + dim("  (caller " + hostCallerLabel() + "; replies are checked against the owner)"));
   sayWitnessOwner(ctx, fleetId, witness);
   ctx.out(dim("this machine joins with: prime spaces create --name <name> --fleet " + fleetId + "      another one: prime fleets invite " + fleetId));
+}
+
+function rosterNotKept(fleetId: string, n: number, ownerKeyFile: string): CliError {
+  return new CliError(
+    "the gateway said it took the roster of " + fleetId + " but does not keep it (read back: it shows no signed roster up to entry " + n + ")",
+    "Nothing is lost: the owner key is kept at " + ownerKeyFile + ". Run the same command again (it picks the fleet up where it stopped); if it happens again, tell the operator of the gateway.",
+  );
+}
+
+/** Whether the gateway's roster of a fleet is signed and holds the entry `head` names at its place (the chain up to it is the one signed here). */
+async function rosterHolds(t: FleetTarget, fleetId: string, head: { n: number; hash: string }): Promise<boolean> {
+  const back = await getRosterState(t, fleetId);
+  const there = back.entries[head.n];
+  return back.mode === "signed" && back.entries.length > head.n && there !== undefined && entryHash(there) === head.hash;
 }
 
 /**
@@ -895,8 +919,28 @@ export interface SelfJoin {
 export async function openSelfJoin(ctx: Ctx, fleetId: string, gateway: string): Promise<SelfJoin | undefined> {
   const file = ownerKeyPath(ctx, fleetId, gateway);
   if (!existsSync(file)) return undefined;
-  const t = operatorTarget(ctx, undefined);
-  const state = await getRosterState(t, fleetId);
+  // The operator's credential when there is one. The fleet's owner does not need it for its own space (the owner key signs, and the owner device may read
+  // the roster and post the held invite), so a machine with only a device speaks as that device; when the gateway does not let it, it is no owner here.
+  let t: FleetTarget;
+  let asDevice = false;
+  try {
+    t = operatorTarget(ctx, undefined);
+  } catch (err) {
+    if (!(err instanceof CliError)) throw err;
+    try {
+      t = target(ctx, undefined);
+    } catch {
+      return undefined;
+    }
+    asDevice = true;
+  }
+  let state: RosterState;
+  try {
+    state = await getRosterState(t, fleetId);
+  } catch (err) {
+    if (asDevice && err instanceof CliError) return undefined;
+    throw err;
+  }
   if (state.mode !== "signed" || state.entries.length === 0) return undefined;
   const owner = readOwnerKey(file);
   const v = verifiedForOwner(state.entries, fleetId, owner, state.incarnation);
@@ -1047,6 +1091,56 @@ function keepJoinDevice(ctx: Ctx, gateway: string, made: { deviceId: string; tok
   rememberAnonymous(ctx.config, gateway, made, gatewayToken, now, note);
 }
 
+/**
+ * The remote gateway identities this machine has on one gateway, with their tokens: the device entries that are not local spaces (`local_url`) and whose gateway
+ * (a device with none is on `defaults.gateway`, as everywhere else) is this one, and the identity each space of this gateway speaks as. What is offered here is
+ * sent to that gateway as a device credential, so nothing else is: not a local space's bearer token (`space.id` / `space.token`), not a local entry, not a device
+ * of another gateway.
+ */
+export function ownDeviceTokens(config: Config, gateway: string, env: Record<string, string | undefined> = process.env): Map<string, string | undefined> {
+  const home = normalizeGateway(config.defaults?.gateway ?? env[ENV.gateway] ?? DEFAULT_GATEWAY);
+  const target = normalizeGateway(gateway);
+  const out = new Map<string, string | undefined>();
+  for (const [id, entry] of Object.entries(config.devices ?? {})) {
+    if (entry.local_url !== undefined) continue;
+    if (normalizeGateway(entry.gateway ?? home) === target) out.set(id, entry.token);
+  }
+  for (const space of Object.values(config.spaces ?? {})) {
+    if (!space.gateway_device || normalizeGateway(space.gateway ?? home) !== target) continue;
+    if (!out.has(space.gateway_device)) out.set(space.gateway_device, space.remote_token);
+  }
+  return out;
+}
+
+/**
+ * The fleets, other than the one being joined, whose roster lists a caller key (informational: the chains are not checked against an owner pin here). The fleets
+ * this machine knows are those of its spaces and devices and those it pinned an owner for; each is read as a device of this machine that the fleet lets read it.
+ */
+async function fleetsListingCallerKey(config: Config, gateway: string, spub: string, except: string): Promise<string[]> {
+  const known = new Set<string>(pinnedFleetsOf(gateway));
+  for (const space of Object.values(config.spaces ?? {})) if (space.fleet) known.add(space.fleet);
+  for (const entry of Object.values(config.devices ?? {})) if (entry.fleet) known.add(entry.fleet);
+  known.delete(except);
+  const devices = ownDeviceTokens(config, gateway);
+  const found: string[] = [];
+  for (const fleet of [...known].sort()) {
+    for (const [deviceId, token] of devices) {
+      if (token === undefined) continue;
+      try {
+        const res = await fetch(gateway + "/fleets/" + encodeURIComponent(fleet) + "/roster", { headers: { "x-prime-device": deviceId, "x-device-token": token }, signal: AbortSignal.timeout(15_000) });
+        if (res.status !== 200) continue;
+        const body = (await res.json()) as { entries?: unknown };
+        if (!Array.isArray(body.entries) || body.entries.length === 0) continue;
+        if (verifyChain(body.entries, { fleet }).callers.some((c) => c.spub === spub)) found.push(fleet);
+        break;
+      } catch {
+        // this device cannot say; another may
+      }
+    }
+  }
+  return found;
+}
+
 /** A machine joins with a code of the new form: a member or viewer for the space it names, or a caller (a machine that only calls the fleet). */
 async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
   const fleetId = requireFleetId(code.fleet);
@@ -1085,6 +1179,10 @@ async function joinWithCode(ctx: Ctx, code: InviteCode): Promise<void> {
       return memberClaimKeys(keyFile, device!);
     },
     ...(str(ctx.parsed, "label") !== undefined ? { label: str(ctx.parsed, "label")! } : space !== undefined ? { label: space } : {}),
+    ownDevices: () => ownDeviceTokens(ctx.config, base.gateway),
+    ...(bool(ctx.parsed, "new-caller-key") ? { renewCallerKey: () => setCallerKeyAside() } : {}),
+    keyListedIn: (spub) => fleetsListingCallerKey(ctx.config, base.gateway, spub, fleetId),
+    say: (text) => ctx.note(yellow(text)),
   });
   recordJoin(outcome.role === "caller" ? undefined : keyFile, creds, code, outcome, { ...(space !== undefined ? { space } : {}), say: (text) => ctx.note(dim("  " + text)) });
   if (outcome.status === "member" && outcome.role !== "caller" && keyFile !== undefined) {
@@ -1422,11 +1520,22 @@ export async function fleetsDelete(ctx: Ctx): Promise<void> {
   const t = target(ctx, spaceArg(ctx));
   const res = await call(t, "POST", "/fleets/" + encodeURIComponent(fleetId) + "/delete", {});
   failOn(res.status, res.json, "could not delete the fleet");
+  // The fleet was deleted by this command, so what this machine kept of it for the spaces it had in it (on this gateway) is of a fleet that is gone: their
+  // identities are marked stale and their own keys and positions removed, space by space (a fleet made again under the name must start from nothing here, and
+  // a join that reused them would skip the key exchange). Other spaces and the owner key (the authority of a fleet of this name) are not touched.
+  let dropped = 0;
+  try {
+    dropped = forgetDeletedFleet(ctx.configPath, ctx.config, fleetId, t.gateway).devices;
+  } catch (err) {
+    // The fleet is deleted whatever this machine could not clean: it is said, and the next join of the name checks the identity again (fleet-identity.ts).
+    ctx.note(yellow("the fleet is deleted, but this machine's record of it could not be cleaned: " + (err instanceof Error ? err.message : String(err))));
+  }
   if (ctx.json) {
-    printJson({ fleet: fleetId, deleted: true });
+    printJson({ fleet: fleetId, deleted: true, identitiesDropped: dropped });
     return;
   }
   ctx.out(green("deleted fleet ") + " " + bold(fleetId));
+  if (dropped > 0) ctx.out(dim("this machine's " + dropped + " identit" + (dropped === 1 ? "y" : "ies") + " for it " + (dropped === 1 ? "is" : "are") + " dropped: a fleet made again under this name starts with new ones"));
 }
 
 /**
@@ -1788,8 +1897,32 @@ export async function syncFleetSpace(
   if (held !== undefined) {
     throw new CliError("the space " + spaceName + " is held by a push (" + held.reason + "): its work tree is left as it is. " + pushBlockHint(held, fleetId, spaceName));
   }
+  // A device marked stale is looked at again here too (as the agent does): the fleet that has it after all takes the mark off; otherwise the sync says so.
+  if (deviceIsStale(loadConfig(configPath).devices[deviceId])) {
+    if (!(await recheckStaleDevice(configPath, undefined, { deviceId, token: deviceToken }, gateway, fleetId))) {
+      throw new CliError(
+        "this space's device is no longer in the fleet " + fleetId + " (it is marked stale here)",
+        "Rejoin with a new code from the owner ('prime fleets invite " + fleetId + "' on the owner's machine), then: prime spaces create --fleet " + fleetId + " --code -",
+      );
+    }
+  }
   const role = await fetchRole(creds, fleetId);
-  if (!role.member) throw new CliError("this device is not a member of the fleet " + fleetId);
+  if (!role.member) {
+    // A device the fleet has no place for: the fleet was deleted, or this device was removed from it (a gateway says the same of both, and none of it is signed).
+    // Only this device's entry is marked, so that the next join starts from a new identity; no key, pin or state is deleted for an answer.
+    if ((await fleetStanding(gateway, { deviceId, token: deviceToken }, fleetId)) === "none") {
+      try {
+        markDeviceStale(configPath, undefined, deviceId, gateway);
+      } catch {
+        // the answer below is what matters; a join checks the identity again
+      }
+      throw new CliError(
+        "this space's device is no longer in the fleet " + fleetId + " (the fleet was deleted, or this device was removed from it)",
+        "The device is marked stale here; nothing was deleted. Rejoin with a new code from the owner ('prime fleets invite " + fleetId + "' on the owner's machine), then: prime spaces create --fleet " + fleetId + " --code -",
+      );
+    }
+    throw new CliError("this device is not a member of the fleet " + fleetId);
+  }
 
   const state = readFleetState(configPath, fleetId, spaceName);
 

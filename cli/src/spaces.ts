@@ -23,8 +23,9 @@ import { dirname, join } from "node:path";
 import { bold, cyan, dim, green, printJson, red, table, yellow } from "./output.ts";
 import { formatBytes } from "./files.ts";
 import { connectUrlFor, probeCredential, registerAnonymous, type AnonymousDevice } from "./connect.ts";
-import { fleetWorkDir, planFleetJoin, setupFleetSpace } from "./fleet-space.ts";
-import { readCodeArg } from "./fleet-claim.ts";
+import { fleetWorkDir, planFleetJoin, setupFleetSpace, type FleetSpaceOptions, type FleetSpaceSetup } from "./fleet-space.ts";
+import { readCodeArg, type GivenCode } from "./fleet-claim.ts";
+import { dropMemberFiles, incarnationBehindInvite, memberFilesAreStale, reusableFleetDevice } from "./fleet-identity.ts";
 import { SettingsPendingError, ensureFleetAgent, linkDownText, liveLinksDown, livePrimarySpaces, livePrimaryWord, readyFleetAgent, type ReadyAgentDeps } from "./fleet-daemon.ts";
 import { enrolHostCaller, memberIsPinned } from "./fleet-enrol.ts";
 import { fleetKeyFile } from "./fleets.ts";
@@ -999,16 +1000,16 @@ function resolveGatewayToken(ctx: Ctx, saved?: string): string | undefined {
 }
 
 /** The identity this space already has in that fleet, if it still has one. */
-function existingFleetDevice(config: Config, fleet: string, spaceName: string): AnonymousDevice | undefined {
+export function existingFleetDevice(config: Config, fleet: string, spaceName: string): AnonymousDevice | undefined {
   // The identity that was made for this fleet comes first.
   for (const [id, entry] of Object.entries(config.devices)) {
-    if (entry.fleet !== fleet || entry.space !== spaceName || !entry.token) continue;
+    if (entry.fleet !== fleet || entry.space !== spaceName || !entry.token || entry.fleet_stale === true) continue;
     return { deviceId: id, token: entry.token, connectUrl: entry.gateway ?? "" };
   }
   // Then any other remote identity of this space: one that was made before
   // the fleet was written down still works.
   for (const [id, entry] of Object.entries(config.devices)) {
-    if (entry.local_url || entry.space !== spaceName || !entry.token) continue;
+    if (entry.local_url || entry.space !== spaceName || !entry.token || entry.fleet_stale === true) continue;
     return { deviceId: id, token: entry.token, connectUrl: entry.gateway ?? "" };
   }
   // Then any remote identity that no space is using. It is kept in the
@@ -1020,7 +1021,7 @@ function existingFleetDevice(config: Config, fleet: string, spaceName: string): 
     if (space.gateway_device) used.add(space.gateway_device);
   }
   for (const [id, entry] of Object.entries(config.devices)) {
-    if (entry.local_url || used.has(id) || !entry.token) continue;
+    if (entry.local_url || used.has(id) || !entry.token || entry.fleet_stale === true) continue;
     return { deviceId: id, token: entry.token, connectUrl: entry.gateway ?? "" };
   }
   return undefined;
@@ -1091,6 +1092,7 @@ function rememberFleetDevice(
   device: AnonymousDevice,
   gateway: string,
   gatewayToken: string | undefined,
+  incarnation?: string,
 ): void {
   for (const [id, entry] of Object.entries(ctx.config.devices)) {
     if (entry.space === name && !entry.local_url) delete ctx.config.devices[id];
@@ -1106,11 +1108,83 @@ function rememberFleetDevice(
     // It is the identity the fleet knows this space by, so it survives a
     // stop: the space can be started again and must still be able to call.
     ...(space.fleet ? { fleet: space.fleet } : {}),
+    // Which fleet of that name it joined: a fleet made again under the name is another one, and this identity is not its member (see fleet-identity.ts).
+    ...(space.fleet && incarnation ? { fleet_incarnation: incarnation } : {}),
   };
   space.gateway = gateway;
   space.gateway_device = device.deviceId;
   space.remote_token = device.token;
   if (gatewayToken) space.gateway_token = gatewayToken;
+}
+
+export interface FleetSpaceJoin {
+  name: string;
+  space: SpaceEntry;
+  fleet: string;
+  gateway: string;
+  gatewayToken: string | undefined;
+  given?: GivenCode;
+  /** Filled with the device the space speaks as as soon as it is known, so that a join that fails afterwards can take the device out of the fleet again. */
+  state: { device?: AnonymousDevice };
+  /** What `setupFleetSpace` is given besides the join (a test makes the wait for an approval short). */
+  setup?: Partial<FleetSpaceOptions>;
+}
+
+/**
+ * Join a space to its fleet: which gateway identity it speaks as, then `setupFleetSpace` (key exchange, claim, place), then the identity is written down
+ * with the fleet and incarnation it joined.
+ *
+ * The identity the fleet knows this space by is kept across a recreate (a new one would be a new member, and the gateway limits how many anonymous devices one
+ * address may make) - but only while it is this fleet's: one marked stale, or bound to another incarnation of the name (the fleet was deleted and made again),
+ * is not used, and a space whose key files are of an earlier incarnation has them removed (this space's alone) before the fresh claim, whether or not the gateway
+ * still knows the old device (fleet-identity.ts).
+ */
+export async function joinFleetSpace(ctx: Ctx, f: FleetSpaceJoin): Promise<FleetSpaceSetup> {
+  const { name, space, fleet, gateway, gatewayToken, state } = f;
+  const known = existingFleetDevice(ctx.config, fleet, name);
+  // A fleet space tells the gateway which fleet it is joining, so the
+  // device is made without the limit that applies to throwaway ones.
+  // A code of the new form never reaches the gateway: the invite key signs a proof of it instead. The old kind may carry the fleet's owner key
+  // after a "~": only the code goes to the gateway, and the key is pinned (fleet-space.ts).
+  const plan = await planFleetJoin(ctx, { fleet, gateway, ...(f.given ? { given: f.given } : {}) });
+  const invitePub = plan.registration && "invite" in plan.registration ? plan.registration.invite : undefined;
+  if (known) {
+    // It is used only if the gateway still knows it, and only if it is this fleet's.
+    const probe = await probeCredential(gateway, known.deviceId, known.token, gatewayToken).catch(() => ({ verdict: "unknown" as const }));
+    if (probe.verdict === "valid" || probe.verdict === "online") {
+      const verdict = await reusableFleetDevice({ gateway, fleet, device: known, entry: ctx.config.devices[known.deviceId], ...(invitePub !== undefined ? { invitePub } : {}) });
+      if (verdict.reuse) {
+        state.device = known;
+        ctx.note("  reusing the fleet identity " + known.deviceId);
+      } else {
+        ctx.note("  not reusing the fleet identity " + known.deviceId + ": " + verdict.why + "; this space joins with a new one");
+      }
+    }
+  }
+  const device = state.device ?? (state.device = await registerAnonymous(gateway, gatewayToken, plan.registration));
+  // The keys and pins this space kept of the fleet are judged whatever became of the old device: they are of the fleet that is there now, or they go.
+  const current = invitePub !== undefined ? await incarnationBehindInvite(gateway, device, fleet, invitePub) : undefined;
+  const stale = memberFilesAreStale(ctx.configPath, ctx.config, fleet, name, current);
+  if (stale !== undefined) {
+    ctx.note("  dropping what this space kept of the fleet (its key pair and pins): " + stale);
+    dropMemberFiles(ctx.configPath, fleet, name);
+  }
+  const setup = await setupFleetSpace(ctx, {
+    fleet,
+    spaceName: name,
+    gateway,
+    deviceId: device.deviceId,
+    deviceToken: device.token,
+    ...(plan.code ? { code: plan.code } : {}),
+    ...(plan.ownerFp ? { ownerFp: plan.ownerFp } : {}),
+    ...(plan.invite ? { invite: plan.invite } : {}),
+    ...(plan.selfJoin ? { selfJoin: plan.selfJoin } : {}),
+    create: plan.code === undefined && plan.invite === undefined && plan.selfJoin === undefined,
+    ...f.setup,
+  });
+  space.fleet_role = setup.role;
+  rememberFleetDevice(ctx, name, space, device, gateway, gatewayToken, setup.incarnation);
+  return setup;
 }
 
 /** Is the anonymous device still accepted? Re-register when the gateway has
@@ -1302,39 +1376,9 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
   // the current state before the container starts. A space that began empty
   // and caught up later would have a window where the two disagree.
   if (fleet) {
-    let device: AnonymousDevice | undefined;
+    const state: { device?: AnonymousDevice } = {};
     try {
-      // The identity the fleet knows this space by is kept across a
-      // recreate: a new identity would be a new member, and the gateway
-      // limits how many anonymous devices one address may make.
-      const known = existingFleetDevice(ctx.config, fleet, name);
-      if (known) {
-        // It is used only if the gateway still knows it.
-        const probe = await probeCredential(gateway!, known.deviceId, known.token, gatewayToken).catch(() => ({ verdict: "unknown" as const }));
-        if (probe.verdict === "valid" || probe.verdict === "online") {
-          device = known;
-          ctx.note("  reusing the fleet identity " + known.deviceId);
-        }
-      }
-      // A fleet space tells the gateway which fleet it is joining, so the
-      // device is made without the limit that applies to throwaway ones.
-      // A code of the new form never reaches the gateway: the invite key signs a proof of it instead. The old kind may carry the fleet's owner key
-      // after a "~": only the code goes to the gateway, and the key is pinned (fleet-space.ts).
-      const plan = await planFleetJoin(ctx, { fleet, gateway: gateway!, ...(givenCode ? { given: givenCode } : {}) });
-      device = device ?? (await registerAnonymous(gateway!, gatewayToken, plan.registration));
-      const setup = await setupFleetSpace(ctx, {
-        fleet,
-        spaceName: name,
-        gateway: gateway!,
-        deviceId: device.deviceId,
-        deviceToken: device.token,
-        ...(plan.code ? { code: plan.code } : {}),
-        ...(plan.ownerFp ? { ownerFp: plan.ownerFp } : {}),
-        ...(plan.invite ? { invite: plan.invite } : {}),
-        ...(plan.selfJoin ? { selfJoin: plan.selfJoin } : {}),
-        create: plan.code === undefined && plan.invite === undefined && plan.selfJoin === undefined,
-      });
-      space.fleet_role = setup.role;
+      const setup = await joinFleetSpace(ctx, { name, space, fleet, gateway: gateway!, gatewayToken, ...(givenCode ? { given: givenCode } : {}), state });
       enrolFleetSpace(ctx, { fleet, name, secretDir, noEnrol: bool(ctx.parsed, "no-enrol") });
       if (setup.role === "pending") {
         // The operator has not admitted this space yet. It says so, because
@@ -1342,12 +1386,11 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
         ctx.note(yellow("  the fleet has not admitted this space yet"));
         ctx.note(dim("  the operator admits it in the admin interface; the agent keeps trying until then"));
       }
-      rememberFleetDevice(ctx, name, space, device, gateway!, gatewayToken);
-      ensureSecret(secretDir, token, device.token);
+      ensureSecret(secretDir, token, state.device!.token);
     } catch (err) {
       // A space that joined a fleet and then failed must not stay in it as a
       // ghost: it would take up a place in the roster for ever.
-      const joined = device;
+      const joined = state.device;
       try {
         if (joined) {
           await fetch(gateway! + "/fleets/" + encodeURIComponent(fleet) + "/remove", {

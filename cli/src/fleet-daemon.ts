@@ -63,6 +63,7 @@ import { probeCredential } from "./connect.ts";
 import { podmanRuntimeDir, runPodmanAsync } from "./space-runtime.ts";
 import { SPACE_START_NO_AGENT } from "./space-runtime.ts";
 import { LINK_CHECK_MS, LinkWatch, NetRepair, gatewayHost, mountedInPodmanNs, ownRootlessNetnsFile, removeStaleFile, resolvesFrom, type LinkDown, type LinkProbe, type RepairState } from "./space-link.ts";
+import { deviceIsStale, fleetStanding, markDeviceStale, recheckStaleDevice } from "./fleet-identity.ts";
 import { readRosterRefusal, type RosterRefusal } from "./fleet-refusal.ts";
 import { fleetKeyFile, fleetStateDir, hasUnwrittenPosition, readFleetState, recordedPosition, recordPublished, updateFleetState, writeFleetState, type FleetMemberState } from "./fleets.ts";
 
@@ -1681,6 +1682,10 @@ export function claimPlace(loop: SpaceLoop, wakeLater: (name: string) => void): 
 
 /** One space as the agent keeps it (exported so a round can be driven in a test). */
 export interface SpaceLoop {
+  /** The fleet had no place for this device and it was marked stale (once). The agent asks nothing for it, and looks again every `STALE_RETRY_MS`. */
+  markedStale?: boolean;
+  /** When the mark was last looked at again. */
+  staleLooked?: number;
   configPath: string;
   name: string;
   space: SpaceEntry;
@@ -2548,6 +2553,22 @@ async function dropPreviousWhenSpent(loop: SpaceLoop, previousPublicKey: string)
  * is on a timer of its own, so the lease is renewed while the work is still
  * arriving.
  */
+/** How long a space whose device was marked stale waits before it asks the fleet about the device again (a fleet that has it after all clears the mark; a rejoin makes a new device). */
+export const STALE_RETRY_MS = 10 * 60_000;
+
+function staleMessage(loop: Pick<SpaceLoop, "name" | "fleet">): string {
+  return "this space's device is no longer in the fleet " + loop.fleet + ": rejoin with a new code (prime spaces create --name " + loop.name + " --fleet " + loop.fleet + " --code -)";
+}
+
+/** Whether this space's device entry is marked stale in the config on disk (read when asked: a command may have marked it). */
+function staleOnDisk(loop: SpaceLoop): boolean {
+  try {
+    return deviceIsStale(loadConfig(loop.configPath).devices[loop.creds.deviceId]);
+  } catch {
+    return false;
+  }
+}
+
 async function takePlace(loop: SpaceLoop): Promise<PlaceAnswer> {
   // Every request of the renewal is cut at `placeTimeoutMs`: one that hangs holds the place's own ask (see `placing`) and
   // would hold the next beat behind it for the default two minutes.
@@ -2557,6 +2578,29 @@ async function takePlace(loop: SpaceLoop): Promise<PlaceAnswer> {
   if (loop.placing) return { primary: loop.primary, busy: true };
   loop.placing = true;
   try {
+    // A device the fleet has no place for (marked by this agent or by another command: see fleet-identity.ts) asks for nothing: no new key is made for it, and
+    // nothing is deleted. The space backs off, and says what to do.
+    if (loop.markedStale === true || staleOnDisk(loop)) {
+      loop.markedStale = true;
+      // Looked at again every STALE_RETRY_MS: a mark is no signed evidence (and deletes nothing), so a fleet that says the device is in it after all takes it off.
+      const now = Date.now();
+      loop.staleLooked ??= now;
+      if (now - loop.staleLooked >= STALE_RETRY_MS) {
+        loop.staleLooked = now;
+        const back = await recheckStaleDevice(loop.configPath, undefined, { deviceId: creds.deviceId, token: creds.deviceToken }, creds.gateway, loop.fleet).catch(() => false);
+        if (back) {
+          loop.markedStale = false;
+          loop.staleLooked = undefined;
+          logAgent("space " + loop.name + ": the fleet " + loop.fleet + " has this space's device after all: it is taken off the stale list");
+        }
+      }
+      if (loop.markedStale) {
+        loop.primary = false;
+        loop.claim = false;
+        loop.refusedForMs = STALE_RETRY_MS;
+        throw new PlaceRefused(staleMessage(loop), STALE_RETRY_MS);
+      }
+    }
     const keys = loadOrCreateKeyPair(loop.paths.keyFile);
     // A member that rotated its key (`prime fleets rotate-key`) shows the fleet that the new one is its own:
     // a proof made with the key it had, until the fleet has taken the new one.
@@ -2580,6 +2624,22 @@ async function takePlace(loop: SpaceLoop): Promise<PlaceAnswer> {
     });
     loop.announcedCaps = caps.join(",");
     loop.lastBootstrap = Date.now();
+    // A refusal that says the fleet has no place for this device (the fleet was deleted, or the device removed; the gateway says the same of both, and it is not
+    // signed): this device's entry is marked stale, once. Nothing else is touched (no key, pin or state of this or another space), and the next ask backs off.
+    if (!placed.ok && placed.answered && placed.error === "status 403" && !loop.markedStale) {
+      const standing = await fleetStanding(creds.gateway, { deviceId: creds.deviceId, token: creds.deviceToken }, loop.fleet);
+      if (standing === "none") {
+        loop.markedStale = true;
+        loop.staleLooked = Date.now();
+        try {
+          markDeviceStale(loop.configPath, undefined, creds.deviceId, creds.gateway);
+        } catch {
+          // asked again at the next beat
+          loop.markedStale = false;
+        }
+        if (loop.markedStale) logAgent("space " + loop.name + ": " + staleMessage(loop));
+      }
+    }
     // The fleet answered with a place (or a wait for one) rather than a refusal, so it holds the key this
     // member has now - on the proof, or because a gateway that predates it asks for none. The old pair is kept
     // until what was sealed for it has been taken in (see `dropPreviousWhenSpent`).

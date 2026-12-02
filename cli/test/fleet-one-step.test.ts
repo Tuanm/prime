@@ -347,22 +347,20 @@ describe("prime fleets invite and a machine that joins with the code", () => {
 });
 
 describe("a claim the gateway cannot take", () => {
-  test("a caller key that the owner added by hand has no device linked to it: the join says so and fails, sends no claim, and the code is not used", async () => {
+  test("a caller key that the owner added by hand has no device linked to it: without a way to make a key, the claim says so and fails, sends no claim, and the code is not used", async () => {
     const { op, fleet } = await createdFleet();
     await fleetsInvite(ctxOf(op, "invite", [fleet], { caller: true }));
-    const code = codeOf();
-    const m = machine([]);
-    m.config = { ...m.config, defaults: { gateway: gw.url } } as never;
-    usePrompts({ interactive: () => false, secret: async () => code });
+    const parsed = parseInviteCodeV1(codeOf());
+    const dev = gw.device();
     // this machine's caller key is the one the roster lists from the start (create added it), and no device of this machine claimed it
-    const err = await fleetsJoin(ctxOf(m, "join", [], { code: "-", label: "acme-ai" })).then(
+    const err = await claimInvite({ creds: { gateway: gw.url, deviceId: dev.deviceId, deviceToken: dev.token }, code: parsed, keysFor: () => callerClaimKeys(), label: "acme-ai" }).then(
       () => undefined,
       (e: unknown) => e as Error,
     );
-    expect(err?.message).toMatch(/listed in the roster \(entry 1\), but the gateway does not let this machine's device/);
+    expect(err?.message).toMatch(/listed in the roster \(entry 1\), but no device of this machine is the live caller for it in acme/);
     expect(err?.message).toContain("the code was not used");
+    expect((err as { hint?: string }).hint).toContain("--new-caller-key");
     expect((err as { hint?: string }).hint).toContain("PRIME_CALLER_KEY");
-    expect(said()).not.toContain("nothing to do");
     // nothing was posted: the roster is as it was, and the invite is open still
     const { v, ops } = await chainOf(fleet);
     expect(ops).toEqual(["genesis", "caller", "invite"]);
