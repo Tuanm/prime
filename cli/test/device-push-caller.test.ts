@@ -1195,6 +1195,19 @@ describe("a push the device holds backups of", () => {
     expect((await run(c, c.src("nofile2", { "b.txt": "B\n" }), "")).status).toBe("applied");
   });
 
+  test("--abort with no resume file leaves no push of its own open on the device (an open push holds the root)", async () => {
+    const c = setup();
+    c.device.anomalyOnApply = true;
+    const e = await fails(run(c, c.src("helper", { "a.txt": "A\n" }), ""));
+    rmSync(join(c.storeDir, e.pushId + ".json"));
+    // the device is no longer blocked, so the hello of the abort is answered: its push is let go at once
+    await abortDevicePush(c.deps, e.pushId!);
+    const open = [...c.device.pushes.values()].filter((p) => p.phase === "open" || p.phase === "planned");
+    expect(open).toEqual([]);
+    await abortDevicePush(c.deps, e.pushId!);
+    expect([...c.device.pushes.values()].filter((p) => p.phase === "open")).toEqual([]);
+  });
+
   test("--abort with no resume file and a device that does not name its key says where it has to be run", async () => {
     const c = setup();
     c.device.anomalyOnApply = true;
@@ -1262,10 +1275,22 @@ describe("a push the device holds backups of", () => {
     expect(c.device.list()).toEqual(["small.txt"]);
   });
 
+  test("a destination in or through .git, in any spelling, is refused before anything is asked of the device", async () => {
+    const c = setup();
+    const src = c.src("gitdest", { "a.txt": "A\n" });
+    for (const dest of [".git", "repo/.git/hooks", "repo/.GIT", "repo/.git.", "a/GIT~1/x"]) {
+      const got = await fails(run(c, src, dest));
+      expect([dest, got.code, /\.git segment/.test(got.message)]).toEqual([dest, "usage", true]);
+    }
+    expect(c.caller.calls.filter((x) => x.op !== "hello")).toEqual([]);
+    expect((await run(c, src, "repo/.github")).status).toBe("applied");
+  });
+
   test("what --abort says: acknowledged with where the backups are and when they go, an anomaly found again, a running push", () => {
     const text = (s: string, o: object = {}) => renderAbort("laptop", "P".repeat(22), { status: s, ...o }).replace(/\x1b\[[0-9;]*m/g, "");
     expect(text("acknowledged", { backups: ".prime-push/push/p/b", pruneAfter: "7 days" })).toBe(`push ${"P".repeat(22)} acknowledged, backups kept at .prime-push/push/p/b under the push root  (laptop takes pushes again; it removes them after 7 days)`);
     expect(text("acknowledged")).toContain("backups kept at the push's backups directory");
+    expect(text("acknowledged", { backups: "b", pruneAfter: Date.UTC(2031, 0, 9, 12) })).toContain("it removes them after 2031-01-09)");
     expect(text("anomaly", { backups: "b" })).toContain("again, once you have looked");
     expect(text("running")).toContain("--resume");
     expect(text("aborted")).toBe(`push ${"P".repeat(22)} aborted`);

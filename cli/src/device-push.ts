@@ -1326,6 +1326,8 @@ export class DevicePushRun {
         this.keyId = keyId;
       }
       if (ready) this.useDevice(ready);
+      // The hello made a push of its own on the device (it was not blocked), and an open push holds the root: it is let go before anything else.
+      if (ready && !file) await this.exchange("abort", {});
       if (ready && file && file.incarnation !== ready.keyId) {
         // The device has another push key: it is not the device that held this push, and holds nothing of it.
         removeResume(deps.storeDir, pushId);

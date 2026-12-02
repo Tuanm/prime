@@ -180,7 +180,7 @@ export function renderAbort(device: string, pushId: string, done: { status: stri
     case "acknowledged":
       return (
         yellow(`push ${pushId} acknowledged, backups kept at ${done.backups ?? "the push's backups directory"} under the push root`) +
-        dim(`  (${device} takes pushes again${done.pruneAfter !== undefined ? `; it removes them after ${String(done.pruneAfter)}` : ""})`)
+        dim(`  (${device} takes pushes again${done.pruneAfter !== undefined ? `; it removes them after ${typeof done.pruneAfter === "number" ? new Date(done.pruneAfter).toISOString().slice(0, 10) : String(done.pruneAfter)}` : ""})`)
       );
     case "anomaly":
       return (
