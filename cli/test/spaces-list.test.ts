@@ -10,7 +10,7 @@ import { parseArgs } from "../src/args.ts";
 import type { Config, SpaceEntry } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
 import { PRIMARY_STATE_MAX_AGE_MS, fleetAgentDir, livePrimarySpaces, primaryStateMaxAgeMs, writeAgentState } from "../src/fleet-daemon.ts";
-import { REDACTED, checkPrimaries, fleetCell, redactSpace, secretOr, spacesList } from "../src/spaces.ts";
+import { ENTRYPOINT_VERSION, REDACTED, checkPrimaries, fleetCell, redactSpace, secretOr, spacesList } from "../src/spaces.ts";
 import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
@@ -223,5 +223,30 @@ describe.skipIf(process.platform === "win32")("a running space whose link the ag
     const table = printed.join("\n").replace(/\u001b\[[0-9;]*m/g, "");
     expect(table).toMatch(/a\s+ephemeral\s+running, link down \(dns\)/);
     expect(table).toMatch(/b\s+ephemeral\s+running\s{2,}/);
+  }, 30_000);
+
+  test("a space outside a fleet made before the init is named as running without one, with what to run; a fleet space and a current one are not", async () => {
+    fakePodman();
+    const config: Config = {
+      defaults: {},
+      devices: {},
+      spaces: {
+        old: podmanSpace({ fleet: undefined, entrypoint: 5 }),
+        unmarked: podmanSpace({ fleet: undefined, container: "c2", id: "space-2" }),
+        current: podmanSpace({ fleet: undefined, container: "c3", id: "space-3", entrypoint: ENTRYPOINT_VERSION }),
+        member: podmanSpace({ container: "c4", id: "space-4", entrypoint: 5 }),
+      },
+      codeMcp: {},
+    };
+    const notes: string[] = [];
+    const parsed = parseArgs(["spaces", "list"], []);
+    await spacesList({ parsed, config, configPath, json: false, quiet: true, verbose: false, color: false, out: () => {}, note: (l: string) => void notes.push(l) } as unknown as Ctx);
+    // eslint-disable-next-line no-control-regex
+    const text = notes.join("\n").replace(/\u001b\[[0-9;]*m/g, "");
+    expect(text).toContain('space "old" runs without an init');
+    expect(text).toContain("Run: prime spaces upgrade old");
+    expect(text).toContain("Run: prime spaces upgrade unmarked");
+    expect(text).not.toContain('"current"');
+    expect(text).not.toContain('"member"');
   }, 30_000);
 });

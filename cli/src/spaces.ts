@@ -571,13 +571,28 @@ export const SPACE_INIT = "/usr/bin/tini";
  * the init, and with it everything else in the container, as it did when the tool server was PID 1. An image made before the init was added is
  * started as it always was, with a line that says what to do about it: a space is not made unable to start by the missing init.
  */
-export function initBootstrap(name?: string): string {
-  const upgrade = "prime spaces upgrade " + (name ?? "<name>");
+export function initBootstrap(space: Pick<SpaceEntry, "fleet" | "mode" | "runtime">, name?: string): string {
   return (
     "if [ -x " + SPACE_INIT + " ]; then exec " + SPACE_INIT + ' -s -- /bin/sh -c "$0"; fi; ' +
-    "echo " + shellArg("prime: this space's image has no init (" + SPACE_INIT + "), so the processes its tools leave behind are never reaped. Run: " + upgrade) + " >&2; " +
+    "echo " + shellArg("prime: this space's image has no init (" + SPACE_INIT + "), so the processes its tools leave behind are never reaped. " + initFix(space, name)) + " >&2; " +
     'exec /bin/sh -c "$0"'
   );
+}
+
+/** What gives a space the init, which depends on the space: a fleet's spaces are moved by `prime update`, a persistent one on Apple's runtime cannot be upgraded yet. */
+function initFix(space: Pick<SpaceEntry, "fleet" | "mode" | "runtime">, name?: string): string {
+  if (space.fleet) return "Run: prime update";
+  if (space.runtime === "apple" && space.mode === "persistent") return "Back up /root/work, then delete the space and create it again.";
+  return "Run: prime spaces upgrade " + (name ?? "<name>");
+}
+
+/**
+ * What to tell the person about a space outside a fleet whose container was made before the init (a container is started again with the command
+ * it was made with, so only a new container has the init). A fleet's spaces are moved by `prime update`: no note for them.
+ */
+export function spaceInitNote(name: string, space: SpaceEntry): string | undefined {
+  if (space.fleet || space.entrypoint === ENTRYPOINT_VERSION) return undefined;
+  return 'space "' + name + '" runs without an init, so the processes its tools leave behind pile up. ' + initFix(space, name);
 }
 
 function shellArg(value: string): string {
@@ -911,7 +926,7 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
     args.push("-c", String(space.cpus ?? 2), "-m", space.memory ?? "4g");
     if (space.network) args.push("--network", space.network);
     if (space.volume) args.push("-v", space.volume + ":/root/work");
-    return args.concat([image, "-c", initBootstrap(name), entrypointScript(space, name)]);
+    return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name)]);
   }
   const podmanNetwork = space.network && space.network !== "none" ? space.network : "none";
   args.push("--network", podmanNetwork);
@@ -919,7 +934,7 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
   if (limits) args.push("--cpus", String(space.cpus ?? 2), "--memory", space.memory ?? "4g");
   args.push(...(limits ? ["--pids-limit", "512"] : []), "--security-opt", "no-new-privileges");
   if (space.volume) args.push("-v", space.volume + ":/root/work");
-  return args.concat([image, "-c", initBootstrap(name), entrypointScript(space, name)]);
+  return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name)]);
 }
 
 async function waitReady(url: string, token: string, quiet: boolean): Promise<void> {
@@ -1894,6 +1909,8 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
       fail("space \"" + name + "\" predates enforced cpu/memory limits", "Recreate it (delete + create) to record enforcement, or pass --allow-no-limits to start it anyway.");
     }
     if (!space.secret_dir) ctx.note("  legacy space: recreate it to move the token out of the container config");
+    const noInit = spaceInitNote(name, space);
+    if (noInit) ctx.note(yellow("  " + noInit));
   }
   if (existing.state === "missing") {
     if (!space.network || space.network === "none") space.network = space.container + "-net";
@@ -2303,6 +2320,10 @@ export async function spacesList(ctx: Ctx): Promise<void> {
   ctx.out(table(["NAME", "MODE", "STATUS", "DEVICE", "URL", "EXPOSED", "FLEET", "IMAGE"], tableRows));
   const running = rows.filter((r) => r.state === "running").length;
   ctx.note(dim(running + "/" + rows.length + " running" + (runtimeError ? " (runtime: " + runtimeError + ")" : "")));
+  for (const row of rows) {
+    const noInit = spaceInitNote(row.name, row.space);
+    if (noInit) ctx.note(yellow(noInit));
+  }
 }
 
 export async function spacesLogs(ctx: Ctx): Promise<void> {
