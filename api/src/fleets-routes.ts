@@ -1036,6 +1036,11 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
   // x-prime-actor is not passed on, since these headers are built fresh.
   if (actor) headers.set("x-prime-actor", actor);
   headers.set("x-prime-fleet", fleetId);
+  // The lease is for a member the gateway can reach: the object is told whether the asker's own link is up. Set here from the registry,
+  // on a header the object trusts because these headers are built fresh (a client's own never gets through).
+  if (!caller.admin && caller.deviceId && (action === "bootstrap" || action === "lease/renew") && deps.deviceOnline) {
+    headers.set("x-prime-link", (await deps.deviceOnline(caller.deviceId)) ? "up" : "down");
+  }
 
   const target = new URL("https://fleet" + (action ? "/" + action : "/create"));
   // The index is asked from a sequence on.
@@ -1106,28 +1111,35 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
 
   let response = await stub.fetch(target.toString(), { method, headers, body });
 
-  // A member that asks to take its place is told that the lease is held. If the
-  // one holding it is not connected, the lease is a leftover clock, and the
-  // fleet should not wait it out: the holder is taken out of the running and
-  // the ask is repeated, so the takeover costs a round instead of a lease.
+  // A member that asks to take its place is told that the lease is held. If the one holding it is not connected, the object is told
+  // so: it stamps when the link was first found down, and takes the lease from the holder once that is past the grace, with the reason
+  // written. The ask is repeated then, so the takeover costs a round. A holder that is connected again has its stamp cleared.
   if (action === "bootstrap" && response.ok && deps.deviceOnline) {
-    const ask = (await response.clone().json().catch(() => ({}))) as { reason?: string; holder?: string; holderSince?: number };
-    if (ask.reason === "lease-held" && ask.holder && !(await deps.deviceOnline(ask.holder, typeof ask.holderSince === "number" ? ask.holderSince : undefined))) {
-      const vacateHeaders = new Headers(headers);
-      vacateHeaders.set("x-prime-caller", "admin");
-      // The gateway's own doing, not the operator's.
-      vacateHeaders.set("x-prime-actor", "gateway");
-      await stub
-        .fetch("https://fleet/vacate", {
-          method: "POST",
-          headers: vacateHeaders,
-          // quiet: the asker takes the place on the repeat just below; nobody else
-          // needs to be woken for it.
-          body: JSON.stringify({ deviceId: ask.holder, quiet: true }),
-        })
-        .catch(() => null);
-      response = await stub.fetch(target.toString(), { method, headers, body });
+    const ask = (await response.clone().json().catch(() => ({}))) as { reason?: string; holder?: string; holderSince?: number; holderLinkDownSince?: number };
+    if (ask.reason === "lease-held" && ask.holder) {
+      const online = await deps.deviceOnline(ask.holder, typeof ask.holderSince === "number" ? ask.holderSince : undefined);
+      if (!online || ask.holderLinkDownSince !== undefined) {
+        const linkHeaders = new Headers(headers);
+        linkHeaders.set("x-prime-caller", "admin");
+        // The gateway's own doing, not the operator's.
+        linkHeaders.set("x-prime-actor", "gateway");
+        const told = await stub
+          .fetch("https://fleet/lease/link", {
+            method: "POST",
+            headers: linkHeaders,
+            // quiet: the asker takes the place on the repeat just below; nobody else needs to be woken for it.
+            body: JSON.stringify({ deviceId: ask.holder, online, quiet: true }),
+          })
+          .catch(() => null);
+        const verdict = told && told.ok ? ((await told.json().catch(() => ({}))) as { vacated?: boolean }) : {};
+        if (verdict.vacated === true) response = await stub.fetch(target.toString(), { method, headers, body });
+      }
     }
+  }
+
+  // What `prime fleets status` says of the lease: who holds it, whether its link is up, since when it has been down, and how the lease came to be here.
+  if (action === "me" && url.searchParams.get("lease") === "1" && response.ok && !caller.admin && deps.deviceOnline) {
+    response = await withLeaseView(response, stub, headers, caller.deviceId ?? "", deps.deviceOnline);
   }
 
   // The operator opened a roll-call: the registry is told, so the Worker lets a paused fleet's members' keys through to the object.
@@ -1158,4 +1170,60 @@ async function routeFleet(deps: FleetDeps): Promise<Response | null> {
     await reg.fetch("https://registry/fleet-created?id=" + encodeURIComponent(caller.deviceId!), { method: "POST" });
   }
   return response;
+}
+/**
+ * The answer to "what is my standing" with the lease added for a member: the holder (by its name; its id only to the owner or to the holder itself),
+ * whether the gateway has a live link to it, and the last change of hands with its reason. A member sees what the roster already shows it.
+ */
+async function withLeaseView(
+  response: Response,
+  stub: DurableObjectStub,
+  headers: Headers,
+  caller: string,
+  deviceOnline: (deviceId: string, since?: number) => Promise<boolean>,
+): Promise<Response> {
+  const mine = (await response.clone().json().catch(() => null)) as { status?: string; member?: { role?: string } } | null;
+  if (!mine || (mine.status !== "member" && mine.status !== "caller")) return response;
+  const asked = new Headers(headers);
+  asked.set("x-prime-caller", "admin");
+  asked.set("x-prime-actor", "gateway");
+  const res = await stub.fetch("https://fleet/primary", { method: "GET", headers: asked }).catch(() => null);
+  if (!res || !res.ok) return response;
+  const p = (await res.json().catch(() => ({}))) as {
+    primary?: string | null;
+    epoch?: number;
+    since?: number;
+    linkDownSince?: number;
+    primaryLabel?: string;
+    move?: { at: number; reason: string; from: string; to?: string; fromLabel?: string; toLabel?: string };
+  };
+  const owner = mine.member?.role === "owner";
+  const named = (id: string | undefined, label: string | undefined): string | undefined => {
+    if (id === undefined) return undefined;
+    if (id === caller || owner) return label ? label + " (" + id + ")" : id;
+    return label ?? id.slice(0, 8) + "\u2026";
+  };
+  let lease: Record<string, unknown>;
+  if (p.primary) {
+    const linkUp = await deviceOnline(p.primary, p.since);
+    lease = {
+      holder: named(p.primary, p.primaryLabel),
+      holderIsYou: p.primary === caller,
+      epoch: p.epoch ?? 0,
+      ...(p.since !== undefined ? { since: p.since } : {}),
+      linkUp,
+      ...(!linkUp ? { linkDownSince: p.linkDownSince ?? null } : {}),
+    };
+  } else {
+    lease = { holder: null };
+  }
+  if (p.move) {
+    lease.move = {
+      at: p.move.at,
+      reason: p.move.reason,
+      from: named(p.move.from, p.move.fromLabel),
+      ...(p.move.to !== undefined ? { to: named(p.move.to, p.move.toLabel) } : {}),
+    };
+  }
+  return Response.json({ ...(mine as object), lease }, { status: response.status });
 }

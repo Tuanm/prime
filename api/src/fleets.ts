@@ -41,6 +41,13 @@ export const LEASE_DEFAULT_MS = 45_000;
 export const LEASE_MIN_MS = 30_000;
 export const LEASE_MAX_MS = 180_000;
 
+/**
+ * How long the member that holds the lease may have its gateway link down before it loses the lease. A link
+ * that drops and comes back inside this (a reconnect, a restart of the space) costs the fleet nothing; one that
+ * stays down is a holder nobody can reach, and the lease moves to a connected member.
+ */
+export const LEASE_LINK_GRACE_MS = 60_000;
+
 /** The smallest the floor may be set to (FLEET_LEASE_MIN_MS, for a test that must see a lease run out in seconds). */
 const LEASE_MIN_FLOOR_MS = 1_000;
 

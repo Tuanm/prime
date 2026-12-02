@@ -589,9 +589,11 @@ export class GatewayClient {
         // A call that addressed a fleet gets the fleet's own answer: which
         // member holds the lease, and that it cannot be reached.
         if (!this.isLocal && this.target.fleet) {
+          // The gateway names the member that holds the lease and says its link is down: that is the first line, as it said it.
+          const said = fleetRefusal(text);
           return new OfflineError(
-            detail ? `the fleet's primary is not reachable: ${detail}` : "the fleet's primary is not reachable right now",
-            "The member that holds the lease is not connected. Another member takes over when the lease runs out; retry in a moment.",
+            said ? (said.error.startsWith("the fleet's ") ? said.error : `the fleet's primary is not reachable: ${said.error}`) : "the fleet's primary is not reachable right now",
+            said?.hint ?? "The member that holds the lease is not connected. A member whose link to the gateway stays down loses the lease after a minute; retry in a moment.",
           );
         }
         return new OfflineError(
@@ -607,6 +609,17 @@ export class GatewayClient {
       default:
         return new CliError(`gateway error HTTP ${status}${detail ? `: ${detail}` : ""}`);
     }
+  }
+}
+
+/** The refusal a gateway gave a call to a fleet, as its own `error` and `hint` (not joined, so the first line is the gateway's message). */
+function fleetRefusal(text: string): { error: string; hint?: string } | undefined {
+  try {
+    const parsed = JSON.parse(text) as { error?: unknown; hint?: unknown };
+    if (typeof parsed.error !== "string" || parsed.error === "") return undefined;
+    return { error: parsed.error.slice(0, 300), ...(typeof parsed.hint === "string" && parsed.hint !== "" ? { hint: parsed.hint.slice(0, 300) } : {}) };
+  } catch {
+    return undefined;
   }
 }
 

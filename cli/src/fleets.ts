@@ -97,6 +97,7 @@ export function useAccessRunner(run: AccessRunner | undefined): void {
 }
 
 import { readAllow, secretGateMode, writeAllow } from "./fleet-secrets.ts";
+import { leaseLines, readLeaseView } from "./fleet-lease-view.ts";
 
 const FLEET_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
@@ -1630,8 +1631,10 @@ export async function fleetsTrust(ctx: Ctx): Promise<void> {
 export async function fleetsStatus(ctx: Ctx): Promise<void> {
   const fleetId = requireFleetId(ctx.parsed.positionals[2] ?? "");
   const t = target(ctx, spaceArg(ctx));
-  const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/me");
+  const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/me?lease=1");
   failOn(res.status, res.json, "could not read the fleet status");
+  // A gateway that predates it says nothing of the lease: nothing is printed for it.
+  const lease = readLeaseView(res.json?.lease);
   const held = heldPushOf(ctx, fleetId, t);
   const link = linkDownOf(ctx, t);
   if (ctx.json) {
@@ -1658,6 +1661,7 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
     ctx.out(yellow(linkDownText(link.link)) + "  " + link.space + " runs but has had no link to the gateway since " + link.link.since);
     ctx.out(dim(link.link.dns === true ? "  its container cannot resolve the gateway's name (the DNS of its network is down); the fleet agent tries to repair it" : "  the fleet agent looks at it again every minute"));
   }
+  if (lease !== undefined) for (const [i, line] of leaseLines(lease).entries()) ctx.out(i === 0 && lease.holder !== null && lease.linkUp === false ? red(line) : line);
   for (const line of ownKeyLines(ctx, fleetId, t)) ctx.out(line);
   // A roster this machine's agent did not accept: said plainly, with what to do.
   const refused = refusedRoster(ctx, fleetId, t);

@@ -39,6 +39,7 @@ import {
   FENCE_TTL_MS,
   hashCode,
   LEASE_DEFAULT_MS,
+  LEASE_LINK_GRACE_MS,
   LEASE_MIN_MS,
   leaseBounds,
   inviteShape,
@@ -168,6 +169,28 @@ interface Lease {
   expiresAt: number;
   /** When the lease was granted (a renewal keeps it). Absent on one stored before it was recorded. */
   since?: number;
+  /** When the gateway first found the holder's link down (a link that is up again clears it). Past `LEASE_LINK_GRACE_MS` the holder loses the lease. */
+  linkDownSince?: number;
+}
+
+/** Why the lease left a holder: its link stayed down, it gave the place up, it ran out, the operator took it, the member left or was made a viewer. */
+type LeaseMoveReason = "holder-offline" | "released" | "expired" | "vacated" | "left";
+
+/** The last time the lease changed hands, kept so that the fleet can say why: `to` is added when somebody takes it. */
+interface LeaseMove {
+  at: number;
+  reason: LeaseMoveReason;
+  from: string;
+  to?: string;
+}
+
+/** How long a member whose gateway link is down is told to wait before it asks for the lease again. */
+const LINK_RETRY_MS = 5_000;
+
+/** What the gateway says of the asking member's link (a header the Worker sets and nobody else can): undefined where it did not say. */
+function linkOf(request: Request): "up" | "down" | undefined {
+  const said = request.headers.get("x-prime-link");
+  return said === "up" || said === "down" ? said : undefined;
 }
 
 /** A key that has left the fleet, and the sequence the head was at when it did. */
@@ -593,6 +616,7 @@ export class FleetDO implements DurableObject {
     await this.storage.delete("pending");
     await this.storage.delete("storing");
     await this.storage.delete("lease");
+    await this.storage.delete("leaseMove");
     await this.storage.delete("epoch");
     await this.storage.delete("applied");
     await this.storage.delete("claim");
@@ -689,7 +713,7 @@ export class FleetDO implements DurableObject {
         member: true,
         primary: held ? held.holder : null,
         epoch: held ? held.epoch : 0,
-        ...(held?.since !== undefined ? { since: held.since } : {}),
+        ...(await this.leaseFacts(held)),
       });
     }
     if (caller.kind !== "device") return this.deny();
@@ -709,8 +733,32 @@ export class FleetDO implements DurableObject {
       ...(viewer ? { role: "viewer" } : asCaller ? { role: "caller" } : {}),
       primary: held ? held.holder : null,
       epoch: held ? held.epoch : 0,
-      ...(held?.since !== undefined ? { since: held.since } : {}),
+      ...(await this.leaseFacts(held)),
     });
+  }
+
+  /**
+   * What is known of the lease besides who holds it: since when, the holder's name (a label, which any member reads in the roster),
+   * when the gateway first found its link down, and how the lease came to be where it is (the last change of hands and why).
+   */
+  private async leaseFacts(held: Lease | null): Promise<Record<string, unknown>> {
+    const move = await this.storage.get<LeaseMove>("leaseMove");
+    const members = await this.members();
+    const label = held ? members[held.holder]?.label : undefined;
+    // The names of the two ends, which a member may read; the ids are the owner's and the operator's to see.
+    const named = move
+      ? {
+          ...move,
+          ...(members[move.from]?.label ? { fromLabel: members[move.from]!.label } : {}),
+          ...(move.to !== undefined && members[move.to]?.label ? { toLabel: members[move.to]!.label } : {}),
+        }
+      : undefined;
+    return {
+      ...(held?.since !== undefined ? { since: held.since } : {}),
+      ...(held?.linkDownSince !== undefined ? { linkDownSince: held.linkDownSince } : {}),
+      ...(label ? { primaryLabel: label } : {}),
+      ...(named ? { move: named } : {}),
+    };
   }
 
   /**
@@ -1306,7 +1354,8 @@ export class FleetDO implements DurableObject {
       await this.touch();
       return this.bootstrap(caller, request, body);
     }
-    if (path === "/lease/renew" && request.method === "POST") return this.renew(caller, body);
+    if (path === "/lease/renew" && request.method === "POST") return this.renew(caller, body, request);
+    if (path === "/lease/link" && request.method === "POST") return this.leaseLink(caller, body);
     if (path === "/lease/release" && request.method === "POST") return this.release(caller);
     if (path === "/head/advance" && request.method === "POST") {
       await this.touch();
@@ -1957,7 +2006,7 @@ export class FleetDO implements DurableObject {
     if (asked === "viewer") {
       const held = await this.lease();
       if (held && held.holder === deviceId) {
-        await this.storage.delete("lease");
+        await this.dropLease(held, "left");
         freedLease = true;
       }
       const claim = await this.storage.get<Claim>("claim");
@@ -2107,7 +2156,7 @@ export class FleetDO implements DurableObject {
     // somebody who is no longer there.
     const held = await this.lease();
     if (held && held.holder === deviceId) {
-      await this.storage.delete("lease");
+      await this.dropLease(held, "left");
       freedLease = true;
     }
     // Removing the owner hands the fleet to the member that has been in it
@@ -2205,6 +2254,12 @@ export class FleetDO implements DurableObject {
     return lease.expiresAt > Date.now() ? lease : null;
   }
 
+  /** Take the lease from its holder, and keep why: the fleet says it when it is asked who holds the lease and what became of the one before. */
+  private async dropLease(held: Lease, reason: LeaseMoveReason): Promise<void> {
+    await this.storage.delete("lease");
+    await this.storage.put("leaseMove", { at: Date.now(), reason, from: held.holder } satisfies LeaseMove);
+  }
+
   /** The lease as it is stored, run out or not: who held it last. */
   private async leaseRow(): Promise<Lease | null> {
     return (await this.storage.get<Lease>("lease")) ?? null;
@@ -2274,6 +2329,7 @@ export class FleetDO implements DurableObject {
     });
     if (refused) return refused;
 
+    let freed = false;
     let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
     await this.state.blockConcurrencyWhile(async () => {
       const now = Date.now();
@@ -2321,11 +2377,39 @@ export class FleetDO implements DurableObject {
           reason: "lease-held",
           holder: held.holder,
           ...(held.since !== undefined ? { holderSince: held.since } : {}),
+          ...(held.linkDownSince !== undefined ? { holderLinkDownSince: held.linkDownSince } : {}),
           head,
           epoch: head.epoch,
           ttlMs,
         });
         return;
+      }
+      // The lease is only for a member the gateway can reach: a holder whose link is down keeps it for the grace (a reconnect
+      // costs nothing), then loses it; a member whose link is down is never given it.
+      const link = linkOf(request);
+      const mine = held !== null && held.holder === caller.deviceId ? held : null;
+      const holds = mine !== null;
+      if (link === "down") {
+        const downSince = mine ? (mine.linkDownSince ?? now) : now;
+        if (!mine || now - downSince > LEASE_LINK_GRACE_MS) {
+          if (mine) {
+            await this.dropLease(mine, "holder-offline");
+            await this.audit(caller, "lease-vacated", caller.deviceId, { reason: "holder-offline", downMs: now - downSince });
+            freed = true;
+          }
+          out = Response.json({
+            ok: true,
+            role: "replica",
+            reason: "link-down",
+            ...(holds ? { lost: "holder-offline" } : {}),
+            hint: "this member's link to the gateway is down: the lease is given only to a member that is connected",
+            head,
+            epoch: head.epoch,
+            ttlMs,
+            retryAfterMs: LINK_RETRY_MS,
+          });
+          return;
+        }
       }
       // A member that published without a seal on a fleet whose snapshots are sealed is not given the
       // lease back for a while: an upgraded member has it (see `advance`). It carries on as a replica.
@@ -2448,8 +2532,15 @@ export class FleetDO implements DurableObject {
       // costs a thousandth of that), so a stored epoch that is not the lease's is still put right.
       const storedEpoch = await this.storage.get<number>("epoch");
       const epoch = held && held.holder === caller.deviceId ? held.epoch : Math.max(storedEpoch ?? 0, head.epoch) + 1;
-      const lease: Lease = { holder: caller.deviceId, epoch, expiresAt: now + ttlMs, since: held && held.holder === caller.deviceId ? (held.since ?? now) : now };
+      const lease: Lease = {
+        holder: caller.deviceId,
+        epoch,
+        expiresAt: now + ttlMs,
+        since: held && held.holder === caller.deviceId ? (held.since ?? now) : now,
+        ...(link === "down" && mine ? { linkDownSince: mine.linkDownSince ?? now } : {}),
+      };
       await this.storage.put("lease", lease);
+      if (!holds) await this.noteTaken(row, caller.deviceId, now);
       if (storedEpoch !== epoch) await this.storage.put("epoch", epoch);
       if ((await this.storage.get<Claim>("claim")) !== undefined) await this.storage.delete("claim");
       await this.scheduleLeaseAlarm(lease.expiresAt);
@@ -2469,14 +2560,28 @@ export class FleetDO implements DurableObject {
         ...(head.seq > 0 ? { catchUpTo: head.seq } : {}),
       });
     });
+    // Told after the decision is stored, outside the block that made it.
+    if (freed) this.broadcast({ type: "lease-free" }, caller.deviceId);
     return out;
   }
 
-  private async renew(caller: Caller, body: Record<string, unknown>): Promise<Response> {
+  /** The lease went to `to`: if nobody gave it up (it ran out), say so; if it was let go, add who took it. Written once per change of hands, never for a renewal. */
+  private async noteTaken(row: Lease | null, to: string, now: number): Promise<void> {
+    if (row) {
+      await this.storage.put("leaseMove", { at: now, reason: "expired", from: row.holder, to } satisfies LeaseMove);
+      return;
+    }
+    const move = await this.storage.get<LeaseMove>("leaseMove");
+    if (move && move.to === undefined) await this.storage.put("leaseMove", { ...move, to } satisfies LeaseMove);
+  }
+
+  private async renew(caller: Caller, body: Record<string, unknown>, request: Request): Promise<Response> {
     if (caller.kind !== "device") return this.deny();
     // The fleet's lease, whatever the caller asks for: a holder that could name its own would keep the place for
     // as long as it liked (up to five minutes it used to), and the lease is the fleet's failover clock.
     const ttlMs = effectiveLeaseMs((await this.meta()).leaseMs, this.env);
+    const link = linkOf(request);
+    let freed = false;
     let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
     await this.state.blockConcurrencyWhile(async () => {
       const held = await this.lease();
@@ -2484,11 +2589,62 @@ export class FleetDO implements DurableObject {
         out = Response.json({ error: "not the lease holder" }, { status: 409 });
         return;
       }
-      const expiresAt = Date.now() + ttlMs;
-      await this.storage.put("lease", { ...held, expiresAt });
+      const now = Date.now();
+      // A link that has been down for longer than the grace is a holder nobody can reach: the place is let go.
+      const downSince = link === "down" ? (held.linkDownSince ?? now) : undefined;
+      if (downSince !== undefined && now - downSince > LEASE_LINK_GRACE_MS) {
+        await this.dropLease(held, "holder-offline");
+        await this.audit(caller, "lease-vacated", caller.deviceId, { reason: "holder-offline", downMs: now - downSince });
+        freed = true;
+        out = Response.json({ error: "not the lease holder", reason: "link-down" }, { status: 409 });
+        return;
+      }
+      const { linkDownSince: _was, ...rest } = held;
+      const expiresAt = now + ttlMs;
+      await this.storage.put("lease", { ...rest, expiresAt, ...(downSince !== undefined ? { linkDownSince: downSince } : {}) });
       await this.scheduleLeaseAlarm(expiresAt);
       out = Response.json({ ok: true, epoch: held.epoch });
     });
+    if (freed) this.broadcast({ type: "lease-free" }, caller.deviceId);
+    return out;
+  }
+
+  /**
+   * What the gateway found of the holder's link when it looked (it looks when a call is relayed to the holder, or another member asks
+   * for the place). A link that is down is stamped, and past the grace the holder loses the lease with the reason written; one that is up
+   * clears the stamp. Only the gateway asks.
+   */
+  private async leaseLink(caller: Caller, body: Record<string, unknown>): Promise<Response> {
+    if (caller.kind !== "admin") return this.deny();
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+    const online = body.online === true;
+    let out: Response = Response.json({ ok: true, held: false, vacated: false });
+    let freed = false;
+    await this.state.blockConcurrencyWhile(async () => {
+      const held = await this.lease();
+      if (!held || held.holder !== deviceId) return;
+      const now = Date.now();
+      if (online) {
+        if (held.linkDownSince !== undefined) {
+          const { linkDownSince: _cleared, ...rest } = held;
+          await this.storage.put("lease", rest);
+        }
+        out = Response.json({ ok: true, held: true, vacated: false });
+        return;
+      }
+      const since = held.linkDownSince ?? now;
+      if (now - since > LEASE_LINK_GRACE_MS) {
+        await this.dropLease(held, "holder-offline");
+        await this.audit(caller, "lease-vacated", deviceId, { reason: "holder-offline", downMs: now - since });
+        freed = true;
+        out = Response.json({ ok: true, held: true, vacated: true, linkDownSince: since, graceMs: LEASE_LINK_GRACE_MS });
+        return;
+      }
+      if (held.linkDownSince === undefined) await this.storage.put("lease", { ...held, linkDownSince: since });
+      out = Response.json({ ok: true, held: true, vacated: false, linkDownSince: since, graceMs: LEASE_LINK_GRACE_MS });
+    });
+    // The asker takes the place on its repeat when it is told so (`quiet`); everyone else is told it is free.
+    if (freed && body.quiet !== true) this.broadcast({ type: "lease-free" });
     return out;
   }
 
@@ -2504,7 +2660,7 @@ export class FleetDO implements DurableObject {
     if (!held || held.holder !== deviceId) {
       return Response.json({ ok: true, vacated: false, primary: held ? held.holder : null });
     }
-    await this.storage.delete("lease");
+    await this.dropLease(held, "vacated");
     await this.audit(caller, "lease-vacated", deviceId, { quiet: body.quiet === true });
     // The caller that asked for the place right after (the Worker, when a member
     // finds the holder gone) is about to give it to that member itself. Telling
@@ -2518,7 +2674,7 @@ export class FleetDO implements DurableObject {
     if (caller.kind !== "device") return this.deny();
     const held = await this.lease();
     if (!held || held.holder !== caller.deviceId) return Response.json({ error: "not the lease holder" }, { status: 409 });
-    await this.storage.delete("lease");
+    await this.dropLease(held, "released");
     await this.audit(caller, "lease-released", caller.deviceId, { epoch: held.epoch });
     this.broadcast({ type: "lease-free" });
     return Response.json({ ok: true });
@@ -2624,7 +2780,9 @@ export class FleetDO implements DurableObject {
       }
     }
     if (tip && tip.seq === currentHead.seq && tip.sealed === true && meta.sealed !== true) {
-      await this.storage.delete("lease");
+      const wasHeld = await this.lease();
+      if (wasHeld) await this.dropLease(wasHeld, "vacated");
+      else await this.storage.delete("lease");
       const bar = (await this.storage.get<Record<string, number>>("unsealedBar")) ?? {};
       const now = Date.now();
       for (const [device, until] of Object.entries(bar)) if (until <= now) delete bar[device];
@@ -3959,7 +4117,7 @@ export class FleetDO implements DurableObject {
     let freed = false;
     const held = await this.lease();
     if (held && held.holder === deviceId) {
-      await this.storage.delete("lease");
+      await this.dropLease(held, "left");
       freed = true;
     }
     const claim = await this.storage.get<Claim>("claim");

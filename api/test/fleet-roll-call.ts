@@ -7,6 +7,7 @@
 import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import { port } from "./ports";
+import { openTunnel } from "./tunnel";
 
 const ROOT = import.meta.dir + "/..";
 const WRANGLER = ROOT + "/node_modules/.bin/wrangler";
@@ -69,6 +70,9 @@ const member = async (path: string, device: string, token: string, body: unknown
 const worker = await startWorker();
 try {
   for (const [id, token] of [["dev-a", "token-a-1234"], ["dev-b", "token-b-1234"]]) await operator("/admin/api/devices", { deviceId: id, token });
+  // The members hold the tunnels their spaces would: the lease is only for a member that is connected.
+  await openTunnel(BASE, "dev-a", "token-a-1234");
+  await openTunnel(BASE, "dev-b", "token-b-1234");
   check("the fleet is made", (await operator("/admin/api/fleets/rc")).status === 200);
   for (const [id, token] of [["dev-a", "token-a-1234"], ["dev-b", "token-b-1234"]]) {
     const inv = await operator("/admin/api/fleets/rc/invite");

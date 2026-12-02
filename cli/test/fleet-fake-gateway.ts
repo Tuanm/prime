@@ -82,6 +82,8 @@ export class FakeGateway {
   hangBootstraps = false;
   /** Members the fleet admitted as viewers: they are never given the lease or a claim, and are told so. */
   viewers = new Set<string>();
+  /** Members whose link to the gateway is down: the fleet gives the lease to none of them, and a holder among them loses it (reason `link-down`). */
+  linkDown = new Set<string>();
   /** What each ask for a place said. */
   bootstrapBodies: Array<Record<string, unknown>> = [];
   /** The key the gateway's object makes key-change proofs with (what /role says); undefined for a gateway that predates it. */
@@ -179,6 +181,10 @@ export class FakeGateway {
       // A viewer reads the fleet and is never given the lease, a claim or a wait for one.
       if (this.viewers.has(creds.deviceId)) {
         return Response.json({ ok: true, role: "replica", reason: "viewer", head: this.head ?? { seq: 0 }, retryAfterMs: 30_000 });
+      }
+      if (this.linkDown.has(creds.deviceId)) {
+        if (this.primary === creds.deviceId) this.primary = "";
+        return Response.json({ ok: true, role: "replica", reason: "link-down", head: this.head ?? { seq: 0 }, retryAfterMs: 5_000 });
       }
       // Whoever holds the lease keeps it; the others are told so.
       if (this.primary && this.primary !== creds.deviceId) {

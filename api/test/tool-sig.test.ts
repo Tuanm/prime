@@ -376,7 +376,7 @@ async function gateway() {
   // ids of its own: other test files leave a snapshot in the Worker's short cache, which is re-read for an id it does not know
   const verifier = await verifierFor(env as never, "device", "dev-token");
   const answers: Record<string, unknown> = {
-    "/map": { map: { "sig-dev": verifier, "sig-primary": verifier }, anonymous: [], online: [], locked: [], buddies: {}, paused: [], blocked: [], disabled: [] },
+    "/map": { map: { "sig-dev": verifier, "sig-primary": verifier }, anonymous: [], online: ["sig-primary"], locked: [], buddies: {}, paused: [], blocked: [], disabled: [] },
     "/blocked": { ips: [] },
     "/disabled": { disabled: [] },
     "/usage": { spentUsd: 0, budgetUsd: 20, overBudget: false },

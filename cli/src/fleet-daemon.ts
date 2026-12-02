@@ -1754,6 +1754,11 @@ export interface SpaceLoop {
    */
   viewer?: boolean;
   /**
+   * The fleet said this member's link to the gateway is down (`link-down`): the lease is given only to a member the gateway can reach,
+   * so it holds none (it stops publishing) and asks again in a few seconds. Said once to the log, and once when it is over.
+   */
+  linkDown?: boolean;
+  /**
    * The newest snapshot this member published or took in, and the hash of the manifest it holds: what its checkpoint says. In memory
    * only; a member that has just started has none until the next snapshot (it still reads what the witness holds).
    */
@@ -2202,6 +2207,10 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
     } else if (outcome === "busy" || outcome === "gave-up") {
       loop.claim = true;
       loop.claimAt = Date.now() + 1_000;
+    } else if (loop.lastAnswer?.reason === "link-down") {
+      // The fleet gives the lease only to a member whose link to the gateway is up: asked again in a few seconds.
+      loop.claim = true;
+      loop.claimAt = Date.now() + (loop.lastAnswer.retryAfterMs ?? 5_000);
     }
   }
 
@@ -2277,7 +2286,7 @@ interface BootstrapResult {
   retryAfterMs?: number;
   /** How long the fleet says a place lasts; the heartbeat is derived from it. */
   ttlMs?: number;
-  /** Why a replica was not given the lease (`lease-held`, `not-caught-up`). */
+  /** Why a replica was not given the lease (`lease-held`, `not-caught-up`, `link-down`). */
   reason?: string;
   /** For `not-caught-up`: the sequence to have applied first. */
   catchUpTo?: number;
@@ -2684,6 +2693,7 @@ async function takePlace(loop: SpaceLoop): Promise<PlaceAnswer> {
     loop.viewer = viewer;
     // The index of the snapshots is not what it was when the member was last primary: a replica writes the work tree.
     if (placed.primary !== loop.primary) loop.indexTrusted = false;
+    const wasPrimary = loop.primary;
     loop.primary = placed.primary;
     // A member that is not the primary has no publish that is being left for the next round.
     if (!placed.primary) loop.postponed = undefined;
@@ -2725,8 +2735,16 @@ async function takePlace(loop: SpaceLoop): Promise<PlaceAnswer> {
         loop.claimAt = Date.now() + (answer.retryAfterMs ?? 30_000);
       } else if (answer.reason === "lease-held") {
         loop.claim = false;
+      } else if (answer.reason === "link-down") {
+        // Nothing is published and nothing is held: the fleet asks for the link first. Asked again soon, for that is the only way out.
+        loop.claim = true;
+        loop.claimAt = Date.now() + (answer.retryAfterMs ?? 5_000);
       }
     }
+    const linkDown = !placed.primary && placed.reason === "link-down";
+    if (linkDown && loop.linkDown !== true) logAgent("space " + loop.name + ": " + (wasPrimary ? "the lease was taken away: " : "no lease is given: ") + "this member's link to the gateway is down (the lease is only for a member that is connected); asking again every few seconds");
+    if (!linkDown && loop.linkDown === true) logAgent("space " + loop.name + ": this member's link to the gateway is back");
+    loop.linkDown = linkDown;
     return answer;
   } finally {
     loop.placing = false;

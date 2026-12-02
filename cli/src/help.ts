@@ -574,7 +574,7 @@ USAGE
   prime fleets sync ... --full                    Primary only: publish the whole tree now, so a member that cannot follow the chain of snapshots can catch up
   prime fleets agent status|start|stop|reset    The agent that keeps the fleet in step (reset forgets its saved settings)
   prime fleets agent install                    Run the agent as a login service (it starts at login)
-  prime fleets status <fleet-id>                 Show this device's standing in the fleet
+  prime fleets status <fleet-id>                 Show this device's standing in the fleet and who holds the lease (link up or down, why it moved)
   prime fleets log <fleet-id> [--tail <n>|--after <n>|--all]  What was done to the fleet, by whom; checks the log's hash chain
   (operator commands)  --sso / --no-sso         Speak as yourself through Cloudflare Access (the default at a terminal), or with PRIME_FLEET_OPERATOR_TOKEN (the default in a script).
                                                  --operator-token <value> on the command line is deprecated (shell history, ps): use - to read it from stdin

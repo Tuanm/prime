@@ -2077,7 +2077,7 @@ describe("a fleet whose snapshots are sealed", () => {
 });
 
 describe("the Worker, asked for a place that another holds", () => {
-  test("tells the check of whether the holder is connected since when the holder has held it, and vacates a holder that is not", async () => {
+  test("tells the check of whether the holder is connected since when the holder has held it, and tells the fleet a holder that is not (it decides, past the grace)", async () => {
     const seen: Array<[string, number | undefined]> = [];
     const calls: string[] = [];
     const stub = {
@@ -2103,8 +2103,12 @@ describe("the Worker, asked for a place that another holds", () => {
         return false;
       },
     } as never);
-    expect(seen).toEqual([["dev-p", 4242]]);
-    expect(calls.filter((c) => c === "/vacate").length).toBe(1);
+    // The asker's own link first (the lease is only for a connected member), then the holder's, since when it has held the place.
+    expect(seen).toEqual([["dev-q", undefined], ["dev-p", 4242]]);
+    // Not taken from it at once: the fleet is told its link is down, and says whether the grace is over (here it does not).
+    expect(calls.filter((c) => c === "/lease/link").length).toBe(1);
+    expect(calls.filter((c) => c === "/vacate").length).toBe(0);
+    expect(calls.filter((c) => c === "/bootstrap").length).toBe(1);
   });
 });
 

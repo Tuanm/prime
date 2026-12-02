@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as signEd25519 } from "node:crypto";
 import { rmSync } from "node:fs";
 import { port } from "./ports";
+import { openTunnel } from "./tunnel";
 
 const ROOT = import.meta.dir + "/..";
 const WRANGLER = ROOT + "/node_modules/.bin/wrangler";
@@ -161,6 +162,9 @@ try {
   for (const [id, token] of [["dev-a", "token-a-1234"], ["dev-b", "token-b-1234"], ["dev-c", "token-c-1234"]]) {
     await admin("/admin/api/devices", { deviceId: id, token });
   }
+  // The members hold the tunnels their spaces would: the lease is only for a member that is connected.
+  await openTunnel(BASE, "dev-a", "token-a-1234");
+  await openTunnel(BASE, "dev-b", "token-b-1234");
   const made = await admin("/admin/api/fleets/e2e");
   check("the fleet is made", made.status === 200, JSON.stringify(made.json));
   await admit("dev-a", "token-a-1234");

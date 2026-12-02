@@ -1227,7 +1227,7 @@ leases, per-member revocation, and a name to look at when something went wrong.
 | Situation | What the fleet does |
 |---|---|
 | the space in charge stops | it gives up the lease at once; the next member that asks takes over |
-| its tunnel goes away | the next ask finds the holder not connected and takes it out of the running; a waiting member asks every fifteen seconds without a socket, every five minutes with one, so it is the lease running out (and the socket telling everyone) that usually decides - within a minute |
+| its tunnel goes away | the gateway notes when it first found the holder's link down. A link that is back within a minute (`LEASE_LINK_GRACE_MS`) costs nothing; one that stays down loses the lease to the next connected member that asks, and the reason (`holder-offline`) is kept. A call to the fleet in the meantime is refused naming the holder and how long its link has been down. A member whose own link is down is never given the lease (`link-down`) |
 | the operator switches a space off | the same, at once; it stays a member until it is removed |
 | the operator pauses the fleet | nothing joins, nobody takes a place, nothing is published; members stay, the lease runs out. The agents are told over their socket and stop asking, so a paused fleet costs the gateway nothing until it is resumed |
 | the operator resumes it | the agents are told at once and a primary is back in about a second |
@@ -1340,10 +1340,12 @@ lock, what asked it to stop, and that it left. If the manager
   So the upgrade is: `prime fleets agent stop` (it stops an old agent too), then start the new one;
   `agent install` does the stop for you.
 
-A member holds its place only while the gateway can see its device tunnel: a holder whose
-device is not connected is taken out of the running the next time anyone asks. Spaces always
-have a tunnel (`prime code-mcp --gateway ...`); an agent started on its own, without one, will
-find the lease moving between members every few seconds. Run it beside a tunnel, or not at all.
+A member holds its place only while the gateway can see its device tunnel: the lease is never
+given to a member whose tunnel is down, and a holder whose tunnel stays down for a minute
+loses it. `prime fleets status <fleet>` says who holds the lease, whether the gateway sees its
+link, since when it has not, and why the lease last moved (`holder-offline`, `released`,
+`expired`, `vacated`, `left`). Spaces always have a tunnel (`prime code-mcp --gateway ...`); an
+agent started on its own, without one, is never given the lease. Run it beside a tunnel, or not at all.
 
 ## What it costs
 

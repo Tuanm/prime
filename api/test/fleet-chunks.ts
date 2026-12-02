@@ -5,6 +5,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { rmSync } from "node:fs";
 import { port } from "./ports";
+import { openTunnel } from "./tunnel";
 
 const ROOT = import.meta.dir + "/..";
 const WRANGLER = ROOT + "/node_modules/.bin/wrangler";
@@ -193,6 +194,8 @@ try {
   if (registered.status !== 201 || !made.deviceId || !made.token) throw new Error("the device could not be made: " + registered.status + " " + JSON.stringify(made));
   DEV = made.deviceId;
   TOKEN = made.token;
+  // The member holds the tunnel its space would: the lease is only for a member that is connected.
+  await openTunnel(BASE, DEV, TOKEN);
   check("the fleet is made", (await admin("/fleets/" + FLEET, {}, DEV)).status === 200);
   const inv = await admin("/fleets/" + FLEET + "/invite");
   await member("/fleets/" + FLEET + "/join", DEV, TOKEN, { code: inv.json.code, label: DEV, pubkey: PUBKEY });

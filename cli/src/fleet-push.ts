@@ -645,7 +645,8 @@ export class PushRun {
             await this.sleep(Math.min(2000 * tries, 8000));
             continue;
           }
-          throw new PushError("offline", "the fleet's primary is not reachable right now", "Another member takes over when the lease runs out: run the push again in a moment.");
+          // What the gateway said names the member that holds the lease and its link (client.ts): the push says it as it is.
+          throw new PushError("offline", e.message || "the fleet's primary is not reachable right now", (err as { hint?: string }).hint ?? "Another member takes over when the lease runs out: run the push again in a moment.");
         }
         if (e.name === "AuthError") throw new PushError("unauthorized", e.message, (err as { hint?: string }).hint);
         if (e.name === "McpError") {

@@ -37,7 +37,7 @@ import { SECURITY_HTML } from "./security-page";
 import { handleCloudMcp } from "./cloud-device";
 import { handleFiles } from "./files-routes";
 import { handleFleetRoutes, markSeen, operatorCredential } from "./fleets-routes";
-import { keyFingerprintLong, onlineNow, validFleetId } from "./fleets";
+import { keyFingerprintLong, LEASE_LINK_GRACE_MS, onlineNow, validFleetId } from "./fleets";
 import { sweepFleets } from "./fleet-sweep";
 import { sendUsage, takeFleetR2 } from "./usage";
 import { handleSandbox, handleSandboxDevicePage, verifyTicket } from "./sandbox";
@@ -338,32 +338,44 @@ async function relayToFleet(
     headers: askHeaders,
   });
   if (!info.ok) return Response.json({ error: "no such fleet" }, { status: 404 });
-  const body = (await info.json()) as { member?: boolean; role?: string; primary?: string | null; since?: number };
+  const body = (await info.json()) as { member?: boolean; role?: string; primary?: string | null; since?: number; linkDownSince?: number; primaryLabel?: string };
   if (!asBuddy && !body.member) return Response.json({ error: "not a member of this fleet" }, { status: 403 });
   // A viewer reads the fleet's state; it does not have the fleet's tools called.
   if (!asBuddy && body.role === "viewer") {
     return Response.json({ error: "a viewer cannot call the fleet's tools", hint: "ask the operator to admit this device as a member" }, { status: 403 });
   }
-  // The lease outlives the space that holds it by design, so a primary whose
-  // tunnel is gone would be the answer for a while yet. It is taken out of the
-  // running here, and the fleet is asked again: the member that is waiting in
-  // the wings takes over on its next round, a second or two away.
-  if (body.primary && (await vacateSilentPrimary(env, fleetId, body.primary, typeof body.since === "number" ? body.since : undefined))) {
-    const again = await stub.fetch("https://fleet/primary", {
-      method: "GET",
-      headers: asBuddy ? adminHeaders(headers) : headers,
-    });
-    if (again.ok) {
-      const next = (await again.json()) as { member?: boolean; primary?: string | null };
-      if (!asBuddy && !next.member) return Response.json({ error: "not a member of this fleet" }, { status: 403 });
-      body.primary = next.primary ?? null;
+  // The lease outlives the space that holds it by design, so a primary whose tunnel is gone would be the answer for a while yet. The fleet
+  // is told the link is down: it stamps when it was first found so, and past the grace (LEASE_LINK_GRACE_MS) takes the lease from the
+  // holder, with the reason written, so that a connected member takes over on its next round. Within the grace the holder is kept
+  // (a link that drops and comes back costs nothing) and the call says which member it is waiting for and how long its link has been down.
+  let offline: { label: string; downSince: number | undefined } | undefined;
+  if (body.primary) {
+    const online = await deviceOnline(env, body.primary, typeof body.since === "number" ? body.since : undefined);
+    if (!online || body.linkDownSince !== undefined) {
+      const verdict = await reportHolderLink(env, fleetId, body.primary, online);
+      if (!online) {
+        if (verdict.vacated) {
+          const again = await stub.fetch("https://fleet/primary", {
+            method: "GET",
+            headers: asBuddy ? adminHeaders(headers) : headers,
+          });
+          if (again.ok) {
+            const next = (await again.json()) as { member?: boolean; primary?: string | null };
+            if (!asBuddy && !next.member) return Response.json({ error: "not a member of this fleet" }, { status: 403 });
+            body.primary = next.primary ?? null;
+          }
+        } else {
+          offline = { label: body.primaryLabel ?? body.primary, downSince: verdict.linkDownSince ?? body.linkDownSince };
+        }
+      }
     }
   }
+  if (offline) return holderOffline(offline.label, body.primary!, offline.downSince);
   if (!body.primary) {
     return Response.json(
       {
         error: "the fleet has no primary right now: none has taken over yet",
-        hint: "the member that holds the lease is not connected; another one takes over within a few seconds",
+        hint: "the member that held the lease lost its link to the gateway and the lease was taken from it; a connected member takes over within a few seconds",
       },
       { status: 503 },
     );
@@ -396,16 +408,7 @@ async function relayToFleet(
   // caller's: say so, and say which member it was.
   if (relayed.status === 503) {
     const detail = await relayed.clone().text().catch(() => "");
-    if (detail.includes("device offline")) {
-      return Response.json(
-        {
-          error: "the fleet's primary is not reachable right now: " + body.primary,
-          primary: body.primary,
-          hint: "the member that holds the lease is not connected; another member takes over when the lease runs out",
-        },
-        { status: 503 },
-      );
-    }
+    if (detail.includes("device offline")) return holderOffline(body.primaryLabel ?? body.primary, body.primary, body.linkDownSince);
   }
   return relayed;
 }
@@ -508,22 +511,36 @@ async function deviceOnline(env: Env, deviceId: string, since?: number): Promise
 }
 
 /**
- * Take a primary that is not connected out of the running, so the next member
- * that asks takes its place.
- *
- * The lease is a clock, not a liveness check: a space whose machine went to
- * sleep still holds it until it runs out. This turns that wait into one round:
- * the space comes back in a second or two instead of in fifteen.
+ * Tell the fleet what the gateway found of the lease holder's link, so that a holder that stays unreachable loses the lease (after
+ * LEASE_LINK_GRACE_MS) with the reason written, and one that is back has its stamp cleared. Says whether the lease was taken, and
+ * since when the link has been found down.
  */
-async function vacateSilentPrimary(env: Env, fleetId: string, holder: string | null | undefined, since?: number): Promise<string | null> {
-  if (!env.FLEET || !holder) return null;
-  if (await deviceOnline(env, holder, since)) return null;
+async function reportHolderLink(env: Env, fleetId: string, holder: string, online: boolean): Promise<{ vacated: boolean; linkDownSince?: number }> {
+  if (!env.FLEET) return { vacated: false };
   const stub = env.FLEET.get(env.FLEET.idFromName(fleetId));
   const headers = new Headers({ "content-type": "application/json", "x-prime-caller": "admin", "x-prime-fleet": fleetId, "x-prime-actor": "gateway" });
-  await stub
-    .fetch("https://fleet/vacate", { method: "POST", headers, body: JSON.stringify({ deviceId: holder }) })
-    .catch(() => null);
-  return holder;
+  const res = await stub.fetch("https://fleet/lease/link", { method: "POST", headers, body: JSON.stringify({ deviceId: holder, online }) }).catch(() => null);
+  if (!res || !res.ok) return { vacated: false };
+  const told = (await res.json().catch(() => ({}))) as { vacated?: boolean; linkDownSince?: number };
+  return { vacated: told.vacated === true, ...(typeof told.linkDownSince === "number" ? { linkDownSince: told.linkDownSince } : {}) };
+}
+
+/** The refusal of a call whose primary is not connected: the first line names the member and says its link is down, and for how long. */
+function holderOffline(label: string, primary: string, downSince: number | undefined): Response {
+  const seconds = downSince !== undefined ? Math.max(0, Math.round((Date.now() - downSince) / 1000)) : undefined;
+  return Response.json(
+    {
+      error:
+        "the fleet's primary " + label + " is not connected: its link to the gateway is down" +
+        (seconds !== undefined ? " (for " + seconds + " s)" : "") +
+        "; the lease moves to a connected member once it has been down for " + LEASE_LINK_GRACE_MS / 1000 + " s",
+      primary,
+      linkUp: false,
+      ...(downSince !== undefined ? { linkDownSince: downSince } : {}),
+      hint: "start or repair that member's connection, or release its place: nothing else can answer until the lease moves",
+    },
+    { status: 503 },
+  );
 }
 
 /**
