@@ -265,7 +265,7 @@ prime spaces upgrade dev --yes         # no terminal: --yes is required (--json 
 
 | Kept | Notes |
 | --- | --- |
-| `/root/work` on a persistent space | The volume is kept and re-attached. |
+| `/root/work` on a persistent space | The volume is kept and re-attached (not on Apple's runtime: see `apple-persistent`). |
 | Token, port, network, limits, and recorded consent (`allow_rootful`, `allow_no_limits`) | Consent flags on the command only add; they never remove. |
 | The caller allowlist (`callers.json`), the device's reply key and the push key | The secret and state directories are never deleted on the upgrade path. |
 | The gateway device id and remote token | Unless the gateway says the anonymous id was `rejected`. |
