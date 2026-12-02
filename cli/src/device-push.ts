@@ -320,13 +320,8 @@ export function describeDeviceRefusal(code: string, body: Record<string, unknown
       const where = typeof first.backups === "string" && first.backups !== "" ? `: its originals are in ${first.backups.slice(0, 200)} under the push root;` : ";";
       return { message: `a push on ${device} did not finish${phase}${where} after checking them, run \`prime devices push ${device} --abort ${id}\`${held.length > 1 ? ` (${held.length - 1} more push${held.length === 2 ? "" : "es"} did not finish either)` : ""}` };
     }
-    case "interrupted": {
-      const backups = typeof body.backups === "string" ? body.backups : "";
-      const abort = typeof body.pushId === "string" && body.pushId !== "" ? `, then \`prime devices push ${device} --abort ${body.pushId}\`` : "";
-      return backups
-        ? { message: `the push was interrupted on ${device} and rolled back, but some originals could not be put back`, hint: `They are in ${backups} under the push root: look at them${abort}. The device keeps them for 7 days after that.` }
-        : { message: `the push was interrupted on ${device} and rolled back` };
-    }
+    case "interrupted":
+      return { message: `the push was interrupted on ${device} and rolled back` };
     case "internal":
       return { message: `${device} failed to apply the push` };
     default:
@@ -564,7 +559,7 @@ export class DevicePushRun {
       // A push that stopped on an anomaly stays known on this machine too: its --abort is how the device is cleared, and the device only takes it from the caller that made the push.
       const keepsBackups = holdsBackups(e);
       if (keepsBackups) this.holdResume();
-      if (!RESUMABLE.has(e.code) && !keepsBackups && (e.final || !this.applySent)) removeResume(deps.storeDir, this.pushId);
+      if (!(RESUMABLE.has(e.code) && !e.final) && !keepsBackups && (e.final || !this.applySent)) removeResume(deps.storeDir, this.pushId);
       else if (this.pushId !== "" && this.safeReadResume() !== undefined) e.pushId = this.pushId;
       throw e;
     } finally {
@@ -656,11 +651,25 @@ export class DevicePushRun {
   private fail(r: Verified, op: string): never {
     if (r.status === "refused" || r.status === "rolled-back" || r.code !== null) {
       const code = r.code ?? (r.status === "rolled-back" ? "interrupted" : "refused");
-      const d = describeDeviceRefusal(code, { ...r.body, ...(r.retryAfterMs !== undefined ? { retryAfterMs: r.retryAfterMs } : {}), ...(code === "host-write-anomaly" || code === "interrupted" ? { pushId: this.pushId } : {}) }, this.deps.deviceId);
-      const err = new PushError(code, d.message, d.hint, r.body);
+      const d = describeDeviceRefusal(code, { ...r.body, ...(r.retryAfterMs !== undefined ? { retryAfterMs: r.retryAfterMs } : {}), ...(code === "host-write-anomaly" ? { pushId: this.pushId } : {}) }, this.deps.deviceId);
+      // A rollback that left originals behind (whatever stopped the push: a timeout, an internal error, an interruption) says where they are, which, and how to clear it.
+      const backups = r.status === "rolled-back" && typeof r.body.backups === "string" && r.body.backups !== "" ? r.body.backups.slice(0, 200) : "";
+      let { message, hint } = d;
+      if (backups) {
+        const kept = Array.isArray(r.body.kept) ? r.body.kept.filter((k): k is string => typeof k === "string") : [];
+        message += ", but some originals could not be put back";
+        hint = [
+          hint,
+          `They are in ${backups} under the push root${kept.length > 0 ? ` (kept: ${list(kept)})` : ""}: look at them, then run \`prime devices push ${this.deps.deviceId} --abort ${this.pushId}\`. The device keeps them for 7 days after that.`,
+        ]
+          .filter((x): x is string => x !== undefined && x !== "")
+          .join(" ");
+      }
+      const err = new PushError(code, message, hint, r.body);
+      // What the device answered ends the push, whatever the code says: a rollback and a timeout of the device are not a push that can be carried on.
       err.final = true;
       // The device keeps backups of a push that stopped on an anomaly, or that it rolled back leaving originals behind: only these.
-      if (code === "host-write-anomaly" || (r.status === "rolled-back" && typeof r.body.backups === "string" && r.body.backups !== "")) HOLDING.add(err);
+      if (code === "host-write-anomaly" || backups !== "") HOLDING.add(err);
       throw err;
     }
     throw new PushError("unexpected", `${this.deps.deviceId} answered ${op} with ${r.status}, which this machine does not know what to do with`);

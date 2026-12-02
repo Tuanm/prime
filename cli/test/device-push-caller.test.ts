@@ -1241,6 +1241,45 @@ describe("a push the device holds backups of", () => {
     void held;
   });
 
+  test("a rollback that left originals shows where they are, which, and the abort, whatever code the device gave it; it is held and never resumed", async () => {
+    for (const code of ["timeout", "internal", "interrupted"]) {
+      const c = setup();
+      c.device.keptOnApply = true;
+      c.device.rollbackCode = code;
+      const e = await fails(run(c, c.src("keptany" + code, { "a.txt": "A\n" }), ""));
+      expect(e.code).toBe(code);
+      expect(e.final).toBe(true);
+      expect(e.message).toContain("some originals could not be put back");
+      expect(e.hint).toContain(`.prime-push/push/${e.pushId}/b under the push root (kept: a.txt, dir/b.txt)`);
+      expect(e.hint).toContain(`prime devices push ${DEVICE} --abort ${e.pushId}`);
+      expect(holdsBackups(e)).toBe(true);
+      expect(resumeHintOf(e, DEVICE)).toBeUndefined();
+      expect(JSON.parse(readFileSync(join(c.storeDir, e.pushId + ".json"), "utf8")).unacknowledged).toBe(true);
+    }
+  });
+
+  test("a rollback and a timeout the device answers are final: no resume file, no --resume to suggest; only the caller's own timeouts are resumable", async () => {
+    for (const code of ["timeout", "interrupted", "internal"]) {
+      const c = setup();
+      c.device.rolledBackOnApply = true;
+      c.device.rollbackCode = code;
+      const e = await fails(run(c, c.src("final" + code, { "a.txt": "A\n" }), ""));
+      expect(e.code).toBe(code);
+      expect(e.final).toBe(true);
+      expect(e.pushId).toBeUndefined();
+      expect(resumeFiles(c)).toEqual([]);
+      expect(resumeHintOf(e, DEVICE)).toBeUndefined();
+      expect(e.hint ?? "").not.toMatch(/--resume|--abort/);
+    }
+    const c = setup();
+    c.caller.meddle.fail = (op) => (op === "put" ? new TimeoutError("no") : undefined);
+    const cut = await fails(run(c, c.src("cut", { "a.txt": "A\n" }), ""));
+    expect(cut.code).toBe("timeout");
+    expect(cut.final).toBe(false);
+    expect(resumeFiles(c)).toEqual([cut.pushId + ".json"]);
+    expect(resumeHintOf(cut, DEVICE)).toMatch(/--resume/);
+  });
+
   test("only an anomaly or a rollback that left originals marks the resume file: another refusal that mentions backups does not", async () => {
     const c = setup();
     (c.device as unknown as { apply: unknown }).apply = () => ({ status: "refused", code: "no-space", backups: ".prime-push/push/x/b" });

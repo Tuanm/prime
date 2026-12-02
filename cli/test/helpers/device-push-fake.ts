@@ -95,6 +95,10 @@ export class FakeDevice {
   partialHave = false;
   /** The next apply is rolled back, with originals it could not put back. */
   keptOnApply = false;
+  /** The next apply is rolled back with nothing left behind. */
+  rolledBackOnApply = false;
+  /** The code the device gives a rollback. */
+  rollbackCode = "interrupted";
   kept = false;
   /** The next apply finds the root changing under it. */
   anomalyOnApply = false;
@@ -281,7 +285,12 @@ export class FakeDevice {
       this.keptOnApply = false;
       p.phase = "rolled-back";
       this.kept = true;
-      return { status: "rolled-back", code: "interrupted", backups: `.prime-push/push/${p.pushId}/b`, kept: ["a.txt"] };
+      return { status: "rolled-back", code: this.rollbackCode, backups: `.prime-push/push/${p.pushId}/b`, kept: ["a.txt", "dir/b.txt"] };
+    }
+    if (this.rolledBackOnApply) {
+      this.rolledBackOnApply = false;
+      p.phase = "rolled-back";
+      return { status: "rolled-back", code: this.rollbackCode };
     }
     if (this.dropOnce) {
       this.dropOnce = false;
