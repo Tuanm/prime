@@ -137,18 +137,19 @@ async function prime(args: string[], stdin?: string): Promise<{ code: number; ou
 /** The flags that a text writes, in the order they come. */
 const flagsIn = (text: string): string[] => [...plain(text).matchAll(/(?<![\w-])--([a-z][a-z0-9-]*)/g)].map((m) => m[1]!);
 
-const PUSH_FLAGS = ["delete", "dry-run", "exclude", "allow-secret", "force", "resume", "abort", "json"];
+const PUSH_FLAGS = ["delete", "dry-run", "exclude", "allow-secret", "force", "expect-key", "resume", "abort", "json"];
 const UPGRADE_FLAGS = ["yes", "discard-work", "allow-rootful", "allow-no-limits", "gateway-token", "json"];
 
 describe("the values that the commands read", () => {
   test("★ devices push: the repeatable flags keep every value, the rest keep theirs", () => {
-    const p = parseArgs(["devices", "push", "acme", "./site", "site", "--exclude", "data", "--exclude", "*.db", "--allow-secret", "c", "--allow-secret", "d", "--delete", "--dry-run", "--force", "--resume", "R", "--abort", "A"], DEVICE_PUSH_FLAGS);
+    const p = parseArgs(["devices", "push", "acme", "./site", "site", "--exclude", "data", "--exclude", "*.db", "--allow-secret", "c", "--allow-secret", "d", "--delete", "--dry-run", "--force", "--expect-key", "K", "--resume", "R", "--abort", "A"], DEVICE_PUSH_FLAGS);
     // a flag that is not repeatable keeps its last value: a dropped --exclude is a file that --delete may remove
     expect(strList(p, "exclude")).toEqual(["data", "*.db"]);
     expect(strList(p, "allow-secret")).toEqual(["c", "d"]);
     for (const f of ["delete", "dry-run", "force"]) expect(`${f}: ${bool(p, f)}`).toBe(`${f}: true`);
     expect(str(p, "resume")).toBe("R");
     expect(str(p, "abort")).toBe("A");
+    expect(str(p, "expect-key")).toBe("K");
     expect(p.positionals.slice(2)).toEqual(["acme", "./site", "site"]);
   });
 
@@ -173,7 +174,7 @@ describe("the values that the commands read", () => {
 describe("prime devices push", () => {
   test("★ takes every flag the usage line documents, and the gateway flags", async () => {
     // --resume with --abort is refused by the command before it opens anything: reaching that refusal means the parser took every flag
-    const r = await prime(["devices", "push", "acme", "--delete", "--dry-run", "--exclude", "a", "--exclude", "b", "--allow-secret", "c", "--force", "--resume", "x", "--abort", "y", "--gateway", "http://127.0.0.1:1", "--token", "t", "--timeout", "5"]);
+    const r = await prime(["devices", "push", "acme", "--delete", "--dry-run", "--exclude", "a", "--exclude", "b", "--allow-secret", "c", "--force", "--expect-key", "k", "--resume", "x", "--abort", "y", "--gateway", "http://127.0.0.1:1", "--token", "t", "--timeout", "5"]);
     expect(r.err).not.toMatch(/unknown option/);
     expect(r.err).toContain("--resume and --abort do not go together");
     expect(r.code).not.toBe(0);
@@ -185,6 +186,14 @@ describe("prime devices push", () => {
     expect(flagsIn(usage).filter((f) => !PUSH_FLAGS.includes(f))).toEqual([]);
     const help = plain(helpFor("devices", undefined) ?? "");
     for (const f of PUSH_FLAGS) expect(`${f}: ${help.includes("--" + f)}`).toBe(`${f}: true`);
+  });
+
+  test("the help page and the usage line say that a device with no pinned key needs --expect-key", () => {
+    const help = plain(helpFor("devices", undefined) ?? "");
+    expect(help).toMatch(/--expect-key <keyId>\s+The reply key id/);
+    expect(help).toContain("unpinned-device");
+    expect(help).toContain("[--force] [--expect-key <keyId>] [--json]");
+    expect(usageLine("devices", "push")).toContain("[--expect-key <keyId>]");
   });
 
   test("the help page says what --resume ignores", () => {

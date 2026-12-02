@@ -18,6 +18,7 @@ export const DEVICE_PUSH_FLAGS: FlagSpec[] = [
   flag("force", "boolean", "Overwrite files that changed on the device since the plan, replace a directory with a file, and allow a mass delete or a file too large to check"),
   flag("resume", "string", "Carry on with a push that was cut short (its id is printed to stderr when a push starts, and again when one is cut short)", { placeholder: "<pushId>" }),
   flag("abort", "string", "Give up a push that was cut short; the device rolls back what it had written", { placeholder: "<pushId>" }),
+  flag("expect-key", "string", "A device whose reply key is not pinned yet is pushed to only with this: the id of its reply key (22 characters), which is pinned before anything is sent", { placeholder: "<keyId>" }),
 ];
 
 /** What `prime spaces upgrade` reads. */
