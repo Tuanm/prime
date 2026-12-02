@@ -1612,7 +1612,7 @@ The agent never passes the flag, so the next such deletion is refused again. An 
 A push with `--delete` (or one that replaces a directory) that removes more than that is a deletion the caller asked for, and a wrong source directory looks the same:
 the plan says so (`--dry-run` prints "it needs --force"), and the push stops before anything is uploaded unless it is sent with `--force`. The deletions of such a push
 are kept in its journal and are not counted by the guard, whether it is published at once, by a later round, or after a restart; **what the work dir lost besides them
-is**: the push is then refused with "the work dir on the primary lost N of the M files ... outside this push" (look at the member with `prime fleets status`; `--force`
+is**, measured against the files that are left once the push's own deletions are set aside: the push is then refused with "the work dir on the primary lost N of the M files ... outside this push" (look at the member with `prime fleets status`; `--force`
 does not help), or, for a round, recorded as a blocked publish.
 
 ### When a publish does not go through

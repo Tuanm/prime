@@ -641,6 +641,32 @@ describe("what counts as a deletion", () => {
     expect((await again(w3, f3, { ownDeletes: ["d0/", "d1/", "d2/"] })).seq).toBe(2);
   });
 
+  test("★ the loss outside a push is measured against the files that should remain: 1000 held, 600 deleted by the push, 300 of the other 400 lost is refused", async () => {
+    const w = world(4000 * KB, many(1000));
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    drop(w.work, 0, 900);
+    const own = Array.from({ length: 600 }, (_, i) => name(i));
+    const err = (await again(w, first, { ownDeletes: own }).catch((e: unknown) => e)) as MassDeleteRefusedError;
+    expect(err).toBeInstanceOf(MassDeleteRefusedError);
+    expect(err).toMatchObject({ held: 400, deleted: 300, outsidePush: true });
+    expect(err.message).toContain("300 of the 400 files the fleet holds besides what the push deletes (75%");
+  });
+
+  test("files with the same content are matched one to one: 300 empty files lost and two empty files added loses 298", async () => {
+    const w = world(4000 * KB, many(100));
+    for (let i = 0; i < 300; i++) {
+      mkdirSync(join(w.work, "pkg" + i), { recursive: true });
+      writeFileSync(join(w.work, "pkg" + i, "__init__.py"), "");
+    }
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    for (let i = 0; i < 300; i++) rmSync(join(w.work, "pkg" + i), { recursive: true });
+    writeFileSync(join(w.work, "new.py"), "");
+    writeFileSync(join(w.work, "other.py"), "");
+    const err = (await again(w, first).catch((e: unknown) => e)) as MassDeleteRefusedError;
+    expect(err).toBeInstanceOf(MassDeleteRefusedError);
+    expect(err).toMatchObject({ held: 400, deleted: 298 });
+  });
+
   test("a mass-delete record is one cause however the sample changes, and has its own headline without the counts", () => {
     expect(causeKey("mass-delete", "the snapshot would delete 300 of 500 (for example a.txt)")).toBe(causeKey("mass-delete", "the snapshot would delete 450 of 500 (for example b.txt)"));
     const w = world(4000 * KB, []);

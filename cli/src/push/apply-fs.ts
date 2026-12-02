@@ -103,7 +103,6 @@ export function writeJournal(gitDir: string, journal: Journal): void {
   writeFileAtomic(journalPath(gitDir, journal.pushId), JSON.stringify(journal), 0o600, { durable: true });
 }
 
-/** Every journal of a space, by push id. A journal that cannot be read is reported as `unreadable`: it is never taken for none. */
 /**
  * What the pushes whose files are written (and wait to be published) delete on purpose: the paths of their deletions, and (with a trailing `/`) the
  * directories they replace. The publish does not count these as files the work dir lost.
@@ -120,6 +119,7 @@ export function ownDeletesOf(journals: readonly Journal[]): string[] {
   return out;
 }
 
+/** Every journal of a space, by push id. A journal that cannot be read is reported as `unreadable`: it is never taken for none. */
 export function listJournals(gitDir: string): { journals: Journal[]; unreadable: string[]; dirError: string | undefined } {
   const out = { journals: [] as Journal[], unreadable: [] as string[], dirError: undefined as string | undefined };
   let names: string[];

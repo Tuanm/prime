@@ -173,7 +173,7 @@ function massDeleteRefusal(deleted: number, held: number): string {
 
 /** What a push is told when the work dir lost files that are not the push's: no flag of the push helps. */
 function outsideRefusal(deleted: number, held: number): string {
-  return "the work dir on the primary lost " + deleted + " of the " + held + " files the fleet holds, outside this push: nothing was changed. Look at it with 'prime fleets status' on that member (a mount that is missing?)";
+  return "the work dir on the primary lost " + deleted + " of the " + held + " files the fleet holds besides what the push deletes, outside this push: nothing was changed. Look at it with 'prime fleets status' on that member (a mount that is missing?)";
 }
 
 function x25519Secret(pem: string): Buffer {

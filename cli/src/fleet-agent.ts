@@ -22,7 +22,7 @@ import { EMPTY_TREE, applyCommit, findNestedRepos, gitEnv, ingestPack, removedBe
 import { LEDGER_BROKEN_HOLD_MS, carryPushes, generateEpochKey, generateMemberKeyPair, keyIdOf, observeLedger, openPayload, openSnapshotMeta, pushEntriesFrom, pushLedgerFrom, sealManyForMembers, wrapIdOf, wrappedEntryFor, type ListedPushes, type MemberKeyPair, type MemberSignKey, type PushEntry, type PushLedgerState } from "./fleet-crypto";
 import { HEADROOM_WARN, tooBigMessage } from "./fleet-publish-notes";
 import { MASS_DELETE_MIN, MASS_DELETE_SHARE, deletedPercent, isMassDeletion } from "./fleet-mass-delete";
-import { countFiles, lostFiles, measureChange, measureTree, type DirSize } from "./fleet-tree-size";
+import { countFiles, listFiles, lostFiles, measureChange, measureTree, type DirSize } from "./fleet-tree-size";
 import { epochSettings, epochsToWrapTo, noteEpochTakenIn, tickEpoch } from "./fleet-epoch";
 import { FleetTrust, RosterRefusedError, TamperedSnapshotError, gatewayHasNoIncarnation, noteIncarnationAnswer, metaBindingOf, sealFieldsOf, verifySnapshot } from "./fleet-trust";
 import {
@@ -411,7 +411,7 @@ export { MASS_DELETE_MIN, MASS_DELETE_SHARE, isMassDeletion, deletedPercent };
 export class MassDeleteRefusedError extends Error {
   constructor(
     message: string,
-    /** How many files the fleet holds, and how many of them the snapshot would delete. */
+    /** How many files the fleet holds (less what a push deletes on purpose, when `outsidePush`), and how many of them the snapshot would delete. */
     readonly held: number,
     readonly deleted: number,
     /** The first few of the files that would go. */
@@ -822,11 +822,18 @@ export async function publish(
     const ownDirs = own.filter((o) => o.endsWith("/"));
     const gone = (await lostFiles(paths.gitDir, base, tree))?.filter((p) => !leftOut.has(p) && !ownFiles.has(p) && !ownDirs.some((d) => p.startsWith(d))) ?? null;
     if (gone !== null && gone.length > MASS_DELETE_MIN) {
-      const held = await countFiles(paths.gitDir, base + "^{tree}");
+      // What a push deletes on purpose is not among the files that should remain: the loss outside it is measured against the rest.
+      const outside = own.length > 0;
+      let held: number | null;
+      if (outside) {
+        const files = await listFiles(paths.gitDir, base + "^{tree}");
+        held = files === null ? null : files.filter((f) => !ownFiles.has(f) && !ownDirs.some((d) => f.startsWith(d))).length;
+      } else {
+        held = await countFiles(paths.gitDir, base + "^{tree}");
+      }
       if (held !== null && isMassDeletion(held, gone.length)) {
-        const outside = own.length > 0;
         throw new MassDeleteRefusedError(
-          "the snapshot would delete " + gone.length + " of the " + held + " files the fleet holds (" + deletedPercent(held, gone.length) + "%, for example " + gone.slice(0, MASS_DELETE_SAMPLE).join(", ") + ")" + (outside ? ", besides what the push deletes" : "") + ": is the work dir the right one, and mounted? Nothing is published. To really delete them, run 'prime fleets sync " + fleet + " --space <space> --allow-mass-delete' on this member",
+          "the snapshot would delete " + gone.length + " of the " + held + " files the fleet holds" + (outside ? " besides what the push deletes" : "") + " (" + deletedPercent(held, gone.length) + "%, for example " + gone.slice(0, MASS_DELETE_SAMPLE).join(", ") + ")" + ": is the work dir the right one, and mounted? Nothing is published. To really delete them, run 'prime fleets sync " + fleet + " --space <space> --allow-mass-delete' on this member",
           held,
           gone.length,
           gone.slice(0, MASS_DELETE_SAMPLE),

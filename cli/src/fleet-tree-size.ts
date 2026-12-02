@@ -131,13 +131,18 @@ export async function measureChange(gitDir: string, base: string, tree: string):
   }
 }
 
-/** How many files (blobs) a tree holds, or null when it cannot be told. */
-export async function countFiles(gitDir: string, tree: string): Promise<number | null> {
+/** The files (blobs and nested repositories) a tree holds, or null when it cannot be told. */
+export async function listFiles(gitDir: string, tree: string): Promise<string[] | null> {
   try {
-    return (await git(gitDir, ["ls-tree", "-r", "--name-only", "-z", tree])).toString("utf8").split("\u0000").filter((p) => p !== "").length;
+    return (await git(gitDir, ["ls-tree", "-r", "--name-only", "-z", tree])).toString("utf8").split("\u0000").filter((p) => p !== "");
   } catch {
     return null;
   }
+}
+
+/** How many files (blobs) a tree holds, or null when it cannot be told. */
+export async function countFiles(gitDir: string, tree: string): Promise<number | null> {
+  return (await listFiles(gitDir, tree))?.length ?? null;
 }
 
 /**
