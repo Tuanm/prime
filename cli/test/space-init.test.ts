@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 import type { SpaceEntry } from "../src/config.ts";
 import { FLEET_PUSH_MIN_ENTRYPOINT } from "../src/fleet-push-host.ts";
-import { ENTRYPOINT_VERSION, SPACE_INIT, containerArgs, entrypointScript, initBootstrap, spaceNeedsRefresh } from "../src/spaces.ts";
+import { ENTRYPOINT_VERSION, SPACE_INIT, containerArgs, entrypointScript, initBootstrap, spaceInitNote, spaceNeedsRefresh } from "../src/spaces.ts";
 import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
@@ -49,7 +49,7 @@ describe("the container's command", () => {
           const at = args.indexOf("img");
           // --entrypoint is /bin/sh and what follows the image is `-c <bootstrap> <script>`: the script is $0 of the bootstrap
           expect(args[args.indexOf("--entrypoint") + 1]).toBe("/bin/sh");
-          expect(args.slice(at + 1)).toEqual(["-c", initBootstrap("acme"), entrypointScript(space, "acme")]);
+          expect(args.slice(at + 1)).toEqual(["-c", initBootstrap(space, "acme"), entrypointScript(space, "acme")]);
           expect(args[at + 2]).toContain(SPACE_INIT + " -s -- /bin/sh -c");
           // nothing replaces the entrypoint with a command that is not under the init
           expect(args.filter((a) => a === "--entrypoint")).toHaveLength(1);
@@ -71,7 +71,7 @@ describe.skipIf(process.platform === "win32")("the bootstrap", () => {
   /** Run the bootstrap with SPACE_INIT pointed at `init` (a file of the scratch directory, or one that is not there) and a script that prints a line. */
   function boot(init: string): { code: number; out: string; err: string } {
     const script = "echo script-ran \"$0\" >&2; echo script-out";
-    const text = initBootstrap("acme").replaceAll(SPACE_INIT, init);
+    const text = initBootstrap(persistent, "acme").replaceAll(SPACE_INIT, init);
     const proc = Bun.spawnSync({ cmd: ["/bin/sh", "-c", text, script], stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 30_000 });
     return { code: proc.exitCode ?? 1, out: proc.stdout.toString(), err: proc.stderr.toString() };
   }
@@ -97,12 +97,23 @@ describe.skipIf(process.platform === "win32")("the bootstrap", () => {
     expect(r.err).toContain("Run: prime spaces upgrade acme");
   });
 
+  test("the hint in the container names what fits the space: update for a fleet's, delete and create again for a persistent space on Apple's runtime", () => {
+    const hint = (space: Pick<SpaceEntry, "fleet" | "mode" | "runtime">): string => {
+      const text = initBootstrap(space, "acme").replaceAll(SPACE_INIT, join(dir, "not-there"));
+      return Bun.spawnSync({ cmd: ["/bin/sh", "-c", text, "true"], stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 30_000 }).stderr.toString();
+    };
+    expect(hint(fleet)).toContain("Run: prime update");
+    expect(hint(fleet)).not.toContain("spaces upgrade");
+    expect(hint({ mode: "persistent", runtime: "apple" })).toContain("delete the space and create it again");
+    expect(hint({ mode: "ephemeral", runtime: "apple" })).toContain("Run: prime spaces upgrade acme");
+  });
+
   test("the exit status of the script is the status of the bootstrap, with and without the init", () => {
     const init = join(dir, "tini");
     writeFileSync(init, `#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done; shift\nexec "$@"\n`);
     chmodSync(init, 0o755);
     for (const path of [init, join(dir, "not-there")]) {
-      const text = initBootstrap("acme").replaceAll(SPACE_INIT, path);
+      const text = initBootstrap(persistent, "acme").replaceAll(SPACE_INIT, path);
       const proc = Bun.spawnSync({ cmd: ["/bin/sh", "-c", text, "exit 78"], stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 30_000 });
       expect(proc.exitCode).toBe(78);
     }
@@ -125,12 +136,22 @@ describe.skipIf(process.platform !== "linux" || !realInit)("tini", () => {
 });
 
 describe("the version marker", () => {
-  test("is 6, so a container made without the init is recreated by an update and a plain space is told to upgrade", () => {
+  test("is 6, so an update recreates a fleet container made without the init (a space outside a fleet gets one by `spaces upgrade`)", () => {
     expect(ENTRYPOINT_VERSION).toBe(6);
     // `prime update` recreates a fleet space whose container was made with 5 even when the image is the same; the container carries the new label
     expect(spaceNeedsRefresh({ ...fleet, image: "img", entrypoint: 5 }, "img")).toBe(true);
     expect(spaceNeedsRefresh({ ...fleet, image: "img", entrypoint: ENTRYPOINT_VERSION }, "img")).toBe(false);
     expect(containerArgs({ kind: "podman", bin: "podman" }, fleet, "img", join(dir, "secret"))).toContain("prime.entrypoint=6");
+  });
+
+  test("a space outside a fleet made without the init is told what to run; a fleet space and a current one are not", () => {
+    expect(spaceInitNote("acme", { ...persistent, entrypoint: 5 })).toContain("runs without an init");
+    expect(spaceInitNote("acme", { ...persistent, entrypoint: 5 })).toContain("Run: prime spaces upgrade acme");
+    expect(spaceInitNote("acme", persistent)).toContain("runs without an init");
+    expect(spaceInitNote("acme", { ...persistent, runtime: "apple", entrypoint: 5 })).toContain("Back up /root/work");
+    expect(spaceInitNote("acme", { ...persistent, runtime: "apple", mode: "ephemeral", entrypoint: 5 })).toContain("spaces upgrade acme");
+    expect(spaceInitNote("acme", { ...fleet, entrypoint: 5 })).toBeUndefined();
+    expect(spaceInitNote("acme", { ...persistent, entrypoint: ENTRYPOINT_VERSION })).toBeUndefined();
   });
 
   test("a fleet space made with 5 keeps offering push: the minimum is not raised", () => {
