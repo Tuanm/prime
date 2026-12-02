@@ -79,7 +79,8 @@ import { readRosterRefusal, refusalLines } from "./fleet-refusal.ts";
 import { blockedStatusLines, headroomStatusLines, keptStatusLines, readPublishNotes, recordKept, type PublishNotes } from "./fleet-publish-notes.ts";
 import { pushBlockHint, readPushBlock } from "./fleet-push-block.ts";
 import { clearHeldPush } from "./fleet-push-resolve.ts";
-import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, publishNotesOfSpaces, resetAgentSettings, rosterRefusals, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
+import type { LinkDown } from "./space-link.ts";
+import { ensureFleetAgent, fleetAgentStatus, installFleetAgent, linkDownText, liveLinksDown, publishNotesOfSpaces, resetAgentSettings, rosterRefusals, stopFleetAgentManaged, uninstallFleetAgent } from "./fleet-daemon.ts";
 import { DEFAULT_GATEWAY, ENV, fleetCallExample, normalizeGateway } from "./target.ts";
 import { pinFleetOwner, pinnedFleetOwner, unpinFleetOwner } from "./fleet-reply-trust.ts";
 import { accessToken, defaultAccessRunner, type AccessRunner } from "./access-login.ts";
@@ -1315,9 +1316,9 @@ export async function fleetsAgent(ctx: Ctx): Promise<void> {
     return;
   }
   if (what === "stop") {
-    const { stopped, via, restarts, serviceStopped } = await stopFleetAgentManaged(ctx.configPath);
+    const { stopped, via, restarts, serviceStopped, stopping } = await stopFleetAgentManaged(ctx.configPath);
     if (ctx.json) {
-      printJson({ stopped, via, ...(restarts ? { restarts: true } : {}), ...(serviceStopped ? { service_stopped: true } : {}) });
+      printJson({ stopped, via, ...(restarts ? { restarts: true } : {}), ...(serviceStopped ? { service_stopped: true } : {}), ...(stopping ? { stopping } : {}) });
       return;
     }
     if (!stopped) {
@@ -1325,7 +1326,12 @@ export async function fleetsAgent(ctx: Ctx): Promise<void> {
       if (serviceStopped) ctx.out(dim("  'prime fleets agent start' starts it again"));
       return;
     }
-    ctx.out(green("stopped the fleet agent"));
+    if (stopping !== undefined) {
+      ctx.out(yellow("the fleet agent (pid " + stopping + ") was asked to stop and is still finishing its round"));
+      ctx.out(dim("  'prime fleets agent start' waits for it to let go"));
+    } else {
+      ctx.out(green("stopped the fleet agent"));
+    }
     if (via === "service") ctx.out(dim("  its service is stopped with it, and stays stopped until 'prime fleets agent start' (or the next login on macOS, the next start of the user manager on Linux)"));
     if (serviceStopped) ctx.out(dim("  the service was running beside it, and is stopped too; 'prime fleets agent start' starts it again"));
     if (restarts) ctx.out(yellow("  its service's manager would not stop the service, so the manager starts another: 'prime fleets agent uninstall' removes the service"));
@@ -1518,6 +1524,7 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
   const res = await call(t, "GET", "/fleets/" + encodeURIComponent(fleetId) + "/me");
   failOn(res.status, res.json, "could not read the fleet status");
   const held = heldPushOf(ctx, fleetId, t);
+  const link = linkDownOf(ctx, t);
   if (ctx.json) {
     const refused = refusedRoster(ctx, fleetId, t);
     const publish = publishNotesOf(ctx, fleetId, t);
@@ -1525,6 +1532,7 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
       fleet: fleetId,
       ...res.json,
       ...(refused ? { rosterRefused: { ...refused.refusal, space: refused.space } } : {}),
+      ...(link ? { linkDown: { space: link.space, since: link.link.since, ...(link.link.dns === undefined ? {} : { dns: link.link.dns }) } } : {}),
       ...(publish?.notes.blocked ? { publishBlocked: { ...publish.notes.blocked, space: publish.space } } : {}),
       ...(publish?.notes.headroom ? { treeHeadroom: { ...publish.notes.headroom, space: publish.space } } : {}),
       ...(publish?.notes.kept ? { movedAside: publish.notes.kept.map((k) => ({ ...k, space: publish.space })) } : {}),
@@ -1537,6 +1545,10 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
   const publish = publishNotesOf(ctx, fleetId, t);
   if (publish !== undefined) for (const line of publishNoteLines(publish.notes)) ctx.out(line);
   if (res.json.member) ctx.out(dim("role: " + res.json.member.role));
+  if (link !== undefined) {
+    ctx.out(yellow(linkDownText(link.link)) + "  " + link.space + " runs but has had no link to the gateway since " + link.link.since);
+    ctx.out(dim(link.link.dns === true ? "  its container cannot resolve the gateway's name (the DNS of its network is down); the fleet agent tries to repair it" : "  the fleet agent looks at it again every minute"));
+  }
   for (const line of ownKeyLines(ctx, fleetId, t)) ctx.out(line);
   // A roster this machine's agent did not accept: said plainly, with what to do.
   const refused = refusedRoster(ctx, fleetId, t);
@@ -1551,6 +1563,14 @@ export async function fleetsStatus(ctx: Ctx): Promise<void> {
     // Both can be true: a blocked publish keeps the lease, but a space held for a push gives it up after ten minutes, and that wins.
     if (publish?.notes.blocked !== undefined) ctx.out(dim("  this space also has a blocked publish above: the hold wins, and the space gives up the lease after ten minutes (the unpublished changes stay in its work tree)"));
   }
+}
+
+/** The link of this machine's space that the agent saw down (the space runs and has no tunnel to the gateway), when it did. */
+function linkDownOf(ctx: Ctx, t: FleetTarget): { space: string; link: LinkDown } | undefined {
+  const space = spaceArg(ctx) ?? (t.device ? spaceOfDevice(ctx.config, t.device) : undefined);
+  if (!space) return undefined;
+  const link = liveLinksDown(ctx.configPath)?.get(space);
+  return link ? { space, link } : undefined;
 }
 
 /** What holds this machine's space of the fleet because of a push, as the agent wrote it down, with what to do about it. */

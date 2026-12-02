@@ -29,7 +29,7 @@ import { type FleetCallersWriter, startFleetCallers } from "./fleet-callers-agen
 import { loadConfig, type SpaceEntry } from "./config.ts";
 import { CliError } from "./errors.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
-import { commandOf, isFleetAgentProcess } from "./fleet-agent-lock.ts";
+import { agentLockHolder, commandOf, isFleetAgentProcess } from "./fleet-agent-lock.ts";
 import { acquireStarting, claimSuccessor, clearSuccessor, isSuccessorProcess, mayAskAgainToStop, takeHandoverEnv, readSuccessor, registerSuccessor, requestStop, stopSuccessor, stopWaitingSuccessor as stopWaiting, watchForStop } from "./fleet-agent-handover.ts";
 import { FAILING_MAX_MS, FleetEvents, roundSleepMs, type FleetEvent } from "./fleet-events.ts";
 import { EmptyTreeRefusedError, NotSealedError, NotSealedYetError, dropPreviousKey, loadOrCreateKeyPair, loadOrCreateSignKey, manifestIdOf, previousKeyPair, publish, PublishPostponed, rosterOf, withChain, type MemberPaths } from "./fleet-agent.ts";
@@ -59,6 +59,10 @@ import { MAX_STAGED_PATHS, NestedRepoCache, SETTLE_QUIET_MS, settle, snapshot, s
 import { capsOfSpace, Mutex, observeTaken, startPushChannel, warmPushCaps, type PushChannel } from "./fleet-push-host.ts";
 import { PublishFencedError, SnapshotTooBigError, capsBody, fetchMemberKeys, fetchRole, fetchRoster, noteInline, plainText, releaseLease, reportApplied, type FleetCredentials } from "./fleet-transport.ts";
 import { detectRuntime, spaceContainerRunning, type RuntimeInfo } from "./spaces.ts";
+import { probeCredential } from "./connect.ts";
+import { podmanRuntimeDir, runPodmanAsync } from "./space-runtime.ts";
+import { SPACE_START_NO_AGENT } from "./space-runtime.ts";
+import { LINK_CHECK_MS, LinkWatch, NetRepair, gatewayHost, mountedInPodmanNs, ownRootlessNetnsFile, removeStaleFile, resolvesFrom, type LinkDown, type LinkProbe, type RepairState } from "./space-link.ts";
 import { readRosterRefusal, type RosterRefusal } from "./fleet-refusal.ts";
 import { fleetKeyFile, fleetStateDir, hasUnwrittenPosition, readFleetState, recordedPosition, recordPublished, updateFleetState, writeFleetState, type FleetMemberState } from "./fleets.ts";
 
@@ -86,6 +90,8 @@ export interface FleetAgentState {
   settings?: EffectiveSettings;
   /** The spaces that hold their fleet's lease as of `updated_at`. A space that is not listed is not known to be the primary. */
   primary_spaces?: string[];
+  /** Spaces whose container runs and whose link to the gateway has been down for a while (see space-link.ts). */
+  links?: LinkDown[];
   /** When the agent last wrote this file. */
   updated_at?: string;
 }
@@ -104,12 +110,36 @@ export function primaryStateMaxAgeMs(state: Pick<FleetAgentState, "settings">): 
  * (no agent, a dead one, or one that has not written lately). Read from a local file: no network.
  */
 export function livePrimarySpaces(configPath: string, now: number = Date.now()): Set<string> | undefined {
+  return livePrimaryWord(configPath, now)?.spaces;
+}
+
+/** The same, with the moment of the agent's word (ms since the epoch): a label that says who is in charge says since when it is known. */
+export function livePrimaryWord(configPath: string, now: number = Date.now()): { spaces: Set<string>; at: number } | undefined {
   const state = readFleetAgentState(configPath);
   if (!state || !pidAlive(state.pid) || !state.updated_at || !Array.isArray(state.primary_spaces)) return undefined;
   const at = Date.parse(state.updated_at);
   const limit = primaryStateMaxAgeMs(state);
   if (!Number.isFinite(at) || now - at > limit || at - now > limit) return undefined;
-  return new Set(state.primary_spaces.filter((n): n is string => typeof n === "string"));
+  return { spaces: new Set(state.primary_spaces.filter((n): n is string => typeof n === "string")), at };
+}
+
+/** The spaces whose link the live agent says is down (by space name), or undefined when that is not known (no agent, a dead or silent one). */
+export function liveLinksDown(configPath: string, now: number = Date.now()): Map<string, LinkDown> | undefined {
+  const state = readFleetAgentState(configPath);
+  if (!state || !pidAlive(state.pid) || !state.updated_at) return undefined;
+  const at = Date.parse(state.updated_at);
+  const limit = primaryStateMaxAgeMs(state);
+  if (!Number.isFinite(at) || now - at > limit || at - now > limit) return undefined;
+  const out = new Map<string, LinkDown>();
+  for (const link of Array.isArray(state.links) ? state.links : []) {
+    if (link && typeof link.space === "string" && typeof link.since === "string") out.set(link.space, link);
+  }
+  return out;
+}
+
+/** How a link that is down reads in a list: "link down", with "(dns)" when the container cannot resolve the gateway's name. */
+export function linkDownText(link: LinkDown): string {
+  return link.dns === true ? "link down (dns)" : "link down";
 }
 
 export interface FleetAgentOptions {
@@ -655,12 +685,47 @@ export async function ensureFleetAgent(
   // one exit and that one's state is returned.
   // (Not a live agent's state, though: a racing start may have just started one.)
   if (!runningAgent(configPath)) rmSync(fleetAgentStatePath(configPath), { force: true });
-  startAgentProcess(configPath, buildAgentEnv(configPath, options, process.env, shell), service);
-  const deadline = Date.now() + 5000;
+  // An agent that was just stopped may still be finishing its round, holding the lock: the one started now is told not to
+  // wait for it (it would leave at once), so it is waited for here, for a bounded time.
+  const holder = await waitForAgentToLetGo(configPath, waitMs);
+  if (holder !== undefined) {
+    throw new CliError("the previous fleet agent (pid " + holder + ") has not stopped yet", "it may be finishing a round: try again in a moment");
+  }
+  const child = startAgentProcess(configPath, buildAgentEnv(configPath, options, process.env, shell), service);
+  const began = Date.now();
   for (;;) {
     const state = runningAgent(configPath);
     if (state) return state;
-    if (Date.now() > deadline) throw new CliError("the fleet agent did not start");
+    const waited = Date.now() - began;
+    // The agent says it is up when it has the lock and writes its state. One that was started and is still there is given
+    // longer (a slow start of the program, a busy machine); one that left, or that was not found, is judged at five seconds.
+    const left = child !== undefined && child.exitCode !== null;
+    const alive = child !== undefined && !left && pidAlive(child.pid);
+    // One that has left is given a moment more (a racing agent, started by a manager, may be writing its state), not the whole wait.
+    if (waited > (left ? START_LEFT_GRACE_MS : alive ? START_ALIVE_WAIT_MS : START_WAIT_MS)) {
+      throw new CliError(child !== undefined && child.exitCode !== null ? "the fleet agent did not start (it exited with " + child.exitCode + ")" : "the fleet agent did not start");
+    }
+    await Bun.sleep(50);
+  }
+}
+
+/** How long a started agent is waited for to write its state, and how long one that is still running is. */
+const START_WAIT_MS = 5_000;
+const START_ALIVE_WAIT_MS = 15_000;
+const START_LEFT_GRACE_MS = 1_000;
+
+/**
+ * Wait (at most `waitMs`) until no live agent of this configuration holds the lock. Returns the pid of the one that still
+ * does, or undefined when the lock is free: a stop returns when the signal is sent, and the agent then finishes its round.
+ */
+async function waitForAgentToLetGo(configPath: string, waitMs: number, also?: number): Promise<number | undefined> {
+  const dir = fleetAgentDir(configPath);
+  const until = Date.now() + waitMs;
+  for (;;) {
+    const holder = agentLockHolder(dir);
+    const there = holder !== undefined && holder !== process.pid && isFleetAgentProcess(holder, dir) ? holder : also !== undefined && isFleetAgentProcess(also, dir) ? also : undefined;
+    if (there === undefined) return undefined;
+    if (Date.now() >= until) return there;
     await Bun.sleep(50);
   }
 }
@@ -1128,7 +1193,7 @@ export async function stopFleetAgentManaged(
   service: AgentServiceHooks = agentServiceFor(configPath),
   waitMs: number = service.stopWaitMs ?? STOP_WAIT_MS,
   platform: string = process.platform,
-): Promise<{ stopped: boolean; via: "service" | "process"; restarts: boolean; serviceStopped?: boolean }> {
+): Promise<{ stopped: boolean; via: "service" | "process"; restarts: boolean; serviceStopped?: boolean; /** The pid of an agent that was asked to stop and is still finishing its round after the wait. */ stopping?: number }> {
   // First: a successor that waits for the lock would take it the moment the agent lets go of it.
   const hadSuccessor = stopWaitingSuccessor(configPath);
   const existing = runningAgent(configPath);
@@ -1151,8 +1216,13 @@ export async function stopFleetAgentManaged(
   // Not the service's agent, or its manager would not stop it: the process is stopped here. A service the
   // manager holds is stopped too (after the process, which it is not running), or it starts another.
   const stopped = await stopAgentProcess(configPath, existing, waitMs, platform);
-  if (installed && service.pid() !== existing.pid && held && service.stop?.()) return { stopped, via: "process", restarts: false, serviceStopped: true };
-  return { stopped, via: "process", restarts: held };
+  // The signal is sent, and the agent is finishing its round: it is waited for (a bounded time) to be gone with the lock let go, so
+  // that what is started next (a start right after this) does not find it still there.
+  const leftBy = await waitForAgentToLetGo(configPath, waitMs, existing.pid);
+  const serviceStopped = installed && service.pid() !== existing.pid && held && service.stop?.() === true;
+  const stopping = leftBy === undefined ? {} : { stopping: leftBy };
+  if (serviceStopped) return { stopped, via: "process", restarts: false, serviceStopped: true, ...stopping };
+  return { stopped, via: "process", restarts: held, ...stopping };
 }
 
 /**
@@ -2703,6 +2773,143 @@ export function noteKept(loop: SpaceLoop, moved: { moved: number; to: string; by
   logLines(loop, recordKept(loop.paths.keyFile, { how, to: moved.to, moved: moved.moved, bytes: moved.bytes, sample: moved.sample }));
 }
 
+/** The command (and environment) with which a repair starts a space again: `prime spaces start`, which must not touch the agent that is repairing. */
+export function repairStartCommand(configPath: string, name: string, entry: SpaceEntry | undefined, env: Record<string, string | undefined> = process.env): { cmd: string[]; env: Record<string, string | undefined> } {
+  // What a person allowed on the last start is allowed again (a start without the flag takes it back).
+  const flags = [...(entry?.allow_rootful ? ["--allow-rootful"] : []), ...(entry?.allow_no_limits ? ["--allow-no-limits"] : [])];
+  return { cmd: [...selfCommand(), "spaces", "start", name, "--config", resolve(configPath), ...flags], env: { ...env, [SPACE_START_NO_AGENT]: "1" } };
+}
+
+/** How long the agent waits, when it is asked to stop, for a repair that is at work (it puts back what it stopped). */
+export const REPAIR_SHUTDOWN_WAIT_MS = 6 * 60_000;
+
+/** Where a repair keeps its attempts, so that a restart of the agent does not give it a fresh budget. */
+export function repairStatePath(configPath: string): string {
+  return join(fleetAgentDir(configPath), "net-repair.json");
+}
+
+function repairStore(configPath: string): { read: () => RepairState | undefined; write: (state: RepairState) => void } {
+  return {
+    read: () => {
+      try {
+        const v = JSON.parse(readFileSync(repairStatePath(configPath), "utf8")) as Partial<RepairState>;
+        return typeof v.attempts === "number" && typeof v.lastAt === "number" ? { attempts: v.attempts, lastAt: v.lastAt } : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    write: (state) => {
+      mkdirSync(fleetAgentDir(configPath), { recursive: true, mode: 0o700 });
+      writeFileAtomic(repairStatePath(configPath), JSON.stringify(state));
+    },
+  };
+}
+
+/**
+ * The agent's look at its spaces' links, and its repair of them. Once a minute, one at a time, and never inside a round:
+ * what it asks (the gateway, the runtime) can take seconds. A link that has been down for a while is written into the
+ * state (`found`), and a repair of this configuration's own spaces is tried within the limits of `NetRepair`.
+ * `stop()` says the agent is leaving (nothing new is begun) and `settled()` is the look or repair at work, to be waited for
+ * before the agent lets go of its lock.
+ */
+export function makeLinkTick(
+  configPath: string,
+  runtime: RuntimeInfo | undefined,
+  loops: Map<string, SpaceLoop>,
+  found: (links: LinkDown[]) => void,
+  changed: () => void,
+  now: () => number = Date.now,
+  spawnStart: (name: string) => Promise<{ ok: boolean; detail?: string }> = (name) => startSpaceAgain(configPath, name),
+  agentStopping: () => boolean = () => false,
+): { (): Promise<void>; forget: (name: string) => void; stop: () => void; settled: () => Promise<void> } {
+  let busy: Promise<void> | undefined;
+  let leaving = false;
+  let last = 0;
+  const watch = new LinkWatch({
+    now,
+    running: (space) => runtime !== undefined && spaceContainerRunning(runtime, space),
+    probe: async (space): Promise<LinkProbe> => {
+      if (!space.gateway || !space.gateway_device || !space.remote_token) return "unknown";
+      try {
+        const verdict = (await probeCredential(space.gateway, space.gateway_device, space.remote_token, space.gateway_token)).verdict;
+        // "valid": the credential is good and there is no tunnel. Anything else (rejected, locked, unknown) is another matter.
+        return verdict === "online" ? "online" : verdict === "valid" ? "offline" : "unknown";
+      } catch {
+        return "unknown";
+      }
+    },
+    resolves: async (space) => {
+      const host = gatewayHost(space.gateway);
+      if (!host || !runtime) return undefined;
+      const r = await runPodmanAsync(runtime.bin, ["exec", space.container, "getent", "hosts", host], 10_000);
+      return resolvesFrom(r.code);
+    },
+  });
+  const podman = (args: string[], timeoutMs?: number) => runPodmanAsync(runtime?.bin ?? "podman", args, timeoutMs);
+  const repair = new NetRepair({
+    now,
+    log: (line) => logAgent(line),
+    ownSpaces: () =>
+      Object.entries(loadConfig(configPath).spaces)
+        .filter(([, sp]) => sp.runtime === "podman" && typeof sp.container === "string" && sp.container !== "")
+        .map(([name, entry]) => ({ name, container: entry.container, entry })),
+    running: (own) => runtime !== undefined && spaceContainerRunning(runtime, own.entry),
+    podman,
+    ownNetnsFile: async () => {
+      const r = await podman(["info", "--format", "json"], 20_000);
+      if (r.code !== 0) return undefined;
+      try {
+        return ownRootlessNetnsFile(podmanRuntimeDir(), JSON.parse(r.out));
+      } catch {
+        return undefined;
+      }
+    },
+    isMounted: (file) => mountedInPodmanNs(file, (args) => podman(args, 20_000)),
+    removeFile: removeStaleFile,
+    startSpace: spawnStart,
+    stopping: () => leaving || agentStopping(),
+    store: repairStore(configPath),
+  });
+  const run = async (): Promise<void> => {
+    try {
+      for (const [name, loop] of [...loops]) {
+        if (leaving || agentStopping()) return;
+        await watch.check(name, loop.space);
+      }
+      const down = watch.down();
+      found(down);
+      changed();
+      if (!watch.anyDown()) repair.healthy();
+      else if (down.length > 0 && runtime?.kind === "podman") await repair.attempt(down);
+    } catch (err) {
+      logAgent("link check: " + (err instanceof Error ? err.message : String(err)));
+    }
+  };
+  const tick = async (): Promise<void> => {
+    if (runtime === undefined || busy !== undefined || leaving || now() - last < LINK_CHECK_MS) return;
+    last = now();
+    busy = run().finally(() => void (busy = undefined));
+    await busy;
+  };
+  return Object.assign(tick, {
+    forget: (name: string) => watch.forget(name),
+    stop: () => void (leaving = true),
+    settled: async () => void (await busy),
+  });
+}
+
+/** `prime spaces start <name>` for a repair, as a process of its own. */
+async function startSpaceAgain(configPath: string, name: string): Promise<{ ok: boolean; detail?: string }> {
+  const { cmd, env } = repairStartCommand(configPath, name, loadConfig(configPath).spaces[name]);
+  try {
+    const proc = Bun.spawn({ cmd, env, stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 300_000 });
+    const [err, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+    return { ok: code === 0, ...(code === 0 ? {} : { detail: err.trim().split("\n").slice(-2).join(" ") || "exit " + code }) };
+  } catch (e) {
+    return { ok: false, detail: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 /**
  * The agent's loop.
  *
@@ -2802,6 +3009,8 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
       ...(all.some((l) => l.paused) ? { paused: true } : {}),
     };
   };
+  // Spaces that run and cannot reach the gateway (see space-link.ts): looked at once a minute, off the rounds.
+  let links: LinkDown[] = [];
   const write = (spaces: number): void => {
     const state: FleetAgentState = {
       pid: process.pid,
@@ -2816,6 +3025,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
       ...(timing ? { timing } : {}),
       ...pushState(),
       primary_spaces: [...loops].filter(([, l]) => l.primary).map(([n]) => n).sort(),
+      ...(links.length > 0 ? { links } : {}),
       updated_at: new Date().toISOString(),
     };
     // An agent that lost its lock must not overwrite the one that won it (it runs for a moment more).
@@ -3044,6 +3254,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
     write(spacesSeen);
   };
 
+  const linkTick = makeLinkTick(configPath, runtime, loops, (found) => void (links = found), () => write(spacesSeen), Date.now, undefined, () => stopping);
   let spacesSeen = 0;
   let running = new Map<string, Promise<void>>();
   while (!stopping) {
@@ -3055,6 +3266,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
         watcher.stop();
         watchers.delete(name);
         loops.delete(name);
+        linkTick.forget(name);
       }
     }
     // Each space has its own loop, so a slow one does not hold up the others.
@@ -3064,9 +3276,19 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
       }
     }
     write(spacesSeen);
+    void linkTick();
     await Bun.sleep(pollMs);
   }
   for (const task of running.values()) await task.catch(() => {});
+  // A look at the links, or a repair that has stopped spaces, ends (and puts them back) before the lock is let go: nothing of
+  // this agent runs beside the next one.
+  linkTick.stop();
+  {
+    let giveUp: ReturnType<typeof setTimeout> | undefined;
+    const patience = new Promise<void>((resolve) => void (giveUp = setTimeout(resolve, REPAIR_SHUTDOWN_WAIT_MS)));
+    await Promise.race([linkTick.settled(), patience]);
+    if (giveUp) clearTimeout(giveUp);
+  }
 
   endStopWatch();
   for (const watcher of watchers.values()) watcher.stop();

@@ -9,6 +9,8 @@
 // space.
 
 import { PUSH_IN, ensureHostDir } from "./push/agent-channel.ts";
+import type { LinkDown } from "./space-link.ts";
+import { SPACE_START_NO_AGENT, podmanEnv, runPodmanSync, systemdBus } from "./space-runtime.ts";
 import { bool, num, str, strList, type ParsedArgs } from "./args.ts";
 import { addCaller, loadOrCreateCallerKey } from "./caller-key.ts";
 import { saveConfig, type Config, type SpaceEntry } from "./config.ts";
@@ -23,7 +25,7 @@ import { formatBytes } from "./files.ts";
 import { connectUrlFor, probeCredential, registerAnonymous, type AnonymousDevice } from "./connect.ts";
 import { fleetWorkDir, planFleetJoin, setupFleetSpace } from "./fleet-space.ts";
 import { readCodeArg } from "./fleet-claim.ts";
-import { SettingsPendingError, ensureFleetAgent, livePrimarySpaces, readyFleetAgent, type ReadyAgentDeps } from "./fleet-daemon.ts";
+import { SettingsPendingError, ensureFleetAgent, linkDownText, liveLinksDown, livePrimarySpaces, livePrimaryWord, readyFleetAgent, type ReadyAgentDeps } from "./fleet-daemon.ts";
 import { enrolHostCaller, memberIsPinned } from "./fleet-enrol.ts";
 import { fleetKeyFile } from "./fleets.ts";
 import { ENV, fleetCallExample, resolveGateway } from "./target.ts";
@@ -82,31 +84,8 @@ async function execStream(bin: string, args: string[]): Promise<number> {
 }
 
 function which(cmd: string): string | undefined {
-  return Bun.which(cmd) ?? undefined;
-}
-
-/** systemd's per-user bus, if this machine has one (WSL2 often does, but the
- *  invoking shell may lack XDG_RUNTIME_DIR, which breaks podman's cgroup path). */
-function systemdBus(): string | undefined {
-  const uid = process.getuid?.();
-  if (uid === undefined) return undefined;
-  const bus = "/run/user/" + uid + "/bus";
-  return existsSync(bus) ? bus : undefined;
-}
-
-/** Environment that lets podman reach the user systemd manager. */
-function podmanEnv(): Record<string, string | undefined> | undefined {
-  const bus = systemdBus();
-  if (!bus) return undefined;
-  // Always point podman at the user manager's bus. A shell can inherit an
-  // ad-hoc dbus-launch bus instead; podman then cannot activate
-  // org.freedesktop.systemd1 ("exited with status 1"), so cgroup setup fails.
-  const uid = process.getuid!();
-  return {
-    ...process.env,
-    XDG_RUNTIME_DIR: "/run/user/" + uid,
-    DBUS_SESSION_BUS_ADDRESS: "unix:path=" + bus,
-  };
+  // The path as it is now: Bun looks at the one the process started with unless it is told.
+  return Bun.which(cmd, { PATH: process.env.PATH ?? "" }) ?? undefined;
 }
 
 function podmanExec(args: string[], timeoutMs = 60_000, env?: Record<string, string | undefined>) {
@@ -114,16 +93,16 @@ function podmanExec(args: string[], timeoutMs = 60_000, env?: Record<string, str
   return exec("podman", args, timeoutMs, env ?? base);
 }
 
-/** Run a command in a space's runtime, with the user-systemd env for podman. */
-function runtimeExec(
+/** Run a command in a space's runtime, with the user-systemd env for podman. A podman call that can start the network's
+ *  helpers (aardvark-dns) runs in a systemd scope of its own, so the helper does not die with the caller's cgroup. */
+export function runtimeExec(
   runtime: RuntimeInfo,
   args: string[],
   timeoutMs = 60_000,
   env?: Record<string, string | undefined>,
 ) {
   if (runtime.kind === "podman") {
-    const base = env ?? podmanEnv();
-    return exec(runtime.bin, args, timeoutMs, base);
+    return runPodmanSync(runtime.bin, args, timeoutMs, env ?? podmanEnv());
   }
   return exec(runtime.bin, args, timeoutMs, env);
 }
@@ -465,11 +444,12 @@ function runContainer(
   secretDir: string,
   allowNoLimits: boolean,
   note: (text: string) => void,
+  name?: string,
 ): { code: number; out: string; err: string; cgroup?: "systemd" | "cgroupfs" | "disabled" } {
   const dir = mkdtempSync(join(tmpdir(), "prime-space-"));
   try {
     if (runtime.kind !== "podman") {
-      return runtimeExec(runtime, containerArgs(runtime, space, image, secretDir), 300_000);
+      return runtimeExec(runtime, containerArgs(runtime, space, image, secretDir, true, name), 300_000);
     }
     // Rootless podman wants a user systemd for cgroup handling. WSL2 often has
     // none: try the default, then cgroupfs, then disabled cgroups (no limits).
@@ -501,7 +481,7 @@ function runContainer(
     for (const attempt of attempts) {
       // containerArgs already starts with "run": globals go before it, the
       // run-only flags (--cgroups) right after it.
-      const base = containerArgs(runtime, space, image, secretDir, attempt.limits);
+      const base = containerArgs(runtime, space, image, secretDir, attempt.limits, name);
       const env = attempt.crun ? crunEnv(dir) : undefined;
       last = runtimeExec(runtime, [...attempt.globals, base[0]!, ...attempt.flags, ...base.slice(1)], 300_000, env);
       if (last.code === 0) return { ...last, cgroup: attempt.mode };
@@ -570,7 +550,7 @@ function networkDelete(runtime: RuntimeInfo, name: string | undefined): void {
  * is started with (the flags of its tool server, its mounts), so that a fleet space made by an older build is recreated by
  * `prime update` even when the image has not changed. It is recorded in the space's entry and on the container as a label.
  */
-export const ENTRYPOINT_VERSION = 3;
+export const ENTRYPOINT_VERSION = 4;
 
 function shellArg(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
@@ -579,9 +559,16 @@ function shellArg(value: string): string {
 /** The container entrypoint. The local MCP token (and, when exposed, the
  *  gateway device token) come from read-only mounted files; only the public
  *  gateway origin and device id are command-line arguments. */
-export function entrypointScript(space: SpaceEntry): string {
+export function entrypointScript(space: SpaceEntry, name?: string): string {
+  // The token files are on the host only while prime starts the space (they are removed once it is ready, so that nothing
+  // inside can read them): a container that the runtime restarts by itself (podman restart, a reboot) finds none, and says
+  // what to run instead of a bare "cat: No such file".
+  const start = "prime spaces start " + (name ?? "<name>");
+  const missing = (file: string): string =>
+    '[ -s /run/prime/' + file + ' ] || { echo ' + shellArg("prime: /run/prime/" + file + " is missing: the space's secrets are written by prime only while it starts the space, so a restart by the container runtime cannot find them. Run: " + start) + ' >&2; exit 78; }; ';
   const base =
-    'set -e; token=$(cat /run/prime/token); [ -n "$token" ] || { echo "prime: token file missing" >&2; exit 1; }; ' +
+    "set -e; " + missing("token") +
+    'token=$(cat /run/prime/token); [ -n "$token" ] || { echo "prime: token file missing" >&2; exit 1; }; ' +
     'export PRIME_VAULT_FILE=/run/prime/vault.json; ' +
     SPACE_AUTH_PROBE;
   // A space that is exposed, and a space that is in a fleet, both talk to
@@ -590,6 +577,7 @@ export function entrypointScript(space: SpaceEntry): string {
   if ((space.expose || space.fleet) && space.gateway && space.gateway_device) {
     return (
       base +
+      missing("gateway-token") +
       'export PRIME_CHILD_DEVICE_TOKEN=$(cat /run/prime/gateway-token); ' +
       'exec /usr/local/bin/prime code-mcp --bind 0.0.0.0 --port 7777 --token "$token" --gateway ' +
       shellArg(space.gateway) +
@@ -880,7 +868,7 @@ async function activateBroker(ctx: Ctx, pending: PendingBroker | undefined): Pro
 
 }
 
-export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: string, secretDir: string, limits = true): string[] {
+export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: string, secretDir: string, limits = true, name?: string): string[] {
   const args: string[] = ["run", "-d", "--name", space.container, "--label", "prime.space=" + space.id, "--label", "prime.entrypoint=" + ENTRYPOINT_VERSION];
   args.push("--entrypoint", "/bin/sh");
   args.push("-v", secretDir + ":/run/prime:ro");
@@ -889,7 +877,7 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
     args.push("-c", String(space.cpus ?? 2), "-m", space.memory ?? "4g");
     if (space.network) args.push("--network", space.network);
     if (space.volume) args.push("-v", space.volume + ":/root/work");
-    return args.concat([image, "-c", entrypointScript(space)]);
+    return args.concat([image, "-c", entrypointScript(space, name)]);
   }
   const podmanNetwork = space.network && space.network !== "none" ? space.network : "none";
   args.push("--network", podmanNetwork);
@@ -897,7 +885,7 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
   if (limits) args.push("--cpus", String(space.cpus ?? 2), "--memory", space.memory ?? "4g");
   args.push(...(limits ? ["--pids-limit", "512"] : []), "--security-opt", "no-new-privileges");
   if (space.volume) args.push("-v", space.volume + ":/root/work");
-  return args.concat([image, "-c", entrypointScript(space)]);
+  return args.concat([image, "-c", entrypointScript(space, name)]);
 }
 
 async function waitReady(url: string, token: string, quiet: boolean): Promise<void> {
@@ -1381,7 +1369,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
     }
   }
   const started = Date.now();
-  const run = runContainer(runtime, space, image, secretDir, bool(ctx.parsed, "allow-no-limits"), (text) => ctx.note(text));
+  const run = runContainer(runtime, space, image, secretDir, bool(ctx.parsed, "allow-no-limits"), (text) => ctx.note(text), name);
   if (run.code === 0) space.entrypoint = ENTRYPOINT_VERSION;
   if (run.code === 0 && pendingBroker) {
     try {
@@ -1601,6 +1589,11 @@ export async function refreshFleetSpaceImages(ctx: Ctx, version: string): Promis
   if (moved > 0) ctx.out(dim("  " + moved + " space(s) now on " + image));
 }
 
+/** Whether a start has to bring the fleet agent up: the space is in a fleet, and the start is not one that the agent makes itself. */
+export function startNeedsAgent(space: Pick<SpaceEntry, "fleet">, env: Record<string, string | undefined> = process.env): boolean {
+  return Boolean(space.fleet) && env[SPACE_START_NO_AGENT] !== "1";
+}
+
 /** Start the named space, whatever the command that asked for it. */
 async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean; unattended?: boolean } = {}): Promise<void> {
   const space = requireSpace(ctx.config, name);
@@ -1650,7 +1643,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
     if (!mayMakeContainerAgain(space, options.recreate === true)) {
       fail('the persistent container for space "' + name + '" is gone', "Its volume still exists. Delete the space and create it again to start over.");
     }
-    const run = runContainer(runtime, space, space.image, space.secret_dir, allowNoLimits, (text) => ctx.note(text));
+    const run = runContainer(runtime, space, space.image, space.secret_dir, allowNoLimits, (text) => ctx.note(text), name);
     if (run.code === 0) space.cgroup_mode = run.cgroup;
     if (run.code === 0 && run.cgroup === "disabled" && !allowNoLimits) {
       runtimeExec(runtime, ["rm", "-f", space.container], 120_000);
@@ -1691,8 +1684,8 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
   // fleet as itself again.
   restoreFleetDevice(ctx, name, space);
   saveConfig(ctx.configPath, ctx.config);
-  // A space in a fleet needs the agent that keeps it in step.
-  if (space.fleet) {
+  // A space in a fleet needs the agent that keeps it in step (not a start the agent itself makes to repair a network: it would be asked to restart the agent that is at work).
+  if (startNeedsAgent(space)) {
     try {
       await ensureFleetAgent(ctx.configPath);
     } catch (err) {
@@ -1759,12 +1752,12 @@ function runtimeInteractive(runtime: RuntimeInfo, args: string[]): number {
  *
  * "viewer" is a member that the fleet admitted to read only. undefined means the fleet could not be asked.
  */
-async function spaceIsPrimary(space: SpaceEntry): Promise<boolean | "viewer" | undefined> {
+async function spaceIsPrimary(space: SpaceEntry, timeoutMs = 10_000): Promise<boolean | "viewer" | undefined> {
   if (!space.fleet || !space.gateway || !space.gateway_device || !space.remote_token) return undefined;
   try {
     const res = await fetch(space.gateway + "/fleets/" + encodeURIComponent(space.fleet) + "/primary", {
       headers: { "x-prime-device": space.gateway_device, "x-device-token": space.remote_token },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return undefined;
     const body = (await res.json()) as { member?: boolean; primary?: string | null; role?: string };
@@ -1787,10 +1780,51 @@ function primarySpaceName(config: Config, fleet: string, live: Set<string> | und
   return undefined;
 }
 
-/** The FLEET column: the fleet, and "(primary)" only when the local agent says this space holds the lease now. */
-export function fleetCell(space: SpaceEntry, name: string, live: Set<string> | undefined): string {
+/** The STATUS column: a running space whose link the agent saw down says so, with "(dns)" when its container cannot resolve the gateway's name. */
+export function statusCell(state: string, link: LinkDown | undefined): string {
+  if (state === "running") return link ? yellow("running, " + linkDownText(link)) : green("running");
+  return state === "stopped" ? yellow("stopped") : red(state);
+}
+
+/**
+ * The FLEET column: the fleet, and "(primary)" only when the local agent says this space holds the lease now. What the agent
+ * says is as old as its last write, and the lease may have moved since: a space whose word was not checked with the fleet
+ * is marked with the time of the word (`unverified`: the moments, by space name).
+ */
+export function fleetCell(space: SpaceEntry, name: string, live: Set<string> | undefined, unverified?: ReadonlyMap<string, number>): string {
   if (!space.fleet) return "-";
-  return space.fleet + (live?.has(name) ? " (primary)" : "");
+  if (!live?.has(name)) return space.fleet;
+  const asOf = unverified?.get(name);
+  return space.fleet + (asOf === undefined ? " (primary)" : " (primary, as of " + new Date(asOf).toTimeString().slice(0, 8) + ")");
+}
+
+/** Ask the fleet about the spaces the agent calls primary, at the same time; the ones it says are not are dropped, and the ones it cannot be asked about keep the agent's word. */
+export async function checkPrimaries(
+  config: Config,
+  live: { spaces: Set<string>; at: number } | undefined,
+  ask: (space: SpaceEntry) => Promise<boolean | "viewer" | undefined> = (space) => spaceIsPrimary(space, 3_000),
+): Promise<{ primary: Set<string> | undefined; unverified: Map<string, number> }> {
+  const unverified = new Map<string, number>();
+  if (!live) return { primary: undefined, unverified };
+  const primary = new Set<string>();
+  await Promise.all(
+    [...live.spaces].map(async (name) => {
+      const space = config.spaces[name];
+      if (!space) return;
+      let answer: boolean | "viewer" | undefined;
+      try {
+        answer = await ask(space);
+      } catch {
+        answer = undefined;
+      }
+      if (answer === true) primary.add(name);
+      else if (answer === undefined) {
+        primary.add(name);
+        unverified.set(name, live.at);
+      }
+    }),
+  );
+  return { primary, unverified };
 }
 
 /** Credentials are never printed by default: a value is replaced, an absent one stays absent. */
@@ -1953,7 +1987,12 @@ export async function spacesList(ctx: Ctx): Promise<void> {
     }
     rows.push({ name, space, state, url });
   }
-  const live = livePrimarySpaces(ctx.configPath);
+  // The agent's word on who holds each lease is as old as its last write: it is checked with the fleet, and a space it could not be
+  // checked for says since when the word is.
+  const word = livePrimaryWord(ctx.configPath);
+  const { primary: live, unverified } = await checkPrimaries(ctx.config, word);
+  // A space whose container runs and whose link to the gateway has been down for a while, as the agent saw it.
+  const links = liveLinksDown(ctx.configPath);
   if (ctx.json) {
     printJson({
       config_path: ctx.configPath,
@@ -1963,7 +2002,8 @@ export async function spacesList(ctx: Ctx): Promise<void> {
         state: row.state,
         url: row.url,
         device: row.space.id,
-        ...(row.space.fleet ? { fleet: row.space.fleet, primary: live?.has(row.name) ?? null } : {}),
+        ...(row.space.fleet ? { fleet: row.space.fleet, primary: live?.has(row.name) ?? null, ...(unverified.has(row.name) ? { primary_as_of: new Date(unverified.get(row.name)!).toISOString() } : {}) } : {}),
+        ...(row.state === "running" && links?.has(row.name) ? { link: { down: true, since: links.get(row.name)!.since, ...(links.get(row.name)!.dns === undefined ? {} : { dns: links.get(row.name)!.dns }) } } : {}),
         persistent: row.space.mode === "persistent",
         allow_rootful: row.space.allow_rootful === true,
         allow_no_limits: row.space.allow_no_limits === true,
@@ -1975,13 +2015,13 @@ export async function spacesList(ctx: Ctx): Promise<void> {
   const tableRows = rows.map((row) => [
     bold(row.name),
     row.space.mode,
-    row.state === "running" ? green("running") : row.state === "stopped" ? yellow("stopped") : red(row.state),
+    statusCell(row.state, links?.get(row.name)),
     row.space.id,
     row.url ?? dim("-"),
     row.space.gateway_device ?? dim("-"),
     // A space in a fleet is one of its members: which fleet, and whether
     // it is the one that writes.
-    row.space.fleet ? fleetCell(row.space, row.name, live).replace(" (primary)", dim(" (primary)")) : dim("-"),
+    row.space.fleet ? fleetCell(row.space, row.name, live, unverified).replace(/ \(primary.*\)$/, (m) => dim(m)) : dim("-"),
     row.space.image,
   ]);
   ctx.out(table(["NAME", "MODE", "STATUS", "DEVICE", "URL", "EXPOSED", "FLEET", "IMAGE"], tableRows));

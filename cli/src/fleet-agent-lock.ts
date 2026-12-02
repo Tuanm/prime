@@ -172,6 +172,11 @@ function readHolder(file: string): number | null {
   }
 }
 
+/** The pid the agent lock names, whether or not that process is still there (undefined: no lock, or one that is empty). */
+export function agentLockHolder(agentDir: string): number | undefined {
+  return readHolder(agentLockPath(agentDir)) ?? undefined;
+}
+
 /**
  * Take the lock, or say who has it. A lock whose holder is gone (or is not an agent) is
  * taken over; one whose holder is alive is waited for up to `waitMs` (the case of a restart,

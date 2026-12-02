@@ -57,6 +57,8 @@ A service starts with almost no environment, so `install` carries the proxy sett
 
 Under WSL2 a space needs a user systemd session for its limits, or the fallback runtime. `prime spaces doctor` says which piece is missing.
 
+Never run two podman storages (a different `HOME` or storage root) as the same user: they share one rootless network namespace and one DNS helper, and a container teardown in one breaks the spaces of the other.
+
 ## Connect a machine
 
 `prime connect` registers this machine as an anonymous buddy, saves it, prints its id, its 25-character code and a connect URL, then runs the buddy in front of you. Ctrl-C stops it, and the command exits with the buddy's status.

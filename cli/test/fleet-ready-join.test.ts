@@ -16,7 +16,7 @@ import { noteRosterRefusal } from "../src/fleet-refusal";
 import { clearPublishFailure, recordHeadroom, recordKept, recordPublishFailure } from "../src/fleet-publish-notes";
 import { writePushBlock } from "../src/fleet-push-block";
 import { useAgentReadiness } from "../src/spaces";
-import type { ReadyAgentDeps } from "../src/fleet-daemon";
+import { fleetAgentDir, writeAgentState, type ReadyAgentDeps } from "../src/fleet-daemon";
 import { usePrompts } from "../src/prompt";
 import type { Ctx } from "../src/context";
 import { applyTestTimeout } from "./setup";
@@ -348,6 +348,50 @@ describe("a roster the agent did not accept is said by `prime fleets status`", (
       process.stdout.write = write;
     }
     expect(JSON.parse(printed.join("\n")).rosterRefused).toMatchObject({ fleet, device, space: "s1", code: "m3-other-xpub" });
+  });
+});
+
+describe("a space whose link is down is said by `prime fleets status`", () => {
+  test("the words, with the DNS told apart, and as data; nothing when the agent saw no problem or is not there", async () => {
+    const { fleet, code } = await fleetWithInvite();
+    const { m } = memberMachine(fleet);
+    useAgentReadiness(manager().deps);
+    await join_(m, code);
+    const agent = (links?: Array<{ space: string; since: string; dns?: boolean }>): void => {
+      mkdirSync(fleetAgentDir(m.configPath), { recursive: true });
+      writeAgentState(m.configPath, { pid: process.pid, started_at: new Date().toISOString(), config_path: m.configPath, updated_at: new Date().toISOString(), ...(links ? { links } : {}) });
+    };
+    const status = async (json = false): Promise<string> => {
+      out.length = 0;
+      const ctx = ctxOf(m, "status", [fleet], { space: "s1" });
+      if (!json) {
+        await fleetsStatus(ctx);
+        return said();
+      }
+      (ctx as { json: boolean }).json = true;
+      const printed: string[] = [];
+      const write = process.stdout.write;
+      process.stdout.write = ((t: string) => void printed.push(String(t))) as never;
+      try {
+        await fleetsStatus(ctx);
+      } finally {
+        process.stdout.write = write;
+      }
+      return printed.join("\n");
+    };
+    expect(await status()).not.toContain("link down");
+    agent([]);
+    expect(await status()).not.toContain("link down");
+    agent([{ space: "s1", since: "2026-01-01T00:00:00.000Z", dns: true }]);
+    const text = await status();
+    expect(text).toContain("link down (dns)");
+    expect(text).toContain("s1 runs but has had no link to the gateway since 2026-01-01T00:00:00.000Z");
+    expect(JSON.parse(await status(true)).linkDown).toEqual({ space: "s1", since: "2026-01-01T00:00:00.000Z", dns: true });
+    agent([{ space: "s1", since: "2026-01-01T00:00:00.000Z" }]);
+    expect(await status()).toMatch(/link down\s/);
+    expect(await status()).not.toContain("(dns)");
+    agent([{ space: "other", since: "2026-01-01T00:00:00.000Z", dns: true }]);
+    expect(await status()).not.toContain("link down");
   });
 });
 

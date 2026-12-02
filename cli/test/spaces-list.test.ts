@@ -2,7 +2,7 @@
 // never prints a credential unless it is asked to.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,7 +10,7 @@ import { parseArgs } from "../src/args.ts";
 import type { Config, SpaceEntry } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
 import { PRIMARY_STATE_MAX_AGE_MS, fleetAgentDir, livePrimarySpaces, primaryStateMaxAgeMs, writeAgentState } from "../src/fleet-daemon.ts";
-import { REDACTED, fleetCell, redactSpace, secretOr, spacesList } from "../src/spaces.ts";
+import { REDACTED, checkPrimaries, fleetCell, redactSpace, secretOr, spacesList } from "../src/spaces.ts";
 import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
@@ -136,5 +136,90 @@ describe("credentials in --json", () => {
     expect(shown.spaces[0]!.remote_token).toBe("RT1");
     expect(shown.spaces[0]!.token).toBe("T1");
     // Each list looks for the space's runtime, which a busy runner can take seconds to answer.
+  }, 30_000);
+});
+
+describe("the primary label does not outlive the lease", () => {
+  const fleetSpace = (over: Partial<SpaceEntry> = {}) => space({ fleet: "acme", gateway: "http://127.0.0.1:1", gateway_device: "dev-a", remote_token: "rt", ...over });
+
+  test("a space the fleet says is not in charge is dropped; one it cannot be asked about says since when the agent's word is", async () => {
+    const config: Config = { defaults: {}, devices: {}, spaces: { a: fleetSpace(), b: fleetSpace({ gateway_device: "dev-b" }), c: fleetSpace({ gateway_device: "dev-c" }) }, codeMcp: {} };
+    const at = Date.UTC(2026, 0, 2, 3, 4, 5);
+    const answers: Record<string, boolean | "viewer" | undefined> = { dev: undefined };
+    const { primary, unverified } = await checkPrimaries(
+      config,
+      { spaces: new Set(["a", "b", "c"]), at },
+      async (sp) => (sp.gateway_device === "dev-a" ? true : sp.gateway_device === "dev-b" ? false : answers.dev),
+    );
+    expect([...primary!].sort()).toEqual(["a", "c"]);
+    expect([...unverified]).toEqual([["c", at]]);
+    expect(fleetCell(config.spaces.a!, "a", primary, unverified)).toBe("acme (primary)");
+    expect(fleetCell(config.spaces.b!, "b", primary, unverified)).toBe("acme");
+    expect(fleetCell(config.spaces.c!, "c", primary, unverified)).toMatch(/^acme \(primary, as of \d\d:\d\d:\d\d\)$/);
+    expect((await checkPrimaries(config, undefined)).primary).toBeUndefined();
+    // A question that throws is no answer either.
+    const thrown = await checkPrimaries(config, { spaces: new Set(["a"]), at }, async () => { throw new Error("down"); });
+    expect(thrown.unverified.has("a")).toBe(true);
+  });
+
+  test("prime spaces list asks the fleet: the lease moved, and the old holder is no longer called primary", async () => {
+    let primaryDevice = "dev-a";
+    const server = Bun.serve({ port: 0, fetch: () => Response.json({ member: true, primary: primaryDevice, role: "member" }) });
+    try {
+      agent({ primary_spaces: ["a"] });
+      const config: Config = { defaults: {}, devices: {}, spaces: { a: fleetSpace({ gateway: "http://127.0.0.1:" + server.port }) }, codeMcp: {} };
+      const first = await listJson(config);
+      expect(first.spaces[0]!.primary).toBe(true);
+      expect(first.spaces[0]!.primary_as_of).toBeUndefined();
+      primaryDevice = "dev-z";
+      const moved = await listJson(config);
+      expect(moved.spaces[0]!.primary).toBe(false);
+    } finally {
+      server.stop(true);
+    }
+    // The fleet cannot be asked (nothing listens): the agent's word stays, with its time.
+    agent({ primary_spaces: ["a"] });
+    const unreachable = await listJson({ defaults: {}, devices: {}, spaces: { a: fleetSpace() }, codeMcp: {} });
+    expect(unreachable.spaces[0]!.primary).toBe(true);
+    expect(typeof unreachable.spaces[0]!.primary_as_of).toBe("string");
+  }, 30_000);
+});
+
+describe.skipIf(process.platform === "win32")("a running space whose link the agent saw down", () => {
+  const was = process.env.PATH;
+  afterEach(() => void (process.env.PATH = was));
+
+  /** A podman that is rootless and says every container runs. */
+  function fakePodman(): void {
+    const bin = join(dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "podman"), '#!/bin/sh\ncase "$1" in info) echo \'{"host":{"security":{"rootless":true}}}\';; inspect) echo running;; esac\n');
+    chmodSync(join(bin, "podman"), 0o755);
+    process.env.PATH = bin + ":" + was;
+  }
+  const podmanSpace = (over: Partial<SpaceEntry> = {}) => space({ runtime: "podman", port: 7001, fleet: "acme", ...over });
+
+  test("--json carries the link, and the table says `link down (dns)` in the status; a space the agent did not see down is plain", async () => {
+    fakePodman();
+    writeAgentState(configPath, {
+      pid: process.pid,
+      started_at: new Date().toISOString(),
+      config_path: configPath,
+      updated_at: new Date().toISOString(),
+      links: [{ space: "a", since: "2026-01-01T00:00:00.000Z", dns: true }],
+    });
+    const config: Config = { defaults: {}, devices: {}, spaces: { a: podmanSpace(), b: podmanSpace({ container: "c2", id: "space-2" }) }, codeMcp: {} };
+    const json = await listJson(config);
+    const byName = Object.fromEntries(json.spaces.map((s) => [s.name as string, s]));
+    expect(byName.a!.state).toBe("running");
+    expect(byName.a!.link).toEqual({ down: true, since: "2026-01-01T00:00:00.000Z", dns: true });
+    expect(byName.b!.link).toBeUndefined();
+    const printed: string[] = [];
+    const parsed = parseArgs(["spaces", "list"], []);
+    await spacesList({ parsed, config, configPath, json: false, quiet: true, verbose: false, color: false, out: (l: string) => void printed.push(l), note: () => {} } as unknown as Ctx);
+    // eslint-disable-next-line no-control-regex
+    const table = printed.join("\n").replace(/\u001b\[[0-9;]*m/g, "");
+    expect(table).toMatch(/a\s+ephemeral\s+running, link down \(dns\)/);
+    expect(table).toMatch(/b\s+ephemeral\s+running\s{2,}/);
   }, 30_000);
 });
