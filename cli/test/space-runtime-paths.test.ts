@@ -1,10 +1,13 @@
 // A runtime that is installed in a standard place is found when the PATH (a non-login ssh shell's) does not name it.
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test as bunTest } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
 import { STANDARD_BIN_DIRS, whichRuntime } from "../src/spaces.ts";
+
+// The programs here are shell scripts; the lookup is not made on Windows at all.
+const test = bunTest.skipIf(process.platform === "win32");
 
 let dir: string;
 let savedPath: string | undefined;

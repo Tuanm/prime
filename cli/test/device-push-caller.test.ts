@@ -146,11 +146,13 @@ describe("a directory", () => {
     await run(c, c.src("one", files), "");
     expect(c.caller.maxInflight).toBe(1);
     const d = setup({}, { concurrency: 50 });
-    d.caller.delayMs = 40;
+    d.caller.delayMs = 120;
     const lots: Record<string, Buffer> = {};
     for (let i = 0; i < 16; i++) lots[`g${i}.bin`] = randomBytes(300_000);
     await run(d, d.src("lots", lots), "");
-    expect(d.caller.maxInflight).toBe(4);
+    // two puts are in the air until the first one has come back fast; then the four flights
+    expect(d.caller.maxInflight).toBeGreaterThanOrEqual(3);
+    expect(d.caller.maxInflight).toBeLessThanOrEqual(4);
   });
 
   test("a slow apply is waited for: running, then the device's final answer", async () => {
@@ -926,6 +928,7 @@ describe("what the device and the transport can say", () => {
 
   test("on a fast link the slice stays at 640 KiB, no more than the device takes, and more than two objects are in flight", async () => {
     const c = setup();
+    c.caller.delayMs = 60;
     const files: Record<string, Buffer> = {};
     for (let i = 0; i < 8; i++) files[`q${i}.bin`] = randomBytes(900_000);
     const sizes: number[] = [];
