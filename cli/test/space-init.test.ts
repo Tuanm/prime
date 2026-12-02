@@ -30,7 +30,7 @@ const RUNTIMES = [
 ] as const;
 
 describe("the image", () => {
-  const dockerfile = readFileSync(join(import.meta.dir, "..", "spaces", "Dockerfile"), "utf8");
+  const dockerfile = readFileSync(join(import.meta.dir, "..", "spaces", "Dockerfile"), "utf8").replaceAll("\r\n", "\n");
 
   test("has tini, and its own entrypoint starts under it", () => {
     expect(dockerfile).toMatch(/apt-get install[^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*\btini\b/);
