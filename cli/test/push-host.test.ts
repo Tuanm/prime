@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { CALLER_REFUSED_CODE, parseCallSig } from "../src/caller-key.ts";
 import { IgnoreFilter } from "../src/fleet-ignore.ts";
-import { capsOfSpace, mayOfferPush, offersPush, observeTaken, pushEnabled, startPushChannel, warmPushCaps } from "../src/fleet-push-host.ts";
+import { FLEET_PUSH_MIN_ENTRYPOINT, capsOfSpace, mayOfferPush, offersPush, observeTaken, pushEnabled, startPushChannel, warmPushCaps } from "../src/fleet-push-host.ts";
 import { PUSH_CAP, MEMBER_CAPS, capsBody } from "../src/fleet-transport.ts";
 import { mergeFleetState, readFleetState, updateFleetState } from "../src/fleets.ts";
 import { parseCodeMcpArgs, toCodeMcpArgv } from "../src/code-mcp-options.ts";
@@ -210,12 +210,21 @@ describe("whether a space may say push1", () => {
     expect(mayOfferPush({ ...base, runtime: "podman", uid: undefined, podmanInfo: podmanInfo([{ container_id: 0, host_id: 1000, size: 1 }]) }).ok).toBe(false);
   });
 
+  test.skipIf(process.platform === "win32")("a fleet space made with entrypoint 4 still says push1 under entrypoint 5: only one older than the minimum is refused", () => {
+    expect(FLEET_PUSH_MIN_ENTRYPOINT).toBe(4);
+    expect(ENTRYPOINT_VERSION).toBeGreaterThan(FLEET_PUSH_MIN_ENTRYPOINT);
+    const apple = { kind: "apple" as const, bin: "container" };
+    expect(offersPush({ space: { entrypoint: FLEET_PUSH_MIN_ENTRYPOINT }, runtime: apple })).toBe(true);
+    expect(capsOfSpace({ space: { entrypoint: FLEET_PUSH_MIN_ENTRYPOINT }, runtime: apple })).toContain(PUSH_CAP);
+    expect(offersPush({ space: { entrypoint: FLEET_PUSH_MIN_ENTRYPOINT - 1 }, runtime: apple })).toBe(false);
+  });
+
   test.skipIf(process.platform === "win32")("the inbox and the capability are one answer: what does not say push1 is not served", () => {
     const space = { entrypoint: ENTRYPOINT_VERSION };
     expect(offersPush({ space, runtime: { kind: "apple", bin: "container" } })).toBe(true);
     for (const loop of [
       { space, runtime: { kind: "docker" as const, bin: "docker" } },
-      { space: { entrypoint: ENTRYPOINT_VERSION - 1 }, runtime: { kind: "apple" as const, bin: "container" } },
+      { space: { entrypoint: FLEET_PUSH_MIN_ENTRYPOINT - 1 }, runtime: { kind: "apple" as const, bin: "container" } },
       { space: {} },
       { space, runtime: { kind: "podman" as const, bin: "podman" } },
     ]) {

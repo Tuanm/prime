@@ -270,11 +270,12 @@ describe("what a person allowed when they started a space", () => {
     expect(r.stdout.toString()).not.toContain('"token"');
   });
 
-  test("a start that a person makes takes back what was recorded; only the start `prime update` makes repeats it", () => {
+  test("a start that a person makes takes back what was recorded; only the starts `prime update` and `prime spaces upgrade` make repeat it", () => {
     const src = readFileSync(fileURLToPath(new URL("../src/spaces.ts", import.meta.url)), "utf8");
-    // the unattended start (the refresh) is the only one that reads what is recorded without the flags
+    // the unattended starts (the refresh, and the upgrade, which saves what its flags add before it starts) are the only ones that read what is recorded without the flags
     expect(src).toContain("{ recreate: true, unattended: true }");
+    expect(src).toContain("{ recreate: true, unattended: true, upgrade: true }");
     expect(src).toContain('space.allow_rootful = bool(ctx.parsed, "allow-rootful") ? true : undefined;');
-    expect(src.match(/unattended: true/g) ?? []).toHaveLength(1);
+    expect(src.match(/unattended: true/g) ?? []).toHaveLength(2);
   });
 });

@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { bold, cyan, dim, green, printJson, red, table, yellow } from "./output.ts";
 import { formatBytes } from "./files.ts";
+import { prompts } from "./prompt.ts";
 import { connectUrlFor, probeCredential, registerAnonymous, type AnonymousDevice } from "./connect.ts";
 import { fleetWorkDir, planFleetJoin, setupFleetSpace, type FleetSpaceOptions, type FleetSpaceSetup } from "./fleet-space.ts";
 import { readCodeArg, type GivenCode } from "./fleet-claim.ts";
@@ -524,6 +525,12 @@ function volumeCreate(runtime: RuntimeInfo, name: string): void {
   if (r.code !== 0 && !/already exists/i.test(r.err)) fail("cannot create volume " + name, r.err.slice(0, 300));
 }
 
+/** Is there a volume of this name? A `run -v` of a volume that is not there makes an empty one: the check is what keeps a space from losing its work to a silent one. */
+export function volumeExists(runtime: RuntimeInfo, name: string): boolean {
+  const args = runtime.kind === "podman" ? ["volume", "exists", name] : ["volume", "inspect", name];
+  return runtimeExec(runtime, args, 30_000).code === 0;
+}
+
 function volumeDelete(runtime: RuntimeInfo, name: string): void {
   const args = runtime.kind === "apple" ? ["volume", "delete", name] : ["volume", "rm", "-f", name];
   runtimeExec(runtime, args, 60_000);
@@ -551,7 +558,7 @@ function networkDelete(runtime: RuntimeInfo, name: string | undefined): void {
  * is started with (the flags of its tool server, its mounts), so that a fleet space made by an older build is recreated by
  * `prime update` even when the image has not changed. It is recorded in the space's entry and on the container as a label.
  */
-export const ENTRYPOINT_VERSION = 4;
+export const ENTRYPOINT_VERSION = 5;
 
 function shellArg(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
@@ -571,7 +578,7 @@ export function entrypointScript(space: SpaceEntry, name?: string): string {
     "set -e; " + missing("token") +
     'token=$(cat /run/prime/token); [ -n "$token" ] || { echo "prime: token file missing" >&2; exit 1; }; ' +
     'export PRIME_VAULT_FILE=/run/prime/vault.json; ' +
-    SPACE_AUTH_PROBE;
+    spaceAuthProbe(space.fleet === undefined);
   // A space that is exposed, and a space that is in a fleet, both talk to
   // the gateway: a fleet's primary has to be reachable, or a client that
   // addresses the fleet has nothing to call.
@@ -594,6 +601,7 @@ export function entrypointScript(space: SpaceEntry, name?: string): string {
 const SPACE_CALLERS_FILE = "/run/prime/callers.json";
 const SPACE_STATE_DIR = "/run/prime-state";
 const SPACE_SECRET_DIR = "/run/prime";
+const SPACE_WORK_DIR = "/root/work";
 /**
  * The tool server of a space is told which keys may sign calls to it (a file the host writes and the space can only
  * read), where it keeps its own state, and where to journal the calls it runs (a file the host reads). The image of a
@@ -601,14 +609,19 @@ const SPACE_SECRET_DIR = "/run/prime";
  * fleet stays on its image when `prime update` runs): each option is passed only if the image's `prime` lists it, so
  * an old image starts as it always did.
  */
-const SPACE_AUTH_PROBE =
+function spaceAuthProbe(pushRoot: boolean): string {
+  return (
   'help=$(/usr/local/bin/prime code-mcp --help 2>&1) || true; set --; ' +
   // The callers file is on a read-only mount, so it comes with a state directory of its own or not at all: an image that knows --callers
   // and not --caller-state would keep its reply key beside the callers file, where it cannot write it.
   `case "$help" in *'--caller-state <dir>'*) set -- "$@" --callers ${SPACE_CALLERS_FILE} --caller-state ${SPACE_STATE_DIR}/caller-auth;; esac; ` +
   `case "$help" in *'--activity-log <file>'*) set -- "$@" --activity-log ${SPACE_STATE_DIR}/activity.jsonl;; esac; ` +
   // A fleet push: jobs go to a directory of the state mount (the host makes it), answers come from the read-only secret mount.
-  `case "$help" in *'--push-in <dir>'*) set -- "$@" --push-in ${SPACE_STATE_DIR}/push-in --push-out ${SPACE_SECRET_DIR}/push-out;; esac; `;
+  `case "$help" in *'--push-in <dir>'*) set -- "$@" --push-in ${SPACE_STATE_DIR}/push-in --push-out ${SPACE_SECRET_DIR}/push-out;; esac; ` +
+  // A push to the space itself (`prime devices push`): the work directory is its root. Not for a space of a fleet, which is pushed to through the fleet.
+  (pushRoot ? `case "$help" in *'--push-root <dir>'*) set -- "$@" --push-root ${SPACE_WORK_DIR};; esac; ` : "")
+  );
+}
 
 /** The directory the host keeps for what a space's tool server writes: the journal of its calls, its reply key and log. */
 /** Where the space's tool server keeps its reply key and the log of calls it refused: `--caller-state` in the entrypoint, under the state directory. */
@@ -1586,11 +1599,12 @@ export async function refreshSpaceImage(
  */
 /**
  * May a start make a container that is not there? An ephemeral space always; a persistent one keeps its work in the container's volume, which a
- * lost container leaves for the person to decide about, except a space of a fleet whose container was removed on purpose to move it to a new image:
+ * lost container leaves for the person to decide about, except an upgrade (it checked the volume), and a space of a fleet whose container was removed on purpose to move it to a new image:
  * its work tree is a directory of the host.
  */
-export function mayMakeContainerAgain(space: Pick<SpaceEntry, "mode" | "fleet">, recreate: boolean): boolean {
-  return space.mode !== "persistent" || (recreate && Boolean(space.fleet));
+export function mayMakeContainerAgain(space: Pick<SpaceEntry, "mode" | "fleet">, recreate: boolean, upgrade = false): boolean {
+  // An upgrade (`prime spaces upgrade`) removed the container on purpose and checked that the volume is there first.
+  return space.mode !== "persistent" || (recreate && Boolean(space.fleet)) || upgrade;
 }
 
 /** Is this space on another image than `image`, or was its container made with an older entrypoint than this build's? */
@@ -1632,6 +1646,169 @@ export async function refreshFleetSpaceImages(ctx: Ctx, version: string): Promis
   if (moved > 0) ctx.out(dim("  " + moved + " space(s) now on " + image));
 }
 
+/**
+ * Live gate G4-M: a persistent space on Apple's runtime keeps its volume across `container rm`. It is the ship gate for upgrading such a space;
+ * if the gate fails, this goes to false and `prime spaces upgrade` refuses them (an ephemeral space has no volume to lose).
+ */
+export const APPLE_PERSISTENT_UPGRADE = true;
+
+/** A refusal or a failed check of `prime spaces upgrade`: nothing was changed (the `code` says which check). */
+export class UpgradeError extends CliError {
+  constructor(
+    readonly code: "fleet-space" | "running-ephemeral" | "apple-persistent" | "image-unavailable" | "volume-missing" | "exposure-disabled" | "exposure-locked" | "device-registration-failed" | "port-busy" | "needs-yes" | "cancelled" | "remove-failed",
+    message: string,
+    hint?: string,
+  ) {
+    super(message, hint);
+    this.name = "UpgradeError";
+  }
+}
+
+export interface UpgradeDeps {
+  /** Is `127.0.0.1:<port>` free? (tests) */
+  portFree?: (port: number) => Promise<boolean>;
+  /** Has the volume gate passed for Apple's runtime? (tests; `APPLE_PERSISTENT_UPGRADE` otherwise) */
+  applePersistent?: boolean;
+}
+
+async function loopbackPortFree(port: number): Promise<boolean> {
+  try {
+    const server = Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+    server.stop(true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** What an upgrade costs, said before it removes anything. */
+export function upgradeWarning(name: string, space: Pick<SpaceEntry, "mode" | "volume">): string {
+  const lost = "anything outside /root/work (installed packages, files in /root, running jobs) is lost";
+  return (
+    "Upgrading " + name + " recreates its container: " + lost + "; " +
+    (space.mode === "persistent" ? "/root/work is kept (volume " + (space.volume ?? "of the space") + ")." : "/root/work is discarded too.")
+  );
+}
+
+/**
+ * `prime spaces upgrade <name>`: move a space that is not in a fleet onto the image of this build, keeping its work, its identity and its consent.
+ *
+ * Everything that can fail is checked first, and the container is removed last (nothing is lost to a check that was not made): the refusals, the
+ * image, the volume, the anonymous device, the port, then the person's yes. Consent that the flags add, and a new anonymous device, are saved
+ * before the container goes, so a run that stops half way is finished by the same command. The secret and state directories are never removed.
+ */
+export async function spacesUpgrade(ctx: Ctx, version: string, deps: UpgradeDeps = {}): Promise<void> {
+  const name = requirePositional(ctx, "<name>", "prime spaces upgrade <name> [--yes] [--discard-work] [--allow-rootful] [--allow-no-limits] [--json]");
+  const space = requireSpace(ctx.config, name);
+  if (space.fleet) {
+    throw new UpgradeError("fleet-space", 'space "' + name + '" is in the fleet ' + space.fleet, "`prime update` moves a fleet's spaces onto the new image.");
+  }
+  // The consent that was given, plus what the flags add: a flag never takes it away.
+  const addRootful = bool(ctx.parsed, "allow-rootful") && space.allow_rootful !== true;
+  const addNoLimits = bool(ctx.parsed, "allow-no-limits") && space.allow_no_limits !== true;
+  const runtime = await runtimeFor(space.runtime, space.allow_rootful === true || addRootful);
+  const info = containerInfo(runtime, space.container);
+  if (space.mode === "ephemeral" && info.state === "running" && !bool(ctx.parsed, "discard-work")) {
+    throw new UpgradeError("running-ephemeral", 'space "' + name + '" is ephemeral and running: its work is discarded when its container is recreated', "Pass --discard-work to upgrade it anyway.");
+  }
+  if (runtime.kind === "apple" && space.mode === "persistent" && !(deps.applePersistent ?? APPLE_PERSISTENT_UPGRADE)) {
+    throw new UpgradeError("apple-persistent", "upgrading a persistent space is not supported on Apple's runtime yet", "Delete the space and create it again, or use podman.");
+  }
+
+  const image = defaultImage(version);
+  try {
+    await ensureImage(runtime, image, (text) => ctx.note(text));
+  } catch (err) {
+    throw new UpgradeError("image-unavailable", "image-unavailable: " + (err instanceof Error ? err.message : String(err)), "Nothing was changed.");
+  }
+  // A container that is gone is made again whatever the image says: that is what the hint of a plain start points here for.
+  if (!spaceNeedsRefresh(space, image) && info.state !== "missing") {
+    const label = imageLabel(image);
+    if (ctx.json) printJson({ upgraded: false, name, from: space.image, to: space.image, mode: space.mode, work_kept: true, device: space.gateway_device ?? null, device_changed: false });
+    else ctx.out(green("\u2713") + " space " + bold(name) + " is already on " + label);
+    return;
+  }
+  if (space.mode === "persistent" && space.volume && !volumeExists(runtime, space.volume)) {
+    throw new UpgradeError("volume-missing", "volume-missing: the volume " + space.volume + ' of space "' + name + '" does not exist', "Starting would make an empty /root/work. Nothing was changed; restore the volume, or delete the space and create it again.");
+  }
+
+  let expired: { gateway: string; gatewayToken: string | undefined } | undefined;
+  if (space.expose === true) {
+    const gateway = space.gateway;
+    if (!gateway || !space.gateway_device || !space.remote_token) {
+      throw new UpgradeError("exposure-disabled", 'space "' + name + '" was exposed but its gateway credentials are missing', "Delete the space and create it again with --expose.");
+    }
+    const gatewayToken = resolveGatewayToken(ctx, space.gateway_token);
+    let verdict: string;
+    try {
+      verdict = (await probeCredential(gateway, space.gateway_device, space.remote_token, gatewayToken)).verdict;
+    } catch (err) {
+      // As a start does: an unreachable gateway does not keep a local space from its upgrade.
+      ctx.note(yellow('  warning: cannot reach the gateway for "' + name + '": ' + (err instanceof Error ? err.message : String(err))));
+      verdict = "unknown";
+    }
+    if (verdict === "disabled") {
+      throw new UpgradeError("exposure-disabled", 'the gateway disabled the anonymous device for space "' + name + '"', "Nothing was changed. Create the space again with --expose (or without it for a local-only space).");
+    }
+    if (verdict === "locked") {
+      throw new UpgradeError("exposure-locked", 'the gateway temporarily locked the anonymous device for space "' + name + '"', "Nothing was changed. Retry in about 10 minutes.");
+    }
+    if (verdict === "rejected") expired = { gateway, gatewayToken };
+  }
+  if (runtime.kind !== "apple" && info.state !== "running" && space.port) {
+    if (!(await (deps.portFree ?? loopbackPortFree)(space.port))) {
+      throw new UpgradeError("port-busy", "port-busy: 127.0.0.1:" + space.port + ' is in use, and space "' + name + '" needs it', "Nothing was changed. Stop what uses it, then run the command again.");
+    }
+  }
+
+  // Say what it costs, and ask: a terminal is asked, anything else has to say --yes (--json says it).
+  const warning = upgradeWarning(name, space);
+  if (!ctx.json) ctx.note(yellow("  " + warning));
+  if (!ctx.json && !bool(ctx.parsed, "yes")) {
+    if (!prompts().interactive()) {
+      throw new UpgradeError("needs-yes", "upgrading " + name + " needs --yes when there is no terminal to ask", "Nothing was changed.");
+    }
+    if (!(await prompts().yesNo("Upgrade " + name + "?"))) throw new UpgradeError("cancelled", "upgrade cancelled", "Nothing was changed.");
+  }
+
+  // The last step that can fail before the container goes: a new anonymous device (a 429 on the gateway's cap, or anonymous devices turned off).
+  const from = space.image;
+  const fromDevice = space.gateway_device;
+  if (expired) {
+    let registered: AnonymousDevice;
+    try {
+      registered = await registerAnonymous(expired.gateway, expired.gatewayToken);
+    } catch (err) {
+      throw new UpgradeError("device-registration-failed", "the old anonymous device expired and a new one could not be registered: " + (err instanceof Error ? err.message : String(err)), "Nothing was changed. Retry later.");
+    }
+    rememberExposed(ctx, name, space, registered, expired.gateway, expired.gatewayToken);
+  }
+  if (addRootful) space.allow_rootful = true;
+  if (addNoLimits) space.allow_no_limits = true;
+  if (expired || addRootful || addNoLimits) saveConfig(ctx.configPath, ctx.config);
+
+  if (info.state !== "missing") {
+    runtimeExec(runtime, ["rm", "-f", space.container], 120_000);
+    if (containerInfo(runtime, space.container).state !== "missing") {
+      throw new UpgradeError("remove-failed", 'cannot remove the container of space "' + name + '"', "Its work and identity are untouched; run the command again.");
+    }
+    await unregisterBrokerScope(ctx.configPath, space.broker_token);
+  }
+  space.image = image;
+  saveConfig(ctx.configPath, ctx.config);
+  // The start reports to the notes only: this command's own line (or JSON) is the answer.
+  await startSpace({ ...ctx, json: false, out: () => {} }, name, { recreate: true, unattended: true, upgrade: true });
+
+  const device = space.gateway_device ?? null;
+  const changed = expired !== undefined;
+  if (ctx.json) {
+    printJson({ upgraded: true, name, from, to: image, mode: space.mode, work_kept: space.mode === "persistent", device, device_changed: changed });
+    return;
+  }
+  ctx.out(green("\u2713") + " upgraded space " + bold(name) + ": " + imageLabel(from) + " \u2192 " + imageLabel(image) + (space.mode === "persistent" ? " (work kept: volume " + (space.volume ?? "") + ")" : " (work discarded)"));
+  if (changed) ctx.out(yellow("  the old anonymous id " + String(fromDevice) + " expired; registered " + String(device) + ": callers must connect to it and pin again"));
+}
+
 /** Whether a start has to bring the fleet agent up: the space is in a fleet, and the start is not one that the agent makes itself. */
 export function startNeedsAgent(space: Pick<SpaceEntry, "fleet">, env: Record<string, string | undefined> = process.env): boolean {
   return Boolean(space.fleet) && env[SPACE_START_NO_AGENT] !== "1";
@@ -1655,8 +1832,26 @@ export async function agentAfterStart(ctx: Pick<Ctx, "configPath" | "note">, spa
   }
 }
 
+/**
+ * A container that came up without cpu/memory limits, though nobody accepted that: it goes, and so does its network and the token files.
+ * A start that is a space's own removes the whole secret directory too, and the space starts over. An upgrade never does: the secret directory
+ * holds the callers file and the state directory the keys of the space (its identity), and nothing the upgrade does may delete them.
+ */
+export function dropUnlimitedContainer(runtime: RuntimeInfo, space: SpaceEntry, name: string, upgrade: boolean): never {
+  runtimeExec(runtime, ["rm", "-f", space.container], 120_000);
+  networkDelete(runtime, space.network);
+  if (upgrade) wipeSecretFiles(space.secret_dir);
+  else removeSecret(space.secret_dir);
+  fail(
+    "this runtime cannot enforce the cpu/memory limits",
+    upgrade
+      ? "Enable systemd cgroups (run 'prime spaces doctor') and retry, or pass --allow-no-limits to `prime spaces upgrade " + name + "` to accept a space without resource limits."
+      : "Enable systemd cgroups (run 'prime spaces doctor') and retry, or pass --allow-no-limits to accept a space without resource limits.",
+  );
+}
+
 /** Start the named space, whatever the command that asked for it. */
-async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean; unattended?: boolean } = {}): Promise<void> {
+async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean; unattended?: boolean; upgrade?: boolean } = {}): Promise<void> {
   const space = requireSpace(ctx.config, name);
   // What a person allowed is allowed again only by a start that nobody is there to answer (`prime update` moving the space). A start that a
   // person makes takes what the flags say now, and so renews or takes back what was recorded: consent is not left standing.
@@ -1701,19 +1896,21 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
   if (existing.state === "missing") {
     // A space in a fleet keeps its work tree in a host directory, so a container that was removed on purpose (a move to a new image) is made
     // again from it; another persistent space keeps its work in the container's volume and is not.
-    if (!mayMakeContainerAgain(space, options.recreate === true)) {
-      fail('the persistent container for space "' + name + '" is gone', "Its volume still exists. Delete the space and create it again to start over.");
+    if (!mayMakeContainerAgain(space, options.recreate === true, options.upgrade === true)) {
+      fail('the persistent container for space "' + name + '" is gone', "Its volume still exists: 'prime spaces upgrade " + name + "' makes the container again and keeps it. Or delete the space and create it again to start over.");
     }
     const run = runContainer(runtime, space, space.image, space.secret_dir, allowNoLimits, (text) => ctx.note(text), name);
     if (run.code === 0) space.cgroup_mode = run.cgroup;
     if (run.code === 0 && run.cgroup === "disabled" && !allowNoLimits) {
-      runtimeExec(runtime, ["rm", "-f", space.container], 120_000);
-      networkDelete(runtime, space.network);
-      removeSecret(space.secret_dir);
-      fail("this runtime cannot enforce the cpu/memory limits", "Enable systemd cgroups (run 'prime spaces doctor') and retry, or pass --allow-no-limits to accept a space without resource limits.");
+      dropUnlimitedContainer(runtime, space, name, options.upgrade === true);
     }
     if (run.code === 0) space.entrypoint = ENTRYPOINT_VERSION;
-    if (run.code !== 0) fail("cannot start the space container", ((run.err || run.out).slice(0, 400) + (runtime.kind === "podman" ? "\n" + (podmanFailureHint() ?? "") : "")).trim() || undefined);
+    if (run.code !== 0) {
+      const why = ((run.err || run.out).slice(0, 400) + (runtime.kind === "podman" ? "\n" + (podmanFailureHint() ?? "") : "")).trim();
+      // The upgrade removed the container before this, and what it kept is enough to finish: the same command does.
+      const again = options.upgrade === true ? "The space's work and identity are kept; run 'prime spaces upgrade " + name + "' again" + (allowNoLimits ? "." : ", with --allow-no-limits if this runtime cannot enforce limits.") : "";
+      fail("cannot start the space container", [why, again].filter(Boolean).join("\n") || undefined);
+    }
   } else if (existing.state === "stopped") {
     const globalFlags = runtime.kind === "podman" && !hasUserSystemd() ? ["--cgroup-manager=cgroupfs"] : [];
     let start = runtimeExec(runtime, [...globalFlags, "start", space.container], 120_000);
@@ -2503,7 +2700,7 @@ export async function spacesTop(ctx: Ctx): Promise<void> {
     }
   }
 }
-export const SPACE_COMMANDS = ["create", "start", "stop", "delete", "list", "show", "logs", "enter", "doctor", "top"] as const;
+export const SPACE_COMMANDS = ["create", "start", "stop", "delete", "list", "show", "logs", "enter", "doctor", "top", "upgrade"] as const;
 
 /** `prime spaces refresh-fleet`: what `prime update` runs in the build it has just installed (not listed in the help). */
 export async function spacesRefreshFleet(ctx: Ctx, version: string): Promise<void> {

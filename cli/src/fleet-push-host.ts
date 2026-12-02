@@ -24,7 +24,7 @@ import { readFleetState, recordPublished, updateFleetState, writeFleetState, typ
 import { AGENT_BEAT_MS, Outbox, PushAdmission, currentUid, ensureHostDir, podmanUidMap, scanInbox, PUSH_IN } from "./push/agent-channel.ts";
 import { ownDeletesOf, listJournals } from "./push/apply-fs.ts";
 import { PushGateway } from "./push/gateway.ts";
-import { ENTRYPOINT_VERSION, podmanInfoJsonAsync, spaceStateDir, type RuntimeInfo } from "./spaces.ts";
+import { podmanInfoJsonAsync, spaceStateDir, type RuntimeInfo } from "./spaces.ts";
 
 const exec = promisify(execFile);
 
@@ -404,6 +404,12 @@ export function warmPushCaps(loop: { space: object; runtime?: RuntimeInfo | unde
 }
 
 /**
+ * The oldest entrypoint a space may have made its container with and still say `push1`. The entrypoint is raised for changes that do not touch a fleet
+ * space (version 5 only adds an option for a space outside a fleet), so a fleet space whose image could not be refreshed keeps offering push.
+ */
+export const FLEET_PUSH_MIN_ENTRYPOINT = 4;
+
+/**
  * Whether this space may take pushes now: push is on, the platform can apply them, and the space can honestly say `push1` (`mayOfferPush`). The same
  * answer decides what the member advertises and whether the inbox is served and its jobs applied: a space that does not say `push1` is not asked.
  * Podman's answer is the one `warmPushCaps` kept (none yet: not offered), so this never waits for a process.
@@ -415,7 +421,7 @@ export function offersPush(loop: { space: { entrypoint?: number }; runtime?: Run
   return mayOfferPush({
     runtime: kind === "apple" || kind === "podman" || kind === "docker" ? kind : "other",
     entrypoint: loop.space.entrypoint,
-    entrypointNow: ENTRYPOINT_VERSION,
+    entrypointNow: FLEET_PUSH_MIN_ENTRYPOINT,
     rootful: false,
     ...(kind === "podman" ? { podmanInfo: podmanSeen.get(loop.space)?.info } : {}),
     uid: currentUid(),
