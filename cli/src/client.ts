@@ -7,6 +7,7 @@
 import {
   AuthError,
   CliError,
+  HttpError,
   NetworkError,
   McpError,
   OfflineError,
@@ -650,16 +651,17 @@ export class GatewayClient {
             : "Check --gateway-token (gateway credential) and --token (device credential). Run 'prime devices connect' to update them.",
         );
       case 404:
-        return new CliError(
+        return new HttpError(
+          404,
           (this.isLocal ? "space MCP endpoint not found (404)" : "gateway endpoint not found (404)") + (detail ? `: ${detail}` : ""),
           this.isLocal
             ? "The space process may still be booting; 'prime spaces list' shows its state."
             : "Verify the gateway URL - it should be the Worker origin, e.g. https://prime.tuanm.workers.dev",
         );
       case 405:
-        return new CliError("gateway rejected the request method (405)");
+        return new HttpError(405, "gateway rejected the request method (405)");
       case 413:
-        return new CliError("arguments too large for the gateway (413)", "MAX_BODY_BYTES caps the relayed body.");
+        return new HttpError(413, "arguments too large for the gateway (413)", "MAX_BODY_BYTES caps the relayed body.");
       case 429:
         return new CliError("rate limited by the gateway (429)", "Retry shortly, or raise RATE_LIMIT_MAX on the gateway.");
       case 503:
@@ -685,7 +687,7 @@ export class GatewayClient {
       case 504:
         return new TimeoutError("gateway timed out waiting for the device (504)");
       default:
-        return new CliError(`gateway error HTTP ${status}${detail ? `: ${detail}` : ""}`);
+        return new HttpError(status, `gateway error HTTP ${status}${detail ? `: ${detail}` : ""}`);
     }
   }
 }

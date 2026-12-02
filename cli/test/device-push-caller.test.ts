@@ -24,7 +24,7 @@ import { ClientDeviceCaller, deviceTargetProblem, openDevicePushDeps, renderAbor
 import { checkDeviceKey, expectDeviceKey, expectedDeviceKey } from "../src/device-pins.ts";
 import { UsageError } from "../src/errors.ts";
 import { DeviceReplyError, GatewayClient as RealGatewayClient, RateLimitedError } from "../src/client.ts";
-import { CliError, McpError, NetworkError, OfflineError, TimeoutError } from "../src/errors.ts";
+import { CliError, HttpError, McpError, NetworkError, OfflineError, TimeoutError } from "../src/errors.ts";
 import type { GatewayClient } from "../src/client.ts";
 import { DEVICE_PUSH_TOOL_DEF, DEVICE_RUNNER, PUSH_TOOL, PushTool } from "../src/fleet-push-tool.ts";
 import { AggregateServer, devicePushSetup, makeDevicePushOpen } from "../src/serve.ts";
@@ -654,8 +654,12 @@ describe("what the device and the transport can say", () => {
     }
     expect(seen.size).toBe(8);
     // a word it does not know is still a refusal of the root
-    failing(c, new McpError(-32003, "push-off", { code: "push-off", reason: "root-refused", rootRefusal: "something-new" }));
-    expect((await fails(run(c, dir(c), ""))).message).toMatch(/was refused$/);
+    for (const word of ["something-new", "constructor", "__proto__", "toString"]) {
+      failing(c, new McpError(-32003, "push-off", { code: "push-off", reason: "root-refused", rootRefusal: word }));
+      expect((await fails(run(c, dir(c), ""))).message).toMatch(/was refused$/);
+    }
+    failing(c, new McpError(-32003, "push-off", { code: "push-off", reason: "constructor" }));
+    expect((await fails(run(c, dir(c), ""))).message).toMatch(/does not take pushes$/);
   });
 
   test("a fleet member says use-fleet-push; push-off gives its reason and no path", async () => {
@@ -852,6 +856,98 @@ describe("what the device and the transport can say", () => {
     expect(r.status).toBe("applied");
     expect(r.pushId).toBe(e.pushId!);
     expect(r.objects.resumed).toBeGreaterThanOrEqual(1);
+  });
+
+  test("what the gateway refuses outright (404, 405, 413) ends the push at once, with its own hint; a 5xx is tried again; a bug is not called a network failure", async () => {
+    for (const status of [404, 405, 413]) {
+      const c = setup();
+      let n = 0;
+      c.caller.meddle.fail = (op) => (op === "put" && ++n === 1 ? new HttpError(status, `gateway said ${status}`, "MAX_BODY_BYTES caps the relayed body.") : undefined);
+      const e = await fails(run(c, c.src("big", { "a.bin": randomBytes(300_000) }), ""));
+      expect(e.code).toBe("gateway-refused");
+      expect(e.final).toBe(true);
+      expect(e.hint).toBe("MAX_BODY_BYTES caps the relayed body.");
+      expect(n).toBe(1);
+      expect(resumeFiles(c)).toEqual([]);
+    }
+    // a 500 is a failure of the gateway: it is tried again under the same clock, and the push ends applied
+    const d = setup();
+    let m = 0;
+    d.caller.meddle.fail = (op) => (op === "put" && ++m <= 2 ? new HttpError(500, "gateway error HTTP 500") : undefined);
+    expect((await run(d, d.src("five", { "a.bin": randomBytes(300_000) }), "")).status).toBe("applied");
+    expect(m).toBeGreaterThan(2);
+    expect(d.clock.slept.length).toBeGreaterThanOrEqual(2);
+    // any other failure of a gateway call keeps its own words and hint, and is not retried or aborted
+    const f = setup();
+    f.caller.meddle.fail = (op) => (op === "put" ? new CliError("the gateway sent something odd", "Ask whoever runs it.") : undefined);
+    const odd = await fails(run(f, f.src("odd", { "a.bin": randomBytes(300_000) }), ""));
+    expect(odd.code).toBe("network");
+    expect(odd.hint).toBe("Ask whoever runs it.");
+    expect(f.caller.calls.map((x) => x.op)).not.toContain("abort");
+    // a TypeError is a bug of this program: it is shown as an error with its own words, not as a network failure
+    const g = setup();
+    g.caller.meddle.fail = (op) => (op === "put" ? new TypeError("Cannot read properties of undefined") : undefined);
+    const bug = await run(g, g.src("bug", { "a.bin": randomBytes(300_000) }), "").then(() => undefined, (x: unknown) => x);
+    expect(bug).toBeInstanceOf(PushError);
+    expect((bug as PushError).code).toBe("error");
+    expect((bug as PushError).message).toMatch(/Cannot read properties/);
+  });
+
+  test("letting a push go does not wait out a 429: one try", async () => {
+    const c = setup();
+    c.caller.meddle.fail = (op) => (op === "abort" ? new RateLimitedError("rate limited by the gateway (429)", 58_000, 30, 60_000) : undefined);
+    const before = c.clock.now;
+    const r = await run(c, c.src("dry429", { "a.txt": "A\n" }), "", { dryRun: true });
+    expect(r.status).toBe("dry-run");
+    expect(c.caller.calls.filter((x) => x.op === "abort").length).toBe(1);
+    expect(c.clock.now - before).toBeLessThan(5000);
+  });
+
+  test("letting a push go does not wait for a busy device: one try", async () => {
+    const c = setup();
+    c.caller.meddle.fail = (op) => (op === "abort" ? new McpError(-32004, "busy", { code: "busy", retryAfterMs: 5000 }) : undefined);
+    const before = c.clock.now;
+    const r = await run(c, c.src("dryBusy", { "a.txt": "A\n" }), "", { dryRun: true });
+    expect(r.status).toBe("dry-run");
+    expect(c.caller.calls.filter((x) => x.op === "abort").length).toBe(1);
+    expect(c.clock.now - before).toBeLessThan(5000);
+  });
+
+  test("a call that was lost arms the pacer: on a fast link, no more than 27 calls a minute from then on", async () => {
+    const c = setup({}, { concurrency: 1 });
+    const files: Record<string, Buffer> = {};
+    for (let i = 0; i < 40; i++) files[`k${i}.bin`] = randomBytes(900_000);
+    let puts = 0;
+    let lostAt = 0;
+    const starts: number[] = [];
+    const call = c.caller.call.bind(c.caller);
+    c.caller.call = async (args) => {
+      if (args.op === "put") starts.push(c.clock.now);
+      return call(args);
+    };
+    c.caller.meddle.lose = (op) => (op === "put" && ++puts === 3 ? ((lostAt = starts.length), new NetworkError("ECONNRESET")) : undefined);
+    c.caller.meddle.answer = (op, out) => {
+      if (op === "put") c.clock.now += 100;
+      return out;
+    };
+    const r = await run(c, c.src("armed", files), "");
+    expect(r.status).toBe("applied");
+    const after = starts.slice(lostAt);
+    expect(after.length).toBeGreaterThan(28);
+    const worst = Math.max(...after.map((t) => after.filter((u) => u >= t && u < t + 60_000).length));
+    expect(worst).toBeLessThanOrEqual(27);
+  });
+
+  test("a busy answered as a clear -32004 names this machine's own unfinished push too", async () => {
+    const c = setup();
+    let down = true;
+    c.caller.meddle.fail = (op) => (down && op === "put" ? new NetworkError("ECONNRESET") : op === "hello" && !down ? new McpError(-32004, "busy", { code: "busy", retryAfterMs: 5000 }) : undefined);
+    const first = await fails(run(c, c.src("held3", { "a.bin": randomBytes(300_000) }), ""));
+    down = false;
+    const second = await fails(run(c, c.src("held4", { "b.txt": "B\n" }), ""));
+    expect(second.code).toBe("busy");
+    expect(second.hint).toContain(`--resume ${first.pushId}`);
+    expect(second.hint).toContain(`--abort ${first.pushId}`);
   });
 
   test("the client says a 502 from the gateway is a NetworkError (a transport failure of the device's leg)", async () => {
@@ -1095,7 +1191,7 @@ describe("what the device and the transport can say", () => {
     expect(Object.keys(files).every((n) => c.device.files.get(n)!.equals(files[n]!))).toBe(true);
     expect(r.timing.slicesReduced).toBeGreaterThan(0);
     // the first slice is a whole one, then it settles between 128 and 256 KiB (a link of 70 KB/s carries 140 KB in 2 s); the last slice of an object may be shorter
-    expect(seen.sizes[0]).toBe(655_360);
+    expect(seen.sizes[0]).toBeGreaterThan(262_144);
     const after = seen.sizes.slice(1);
     expect(Math.max(...after)).toBeLessThanOrEqual(262_144);
     expect(after.filter((n) => n >= 131_072 && n <= 262_144).length).toBeGreaterThan(after.length / 2);

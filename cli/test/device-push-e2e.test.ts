@@ -20,7 +20,7 @@ import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
 
-import { McpError, TimeoutError } from "../src/errors.ts";
+import { McpError, NetworkError, TimeoutError } from "../src/errors.ts";
 import { PushError } from "../src/fleet-push-messages.ts";
 import { abortDevicePush, pushToDevice, type DeviceCallResult, type DevicePushCaller, type DevicePushDeps } from "../src/device-push.ts";
 import { DEVICE, World, pdescribe } from "./helpers/device-push-world.ts";
@@ -423,5 +423,90 @@ pdescribe("through the client and a real code-mcp", () => {
     expect(e).toBeInstanceOf(PushError);
     expect(["not-a-caller", "unauthenticated"]).toContain(e!.code);
     expect(existsSync(join(d.root, "site"))).toBe(false);
+  });
+});
+
+/** The call runs on the device, which acts on it, and then the answer is lost: the transport fails after the device did what it was asked. */
+class Lossy extends Through {
+  lose?: (op: string, n: number) => boolean;
+  private readonly counts = new Map<string, number>();
+  async call(args: Record<string, unknown>): Promise<DeviceCallResult> {
+    const out = await super.call(args);
+    const op = String(args.op);
+    const n = (this.counts.get(op) ?? 0) + 1;
+    this.counts.set(op, n);
+    if (this.lose?.(op, n)) throw new NetworkError("cannot reach the gateway: read ECONNRESET (after the device answered)");
+    return out;
+  }
+}
+
+function lossyRig(files: Record<string, string> = {}) {
+  const r = rig(files);
+  const l = new Lossy(r.w);
+  r.deps.caller = l;
+  return { ...r, l };
+}
+
+const opsOf = (l: Through): string[] => l.calls.map((c) => String(c.op));
+
+// Every call the caller makes again after a lost answer meets the real device (and its worker): what §4.7 says of a repeat is what happens.
+pdescribe("the answer is lost after the device acted", () => {
+  for (const op of ["hello", "plan", "apply"]) {
+    test(`${op}: asked again, the device answers what it did, and the push ends applied once`, async () => {
+      const r = lossyRig();
+      r.l.lose = (o, n) => o === op && n === 1;
+      const big = randomBytes(800_000);
+      const res = await pushToDevice(r.deps, { src: r.src({ "a.txt": "A\n", "b.bin": big }), dest: "site" });
+      expect(res.status).toBe("applied");
+      expect(opsOf(r.l).filter((o) => o === op).length).toBeGreaterThanOrEqual(2);
+      expect(r.w.read("site/a.txt")).toBe("A\n");
+      expect(readFileSync(r.w.abs("site/b.bin")).equals(big)).toBe(true);
+      expect(r.stored()).toEqual([]);
+    });
+  }
+
+  test("put: every other slice is answered and lost; the device answers ok for what it holds, and nothing is counted twice", async () => {
+    const r = lossyRig();
+    r.l.lose = (o, n) => o === "put" && n % 2 === 1;
+    const big = randomBytes(2_000_000);
+    const res = await pushToDevice(r.deps, { src: r.src({ "b.bin": big }), dest: "site" });
+    expect(res.status).toBe("applied");
+    expect(readFileSync(r.w.abs("site/b.bin")).equals(big)).toBe(true);
+    expect(res.timing.failedAttempts).toBeGreaterThan(0);
+    // the bytes that were sent are the bytes of the objects, once
+    const objects = new Map<string, number>();
+    for (const c of r.l.calls) if (c.op === "put") objects.set(String(c.name), Number(c.total));
+    expect(res.bytes.sent).toBe([...objects.values()].reduce((a, b) => a + b, 0));
+  });
+
+  test("apply answered and lost, then the status polls reset for a while: still applied once", async () => {
+    const r = lossyRig();
+    r.l.lose = (o, n) => (o === "apply" && n === 1) || (o === "status" && n <= 3);
+    const res = await pushToDevice(r.deps, { src: r.src({ "a.txt": "A\n" }), dest: "site" });
+    expect(res.status).toBe("applied");
+    expect(r.w.read("site/a.txt")).toBe("A\n");
+  });
+
+  test("abort (a dry run letting its push go): answered and lost, the dry run is not failed by it", async () => {
+    const r = lossyRig();
+    r.l.lose = (o, n) => o === "abort" && n === 1;
+    const res = await pushToDevice(r.deps, { src: r.src({ "a.txt": "A\n" }), dest: "site", dryRun: true });
+    expect(res.status).toBe("dry-run");
+    expect(opsOf(r.l).filter((o) => o === "abort").length).toBe(2);
+  });
+
+  test("--abort answered and lost: asked again, the device says aborted again", async () => {
+    const r = lossyRig();
+    r.l.lose = (o, n) => o === "put" && n >= 2;
+    const e = await pushToDevice(r.deps, { src: r.src({ "b.bin": randomBytes(2_000_000) }), dest: "site" }).then(() => undefined, (x: unknown) => x as PushError);
+    expect(e?.code).toBe("network");
+    r.l.lose = undefined;
+    // (the abort that is lost and made again is the second one of the run)
+    let seen = 0;
+    r.l.lose = (o) => o === "abort" && ++seen === 1;
+    const done = await abortDevicePush(r.deps, e!.pushId!);
+    expect(done.status).toBe("aborted");
+    expect(seen).toBe(2);
+    expect(r.stored()).toEqual([]);
   });
 });

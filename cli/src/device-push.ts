@@ -20,7 +20,7 @@ import { basename } from "node:path";
 
 import type { CallerKey } from "./caller-key.ts";
 import { DeviceReplyError, RateLimitedError } from "./client.ts";
-import { McpError, NetworkError, OfflineError, TimeoutError, AuthError, UsageError } from "./errors.ts";
+import { CliError, HttpError, McpError, NetworkError, OfflineError, TimeoutError, AuthError, UsageError } from "./errors.ts";
 import { deletedPercent, isMassDeletion } from "./fleet-mass-delete.ts";
 import { keyIdOf } from "./fleet-crypto.ts";
 import { collect, protectedByRules, type Collected, type LocalEntry, type SkippedPath } from "./fleet-push-collect.ts";
@@ -276,7 +276,8 @@ export function describeDeviceRefusal(code: string, body: Record<string, unknown
         disallowed: "its tools list leaves out prime.push",
         "switched-off": "it was started with PRIME_DEVICE_PUSH=off",
       };
-      const message = `${device} does not take pushes${why[reason] ? ": " + why[reason] : ""}`;
+      const own = (table: Record<string, string>, key: unknown): string | undefined => (typeof key === "string" && Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined);
+      const message = `${device} does not take pushes${own(why, reason) ? ": " + own(why, reason) : ""}`;
       if (reason === "no-push-root") return { message, hint: "A host device takes pushes only when started with --push-root <dir>; a space takes them after prime spaces upgrade." };
       if (reason === "root-refused") {
         const kinds: Record<string, string> = {
@@ -289,7 +290,7 @@ export function describeDeviceRefusal(code: string, body: Record<string, unknown
           "trust-directory": "it is, holds or is inside a directory that holds the device's trust (its callers file, keys, config, state or program)",
           "no-key": "the device could not make its push key",
         };
-        const kind = typeof body.rootRefusal === "string" ? kinds[body.rootRefusal] : undefined;
+        const kind = own(kinds, body.rootRefusal);
         return { message: `${message}${kind ? ": " + kind : ""}`, hint: "On the device's host: its log says `push: device push is off` and why. Start it with another --push-root <dir> (a plain directory that is not the config, callers or state dir)." };
       }
       return { message };
@@ -820,6 +821,8 @@ export class DevicePushRun {
         const quiet = (): number => Math.max(this.lastProgressAt, began);
         if (err instanceof RateLimitedError) {
           this.pacer.limited(err);
+          // Letting a push go is not worth a wait for the gateway's window: one try.
+          if (options.bestEffort) throw new PushError("rate-limited", `the gateway is limiting the calls to ${this.deps.deviceId}`);
           const wait = Math.min(Math.max(err.retryAfterMs, 1000), RATE_LIMIT_GIVE_UP_MS);
           // Not after a wait that would take it past the time it gives up: it stops there, where the push can be resumed.
           if (this.now() + wait - this.lastProgressAt > RATE_LIMIT_GIVE_UP_MS) {
@@ -834,7 +837,15 @@ export class DevicePushRun {
           throw new PushError(keyProblem ? "key-mismatch" : "unauthenticated", err.message, keyProblem ? err.hint : (err.hint ?? unverifiedHint(op, this.applySent)));
         }
         if (err instanceof McpError) throw this.rpcFailure(err);
-        if (err instanceof NetworkError || err instanceof TimeoutError) {
+        // A gateway that answers with a refusal of the request itself (not found, a method it does not take, a body too large) says the same to every attempt:
+        // that is the end of this push, which is not resumable into it; the device was never reached and keeps what it has.
+        if (err instanceof HttpError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 425) {
+          const e = new PushError("gateway-refused", err.message, err.hint ?? "The gateway did not accept the request.");
+          e.final = true;
+          throw e;
+        }
+        // 5xx (a failure of the gateway or of the leg to the device) and 408/425 are tried again like a lost connection.
+        if (err instanceof NetworkError || err instanceof TimeoutError || err instanceof HttpError) {
           const timedOut = err instanceof TimeoutError;
           this.failedAttempts++;
           // Retries take places of the gateway's limit as any call does, and a link that drops calls is not given more than a little in the air.
@@ -862,9 +873,10 @@ export class DevicePushRun {
         }
         if (err instanceof AuthError) throw new PushError("unauthorized", err.message, err.hint);
         if (err instanceof PushError || err instanceof Busy) throw err;
-        // Anything else that a call to the gateway fails with is the gateway's, not a verdict of the device: the push is not given up for it (the device keeps what
-        // it was sent, and --resume carries on), and the device is not told to let it go.
-        throw new PushError("network", err instanceof Error ? err.message : String(err), "Run the push again; it resumes where it stopped.");
+        // Any other failure of the gateway (a CliError) is not a verdict of the device: the push is not given up for it (the device keeps what it was sent, and
+        // --resume carries on), and the device is not told to let it go. Its own words and hint are kept. What is not a CliError is a bug here: it is not hidden.
+        if (err instanceof CliError) throw new PushError("network", err.message, err.hint ?? "Run the push again; it resumes where it stopped.");
+        throw err;
       }
     }
   }

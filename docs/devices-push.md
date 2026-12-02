@@ -229,7 +229,7 @@ Do not guess. If `rel` is outside the root, or a file has changed since the jour
 
 ## Where this machine keeps its files
 
-The pins of the devices' reply keys (`device-keys.json`) and the push store (`push/`: resume files, the caller's secret for chunk names, the upload and stat caches) are kept beside the config file: in `~/.prime` for the default config, and in the config's directory for another one (`--config`, `PRIME_CONFIG`), so a scratch config keeps its own. The first time a config elsewhere is used, whatever is in `~/.prime` is copied there once, so pins and the secret are kept and no device is pinned afresh; `~/.prime` is never written for such a config. `PRIME_DEVICE_KEYS` and `PRIME_PUSH_DIR` name the files directly. The caller key (`PRIME_CALLER_KEY`) and the fleet owners' pins are not moved.
+The pins of the devices' reply keys (`device-keys.json`) and the push store (`push/`: resume files, the caller's secret for chunk names, the upload and stat caches) are kept beside the config file: in `~/.prime` for the default config, and in the config's directory for another one (`--config`, `PRIME_CONFIG`), so a scratch config keeps its own. A config elsewhere that already exists (its file is there; a directory made up for a run does not count) gets `~/.prime/device-keys.json` and `~/.prime/push/` copied beside it once, owner only (0700, 0600), so pins and the secret are kept and no device is pinned afresh. A marker (`<name>.migrated`) is left, so deleting the copy does not bring the old pins back. A relative config path is made absolute first. If the copy fails, prime says so on stderr and the new place starts empty (each device is then pinned afresh on first use). `~/.prime` is read, never written, for such a config. `PRIME_DEVICE_KEYS` and `PRIME_PUSH_DIR` name the files directly. The caller key (`PRIME_CALLER_KEY`) and the fleet owners' pins are not moved.
 
 ## Speed and rate limits
 
@@ -391,7 +391,8 @@ Documents are sealed to the device's push key. Answers are sealed to a per-push 
 | `unfinished-push` | An earlier push on this root is `anomaly` or unfinished, so the root is blocked (answered `refused`, not `busy`). | Check its backups, run `prime devices push <device> --abort <pushId>`, then push again. |
 | `interrupted` | The device restarted during an apply, and it was rolled back. | Run again. |
 | `timeout` | The device did not answer in time, for 10 minutes (60 s before any call was answered). | Run again; it resumes where it stopped. |
-| `network` | The connection to the gateway kept failing (reset, closed, a `502` or any other gateway failure) for 10 minutes without a call answered. The push was **not** aborted: the device keeps what it was sent. | Check the network, then `prime devices push <device> --resume <pushId>`. |
+| `gateway-refused` | The gateway refused the request itself (404 not found, 405, 413 body too large, any other 4xx but 408/425): every attempt would be refused alike. The push is not resumable into it; the device keeps nothing of it after the abort. | Check the gateway URL, or the size of what a call carries (`MAX_BODY_BYTES`); the hint says. |
+| `network` | The connection to the gateway kept failing (reset, closed, a `502` or any other failure of the gateway, a 5xx included) for 10 minutes without a call answered. The push was **not** aborted: the device keeps what it was sent. | Check the network, then `prime devices push <device> --resume <pushId>`. |
 | `rate-limited` | The gateway kept limiting for 10 minutes. | Run later, with `--resume`. |
 | `offline` | The device is not reachable. | Start it, then run again with `--resume`. |
 | `internal` | An unexpected error on the device. Detail is in the device's log. | Look at the device's log. |

@@ -90,6 +90,18 @@ export class NetworkError extends CliError {
   }
 }
 
+/** The gateway answered with an HTTP status that no more specific error says what to do about. */
+export class HttpError extends CliError {
+  constructor(
+    readonly status: number,
+    message: string,
+    hint?: string,
+  ) {
+    super(message, hint);
+    this.name = "HttpError";
+  }
+}
+
 export function exitCodeOf(err: unknown): number {
   if (err && typeof err === "object" && "exitCode" in err) {
     const code = (err as { exitCode?: unknown }).exitCode;
