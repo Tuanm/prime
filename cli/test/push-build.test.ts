@@ -8,6 +8,9 @@ import { collect, type LocalEntry } from "../src/fleet-push-collect.ts";
 import { PushError } from "../src/fleet-push-messages.ts";
 import {
   buildManifest,
+  checkLimits,
+  localEntries,
+  mib,
   type BuildManifestInput,
   destinationOf,
   planObjects,
@@ -17,7 +20,7 @@ import {
   type SortableAnswer,
   type SortOptions,
 } from "../src/push/build.ts";
-import { decodeChunk, type NamingContext } from "../src/push/chunk.ts";
+import { decodeChunk, isCompressedExtension, type NamingContext } from "../src/push/chunk.ts";
 import { LIMITS, ZERO_ROSTER_HASH, openManifestDoc, type PushScope } from "../src/push/format.ts";
 import { SMALL_FILE_BYTES } from "../src/push/pack.ts";
 import { tryLink } from "./helpers/push-caller-world.ts";
@@ -118,6 +121,45 @@ describe("destinationOf", () => {
   });
 });
 
+// ---- localEntries and checkLimits ------------------------------------------------------------------------------------------
+
+describe("localEntries", () => {
+  const dirC = { srcKind: "dir", entries: [entry("a/b.txt")] } as never;
+  const fileC = { srcKind: "file", entries: [entry("a.txt")] } as never;
+  test("a single file takes the name it is given; a directory's entries are as collected", () => {
+    expect(localEntries(fileC, "renamed.txt").map((e) => e.path)).toEqual(["renamed.txt"]);
+    expect(localEntries(fileC, null).map((e) => e.path)).toEqual(["a.txt"]);
+    expect(localEntries(dirC, "ignored").map((e) => e.path)).toEqual(["a/b.txt"]);
+  });
+});
+
+describe("checkLimits", () => {
+  const es = [entry("a", { size: 10 }), entry("b", { size: 20 })];
+  test("within the smaller of the other side's limits and the format's, nothing is said", () => {
+    expect(() => checkLimits(es, { files: 2, bytes: 30 })).not.toThrow();
+  });
+  test("too many files, or too many bytes, is limits, naming the number", () => {
+    for (const [limits, text] of [[{ files: 1, bytes: 1e9 }, "2 files is more than a push may hold (1)"], [{ files: 9, bytes: 29 }, "is more than a push may hold"]] as const) {
+      try {
+        checkLimits(es, limits);
+        throw new Error("unreachable");
+      } catch (err) {
+        expect((err as PushError).code).toBe("limits");
+        expect((err as PushError).message).toContain(text);
+      }
+    }
+  });
+  test("the format's own limits cap what the other side says", () => {
+    expect(() => checkLimits(es, { files: Number.MAX_SAFE_INTEGER, bytes: Number.MAX_SAFE_INTEGER })).not.toThrow();
+    const many = Array.from({ length: LIMITS.entries + 1 }, (_, i) => entry(`f${i}`));
+    expect(() => checkLimits(many, { files: Number.MAX_SAFE_INTEGER, bytes: Number.MAX_SAFE_INTEGER })).toThrow(PushError);
+    expect(() => checkLimits([entry("big", { size: LIMITS.bytes + 1 })], { files: 9, bytes: Number.MAX_SAFE_INTEGER })).toThrow(/more than a push may hold/);
+  });
+  test("mib is one decimal", () => {
+    expect(mib(1024 * 1024 * 1.25)).toBe("1.3 MiB");
+  });
+});
+
 // ---- sortAnswer ------------------------------------------------------------------------------------------------------------
 
 const SHA_A = "a".repeat(64);
@@ -167,6 +209,10 @@ describe("sortAnswer: verdicts", () => {
   test("force sends new and changed without a condition, and a changed file needs no hash", () => {
     const s = sortAnswer(plan, { verdicts: [[0, "new", null], [1, "changed", null]], deletes: [] }, entries.slice(0, 2), none, opts({ force: true }));
     expect(s.send.map((x) => x.ifMatch)).toEqual([null, null]);
+  });
+
+  test("a verdict that is not handled is refused, not dropped", () => {
+    expect(() => sortAnswer(plan, { verdicts: [[0, "bogus" as never, null]], deletes: [] }, [entry("x")], none, opts())).toThrow(/unauthenticated answer from acme-1: unknown verdict "bogus"/);
   });
 
   test("a changed file with no current hash is an unauthenticated answer, naming the member", () => {
@@ -359,6 +405,22 @@ describe("planObjects", () => {
     expect(objects.slice(1).every((o) => o.source.kind === "range")).toBe(true);
   });
 
+  test("packs are compressed when that helps; a big file is compressed unless its extension says it already is", async () => {
+    const text = (n: number): Buffer => Buffer.from("the same line again and again\n".repeat(n));
+    const packed = await collectObjects((await entriesOf({ "a.txt": text(2000) })).entries);
+    expect(packed.objects[0]!.source.kind).toBe("pack");
+    expect(packed.objects[0]!.chunk.codec).not.toBe("raw");
+    expect(packed.objects[0]!.chunk.object.length).toBeLessThan(text(2000).length);
+    const big = text(20_000);
+    expect(big.length).toBeGreaterThan(SMALL_FILE_BYTES);
+    expect(isCompressedExtension("x.zip")).toBe(true);
+    expect(isCompressedExtension("x.bin")).toBe(false);
+    const plainExt = await collectObjects((await entriesOf({ "x.bin": big })).entries);
+    const zipExt = await collectObjects((await entriesOf({ "x.zip": big })).entries);
+    expect(plainExt.objects.every((o) => o.source.kind === "range" && o.chunk.codec !== "raw")).toBe(true);
+    expect(zipExt.objects.every((o) => o.source.kind === "range" && o.chunk.codec === "raw")).toBe(true);
+  });
+
   test("the same content gives the same object names in the same scope, and other ones in another", async () => {
     const { entries } = await entriesOf({ "a.txt": "same bytes" });
     const a = await collectObjects(entries);
@@ -452,7 +514,9 @@ const base = (over: Pick<BuildManifestInput, "sorted" | "uploaded"> & Partial<Bu
 describe("buildManifest", () => {
   test("a fleet manifest: the chunk table is in first-use order, entries are in path order, the roster and slots are the fleet's, and it opens for its scope", async () => {
     const up = await uploaded({ "z.txt": "zz", "a.txt": "aa", "ln.txt": "x" }, { "link": "a.txt" });
-    const send = up.entries.map((entry, i) => ({ entry, ifMatch: i % 2 === 0 ? "" : SHA_A }));
+    // `send` is out of path order, with a different condition on each, so that a condition taken by position would show.
+    const send = [...up.entries].reverse().map((entry, i) => ({ entry, ifMatch: ["", SHA_A, SHA_B, "d".repeat(64)][i % 4]! }));
+    expect(new Set(send.map((s) => s.ifMatch)).size).toBeGreaterThan(1);
     const { manifest, signed } = buildManifest(fleetScope, base({ roster: ROSTER, delete: true, sorted: { send, deletes: [{ path: "gone", ifMatch: SHA_B }] }, uploaded: up }));
     expect(manifest.fleet).toBe("acme");
     expect(manifest.incarnation).toBe("inc1");

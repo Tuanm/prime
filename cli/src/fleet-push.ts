@@ -38,7 +38,7 @@ import {
 import { entryHash, liveMembers, type VerifiedRoster } from "./fleet-roster.ts";
 import { rosterHeadWire } from "./fleet-push-apply.ts";
 import { AnswerError, newEpk, newPushId, openAnswer, type AnswerBody, type Epk, type PushOp } from "./push/answer.ts";
-import { buildManifest, destinationOf, planObjects, readChunkSource, sortAnswer, type ChunkSource, type KeptPath, type PartRef, type PlannedObject } from "./push/build.ts";
+import { buildManifest, checkLimits, destinationOf, localEntries, mib, planObjects, readChunkSource, sortAnswer, type ChunkSource, type KeptPath, type PartRef, type PlannedObject } from "./push/build.ts";
 import { encodeChunk, type EncodedChunk, type NamingContext } from "./push/chunk.ts";
 import { inlineEnvelope, sealEnvelope, type Recipient } from "./push/envelope.ts";
 import {
@@ -472,13 +472,13 @@ export class PushRun {
 
     // 3. plan.
     const dest = destinationOf(kind, destTyped, kind === "file" ? basename(srcReal) : "");
-    let entries = this.localEntries(collected, dest.entry);
-    this.checkLimits(entries, limits);
+    let entries = localEntries(collected, dest.entry);
+    checkLimits(entries, limits);
     this.progress("plan", `planning ${entries.length} files`);
     let planned = await this.plan(entries, kind, dest.dest, collected.excluded);
     // `cp a.txt docs` with `docs/` there: the file goes into the directory, under its own name (one new plan decides).
     if (kind === "file" && dest.alt && planned.answer.verdicts.some(([, v]) => v === "type-conflict")) {
-      entries = this.localEntries(collected, basename(srcReal));
+      entries = localEntries(collected, basename(srcReal));
       planned = await this.plan(entries, kind, dest.alt.dest, collected.excluded);
     }
 
@@ -733,19 +733,6 @@ export class PushRun {
   }
 
   // ---- the plan --------------------------------------------------------------------------------------------------------------------
-
-  private localEntries(c: Collected, entryName: string | null): LocalEntry[] {
-    if (c.srcKind === "file" && entryName !== null) return c.entries.map((e) => ({ ...e, path: entryName }));
-    return c.entries;
-  }
-
-  private checkLimits(entries: LocalEntry[], limits: { files: number; bytes: number }): void {
-    const files = Math.min(limits.files, LIMITS.entries);
-    if (entries.length > files) throw new PushError("limits", `${entries.length} files is more than a push may hold (${files})`, "Push a smaller directory, or use --exclude.");
-    const total = entries.reduce((n, e) => n + e.size, 0);
-    const bytes = Math.min(limits.bytes, LIMITS.bytes);
-    if (total > bytes) throw new PushError("limits", `${mib(total)} is more than a push may hold (${mib(bytes)})`, "Push a smaller directory, or use --exclude.");
-  }
 
   private async plan(entries: LocalEntry[], srcKind: "file" | "dir", dest: string, excluded: number): Promise<{ plan: Plan; answer: PlanAnswer }> {
     const planEntries: PlanEntry[] = entries.map((e) => ({ path: e.path, kind: e.kind, mode: e.mode, size: e.size, sha256: e.sha256 }));
@@ -1272,10 +1259,6 @@ export class PushRun {
     removeResume(deps.storeDir, pushId);
     return { pushId, status: "aborted", seq: null, member: r.member };
   }
-}
-
-function mib(n: number): string {
-  return (n / (1024 * 1024)).toFixed(1) + " MiB";
 }
 
 /** Run a push. */

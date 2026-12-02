@@ -19,11 +19,13 @@ import {
   sha256Hex,
   signManifest,
   type ChunkRow,
+  type DeviceVerdict,
   type Manifest,
   type ManifestDelete,
   type ManifestEntry,
   type Plan,
   type PushScope,
+  type Verdict,
 } from "./format.ts";
 import { SMALL_FILE_BYTES, comparePaths, planPacks, readExact, type PackPlan } from "./pack.ts";
 import { checkDest } from "./paths.ts";
@@ -50,11 +52,32 @@ export function destinationOf(
   return { dest: at < 0 ? "" : d.slice(0, at), entry: d.slice(at + 1), alt: { dest: d } };
 }
 
+// ---- the entries and their limits --------------------------------------------------------------------------------------------
+
+/** A single file's entry is named as the destination says (`entryName`); a directory's entries are as they were collected. */
+export function localEntries(c: Collected, entryName: string | null): LocalEntry[] {
+  if (c.srcKind === "file" && entryName !== null) return c.entries.map((e) => ({ ...e, path: entryName }));
+  return c.entries;
+}
+
+export function mib(n: number): string {
+  return (n / (1024 * 1024)).toFixed(1) + " MiB";
+}
+
+/** A push holds no more than the smaller of what the other side takes and what the format allows (`limits`). */
+export function checkLimits(entries: LocalEntry[], limits: { files: number; bytes: number }): void {
+  const files = Math.min(limits.files, LIMITS.entries);
+  if (entries.length > files) throw new PushError("limits", `${entries.length} files is more than a push may hold (${files})`, "Push a smaller directory, or use --exclude.");
+  const total = entries.reduce((n, e) => n + e.size, 0);
+  const bytes = Math.min(limits.bytes, LIMITS.bytes);
+  if (total > bytes) throw new PushError("limits", `${mib(total)} is more than a push may hold (${mib(bytes)})`, "Push a smaller directory, or use --exclude.");
+}
+
 // ---- the answer to a plan ----------------------------------------------------------------------------------------------------
 
 export interface KeptPath {
   path: string;
-  reason: string;
+  reason: "kept-untracked";
 }
 
 export interface SendEntry {
@@ -78,10 +101,10 @@ export interface Sorted {
 
 /** The part of a checked plan answer that decides what is sent: the fleet's answer and a device's both have it. */
 export interface SortableAnswer {
-  verdicts: ReadonlyArray<readonly [index: number, verdict: string, sha: string | null]>;
+  verdicts: ReadonlyArray<readonly [index: number, verdict: Verdict | DeviceVerdict, sha: string | null]>;
   /** A null sha is a file too large to hash (a device's answer only): it is deleted only with `force`. */
   deletes: ReadonlyArray<readonly [path: string, sha: string | null]>;
-  kept?: ReadonlyArray<readonly [path: string, reason: string]>;
+  kept?: ReadonlyArray<readonly [path: string, reason: "kept-untracked"]>;
   keptMore?: number;
 }
 
@@ -146,6 +169,11 @@ export function sortAnswer(plan: Pick<Plan, "dest">, answer: SortableAnswer, ent
         if (force) send.push({ entry, ifMatch: null, action: "change" });
         else conflicts.push(shown);
         break;
+      default: {
+        // A verdict the checkers let through that is not handled here must not be dropped silently: it would be neither sent, skipped nor counted.
+        const unknown: never = v;
+        throw new PushError("unauthenticated", `unauthenticated answer from ${opts.member}: unknown verdict ${JSON.stringify(unknown)}`);
+      }
     }
   });
   if (conflicts.length > 0) {
