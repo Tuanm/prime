@@ -340,6 +340,8 @@ export class FakeCaller implements DevicePushCaller {
   /** How many calls are being answered at once, and the most there were. */
   inflight = 0;
   maxInflight = 0;
+  /** How long a call takes on the wire. */
+  delayMs = 3;
   constructor(
     readonly device: FakeDevice,
     public meddle: Meddle = {},
@@ -353,7 +355,7 @@ export class FakeCaller implements DevicePushCaller {
     this.maxInflight = Math.max(this.maxInflight, this.inflight);
     try {
       // A little time on the wire, so that calls made at once overlap.
-      await new Promise((r) => setTimeout(r, 3));
+      await new Promise((r) => setTimeout(r, this.delayMs));
       const failure = this.meddle.fail?.(op, args, this.calls.length);
       if (failure) throw failure;
       let out: DeviceCallResult;

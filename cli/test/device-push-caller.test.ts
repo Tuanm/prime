@@ -139,8 +139,11 @@ describe("a directory", () => {
     await run(c, c.src("one", files), "");
     expect(c.caller.maxInflight).toBe(1);
     const d = setup({}, { concurrency: 50 });
-    await run(d, d.src("lots", files), "");
-    expect(d.caller.maxInflight).toBeLessThanOrEqual(4);
+    d.caller.delayMs = 40;
+    const lots: Record<string, Buffer> = {};
+    for (let i = 0; i < 16; i++) lots[`g${i}.bin`] = randomBytes(300_000);
+    await run(d, d.src("lots", lots), "");
+    expect(d.caller.maxInflight).toBe(4);
   });
 
   test("a slow apply is waited for: running, then the device's final answer", async () => {
@@ -290,6 +293,9 @@ describe("--delete mirrors, and never takes what the push left out", () => {
     expect(putsOf(c)).toBe(0);
     expect(c.caller.calls.map((x) => x.op)).not.toContain("apply");
     expect(c.device.files.size).toBe(500);
+    // the device was told to let the push go (its staging is purged at once)
+    expect(c.caller.calls[c.caller.calls.length - 1]!.op).toBe("abort");
+    expect([...c.device.pushes.values()][0]!.phase).toBe("aborted");
     // A dry run says so and goes on; --force sends it.
     const dry = await run(c, dir, "site", { delete: true, exclude: ["node_modules/"], dryRun: true });
     expect(dry.notes!.join("\n")).toMatch(/needs --force/);
@@ -297,6 +303,18 @@ describe("--delete mirrors, and never takes what the push left out", () => {
     const forced = await run(c, dir, "site", { delete: true, exclude: ["node_modules/"], force: true });
     expect(forced.files.deleted).toBe(250);
     expect(c.device.files.size).toBe(100 + 150 + 1);
+  });
+
+  test("secret-named files only on the device are not held: they cannot be deleted, so they do not dilute the share", async () => {
+    const files: Record<string, string> = { "site/keep.txt": "k\n" };
+    for (let i = 0; i < 210; i++) files[`site/old${i}.txt`] = "o\n";
+    for (let i = 0; i < 219; i++) files[`site/.env.${i}`] = "s\n";
+    const c = setup({ files });
+    // (210 of 430 held is not more than half; 210 of the 211 it could touch is)
+    const e = await fails(run(c, c.src("sec", { "keep.txt": "k\n" }), "site", { delete: true }));
+    expect(e.code).toBe("limits");
+    expect(e.message).toMatch(/210 of the 211/);
+    expect(c.device.files.size).toBe(430);
   });
 
   test("200 of 201 is not a mass deletion (it needs more than 200), 201 of 250 is", async () => {
@@ -336,6 +354,7 @@ describe("a dest file the device could not hash", () => {
     const e = await fails(run(c, dir, "site"));
     expect(e.code).toBe("limits");
     expect(e.message).toMatch(/site\/huge\.bin/);
+    expect(e.message).toMatch(/on the device/);
     expect(putsOf(c)).toBe(0);
     expect(c.device.read("site/huge.bin")).toBe("H");
     const r = await run(c, dir, "site", { force: true });
@@ -686,6 +705,21 @@ describe("an answer that is not the device's", () => {
     const late = await fails(run(b, dir(b), ""));
     expect(late.hint).toMatch(/may have been done/);
     expect(resumeFiles(b)).toEqual([late.pushId + ".json"]);
+  });
+
+  test("a push that stops on an answer it cannot believe does not ask that device to let it go; one that stops on a refusal does", async () => {
+    const a = setup();
+    a.caller.meddle.answer = (o, r) => (o === "plan" ? { ...r, structured: { ...r.structured, sealed: flip(String(r.structured.sealed)) } } : r);
+    await fails(run(a, dir(a), ""));
+    expect(a.caller.calls.map((x) => x.op)).not.toContain("abort");
+  });
+
+  test("a put the device answers with less than was sent is refused", async () => {
+    const c = setup();
+    c.caller.meddle.answer = (o, r) => (o === "put" ? { ...r, structured: { ...r.structured, status: "ok", have: 1 } } : r);
+    const e = await fails(run(c, dir(c), ""));
+    expect(e.code).toBe("unauthenticated");
+    expect(e.message).toMatch(/less of an object/);
   });
 
   test("an answer sealed by the device for another call (a replay) is refused", async () => {
