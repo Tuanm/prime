@@ -32,12 +32,13 @@ import {
   devicesRotateCode,
   devicesStatus,
 } from "./devices.ts";
+import { devicesPush } from "./device-push-cli.ts";
 import { filesDownload, filesList, filesUpload } from "./files.ts";
 import { EXIT, exitCodeOf, hintOf, UsageError } from "./errors.ts";
 import { TOPIC_HINT, helpFor, rootHelp, usageLine } from "./help.ts";
 import { dim, initColor, red } from "./output.ts";
 import { toolsCall, toolsList, toolsView } from "./tools.ts";
-import { fleetSpaceNames, isSpaceCommand, spacesCreate, spacesRefreshFleet, spacesShow, spacesDelete, spacesDoctor, spacesEnter, spacesList, spacesLogs, spacesStart, spacesStop, spacesTop } from "./spaces.ts";
+import { fleetSpaceNames, isSpaceCommand, spacesCreate, spacesRefreshFleet, spacesShow, spacesDelete, spacesDoctor, spacesEnter, spacesList, spacesLogs, spacesStart, spacesStop, spacesTop, spacesUpgrade } from "./spaces.ts";
 import {
   fleetsAgent,
   fleetsApprove,
@@ -96,6 +97,19 @@ const CONNECT_FLAGS: FlagSpec[] = [
   flag("no-verify", "boolean", "Skip the reachability probe after saving"),
   flag("set-default", "boolean", "Also store the given values as defaults"),
   flag("fleet", "boolean", "The id is a fleet, reached with its fleet token (calls are signed for the fleet)"),
+  flag("expect-key", "string", "Pin only the reply key with this id (22 characters: the id the device shows); a device that answers with another key is refused", { placeholder: "<keyId>" }),
+];
+
+/** `prime devices push`: what `devicesPush` reads, and the gateway flags that pick the device's target. */
+const DEVICE_PUSH_FLAGS: FlagSpec[] = [
+  ...GATEWAY_FLAGS,
+  flag("delete", "boolean", "Mirror: remove the files under <dest> that the source does not have (a directory source only); this cannot be undone on the device"),
+  flag("dry-run", "boolean", "Show what would change and change nothing"),
+  flag("exclude", "string", "Leave out the paths that match this glob (a glob without a slash matches at any depth)", { placeholder: "<glob>", repeatable: true }),
+  flag("allow-secret", "string", "Send a file that looks like a secret, if its path matches this glob", { placeholder: "<glob>", repeatable: true }),
+  flag("force", "boolean", "Overwrite files that changed on the device since the plan, replace a directory with a file, and allow a mass delete or a file too large to check"),
+  flag("resume", "string", "Carry on with a push that was cut short (its id is printed to stderr when a push starts, and again when one is cut short)", { placeholder: "<pushId>" }),
+  flag("abort", "string", "Give up a push that was cut short; the device rolls back what it had written", { placeholder: "<pushId>" }),
 ];
 
 const LIST_FLAGS: FlagSpec[] = [
@@ -170,6 +184,14 @@ const SPACE_LIFECYCLE_FLAGS: FlagSpec[] = [
   flag("gateway-token", "string", "Gateway credential, only if the gateway needs one", { placeholder: "<token>" }),
 ];
 
+const SPACE_UPGRADE_FLAGS: FlagSpec[] = [
+  flag("yes", "boolean", "Recreate the container without asking (needed when there is no terminal; --json implies it)"),
+  flag("discard-work", "boolean", "For an ephemeral space whose container still exists: discard its /root/work too"),
+  flag("allow-rootful", "boolean", "Permit rootful docker (not recommended); added to the consent the space has"),
+  flag("allow-no-limits", "boolean", "Start even if cpu/memory limits cannot be enforced; added to the consent the space has"),
+  flag("gateway-token", "string", "Gateway credential, only if the gateway needs one", { placeholder: "<token>" }),
+];
+
 const SPACE_ENTER_FLAGS: FlagSpec[] = [
   flag("allow-rootful", "boolean", "Permit rootful docker (not recommended)"),
   flag("shell", "string", "Shell to open (default: /bin/bash)", { placeholder: "<path>" }),
@@ -222,7 +244,7 @@ const SERVE_FLAGS: FlagSpec[] = [
   flag("port", "number", "Serve Streamable HTTP on this port instead of stdio", { placeholder: "<n>" }),
   flag("host", "string", "Address for --port (default 127.0.0.1)", { placeholder: "<addr>" }),
   flag("allow-remote", "boolean", "Permit a non-loopback --host (no authentication!)"),
-  flag("push-root", "string", "A directory the push tool of a fleet may read from (repeatable; the default is the directory prime serve was started in, and nothing when that is too broad); needed with --port", { placeholder: "<dir>", repeatable: true }),
+  flag("push-root", "string", "A directory the push tools may READ from on this machine (repeatable): the fleet push tool uses the directory prime serve was started in when it is not given, and nothing when that is too broad; <device>__push (for the devices named on the command line) is offered only when it is given; needed with --port", { placeholder: "<dir>", repeatable: true }),
 ];
 
 const UPDATE_FLAGS: FlagSpec[] = [
@@ -272,6 +294,23 @@ async function main(argv: string[]): Promise<void> {
   if (argv[0] === "__run-sandbox") {
     const { runSandboxChild } = await import("./run-tool.ts");
     await runSandboxChild();
+    return;
+  }
+  // Hidden: the child of a device's push: it reads one job from stdin, writes JSON lines to stdout, and
+  // is started by code-mcp (`[...selfCommand(), "__device-push-worker"]`). Nothing to do for a person at a
+  // terminal, so that is refused rather than waited on.
+  if (argv[0] === "__device-push-worker") {
+    if (process.stdin.isTTY) {
+      process.stderr.write("prime: __device-push-worker is started by prime's device push and reads its job from stdin\n");
+      process.exitCode = EXIT.USAGE;
+      return;
+    }
+    const { deviceWorkerMain } = await import("./device-push-worker.ts");
+    const chunks: Buffer[] = [];
+    // A host device's worker outlives code-mcp: a closed stdout must not kill it.
+    process.stdout.on("error", () => undefined);
+    for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+    process.exitCode = await deviceWorkerMain(Buffer.concat(chunks).toString("utf8"));
     return;
   }
   // Hidden/advanced: run the bundled device buddy. Every argument
@@ -383,10 +422,12 @@ async function main(argv: string[]): Promise<void> {
           return devicesCallers(ctx);
         case "revoke-caller":
           return devicesRevokeCaller(ctx);
+        case "push":
+          return devicesPush(ctx);
         default:
           throw new UsageError(
             `unknown devices command "${sub}"`,
-            `Valid: connect, disconnect, status, list, rotate-code, allow-caller, callers, revoke-caller. ${usageLine("devices")}`,
+            `Valid: connect, disconnect, status, list, rotate-code, allow-caller, callers, revoke-caller, push. ${usageLine("devices")}`,
           );
       }
     case "fleets":
@@ -474,8 +515,10 @@ async function main(argv: string[]): Promise<void> {
           return spacesShow(ctx);
         case "refresh-fleet":
           return spacesRefreshFleet(ctx, VERSION);
+        case "upgrade":
+          return spacesUpgrade(ctx, VERSION);
         default:
-          throw new UsageError(`unknown spaces command "${sub}"`, `Valid: create, start, stop, delete, list, show, logs, enter, doctor, top. ${usageLine("spaces")}`);
+          throw new UsageError(`unknown spaces command "${sub}"`, `Valid: create, start, stop, delete, list, show, logs, enter, doctor, top, upgrade. ${usageLine("spaces")}`);
       }
     case "files":
       switch (sub) {
@@ -579,6 +622,7 @@ function flagsFor(topic: string, sub: string | undefined): FlagSpec[] {
     if (sub === "list") return LIST_FLAGS;
     if (sub === "status" || sub === "disconnect") return GATEWAY_FLAGS;
     if (sub === "rotate-code") return ROTATE_FLAGS;
+    if (sub === "push") return DEVICE_PUSH_FLAGS;
     if (sub === "allow-caller") return ALLOW_CALLER_FLAGS;
     if (sub === "callers") return CALLERS_LIST_FLAGS;
     if (sub === "revoke-caller") return CALLERS_FLAGS;
@@ -596,6 +640,7 @@ function flagsFor(topic: string, sub: string | undefined): FlagSpec[] {
     if (sub === "top") return SPACE_TOP_FLAGS;
     if (sub === "enter") return SPACE_ENTER_FLAGS;
     if (sub === "show") return [];
+    if (sub === "upgrade") return SPACE_UPGRADE_FLAGS;
     if (isSpaceCommand(sub) || sub === "refresh-fleet") return SPACE_LIFECYCLE_FLAGS;
     return [];
   }

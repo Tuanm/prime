@@ -1,10 +1,13 @@
 // Every flag that a usage line of `prime fleets ...` or `prime spaces create` documents is a flag the parser accepts for that command.
 // The usage text and the table of accepted flags are written apart; this keeps one from promising what the other refuses.
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseArgs, type FlagSpec } from "../src/args";
 import { fleetFlagsFor } from "../src/fleet-flags";
 import { ROSTER_USAGE } from "../src/fleets";
-import { helpFor, usageLine } from "../src/help";
+import { helpFor, rootHelp, usageLine } from "../src/help";
 import { SPACE_CREATE_FLAGS } from "../src/space-flags";
 import { applyTestTimeout } from "./setup";
 
@@ -106,5 +109,173 @@ describe("the flags that the usage lines document", () => {
     expect(parse("add-caller", "acme", "--self", "--label", "laptop").flags.get("self")).toBe(true);
     // the flags of other commands are still refused
     expect(() => parse("add-caller", "acme", "--ttl", "5m")).toThrow(/unknown option/);
+  });
+});
+
+// ---- device push, spaces upgrade, serve's --push-root, and the hidden worker route -------------------------------------
+// The flag tables of these commands live in index.ts, which runs the CLI when it is loaded: so each command is run as a process, with
+// everything given, on a line that fails on a usage error before it reaches a gateway, a runtime or the network.
+
+const ENTRY = join(import.meta.dir, "..", "src", "index.ts");
+const SCRATCH = mkdtempSync(join(tmpdir(), "prime-documented-flags-"));
+
+async function prime(args: string[], stdin?: string): Promise<{ code: number; out: string; err: string }> {
+  const proc = Bun.spawn(["bun", ENTRY, ...args], {
+    env: { ...process.env, HOME: SCRATCH, PRIME_CONFIG: join(SCRATCH, "config.yaml"), NO_COLOR: "1", PRIME_GATEWAY_URL: "" },
+    stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  return { code: await proc.exited, out: plain(out), err: plain(err) };
+}
+
+/** The flags that a text writes, in the order they come. */
+const flagsIn = (text: string): string[] => [...plain(text).matchAll(/(?<![\w-])--([a-z][a-z0-9-]*)/g)].map((m) => m[1]!);
+
+const PUSH_FLAGS = ["delete", "dry-run", "exclude", "allow-secret", "force", "resume", "abort", "json"];
+const UPGRADE_FLAGS = ["yes", "discard-work", "allow-rootful", "allow-no-limits", "gateway-token", "json"];
+
+describe("prime devices push", () => {
+  test("★ takes every flag the usage line documents, and the gateway flags", async () => {
+    // --resume with --abort is refused by the command before it opens anything: reaching that refusal means the parser took every flag
+    const r = await prime(["devices", "push", "acme", "--delete", "--dry-run", "--exclude", "a", "--exclude", "b", "--allow-secret", "c", "--force", "--resume", "x", "--abort", "y", "--gateway", "http://127.0.0.1:1", "--token", "t", "--timeout", "5"]);
+    expect(r.err).not.toMatch(/unknown option/);
+    expect(r.err).toContain("--resume and --abort do not go together");
+    expect(r.code).not.toBe(0);
+  });
+
+  test("the usage line and the help page document exactly these flags", () => {
+    const usage = usageLine("devices", "push");
+    for (const f of PUSH_FLAGS.filter((n) => n !== "json")) expect(`${f}: ${flagsIn(usage).includes(f)}`).toBe(`${f}: true`);
+    expect(flagsIn(usage).filter((f) => !PUSH_FLAGS.includes(f))).toEqual([]);
+    const help = plain(helpFor("devices", undefined) ?? "");
+    for (const f of PUSH_FLAGS) expect(`${f}: ${help.includes("--" + f)}`).toBe(`${f}: true`);
+  });
+
+  test("asks for what it needs, before anyone is called", async () => {
+    const noDest = await prime(["devices", "push", "acme", "./site"]);
+    expect(noDest.err).toContain("missing <dest>");
+    const noDevice = await prime(["devices", "push"]);
+    expect(noDevice.err).toContain("missing <device>");
+  });
+
+  test("a flag of another command is refused", async () => {
+    expect((await prime(["devices", "push", "acme", "--persistent"])).err).toMatch(/unknown option/);
+  });
+
+  test("the help page says that a delete cannot be undone and that a space is the target", () => {
+    const help = plain(helpFor("devices", undefined) ?? "");
+    expect(help).toContain("prime devices push <device> <src> <dest>");
+    expect(help).toMatch(/CANNOT BE UNDONE/);
+    expect(help).toContain("/root/work");
+    expect(plain(rootHelp())).toContain("devices push <device> <src> <dest>");
+  });
+});
+
+describe("prime devices connect --expect-key", () => {
+  test("★ is a flag of connect, and of no other devices command", async () => {
+    const r = await prime(["devices", "connect", "--expect-key", "k", "--token", "t", "--gateway", "http://127.0.0.1:1", "--no-verify"]);
+    expect(r.err).not.toMatch(/unknown option/);
+    expect(r.err).toContain("missing <device-id>");
+    expect((await prime(["devices", "status", "acme", "--expect-key", "k"])).err).toMatch(/unknown option/);
+  });
+
+  test("the usage line and the help page document it", () => {
+    expect(flagsIn(usageLine("devices", "connect"))).toContain("expect-key");
+    expect(plain(helpFor("devices", undefined) ?? "")).toContain("--expect-key <keyId>");
+  });
+});
+
+describe("prime spaces upgrade", () => {
+  test("★ takes every flag the usage line documents", async () => {
+    // no <name>: refused by the command before it looks at a space or a runtime
+    const r = await prime(["spaces", "upgrade", "--yes", "--discard-work", "--allow-rootful", "--allow-no-limits", "--gateway-token", "x", "--json"]);
+    expect(r.err + r.out).not.toMatch(/unknown option/);
+    expect(r.err + r.out).toContain("<name>");
+    expect(r.code).not.toBe(0);
+  });
+
+  test("has its own flags: those of create are refused", async () => {
+    for (const f of ["--persistent", "--show-secrets"]) expect((await prime(["spaces", "upgrade", "dev", f])).err).toMatch(/unknown option/);
+  });
+
+  test("the usage line, the help page and the error list name it, with the loss of data outside /root/work", () => {
+    const usage = usageLine("spaces", "upgrade");
+    for (const f of UPGRADE_FLAGS.filter((n) => n !== "json")) expect(`${f}: ${flagsIn(usage).includes(f)}`).toBe(`${f}: true`);
+    expect(flagsIn(usage).filter((f) => !UPGRADE_FLAGS.includes(f))).toEqual([]);
+    const help = plain(helpFor("spaces", undefined) ?? "");
+    expect(help).toContain("prime spaces upgrade <name>");
+    expect(help).toMatch(/outside \/root\/work is\s+LOST/);
+    expect(usage).toContain("outside /root/work is lost");
+    expect(plain(rootHelp())).toContain("spaces upgrade <name>");
+  });
+
+  test("an unknown spaces command lists upgrade as valid", async () => {
+    const r = await prime(["spaces", "frobnicate"]);
+    expect(r.err).toMatch(/Valid: .*top, upgrade\./);
+  });
+});
+
+describe("prime serve --push-root", () => {
+  test("★ is a repeatable flag of serve", async () => {
+    // a non-loopback host is refused before any device is looked at
+    const r = await prime(["serve", "acme", "--push-root", "/a", "--push-root", "/b", "--port", "0", "--host", "8.8.8.8"]);
+    expect(r.err).not.toMatch(/unknown option/);
+    expect(r.err).toContain("refusing to listen on non-loopback address 8.8.8.8");
+  });
+
+  test("the help page says it limits what is READ, for the fleet tool and for <device>__push, which is opt-in", () => {
+    const help = plain(helpFor("serve", undefined) ?? "");
+    expect(help).toMatch(/--push-root <dir>\s+A directory the push tools may READ from/);
+    expect(help).toContain("<device>__push");
+    expect(help).toMatch(/only when\s+--push-root is given/);
+    expect(help).toContain("PRIME_DEVICE_PUSH=off");
+    expect(usageLine("serve")).toContain("--push-root");
+  });
+});
+
+describe("the hidden route prime __device-push-worker", () => {
+  test("★ runs the worker: a recover job on an empty root answers with a result line", async () => {
+    const root = mkdtempSync(join(SCRATCH, "root-"));
+    const r = await prime(["__device-push-worker"], JSON.stringify({ v: 1, job: "recover", root }));
+    expect(r.code).toBe(0);
+    const lines = r.out.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toEqual({ result: { job: "recover", recovered: [], pruned: [] } });
+  });
+
+  test("with no job it fails safely: exit 2, a reason on stderr, nothing on stdout", async () => {
+    const r = await prime(["__device-push-worker"]);
+    expect(r.code).toBe(2);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("device push worker:");
+  });
+
+  test("with a job that is not one it fails safely, and touches nothing", async () => {
+    const root = mkdtempSync(join(SCRATCH, "root-"));
+    const r = await prime(["__device-push-worker"], JSON.stringify({ v: 1, job: "apply", root }));
+    expect(r.code).toBe(2);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("not a device push job");
+  });
+
+  // `script` gives the child a terminal; its argument form is BSD's, so this runs on macOS only
+  test.skipIf(process.platform !== "darwin")("at a terminal it refuses at once instead of waiting for a job", async () => {
+    const proc = Bun.spawn(["script", "-q", "/dev/null", process.execPath, ENTRY, "__device-push-worker"], {
+      env: { ...process.env, HOME: SCRATCH, PRIME_CONFIG: join(SCRATCH, "config.yaml"), NO_COLOR: "1" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const timer = setTimeout(() => proc.kill(), 20_000);
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    clearTimeout(timer);
+    expect(out).toContain("is started by prime's device push and reads its job from stdin");
+    expect(code).toBe(2);
+  });
+
+  test("is not on any help page", () => {
+    for (const topic of [undefined, "devices", "serve", "spaces", "code-mcp"]) expect(plain(helpFor(topic, undefined) ?? "")).not.toContain("__device-push-worker");
   });
 });
