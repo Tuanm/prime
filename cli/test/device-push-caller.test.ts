@@ -959,8 +959,10 @@ describe("prime serve with a device", () => {
     expect(c.device.read("docs/a.txt")).toBe("A\n");
     expect(ok.result.content[0].text).toMatch(/pushed to /);
     // a source outside the roots is refused before anything is asked of the device
+    const elsewhere = realpathSync.native(mkdtempSync(join(tmpdir(), "dpush-else-")));
+    worlds.push({ cleanup: () => rmSync(elsewhere, { recursive: true, force: true }) } as CallerWorld);
     const before = c.caller.calls.length;
-    const refused = (await server.handle({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "anon-1__push", arguments: { src: "/etc", dest: "x" } } })) as any;
+    const refused = (await server.handle({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "anon-1__push", arguments: { src: elsewhere, dest: "x" } } })) as any;
     expect(refused.result.isError).toBe(true);
     expect(refused.result.content[0].text).toMatch(/outside push root/);
     expect(c.caller.calls.length).toBe(before);
