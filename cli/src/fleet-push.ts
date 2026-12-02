@@ -20,6 +20,7 @@ import { open } from "node:fs/promises";
 import { basename } from "node:path";
 
 import type { CallerKey } from "./caller-key.ts";
+import { deletedPercent, isMassDeletion } from "./fleet-mass-delete.ts";
 import { PushError, asPushError, describeHeld, describeRefusal, retryableGateway } from "./fleet-push-messages.ts";
 import { collect, protectedByRules, type Collected, type LocalEntry, type SkippedPath } from "./fleet-push-collect.ts";
 import {
@@ -520,6 +521,13 @@ export class PushRun {
     const sorted = this.sortOut(planned.plan, planned.answer, entries, collected, byRule);
     this.bytesTotal = sorted.send.reduce((n, e) => n + e.entry.size, 0);
     const summary = this.summaryOf(sorted, collected, planned.answer.dest.kind);
+    // A push that deletes most of the fleet's files is only sent with --force (the primary refuses it otherwise): said now, before anything is uploaded.
+    const held = planned.answer.held;
+    if (held !== undefined && req.force !== true && isMassDeletion(held, sorted.deletes.length)) {
+      const said = `this push would delete ${sorted.deletes.length} of the ${held} files the fleet holds (${deletedPercent(held, sorted.deletes.length)}%)`;
+      if (!req.dryRun) throw new PushError("limits", said, "If that is what is meant, send it with --force; otherwise check the source directory.");
+      summary.notes.push(`${said}: it needs --force, or the primary refuses it`);
+    }
     if (req.dryRun) {
       this.progress("done", "dry run");
       await this.letGo();

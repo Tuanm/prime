@@ -250,6 +250,44 @@ describe("a directory", () => {
   });
 });
 
+describe("a push that would delete most of the fleet's files", () => {
+  const site = (n: number): Record<string, string> => ({ "README.md": "hello\n", ...Object.fromEntries(Array.from({ length: n }, (_, i) => ["site/f" + String(i).padStart(3, "0") + ".txt", "x" + i + "\n"])) });
+
+  test("★ the dry run says up front that it needs --force, and without it the push stops before anything is uploaded", async () => {
+    const { w, c } = await setup({}, site(400));
+    const dir = c.src("keep", { "keep.txt": "keep\n" });
+    const dry = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true, dryRun: true });
+    expect(dry.status).toBe("dry-run");
+    expect(dry.files.deleted).toBe(400);
+    expect((dry.notes ?? []).join("\n")).toContain("would delete 400 of the 401 files the fleet holds");
+    expect((dry.notes ?? []).join("\n")).toContain("needs --force");
+    const before = chunkObjects(w).length;
+    const refused = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true }).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(PushError);
+    expect((refused as PushError).code).toBe("limits");
+    expect((refused as PushError).hint).toContain("--force");
+    expect(chunkObjects(w).length).toBe(before);
+    expect(w.gateway.head!.seq).toBe(1);
+  });
+
+  test("★ with --force it is published", async () => {
+    const { w, c } = await setup({}, site(400));
+    const dir = c.src("keep", { "keep.txt": "keep\n" });
+    const result = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true, force: true });
+    expect(result.status).toBe("published");
+    expect(result.files.deleted).toBe(400);
+    expect(existsSync(join(w.work, "site/f000.txt"))).toBe(false);
+  });
+
+  test("a deletion under the threshold needs no flag, and says nothing in the dry run", async () => {
+    const { c } = await setup({}, site(400));
+    const dir = c.src("most", Object.fromEntries(Array.from({ length: 300 }, (_, i) => ["f" + String(i).padStart(3, "0") + ".txt", "x" + i + "\n"])));
+    const dry = await pushToFleet(c.deps, { src: dir, dest: "site", delete: true, dryRun: true });
+    expect(dry.files.deleted).toBe(100);
+    expect((dry.notes ?? []).join("\n")).not.toContain("--force");
+  });
+});
+
 describe("--dry-run", () => {
   test("prints the plan and changes nothing: no snapshot, no file, no object", async () => {
     const { w, c } = await setup({}, { "README.md": "hello\n", "site/old.txt": "old\n" });

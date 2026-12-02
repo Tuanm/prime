@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { HostWriteAnomaly, PushConflict, listJournals, lookAt, matches, orderItems, purgePush, readJournal, rollbackItems, stageFile, stageLink, writeItems, writeJournal, type Journal, type JournalItem } from "../src/push/apply-fs";
+import { HostWriteAnomaly, PushConflict, listJournals, lookAt, matches, orderItems, ownDeletesOf, purgePush, readJournal, rollbackItems, stageFile, stageLink, writeItems, writeJournal, type Journal, type JournalItem } from "../src/push/apply-fs";
 import { sha256Hex, type ManifestEntry } from "../src/push/format";
 import { PathError } from "../src/push/paths";
 
@@ -210,3 +210,15 @@ describe("staging and writing a push", () => {
 });
 
 const readdirNames = (dir: string): string[] => readdirSync(dir);
+
+describe("what a written push deletes on purpose", () => {
+  const item = (over: Partial<JournalItem>): JournalItem => ({ rel: "x", kind: "x", newSha256: null, target: null, mode: null, backup: "b0", staged: null, old: null, stagedId: null, ...over });
+  const journal = (phase: Journal["phase"], items: JournalItem[]): Journal => ({ v: 1, pushId: "A".repeat(22), phase, exp: 0, root: "", publisher: "", builtOn: 1, docs: [], items, startedAt: 0 });
+
+  test("lists the deletions and the replaced directories of the journals that are written, and no others", () => {
+    const written = journal("written", [item({ rel: "a/gone.txt" }), item({ rel: "big", kind: "f", oldWasDir: true }), item({ rel: "kept.txt", kind: "f" })]);
+    const writing = journal("writing", [item({ rel: "b/gone.txt" })]);
+    expect(ownDeletesOf([written, writing])).toEqual(["a/gone.txt", "big/"]);
+    expect(ownDeletesOf([])).toEqual([]);
+  });
+});

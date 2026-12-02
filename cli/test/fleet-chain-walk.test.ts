@@ -266,6 +266,15 @@ describe("prime fleets sync --full", () => {
     expect(gateway.head).toBeNull();
   });
 
+  test("★ --allow-mass-delete is refused on a device that is not the primary, not ignored", async () => {
+    const { gateway } = await primary();
+    const other = space("q");
+    gateway.seed("q", loadOrCreateKeyPair(fleetKeyFile(other.configPath, "x", "q")).publicKey);
+    gateway.primary = "p";
+    await expect(syncFleetSpace(other.configPath, "x", "q", other.entry, false, false, false, true)).rejects.toThrow(/not the primary/);
+    expect(gateway.head).toBeNull();
+  });
+
   test("★ the command takes --full, and refuses it with --watch", async () => {
     const { gateway, configPath, work, entry } = await primary();
     writeFileSync(join(work, "f.txt"), "one\n");

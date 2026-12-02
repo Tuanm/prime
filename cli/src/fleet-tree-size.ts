@@ -140,10 +140,35 @@ export async function countFiles(gitDir: string, tree: string): Promise<number |
   }
 }
 
-/** The files (and nested repositories) that `base` (a commit) holds and `tree` does not, or null when it cannot be told. */
-export async function deletedFiles(gitDir: string, base: string, tree: string): Promise<string[] | null> {
+/**
+ * The files (and nested repositories) that `base` (a commit) holds and `tree` does not, or null when it cannot be told. A file whose content is in the
+ * new tree under another path is not lost, it moved: each deleted blob is matched with one added or changed blob of the same id (so a renamed tree
+ * loses nothing, and 300 deleted files of which one is added again lose 299).
+ */
+export async function lostFiles(gitDir: string, base: string, tree: string): Promise<string[] | null> {
   try {
-    return (await git(gitDir, ["diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=D", "-z", base + "^{tree}", tree])).toString("utf8").split("\u0000").filter((p) => p !== "");
+    const raw = (await git(gitDir, ["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", base + "^{tree}", tree])).toString("utf8").split("\u0000");
+    const deleted: Array<{ path: string; id: string }> = [];
+    const arrived = new Map<string, number>();
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      // ":<old mode> <new mode> <old id> <new id> <status>" and then the path.
+      const meta = raw[i]!;
+      if (!meta.startsWith(":")) {
+        i--;
+        continue;
+      }
+      const [, , oldId, newId, status] = meta.slice(1).split(" ");
+      const path = raw[i + 1]!;
+      if (status === "D") deleted.push({ path, id: oldId! });
+      else if (newId && !/^0+$/.test(newId)) arrived.set(newId, (arrived.get(newId) ?? 0) + 1);
+    }
+    const lost: string[] = [];
+    for (const d of deleted) {
+      const left = arrived.get(d.id) ?? 0;
+      if (left > 0) arrived.set(d.id, left - 1);
+      else lost.push(d.path);
+    }
+    return lost;
   } catch {
     return null;
   }

@@ -15,7 +15,8 @@ import { dirname, join } from "node:path";
 import { keyIdOf as callerKeyIdOf, type CallerEntry } from "./caller-key.ts";
 import { callersOfRoster } from "./fleet-callers.ts";
 import { keyIdOf, ledgerRefuses, LedgerFullError, carryPushes, pushEntryProblem, PUSH_LEDGER_GRACE_MS, PUSH_LEDGER_MAX, type PushEntry, type PushLedgerState } from "./fleet-crypto.ts";
-import { EmptyTreeRefusedError, MASS_DELETE_MIN, MassDeleteRefusedError, deletedPercent, isMassDeletion, type PushRef, type PublishResult } from "./fleet-agent.ts";
+import { MASS_DELETE_MIN, deletedPercent, isMassDeletion } from "./fleet-mass-delete.ts";
+import { EmptyTreeRefusedError, MassDeleteRefusedError, type PushRef, type PublishResult } from "./fleet-agent.ts";
 import { liveMembers, type VerifiedRoster } from "./fleet-roster.ts";
 import { PublishAmbiguousError, PublishFencedError, PublishPostponed, SnapshotTooBigError, type FleetHead } from "./fleet-transport.ts";
 import { sealAnswer, type AnswerBinding, type AnswerBody } from "./push/answer.ts";
@@ -27,6 +28,7 @@ import {
   joinDest,
   listJournals,
   lookAt,
+  ownDeletesOf,
   matches,
   orderItems,
   purgePush,
@@ -89,7 +91,7 @@ export interface PushEnv {
   /** The key that published snapshot `seq` (its manifest's senderPublicKey), found by walking back from the head; undefined when it cannot be told. */
   publisherOf(seq: number): Promise<string | undefined>;
   /** `publish()` with this member's recorded state, and the bookkeeping a round publish does (recorded position and ledger). */
-  publish(refs: PushRef[], options?: { allowMassDelete?: boolean }): Promise<PublishResult>;
+  publish(refs: PushRef[]): Promise<PublishResult>;
   gateway(): PushGateway;
   /** A strict look at git's ignore rules: a path it cannot decide is an error. Paths are relative to the work tree. */
   checkIgnored(paths: string[]): Promise<Map<string, boolean>>;
@@ -132,8 +134,6 @@ interface Session {
   phase: string;
   bytes: number;
   publishing: boolean;
-  /** The push deletes most of the fleet's files and was sent with `--force`: its publish says so (see `PublishOptions.allowMassDelete`). */
-  massDelete?: boolean;
   /** Why the apply ended, when it did not publish: a re-sent apply starts again. */
   last?: { status: string; code?: string; extra?: Record<string, unknown> };
   prefetch?: Promise<void>;
@@ -166,9 +166,14 @@ export interface PushBlock {
   pushId?: string;
 }
 
-/** What a refused mass deletion says to the caller of a push. */
+/** What the plan or the apply says of a push that is refused for its own deletions. */
 function massDeleteRefusal(deleted: number, held: number): string {
-  return "the push would delete " + deleted + " of the " + held + " files the fleet holds (" + deletedPercent(held, deleted) + "%): if that is what is meant, run it again with --force; otherwise check the source directory";
+  return "the push would delete " + deleted + " of the " + held + " files the fleet holds (" + deletedPercent(held, deleted) + "%): if that is what is meant, send it with --force; otherwise check the source directory";
+}
+
+/** What a push is told when the work dir lost files that are not the push's: no flag of the push helps. */
+function outsideRefusal(deleted: number, held: number): string {
+  return "the work dir on the primary lost " + deleted + " of the " + held + " files the fleet holds, outside this push: nothing was changed. Look at it with 'prime fleets status' on that member (a mount that is missing?)";
 }
 
 function x25519Secret(pem: string): Buffer {
@@ -441,6 +446,7 @@ export class PushEngine {
       dest: { kind: result.destKind },
       verdicts: result.verdicts,
       deletes: result.deletes,
+      ...(result.held !== undefined ? { held: result.held } : {}),
       kept: result.kept,
       ...(result.keptMore > 0 ? { keptMore: result.keptMore } : {}),
       projected: { wholeBytes: whole, limit: limits.chunkedLimit, ok: wholeFits(whole, limits.chunkedLimit) },
@@ -453,7 +459,7 @@ export class PushEngine {
   }
 
   /** Verdict per plan entry, the deletes, the destination, and the projected whole-tree size. */
-  private async verdicts(plan: Plan): Promise<{ verdicts: Array<[number, Verdict, string | null]>; deletes: Array<[string, string]>; kept: Array<[string, string]>; keptMore: number; destKind: "dir" | "file" | null; whole: number; limits: { lastWholeBytes: number; chunkedLimit: number } }> {
+  private async verdicts(plan: Plan): Promise<{ verdicts: Array<[number, Verdict, string | null]>; deletes: Array<[string, string]>; kept: Array<[string, string]>; keptMore: number; held?: number; destKind: "dir" | "file" | null; whole: number; limits: { lastWholeBytes: number; chunkedLimit: number } }> {
     const work = this.env.work;
     const rel = (p: string): string => joinDest(plan.dest, p);
     const nested = this.env.nestedRepos();
@@ -526,7 +532,9 @@ export class PushEngine {
     const d = lookAt(destAbs);
     const destKind = d.kind === "dir" ? "dir" : d.kind === "absent" ? null : "file";
     const limits = await this.env.limits();
-    return { verdicts: out, deletes, kept, keptMore, destKind, whole: projectedWholeBytes(limits.lastWholeBytes, newBytes), limits };
+    // How many files the fleet holds, said when the push deletes enough of them for the caller to need to know (see `isMassDeletion`).
+    const held = deletes.length > MASS_DELETE_MIN ? (await this.env.trackedUnder("")).length : undefined;
+    return { verdicts: out, deletes, kept, keptMore, ...(held !== undefined ? { held } : {}), destKind, whole: projectedWholeBytes(limits.lastWholeBytes, newBytes), limits };
   }
 
   // ---- ledger ----------------------------------------------------------------------------------------------------------
@@ -979,6 +987,8 @@ export class PushEngine {
       const typeConflicts: string[] = [];
       let backups = 0;
       let trackedAll: Set<string> | undefined;
+      // The tracked files a replaced directory takes with it: deletions of the push too.
+      let dirGone = 0;
       for (const { entry, name, id } of staged) {
         const rel = joinDest(manifest.dest, entry.path);
         const now = lookAt(join(work, ...rel.split("/")));
@@ -1001,6 +1011,7 @@ export class PushEngine {
             typeConflicts.push(entry.path);
             continue;
           }
+          dirGone += inside.length;
         }
         items.push({
           rel,
@@ -1059,17 +1070,15 @@ export class PushEngine {
           return failed(fail("refused", "limits", { reason: "the push would leave the work tree empty: the agent does not publish an empty tree over a fleet that holds files" }));
         }
       }
-      // A push that deletes most of the fleet's files (`--delete` of a big tree) is a deliberate deletion, but a wrong source directory looks the same:
-      // it goes through only when the caller said `--force`, and then its own publish is let through (what else is in the tree is still guarded).
-      const goneTracked = items.filter((i) => i.kind === "x").length;
-      if (goneTracked > MASS_DELETE_MIN) {
+      // A push that deletes most of the fleet's files (`--delete` of a big tree, or a directory replaced) is a deliberate deletion, but a wrong source
+      // directory looks the same: it goes through only when the caller said `--force`. Its own deletions are then in its journal, and the publish does not
+      // count them (what the work dir lost besides them is still guarded).
+      const goneTracked = items.filter((i) => i.kind === "x").length + dirGone;
+      if (goneTracked > MASS_DELETE_MIN && manifest.force !== true) {
         const held = (await this.env.trackedUnder("")).length;
         if (isMassDeletion(held, goneTracked)) {
-          if (manifest.force !== true) {
-            this.purgeStaging(s.pushId);
-            return failed(fail("refused", "limits", { reason: massDeleteRefusal(goneTracked, held) }));
-          }
-          s.massDelete = true;
+          this.purgeStaging(s.pushId);
+          return failed(fail("refused", "limits", { reason: massDeleteRefusal(goneTracked, held) }));
         }
       }
       const ref = refOf(manifest);
@@ -1162,6 +1171,11 @@ export class PushEngine {
 
   // ---- publishing and what comes of it ----------------------------------------------------------------------------------
 
+  /** What the pushes that are written and wait for a publish delete on purpose: their publish does not count it as a mass deletion of the work dir. */
+  writtenDeletes(): string[] {
+    return ownDeletesOf(listJournals(this.env.gitDir).journals);
+  }
+
   /** Refs of every journal waiting to be published: they ride on every publish of the space until one lands. */
   writtenRefs(): PushRef[] {
     return listJournals(this.env.gitDir).journals.filter((j) => j.phase === "written").map((j) => ({ id: j.pushId, exp: j.exp, root: j.root }));
@@ -1174,7 +1188,7 @@ export class PushEngine {
       const refs = this.writtenRefs();
       let result: PublishResult;
       try {
-        result = await this.env.publish(refs, s.massDelete === true ? { allowMassDelete: true } : undefined);
+        result = await this.env.publish(refs);
       } catch (err) {
         wait = await this.afterFailedPublish(s, journal, err, fail);
         return wait === undefined ? undefined : { journal, waitMs: wait };
@@ -1195,7 +1209,7 @@ export class PushEngine {
       return;
     }
     try {
-      const again = await this.env.publish(this.writtenRefs(), s.massDelete === true ? { allowMassDelete: true } : undefined);
+      const again = await this.env.publish(this.writtenRefs());
       await this.finalize(journal, again.seq, s);
     } catch (second) {
       if (second instanceof PublishFencedError) {
@@ -1231,9 +1245,9 @@ export class PushEngine {
       return;
     }
     if (err instanceof MassDeleteRefusedError) {
-      // The tree would lose most of the fleet's files for a reason that is not this push's own deletions (or the push was not forced): nothing is kept.
+      // The work dir lost most of the fleet's files besides what the push deletes: nothing of the push is kept.
       if (!(await this.undo(journal))) await fail("refused", "host-write-anomaly");
-      else await fail("refused", "limits", { reason: massDeleteRefusal(err.deleted, err.held) });
+      else await fail("refused", "limits", { reason: outsideRefusal(err.deleted, err.held) });
       return;
     }
     if (err instanceof LedgerFullError) {

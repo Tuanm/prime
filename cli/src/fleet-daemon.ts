@@ -2077,7 +2077,7 @@ export async function round(loop: SpaceLoop, options: FleetAgentOptions, report:
           }
         : {}),
         ...(giveUp !== undefined ? { giveUp } : {}),
-        ...(pushRefs.length > 0 ? { push: pushRefs } : {}),
+        ...(pushRefs.length > 0 ? { push: pushRefs, ownDeletes: loop.push?.engine.writtenDeletes() ?? [] } : {}),
       }),
     );
     // A publish that could not find out what it needs (a request that did not answer, twice) was not made, and what was

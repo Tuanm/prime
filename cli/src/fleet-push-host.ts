@@ -22,6 +22,7 @@ import { findNestedRepos, foldsCase, gitEnv, snapshot } from "./fleet-sync.ts";
 import { CHUNKED_BYTES_MAX, MEMBER_CAPS, PUSH_CAP, isDoubt, fetchHead, fetchIndex, fetchManifest, fetchRole, type FleetCredentials, type FleetHead } from "./fleet-transport.ts";
 import { readFleetState, recordPublished, updateFleetState, writeFleetState, type FleetMemberState } from "./fleets.ts";
 import { AGENT_BEAT_MS, Outbox, PushAdmission, currentUid, ensureHostDir, podmanUidMap, scanInbox, PUSH_IN } from "./push/agent-channel.ts";
+import { ownDeletesOf, listJournals } from "./push/apply-fs.ts";
 import { PushGateway } from "./push/gateway.ts";
 import { ENTRYPOINT_VERSION, podmanInfoJsonAsync, spaceStateDir, type RuntimeInfo } from "./spaces.ts";
 
@@ -138,9 +139,9 @@ export function makePushEnv(loop: PushLoop, version: string, overrides: Partial<
       head = undefined as unknown as FleetHead;
       return m.seq === seq && m.fleet === fleet ? m.senderPublicKey : undefined;
     },
-    async publish(refs: PushRef[], options?: { allowMassDelete?: boolean }) {
+    async publish(refs: PushRef[]) {
       const now = state();
-      const result = await publish(creds, fleet, paths, now.base ?? null, now.seq ?? 0, now.memberCount ?? 0, now.roster, withChain(now, { ...(refs.length > 0 ? { push: refs } : {}), ...(options?.allowMassDelete === true ? { allowMassDelete: true } : {}) }));
+      const result = await publish(creds, fleet, paths, now.base ?? null, now.seq ?? 0, now.memberCount ?? 0, now.roster, withChain(now, refs.length > 0 ? { push: refs, ownDeletes: ownDeletesOf(listJournals(paths.gitDir).journals) } : {}));
       await recordPublication(loop, now, result);
       return result;
     },

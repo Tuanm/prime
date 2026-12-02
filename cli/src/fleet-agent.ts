@@ -21,7 +21,8 @@ import { findSecrets, keptForMeta, keptFrom, keptWasCut, readAllow, removedSecre
 import { EMPTY_TREE, applyCommit, findNestedRepos, gitEnv, ingestPack, removedBetween, snapshot, withApplyLock, type NestedRepoCache } from "./fleet-sync";
 import { LEDGER_BROKEN_HOLD_MS, carryPushes, generateEpochKey, generateMemberKeyPair, keyIdOf, observeLedger, openPayload, openSnapshotMeta, pushEntriesFrom, pushLedgerFrom, sealManyForMembers, wrapIdOf, wrappedEntryFor, type ListedPushes, type MemberKeyPair, type MemberSignKey, type PushEntry, type PushLedgerState } from "./fleet-crypto";
 import { HEADROOM_WARN, tooBigMessage } from "./fleet-publish-notes";
-import { countFiles, deletedFiles, measureChange, measureTree, type DirSize } from "./fleet-tree-size";
+import { MASS_DELETE_MIN, MASS_DELETE_SHARE, deletedPercent, isMassDeletion } from "./fleet-mass-delete";
+import { countFiles, lostFiles, measureChange, measureTree, type DirSize } from "./fleet-tree-size";
 import { epochSettings, epochsToWrapTo, noteEpochTakenIn, tickEpoch } from "./fleet-epoch";
 import { FleetTrust, RosterRefusedError, TamperedSnapshotError, gatewayHasNoIncarnation, noteIncarnationAnswer, metaBindingOf, sealFieldsOf, verifySnapshot } from "./fleet-trust";
 import {
@@ -266,6 +267,11 @@ export interface PublishOptions {
    */
   allowMassDelete?: boolean;
   /**
+   * The paths the pushes that are written and wait for this publish delete on purpose (a trailing `/` names a directory they replace): a push that deletes
+   * most of the fleet's files was sent with `--force`, so its own deletions are not counted by the guard; what the work dir lost besides them is.
+   */
+  ownDeletes?: readonly string[];
+  /**
    * What this member knows of the fleet's push ledger (`FleetMemberState.pushLedger`): the entries the snapshot this one is built on
    * lists, which this one lists in its sealed metadata too until they expire. A member that has just caught up uses the head's own list.
    */
@@ -397,21 +403,9 @@ export class EmptyTreeRefusedError extends Error {
   }
 }
 
-/** A snapshot deletes more than this share of the files the fleet holds, and more than `MASS_DELETE_MIN` of them, or it is refused (see `PublishOptions.allowMassDelete`). */
-export const MASS_DELETE_SHARE = 0.5;
-export const MASS_DELETE_MIN = 200;
 /** How many of the files that would go are named in the refusal and in the record. */
 const MASS_DELETE_SAMPLE = 5;
-
-/** Whether deleting `deleted` of the `held` files is a mass deletion: more than half of them, and more than 200. */
-export function isMassDeletion(held: number, deleted: number): boolean {
-  return deleted > MASS_DELETE_MIN && held > 0 && deleted > held * MASS_DELETE_SHARE;
-}
-
-/** What the share is said as, for a message: `60%`. */
-export function deletedPercent(held: number, deleted: number): number {
-  return held > 0 ? Math.round((deleted / held) * 100) : 100;
-}
+export { MASS_DELETE_MIN, MASS_DELETE_SHARE, isMassDeletion, deletedPercent };
 
 /** The snapshot would delete most of the files the fleet holds: nothing is published (see `PublishOptions.allowMassDelete`). */
 export class MassDeleteRefusedError extends Error {
@@ -422,6 +416,8 @@ export class MassDeleteRefusedError extends Error {
     readonly deleted: number,
     /** The first few of the files that would go. */
     readonly sample: string[],
+    /** True when the files of a push that is written (its own deletions) were left out of the count: what is left is not the push's. */
+    readonly outsidePush = false,
   ) {
     super(message);
     this.name = "MassDeleteRefusedError";
@@ -818,17 +814,23 @@ export async function publish(
     tree ??= (await snapshot({ ...taken, treeOnly: true })).tree;
   }
   if (base !== null && options.allowMassDelete !== true && tree !== undefined && !(options.allowEmpty === true && tree === EMPTY_TREE)) {
-    // A file left out as a secret is not deleted on a replica (the snapshot says it is kept there), so it is not counted.
+    // A file left out as a secret is not deleted on a replica (the snapshot says it is kept there), so it is not counted; nor is what a push deletes on
+    // purpose (its own deletions were looked at when it was accepted), nor a file whose content is in the snapshot under another path (a rename).
     const leftOut = new Set(kept.map((k) => k.path));
-    const gone = (await deletedFiles(paths.gitDir, base, tree))?.filter((p) => !leftOut.has(p)) ?? null;
+    const own = options.ownDeletes ?? [];
+    const ownFiles = new Set(own.filter((o) => !o.endsWith("/")));
+    const ownDirs = own.filter((o) => o.endsWith("/"));
+    const gone = (await lostFiles(paths.gitDir, base, tree))?.filter((p) => !leftOut.has(p) && !ownFiles.has(p) && !ownDirs.some((d) => p.startsWith(d))) ?? null;
     if (gone !== null && gone.length > MASS_DELETE_MIN) {
       const held = await countFiles(paths.gitDir, base + "^{tree}");
       if (held !== null && isMassDeletion(held, gone.length)) {
+        const outside = own.length > 0;
         throw new MassDeleteRefusedError(
-          "the snapshot would delete " + gone.length + " of the " + held + " files the fleet holds (" + deletedPercent(held, gone.length) + "%, for example " + gone.slice(0, MASS_DELETE_SAMPLE).join(", ") + "): is the work dir the right one, and mounted? Nothing is published. To really delete them, run 'prime fleets sync " + fleet + " --space <space> --allow-mass-delete' on this member",
+          "the snapshot would delete " + gone.length + " of the " + held + " files the fleet holds (" + deletedPercent(held, gone.length) + "%, for example " + gone.slice(0, MASS_DELETE_SAMPLE).join(", ") + ")" + (outside ? ", besides what the push deletes" : "") + ": is the work dir the right one, and mounted? Nothing is published. To really delete them, run 'prime fleets sync " + fleet + " --space <space> --allow-mass-delete' on this member",
           held,
           gone.length,
           gone.slice(0, MASS_DELETE_SAMPLE),
+          outside,
         );
       }
     }

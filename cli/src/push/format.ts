@@ -511,6 +511,8 @@ export interface PlanAnswer {
   /** With a mirror (`delete`): the files under dest that the push leaves alone because the fleet does not track them (dest-relative), at most 1000; `keptMore` counts the rest. */
   kept?: Array<[path: string, reason: "kept-untracked"]>;
   keptMore?: number;
+  /** How many files the fleet holds: said when the push deletes more than `MASS_DELETE_MIN` of them, so the caller can tell a mass deletion from a clean-up. */
+  held?: number;
   projected: { wholeBytes: number; limit: number; ok: boolean };
   limits: { files: number; bytes: number; fileBytes: number };
 }
@@ -607,6 +609,7 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
     }
   }
   if (a.keptMore !== undefined && !isInt(a.keptMore)) return refusePlan("keptMore");
+  if (a.held !== undefined && !isInt(a.held)) return refusePlan("held");
   return {
     v: 1,
     pushId: a.pushId as string,
@@ -618,6 +621,7 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
     deletes,
     ...(kept !== undefined ? { kept } : {}),
     ...(typeof a.keptMore === "number" ? { keptMore: a.keptMore } : {}),
+    ...(typeof a.held === "number" ? { held: a.held } : {}),
     projected: { wholeBytes: projected!.wholeBytes as number, limit: projected!.limit as number, ok: projected!.ok as boolean },
     limits: { files: limits!.files as number, bytes: limits!.bytes as number, fileBytes: limits!.fileBytes as number },
   };

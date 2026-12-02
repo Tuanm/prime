@@ -73,6 +73,26 @@ describe("a round with a push that was written and not published", () => {
     expect(w.read("a.txt")).toBe("a\n");
   });
 
+  test("★ a forced push that deletes most of the fleet's files and was left written is published by the round: its journal is its allowance", async () => {
+    const w = new PushWorld({}, { files: Object.fromEntries(Array.from({ length: 500 }, (_, i) => ["d/f" + String(i).padStart(3, "0") + ".txt", "x" + i + "\n"])) });
+    worlds.push(w);
+    await w.firstSnapshot();
+    w.env.hooks = {
+      afterWrite: () => {
+        throw new Error("the agent was killed");
+      },
+    };
+    const deletes = Array.from({ length: 400 }, (_, i) => ({ path: "d/f" + String(i).padStart(3, "0") + ".txt", ifMatch: sha256Hex("x" + i + "\n") }));
+    await w.push([], { delete: true, force: true, deletes });
+    w.env.hooks = undefined;
+    expect(listJournals(w.gitDir).journals.map((j) => j.phase)).toEqual(["written"]);
+    const said: string[] = [];
+    await round(loopOf(w), { heartbeatMs: 5000, backstopMs: 0, settleMs: 0 }, (what) => void said.push(what));
+    expect(said.join("\n")).toContain("published 2");
+    expect(listJournals(w.gitDir).journals).toEqual([]);
+    expect(existsSync(join(w.work, "d/f000.txt"))).toBe(false);
+  });
+
   test("a space whose journal cannot be settled holds its round: nothing is snapshotted or published", async () => {
     const { w } = await writtenPush();
     w.env.headLedger = async () => {

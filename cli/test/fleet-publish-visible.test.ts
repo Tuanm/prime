@@ -2,7 +2,7 @@
 // a tree near the cap is said once, and the agent's record of it is what `prime fleets status` reads.
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -11,7 +11,7 @@ import { notePublishFailure, notePublished, noteNoLongerPrimary, noteKept, type 
 import { preserveLocalChange, snapshot } from "../src/fleet-sync";
 import { forgetIncarnationAnswers } from "../src/fleet-trust";
 import { CHUNKS_CAP, PublishFencedError, PublishPostponed, SnapshotTooBigError } from "../src/fleet-transport";
-import { FAILING_ROUNDS, blockedStatusLines, readPublishNotes, recordHeadroom, recordPublishFailure } from "../src/fleet-publish-notes";
+import { FAILING_ROUNDS, blockedStatusLines, causeKey, readPublishNotes, recordHeadroom, recordPublishFailure } from "../src/fleet-publish-notes";
 import { FakeGateway, credsFor, useFakeGateway } from "./fleet-fake-gateway";
 import { finish as finishReplicaWorld, space, world as replicaWorld } from "./helpers/fleet-replica-world";
 import { applyTestTimeout } from "./setup";
@@ -483,6 +483,7 @@ describe("a snapshot that deletes most of the fleet's files", () => {
     expect(err).toMatchObject({ held: 500, deleted: 300 });
     expect(err.sample).toHaveLength(5);
     expect(err.message).toContain("would delete 300 of the 500 files the fleet holds (60%");
+    expect(err.outsidePush).toBe(false);
     expect(err.message).toContain("prime fleets sync acme --space <space> --allow-mass-delete");
     expect(w.gateway.head!.seq).toBe(1);
     // The agent's round records it as a block, at once, and the status says what would go.
@@ -541,5 +542,110 @@ describe("a snapshot that deletes most of the fleet's files", () => {
     for (const d of ["d1", "d2", "d3", "d4"]) rmSync(join(w.work, d), { recursive: true });
     expect(await again(w, first).catch((e: unknown) => e)).toBeInstanceOf(EmptyTreeRefusedError);
     expect((await again(w, first, { allowEmpty: true })).seq).toBe(2);
+  });
+});
+
+describe("what counts as a deletion", () => {
+  const many = (count: number): Array<[string, number]> => Array.from({ length: count }, (_, i) => ["d" + (i % 5) + "/f" + String(i).padStart(4, "0") + ".txt", 20] as [string, number]);
+  const name = (i: number): string => "d" + (i % 5) + "/f" + String(i).padStart(4, "0") + ".txt";
+  const drop = (work: string, from: number, to: number): void => {
+    for (let i = from; i < to; i++) rmSync(join(work, name(i)));
+  };
+  const again = (w: World, first: Awaited<ReturnType<typeof publish>>, options: Parameters<typeof publish>[7] = {}) =>
+    publish(credsFor("primary-device"), "acme", w.primary, first.commit, first.seq, 1, first.roster, { sinceWhole: first.sinceWhole, ...options });
+
+  test("★ a renamed tree is not a deletion: 500 files moved to other paths are published", async () => {
+    const w = world(4000 * KB, many(500));
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    for (let d = 0; d < 5; d++) renameSync(join(w.work, "d" + d), join(w.work, "e" + d));
+    expect((await again(w, first)).seq).toBe(2);
+  });
+
+  test("★ a rename and a real mass loss together are refused, and only the loss is counted", async () => {
+    const w = world(4000 * KB, many(1000));
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    // 300 files move to another directory, and 600 others are gone.
+    drop(w.work, 400, 1000);
+    for (let i = 0; i < 300; i++) {
+      mkdirSync(join(w.work, "moved"), { recursive: true });
+      renameSync(join(w.work, name(i)), join(w.work, "moved", "f" + i + ".txt"));
+    }
+    const err = (await again(w, first).catch((e: unknown) => e)) as MassDeleteRefusedError;
+    expect(err).toBeInstanceOf(MassDeleteRefusedError);
+    expect(err).toMatchObject({ held: 1000, deleted: 600 });
+  });
+
+  test("a wrong directory with as many files as the right one is refused (the new files are not the old ones)", async () => {
+    const w = world(4000 * KB, many(400));
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    for (let d = 0; d < 5; d++) rmSync(join(w.work, "d" + d), { recursive: true });
+    for (let i = 0; i < 400; i++) {
+      mkdirSync(join(w.work, "other"), { recursive: true });
+      writeFileSync(join(w.work, "other", "g" + i + ".txt"), "different " + i + "\n");
+    }
+    expect(await again(w, first).catch((e: unknown) => e)).toBeInstanceOf(MassDeleteRefusedError);
+  });
+
+  test("the minimum and the half are edges: 200 of 300 and 201 of 402 are published, 201 of 401 is refused", async () => {
+    const a = world(4000 * KB, many(300));
+    const a1 = await publish(credsFor("primary-device"), "acme", a.primary, null, 0, 1);
+    drop(a.work, 0, 200);
+    expect((await again(a, a1)).seq).toBe(2);
+    const b = world(4000 * KB, many(402));
+    const b1 = await publish(credsFor("primary-device"), "acme", b.primary, null, 0, 1);
+    drop(b.work, 0, 201);
+    expect((await again(b, b1)).seq).toBe(2);
+    const c = world(4000 * KB, many(401));
+    const c1 = await publish(credsFor("primary-device"), "acme", c.primary, null, 0, 1);
+    drop(c.work, 0, 201);
+    const err = (await again(c, c1).catch((e: unknown) => e)) as MassDeleteRefusedError;
+    expect(err).toBeInstanceOf(MassDeleteRefusedError);
+    // "more than half" is never said as "50%".
+    expect(err.message).toContain("(51%");
+  });
+
+  test("files left out as secrets are not counted (a replica keeps them)", async () => {
+    const w = world(4000 * KB, many(100));
+    for (let i = 0; i < 300; i++) writeFileSync(join(w.work, "d0", "key" + i + ".txt"), "aws_key_id = AK" + "IA" + "ABCDEFGHIJKLMNOP\n// " + i + "\n");
+    process.env.PRIME_FLEET_SECRET_GATE = "off";
+    let first;
+    try {
+      first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    } finally {
+      delete process.env.PRIME_FLEET_SECRET_GATE;
+    }
+    // The gate drops the 300 secrets from the next snapshot: 300 of 400 files would go, but they stay on every replica.
+    writeFileSync(join(w.work, "d1", "new.txt"), "new\n");
+    const second = await again(w, first);
+    expect(second.seq).toBe(2);
+    expect(second.kept).toHaveLength(300);
+  });
+
+  test("a push's own deletions are not counted, a loss besides them is", async () => {
+    const w = world(4000 * KB, many(500));
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    drop(w.work, 0, 300);
+    const own = Array.from({ length: 300 }, (_, i) => name(i));
+    expect((await again(w, first, { ownDeletes: own })).seq).toBe(2);
+    const w2 = world(4000 * KB, many(500));
+    const f2 = await publish(credsFor("primary-device"), "acme", w2.primary, null, 0, 1);
+    drop(w2.work, 0, 301);
+    const err = (await again(w2, f2, { ownDeletes: Array.from({ length: 50 }, (_, i) => name(i)) }).catch((e: unknown) => e)) as MassDeleteRefusedError;
+    expect(err).toBeInstanceOf(MassDeleteRefusedError);
+    expect(err).toMatchObject({ deleted: 251, outsidePush: true });
+    expect(err.message).toContain("besides what the push deletes");
+    // A directory a push replaces is its own (a trailing slash).
+    const w3 = world(4000 * KB, many(500));
+    const f3 = await publish(credsFor("primary-device"), "acme", w3.primary, null, 0, 1);
+    for (let d = 0; d < 3; d++) rmSync(join(w3.work, "d" + d), { recursive: true });
+    expect((await again(w3, f3, { ownDeletes: ["d0/", "d1/", "d2/"] })).seq).toBe(2);
+  });
+
+  test("a mass-delete record is one cause however the sample changes, and has its own headline without the counts", () => {
+    expect(causeKey("mass-delete", "the snapshot would delete 300 of 500 (for example a.txt)")).toBe(causeKey("mass-delete", "the snapshot would delete 450 of 500 (for example b.txt)"));
+    const w = world(4000 * KB, []);
+    recordPublishFailure(w.primary.keyFile, { reason: "mass-delete", message: "the snapshot would delete most" });
+    const blocked = readPublishNotes(w.primary.keyFile).blocked!;
+    expect(blockedStatusLines(blocked, Date.now())[0]).toContain("the snapshot would delete most of the fleet's files");
   });
 });

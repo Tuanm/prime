@@ -1113,7 +1113,7 @@ describe("a push that deletes most of the fleet's files", () => {
     const w = await world(files());
     const { done } = await w.push([], { delete: true, deletes: deletes(0, 400) });
     expect(done).toMatchObject({ status: "refused", code: "limits" });
-    expect(String((done as { reason?: string; body?: { reason?: string } }).reason ?? JSON.stringify(done))).toContain("--force");
+    expect(JSON.stringify(done)).toContain("--force");
     expect(w.read("d/f000.txt")).toBe("x0\n");
     expect(phases(w)).toEqual([]);
     expect(w.gateway.head?.seq).toBe(1);
@@ -1126,6 +1126,59 @@ describe("a push that deletes most of the fleet's files", () => {
     const forced = await w.push([], { delete: true, force: true, deletes: deletes(100, 400) });
     expect(forced.done?.status).toBe("published");
     expect(existsSync(join(w.work, "d/f100.txt"))).toBe(false);
+  });
+
+  const nameOf = (i: number): string => "d/f" + String(i).padStart(3, "0") + ".txt";
+
+  test("★ a forced push of its own mass deletion is published, whatever else is in the tree is under the threshold", async () => {
+    const w = await world(files());
+    // 150 files besides vanish from the work dir: under the threshold by themselves.
+    for (let i = 350; i < 500; i++) rmSync(join(w.work, nameOf(i)));
+    const forced = await w.push([], { delete: true, force: true, deletes: deletes(0, 300) });
+    expect(forced.done?.status).toBe("published");
+  });
+
+  test("★ a push that deletes little, with most of the work dir gone besides, is refused for what was lost outside it, and never told to use --force", async () => {
+    const w = await world(files());
+    for (let i = 200; i < 500; i++) rmSync(join(w.work, nameOf(i)));
+    for (const force of [false, true]) {
+      const { done } = await w.push([], { delete: true, force, deletes: deletes(0, 100) });
+      expect(done).toMatchObject({ status: "refused", code: "limits" });
+      const said = JSON.stringify(done);
+      expect(said).toContain("outside this push");
+      expect(said).not.toContain("--force");
+      expect(w.gateway.head?.seq).toBe(1);
+      // The files of the push are put back.
+      expect(w.read(nameOf(0))).toBe("x0\n");
+      expect(phases(w)).toEqual([]);
+    }
+  });
+
+  test("★ a forced push whose publish is postponed keeps its allowance: the round that publishes it is not blocked, and a restart changes nothing", async () => {
+    const w = await world(files());
+    const real = w.env.publish.bind(w.env);
+    let tries = 0;
+    w.env.publish = async (refs) => {
+      if (tries++ === 0) throw new PublishPostponed("the head could not be read");
+      return real(refs);
+    };
+    const { done } = await w.push([], { delete: true, force: true, deletes: deletes(0, 400) });
+    expect(done).toMatchObject({ status: "running", code: "postponed" });
+    expect(phases(w)).toEqual(["written"]);
+    // What a round publishes: the journal says what the push deletes, so the guard does not count it (the daemon passes this list).
+    expect(w.engine.writtenDeletes()).toHaveLength(400);
+    w.env.publish = real;
+    const result = await w.env.publish(w.engine.writtenRefs());
+    expect(result.seq).toBe(2);
+    // Without the allowance the same tree is refused: the journal is what carries it.
+    expect(existsSync(join(w.work, nameOf(0)))).toBe(false);
+  });
+
+  test("★ a forced push that replaces a big directory with a file is published: the files under it are the push's own deletions", async () => {
+    const w = await world({ "README.md": "hello\n", ...Object.fromEntries(Array.from({ length: 300 }, (_, i) => ["big/f" + String(i).padStart(3, "0") + ".txt", "y" + i + "\n"])) });
+    const forced = await w.push([{ path: "big", content: "now a file\n", ifMatch: null }], { force: true });
+    expect(forced.done?.status).toBe("published");
+    expect(w.read("big")).toBe("now a file\n");
   });
 
   test("a publish that the agent refuses as a mass deletion puts the files back and refuses the push", async () => {

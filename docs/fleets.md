@@ -1598,17 +1598,22 @@ log) is refused too, as it always was ("the snapshot produced an empty tree; not
 
 A snapshot that deletes **more than half of the files the fleet holds, and more than 200 of them**, is far more often a bad mount, a wrong directory or a stray
 `rm -rf` than a clean-up, and publishing it would delete them on every replica. **The primary refuses it** the way it refuses an empty tree: the publish fails
-with `the snapshot would delete N of the M files the fleet holds (P%, for example a, b, c...)`, which is recorded at once as a blocked publish (reason
+with `the snapshot would delete N of the M files the fleet holds (P%, for example a, b, c)`, which is recorded at once as a blocked publish (reason
 `mass-delete`; the record has `deleted`, `held` and a `sample`), shown by `prime fleets status` as `PUBLISH BLOCKED ...: N of M files would be deleted (P%)`,
-and the primary keeps the lease. A smaller deletion (under half, or 200 files or fewer) is published as usual. To publish it on purpose, on the primary:
+and the primary keeps the lease. A smaller deletion (half or less, or 200 files or fewer) is published as usual. A file counts as deleted only when its content
+is gone: a tree that is moved to other paths loses nothing, and files left out as secrets (a replica keeps them) are not counted. To publish it on purpose, on the primary:
 
 ```bash
 prime fleets sync <fleet> --space <space> --allow-mass-delete   # once; not with --watch
 ```
 
-The agent never passes the flag, so the next such deletion is refused again. An empty tree that `--allow-empty` publishes needs no second flag. A push with
-`--delete` that removes more than that many files is refused `limits` before anything is written, unless it is sent with `--force`; what else the tree
-lost outside the push is still refused.
+The agent never passes the flag, so the next such deletion is refused again. An empty tree that `--allow-empty` publishes needs no second flag.
+
+A push with `--delete` (or one that replaces a directory) that removes more than that is a deletion the caller asked for, and a wrong source directory looks the same:
+the plan says so (`--dry-run` prints "it needs --force"), and the push stops before anything is uploaded unless it is sent with `--force`. The deletions of such a push
+are kept in its journal and are not counted by the guard, whether it is published at once, by a later round, or after a restart; **what the work dir lost besides them
+is**: the push is then refused with "the work dir on the primary lost N of the M files ... outside this push" (look at the member with `prime fleets status`; `--force`
+does not help), or, for a round, recorded as a blocked publish.
 
 ### When a publish does not go through
 

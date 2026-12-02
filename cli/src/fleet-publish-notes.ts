@@ -9,6 +9,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 import { withDirLockSync } from "./dir-lock.ts";
+import { deletedPercent } from "./fleet-mass-delete.ts";
 import { describeDirs, formatBytes, type DirSize } from "./fleet-tree-size.ts";
 
 /**
@@ -167,6 +168,8 @@ function writeNotes(keyFile: string, notes: PublishNotes): void {
 
 /** The cause of a failure without the numbers in it (a tree that grows by a megabyte is the same cause). */
 export function causeKey(reason: BlockReason, message: string): string {
+  // The files named in a mass deletion change as it grows: that is not another cause.
+  if (reason === "mass-delete") return reason;
   // Numbers and ids (a hash, an object id, a fork id) are not the cause: a message that carries one is the same cause every round.
   return reason + ":" + message.replace(/\b[0-9a-f]{7,}\b/gi, "#").replace(/\d+(\.\d+)?/g, "#").slice(0, 300);
 }
@@ -258,7 +261,7 @@ function sizeWords(b: Pick<PublishBlocked, "bytes" | "cap" | "whole">): string |
 /** What a mass deletion is said as: `412 of 600 files would be deleted (69%)`. */
 function deleteWords(b: Pick<PublishBlocked, "deleted" | "held">): string | undefined {
   if (b.deleted === undefined || b.held === undefined) return undefined;
-  return b.deleted + " of " + b.held + " files would be deleted (" + (b.held > 0 ? Math.round((b.deleted / b.held) * 100) : 100) + "%)";
+  return b.deleted + " of " + b.held + " files would be deleted (" + deletedPercent(b.held, b.deleted) + "%)";
 }
 
 /** What a failure says without the directories and the way out that a too-big refusal appends (the notes say those themselves). */
@@ -278,7 +281,7 @@ export function blockedLog(b: PublishBlocked, now: number): string[] {
 
 /** The lines `prime fleets status` shows for a blocked publish. */
 export function blockedStatusLines(b: PublishBlocked, now: number): string[] {
-  const head = "PUBLISH BLOCKED since " + new Date(b.since).toISOString() + " (" + ago(now - b.since) + ")" + (sizeWords(b) ? ": " + sizeWords(b) : deleteWords(b) ? ": " + deleteWords(b) : ": " + (b.reason === "failing" ? "the publish fails every round" : b.reason === "empty" ? "the work dir is empty and the fleet holds files" : "the snapshot is too big"));
+  const head = "PUBLISH BLOCKED since " + new Date(b.since).toISOString() + " (" + ago(now - b.since) + ")" + (sizeWords(b) ? ": " + sizeWords(b) : deleteWords(b) ? ": " + deleteWords(b) : ": " + (b.reason === "failing" ? "the publish fails every round" : b.reason === "empty" ? "the work dir is empty and the fleet holds files" : b.reason === "mass-delete" ? "the snapshot would delete most of the fleet's files" : "the snapshot is too big"));
   const lines = [head];
   lines.push("  this primary holds unpublished changes since " + new Date(b.since).toISOString() + ": the fleet and its other members do not have them. It keeps the lease (letting go would hand the fleet to a member without them)");
   if (b.top && b.top.length > 0) {
