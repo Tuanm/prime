@@ -19,7 +19,7 @@ import { CliError, UsageError } from "./errors.ts";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { bold, cyan, dim, green, printJson, red, table, yellow } from "./output.ts";
 import { formatBytes } from "./files.ts";
 import { prompts } from "./prompt.ts";
@@ -85,9 +85,32 @@ async function execStream(bin: string, args: string[]): Promise<number> {
   return await proc.exited;
 }
 
+/**
+ * Where the runtimes are installed by their own installers. A non-login shell (ssh host 'prime update') has a PATH of /usr/bin:/bin:..., without them.
+ * Docker Desktop on macOS puts docker in /usr/local/bin (a link) and in its app bundle; Homebrew puts podman in /opt/homebrew/bin (Apple silicon) or /usr/local/bin.
+ */
+export const STANDARD_BIN_DIRS: readonly string[] = ["/usr/local/bin", "/opt/homebrew/bin", "/Applications/Docker.app/Contents/Resources/bin"];
+
 function which(cmd: string): string | undefined {
   // The path as it is now: Bun looks at the one the process started with unless it is told.
   return Bun.which(cmd, { PATH: process.env.PATH ?? "" }) ?? undefined;
+}
+
+/**
+ * A runtime's program: on the PATH, or else in one of the standard install dirs. A program found there has its dir added to the end of this process's PATH,
+ * because the runtimes are run by their bare name (and so are the programs they start, docker's credential helpers included).
+ */
+export function whichRuntime(cmd: string, dirs: readonly string[] = STANDARD_BIN_DIRS): string | undefined {
+  const found = which(cmd);
+  if (found !== undefined || process.platform === "win32") return found;
+  for (const dir of dirs) {
+    const path = Bun.which(cmd, { PATH: dir });
+    if (path === null) continue;
+    const current = process.env.PATH ?? "";
+    if (!current.split(delimiter).includes(dir)) process.env.PATH = current === "" ? dir : current + delimiter + dir;
+    return path;
+  }
+  return undefined;
 }
 
 function podmanExec(args: string[], timeoutMs = 60_000, env?: Record<string, string | undefined>) {
@@ -266,7 +289,7 @@ export function isPodmanCgroupFailure(text: string): boolean {
 
 /** crun is the only runtime that accepts NoCgroups; runc rejects it. */
 function hasCrun(): boolean {
-  return which("crun") !== undefined;
+  return whichRuntime("crun") !== undefined;
 }
 
 function isWsl2(): boolean {
@@ -287,7 +310,7 @@ function podmanFailureHint(): string | undefined {
 }
 
 function runtimeBin(kind: RuntimeKind): string | undefined {
-  return which(kind === "apple" ? "container" : kind);
+  return whichRuntime(kind === "apple" ? "container" : kind);
 }
 
 /** Pick a runtime: Apple container on macOS, rootless podman on Linux (docker as
@@ -2341,7 +2364,7 @@ export async function spacesLogs(ctx: Ctx): Promise<void> {
 export async function spacesDoctor(ctx: Ctx): Promise<void> {
   const wsl = isWsl2();
   const platform = process.platform === "darwin" ? "macOS" : wsl ? "Linux (WSL2)" : process.platform;
-  const podman = which("podman");
+  const podman = whichRuntime("podman");
   let rootless: boolean | undefined;
   let cgroupManager: string | undefined;
   let ociRuntime: string | undefined;
@@ -2362,9 +2385,9 @@ export async function spacesDoctor(ctx: Ctx): Promise<void> {
   }
   const bus = systemdBus() ?? null;
   const linger = exec("loginctl", ["show-user", process.env.USER ?? "", "-p", "Linger", "--value"], 10_000).out.trim() || null;
-  const crun = which("crun") ?? null;
-  const apple = which("container") ?? null;
-  const docker = which("docker") ?? null;
+  const crun = whichRuntime("crun") ?? null;
+  const apple = whichRuntime("container") ?? null;
+  const docker = whichRuntime("docker") ?? null;
   const spaces = Object.keys(ctx.config.spaces)
     .sort()
     .map((name) => {
