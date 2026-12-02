@@ -17,7 +17,9 @@ import { CALLER_REFUSED_CODE, CallSigner, callerRefusedHint } from "./caller-key
 import { GatewayClient } from "./client.ts";
 import { type Ctx, fleetTargetFor, overridesFrom, targetFor } from "./context.ts";
 import { McpError, UsageError } from "./errors.ts";
-import { PUSH_TOOL, PUSH_TOOL_NAME, PushTool } from "./fleet-push-tool.ts";
+import { DEVICE_PUSH_TOOL_DEF, DEVICE_RUNNER, PUSH_TOOL, PUSH_TOOL_NAME, PushTool, type DevicePushTool } from "./fleet-push-tool.ts";
+import { devicePushDisabled, openDevicePushDeps } from "./device-push-cli.ts";
+import type { DevicePushDeps, DevicePushResult } from "./device-push.ts";
 import { openPushDeps } from "./fleet-push-cli.ts";
 import { pushRoots } from "./fleet-push-roots.ts";
 import { pool } from "./pool.ts";
@@ -141,6 +143,8 @@ export interface ServeOptions {
   signer?: CallSigner;
   /** The `push` tool of the fleets among the devices: the fleet a device id is, and what answers its calls. */
   push?: { fleetOf: (deviceId: string) => string | undefined; tool: PushTool };
+  /** The `push` tool of devices named on the command line, with an explicit `--push-root`: the devices it is listed for, and what answers its calls. */
+  devicePush?: { devices: ReadonlySet<string>; tool: DevicePushTool };
 }
 
 /** The transport-independent MCP server: tool aggregation and routing. */
@@ -235,6 +239,22 @@ export class AggregateServer {
         all.push({ deviceId, tool: PUSH_TOOL, local: true });
       }
     }
+    const devicePush = this.opts.devicePush;
+    if (devicePush) {
+      for (const deviceId of ids) {
+        if (!devicePush.devices.has(deviceId) || this.state.get(deviceId) !== "online") continue;
+        // A tool of the device's own that is called `push` loses to this one: the name is the one a client learns.
+        const at = all.findIndex((d) => d.deviceId === deviceId && d.tool.name === PUSH_TOOL_NAME && !d.local);
+        if (at >= 0) {
+          all.splice(at, 1);
+          if (!this.droppedRemotePush.has(deviceId)) {
+            this.droppedRemotePush.add(deviceId);
+            this.opts.note(`prime serve: ${deviceId} has a tool called push: the local push tool is listed instead`);
+          }
+        }
+        all.push({ deviceId, tool: DEVICE_PUSH_TOOL_DEF, local: true });
+      }
+    }
     const tools = namespaceTools(all);
     const before = this.snapshot?.tools.map((t) => t.name).join("\n");
     this.snapshot = { at: Date.now(), tools };
@@ -284,10 +304,12 @@ export class AggregateServer {
         if (!target) return rpcError(id, -32602, `Unknown tool: ${name}`);
         if (target.local) {
           const fleet = this.opts.push?.fleetOf(target.deviceId);
-          if (!fleet || !this.opts.push) return rpcError(id, -32602, `Unknown tool: ${name}`);
+          const device = this.opts.devicePush?.devices.has(target.deviceId) === true;
+          if ((!fleet || !this.opts.push) && !device) return rpcError(id, -32602, `Unknown tool: ${name}`);
           const meta = params._meta && typeof params._meta === "object" ? (params._meta as Record<string, unknown>) : undefined;
           const token = typeof meta?.progressToken === "string" || typeof meta?.progressToken === "number" ? (meta.progressToken as string | number) : undefined;
-          return rpcResult(id, await this.opts.push.tool.call(fleet, params.arguments, token));
+          if (fleet && this.opts.push) return rpcResult(id, await this.opts.push.tool.call(fleet, params.arguments, token));
+          return rpcResult(id, await this.opts.devicePush!.tool.call(target.deviceId, params.arguments, token));
         }
         try {
           const result = await this.client(target.deviceId).callTool(target.toolName, params.arguments ?? {});
@@ -427,6 +449,49 @@ export function makePushOpen(
   };
 }
 
+/**
+ * What the push tool opens for a device: the target resolved at the start (a device named on the command line), and the tool has no `--allow-secret`,
+ * whatever the command line or a resume file once said.
+ */
+export function makeDevicePushOpen(
+  ctx: Ctx,
+  targets: ReadonlyMap<string, Target>,
+  open: typeof openDevicePushDeps = openDevicePushDeps,
+): (device: string, io: Parameters<typeof openDevicePushDeps>[2]) => Promise<DevicePushDeps> {
+  return (device, io) => open(ctx, device, { ...io, allowSecret: false }, targets.get(device));
+}
+
+/**
+ * The devices that get a `<device>__push` tool: only devices named on the command line, and only when `--push-root` is given explicitly (the tool reads local
+ * files, so it is never derived from the directory `prime serve` started in), and never a fleet, a device reached by a local URL, or when
+ * `PRIME_DEVICE_PUSH=off`. Whether a device is online is judged when the tools are listed.
+ */
+export function devicePushSetup(
+  ctx: Ctx,
+  o: { cwd: string; http: boolean; named: readonly string[]; targets: ReadonlyMap<string, Target>; note: (t: string) => void },
+): { roots: string[]; devices: Set<string> } | undefined {
+  const flags = strList(ctx.parsed, "push-root");
+  if (o.named.length === 0 || flags.length === 0) return undefined;
+  if (devicePushDisabled()) {
+    o.note("prime serve: push to a device is off (PRIME_DEVICE_PUSH=off)");
+    return undefined;
+  }
+  const devices = new Set<string>();
+  for (const name of o.named) {
+    if (isFleetRef(name)) continue;
+    const t = o.targets.get(name);
+    if (!t || t.fleet || t.fleetBuddy || t.localUrl) continue;
+    devices.add(name);
+  }
+  if (devices.size === 0) return undefined;
+  const roots = pushRoots({ cwd: o.cwd, flags, http: o.http });
+  if (roots.off !== undefined) {
+    o.note(roots.off);
+    return undefined;
+  }
+  return { roots: roots.roots, devices };
+}
+
 /** The roots a push reads from, or nothing (with the reason on stderr once) when this server offers no push tool. */
 function pushSetup(ctx: Ctx, o: { cwd: string; http: boolean; note: (t: string) => void; fleetOf: (id: string) => string | undefined; deviceIds: string[] }): { roots: string[] } | undefined {
   if (!o.deviceIds.some((id) => o.fleetOf(id) !== undefined)) return undefined;
@@ -500,6 +565,7 @@ export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
   const signer = new CallSigner({ warn: note });
   const fleetOf = fleetOfTargets(targets);
   const push = pushSetup(ctx, { cwd: process.cwd(), http: !stdio, note, fleetOf, deviceIds });
+  const devicePush = devicePushSetup(ctx, { cwd: process.cwd(), http: !stdio, named: positionals, targets, note });
   const server: AggregateServer = new AggregateServer({
     deviceIds,
     clientFor: (id) => new GatewayClient(targets.get(id)!, { signer }),
@@ -517,6 +583,23 @@ export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
               note,
               progress: (token, p) => server.notify?.({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: token, ...p } }),
             }),
+          },
+        }
+      : {}),
+    ...(devicePush
+      ? {
+          devicePush: {
+            devices: devicePush.devices,
+            tool: new PushTool<DevicePushDeps, DevicePushResult>(
+              {
+                roots: devicePush.roots,
+                cwd: process.cwd(),
+                open: makeDevicePushOpen(ctx, targets),
+                note,
+                progress: (token, p) => server.notify?.({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: token, ...p } }),
+              },
+              DEVICE_RUNNER,
+            ),
           },
         }
       : {}),

@@ -5,8 +5,10 @@
 // goes on in the background and `push {resume: <id>}` waits for it again (or, after `prime serve` itself was restarted, carries on from the resume
 // file). While the call waits, a client that sent a progress token is told how far it is.
 
+import { pushToDevice, type DevicePushDeps, type DevicePushResult } from "./device-push.ts";
+import { renderDeviceResult } from "./device-push-cli.ts";
 import { PushError } from "./fleet-push-messages.ts";
-import { pushToFleet, type PushDeps, type PushProgress, type PushResult } from "./fleet-push.ts";
+import { pushToFleet, type PushDeps, type PushProgress, type PushRequest, type PushResult } from "./fleet-push.ts";
 import { renderResult } from "./fleet-push-cli.ts";
 import { resolveToolSource } from "./fleet-push-roots.ts";
 
@@ -36,26 +38,49 @@ export const PUSH_TOOL: Record<string, unknown> & { name: string } = {
   },
 };
 
+/**
+ * The `push` tool of `prime serve` for a device, `<device>__push`: the same schema as the fleet's, and a description that says where it writes. Listed only for a
+ * device named on the command line with an explicit `--push-root` (serve.ts).
+ */
+export const DEVICE_PUSH_TOOL_DEF: Record<string, unknown> & { name: string } = {
+  ...PUSH_TOOL,
+  description:
+    "Copy a file or directory FROM THE MACHINE RUNNING `prime serve` (only under its --push-root) into this device's push root (an exposed space's /root/work). `delete` removes files under dest that are not in src, which cannot be undone (more than 200 and more than half needs `force`). Reads local files of that machine, not the client's. Ignored, nested-repo and secret-looking files are skipped and listed. Returns counts and the push id.",
+};
+
+/** What runs a push and says its result: the fleet's, or a device's. A tool is made for one of them. */
+export interface PushRunner<D, R extends { pushId: string }> {
+  run(deps: D, req: PushRequest): Promise<R>;
+  render(label: string, result: R): string;
+}
+
+export const FLEET_RUNNER: PushRunner<PushDeps, PushResult> = { run: pushToFleet, render: renderResult };
+
+/** `DevicePushTool` is `PushTool` with this runner. */
+export const DEVICE_RUNNER: PushRunner<DevicePushDeps, DevicePushResult> = { run: pushToDevice, render: (_label, r) => renderDeviceResult(r) };
+
+export type DevicePushTool = PushTool<DevicePushDeps, DevicePushResult>;
+
 export interface ToolResult {
   content: Array<{ type: "text"; text: string }>;
   structuredContent?: Record<string, unknown>;
   isError?: boolean;
 }
 
-export interface PushToolOptions {
+export interface PushToolOptions<D = PushDeps> {
   roots: readonly string[];
   cwd: string;
   home?: string;
   /** What a push needs for this fleet, for this call (its source rules and its progress). */
-  open: (fleet: string, io: { resolveSrc: (src: string) => string; onProgress: (p: PushProgress) => void; note: (t: string) => void }) => Promise<PushDeps>;
+  open: (fleet: string, io: { resolveSrc: (src: string) => string; onProgress: (p: PushProgress) => void; note: (t: string) => void }) => Promise<D>;
   note: (text: string) => void;
   /** Sends a progress notification to the client that asked (stdio). */
   progress?: (token: string | number, p: { progress: number; total: number; message: string }) => void;
 }
 
-interface Run {
+interface Run<R> {
   fleet: string;
-  settled: Promise<{ result?: PushResult; error?: unknown }>;
+  settled: Promise<{ result?: R; error?: unknown }>;
   pushId: string;
   last: PushProgress | undefined;
   done: boolean;
@@ -63,9 +88,16 @@ interface Run {
 
 const ID_RE = /^[A-Za-z0-9_-]{22}$/;
 
-export class PushTool {
-  private readonly runs = new Map<string, Run>();
-  constructor(private readonly opts: PushToolOptions) {}
+export class PushTool<D = PushDeps, R extends { pushId: string } = PushResult> {
+  private readonly runs = new Map<string, Run<R>>();
+  private readonly runner: PushRunner<D, R>;
+  constructor(
+    private readonly opts: PushToolOptions<D>,
+    runner?: PushRunner<D, R>,
+  ) {
+    // (no runner: the fleet's; the casts hold because `D` and `R` are then the fleet's own types)
+    this.runner = runner ?? (FLEET_RUNNER as unknown as PushRunner<D, R>);
+  }
 
   async call(fleet: string, args: unknown, progressToken?: string | number): Promise<ToolResult> {
     try {
@@ -77,7 +109,7 @@ export class PushTool {
 
   private async run(fleet: string, raw: unknown, token: string | number | undefined): Promise<ToolResult> {
     const a = validate(raw);
-    let run: Run | undefined;
+    let run: Run<R> | undefined;
     if (a.resume !== undefined) {
       run = this.runs.get(a.resume);
       if (run && run.fleet !== fleet) run = undefined;
@@ -86,8 +118,8 @@ export class PushTool {
     return this.wait(run, a.waitS, token);
   }
 
-  private async start(fleet: string, a: Args): Promise<Run> {
-    const run: Run = { fleet, settled: undefined as never, pushId: a.resume ?? "", last: undefined, done: false };
+  private async start(fleet: string, a: Args): Promise<Run<R>> {
+    const run: Run<R> = { fleet, settled: undefined as never, pushId: a.resume ?? "", last: undefined, done: false };
     const roots = this.opts.roots;
     const deps = await this.opts.open(fleet, {
       resolveSrc: (src) => resolveToolSource(src, roots, this.opts.cwd, this.opts.home),
@@ -101,7 +133,7 @@ export class PushTool {
       },
       note: this.opts.note,
     });
-    run.settled = pushToFleet(deps, {
+    run.settled = this.runner.run(deps, {
       src: a.src ?? "",
       dest: a.dest ?? "",
       ...(a.delete ? { delete: true } : {}),
@@ -119,7 +151,7 @@ export class PushTool {
     return run;
   }
 
-  private async wait(run: Run, waitS: number, token: string | number | undefined): Promise<ToolResult> {
+  private async wait(run: Run<R>, waitS: number, token: string | number | undefined): Promise<ToolResult> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let ticker: ReturnType<typeof setInterval> | undefined;
     const timeout = new Promise<"timeout">((resolve) => {
@@ -136,7 +168,7 @@ export class PushTool {
       const first = await Promise.race([run.settled, timeout]);
       if (first === "timeout") return running(run);
       if (first.error !== undefined) throw first.error;
-      return done(run.fleet, first.result!);
+      return { content: [{ type: "text", text: this.runner.render(run.fleet, first.result!) }], structuredContent: { ...first.result! } };
     } finally {
       if (timer) clearTimeout(timer);
       if (ticker) clearInterval(ticker);
@@ -187,17 +219,13 @@ function validate(raw: unknown): Args {
   return { ...(src !== undefined ? { src } : {}), ...(dest !== undefined ? { dest } : {}), delete: bool("delete"), dryRun: bool("dry_run"), force: bool("force"), exclude, ...(resume !== undefined ? { resume } : {}), waitS };
 }
 
-function running(run: Run): ToolResult {
+function running(run: Run<unknown>): ToolResult {
   const p = run.last;
   const sc = { ok: true, status: "running", pushId: run.pushId, phase: p?.phase ?? "scan", bytesDone: p?.bytesDone ?? 0, bytesTotal: p?.bytesTotal ?? 0 };
   return {
     content: [{ type: "text", text: `push ${run.pushId} is still running (${p?.message ?? "starting"}). Call push with {"resume":"${run.pushId}"} to wait for it again.` }],
     structuredContent: sc,
   };
-}
-
-function done(fleet: string, r: PushResult): ToolResult {
-  return { content: [{ type: "text", text: renderResult(fleet, r) }], structuredContent: { ...r } };
 }
 
 function toolError(fleet: string, err: unknown): ToolResult {
