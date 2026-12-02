@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { createHash, createPrivateKey, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { rawPublicKey } from "../src/caller-key.ts";
 import { keyIdOf } from "../src/fleet-crypto.ts";
 import { AnswerError, answerSigMessage, newEpk, newPushId, openAnswer, sealAnswer, type AnswerBinding, type AnswerBody } from "../src/push/answer.ts";
@@ -223,5 +223,13 @@ describe("device scope answers", () => {
     refused(() => dopen(s.sealed, b, { clear: { ...dclear, status: "applied" } }), /signature/);
     refused(() => dopen(s.sealed, b, { clear: { ...dclear, seq: 1 } }), /signature/);
     refused(() => dopen(sealAnswer(b, epk.publicB64u, { ...dbody, member: "dev-2" }, agent).sealed, b), /another member/);
+  });
+
+  test("a fixed binding, body and signing key give the same signature message and signature: the device format does not drift", () => {
+    const fixedKey = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.alloc(32, 5)]), format: "der", type: "pkcs8" });
+    const b = dbind({ scope: scopeOf("RMmU/hIkdXk=") , pushId: "Q".repeat(22) });
+    expect(createHash("sha256").update(answerSigMessage(b, "planned", null, "{}")).digest("hex")).toBe("5b1b0df150bd3ed8535fa6cf91761e9b3d601e71c0ebaaed715444599196765d");
+    const sealed = sealAnswer(b, Buffer.alloc(32, 9).toString("base64url"), { v: 1, status: "planned", seq: null, code: null, held: 3 }, fixedKey);
+    expect(sealed.agentSig).toBe("-c5zjghKzUd-pE58a4ofI7yOitWwua8Jq2rmxXyfGEjDI18jg_c49d1FZUhsiJZiI0zqgDTHqqkqafOmsARDDw");
   });
 });

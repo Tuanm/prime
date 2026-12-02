@@ -456,6 +456,11 @@ describe("plan answer checks", () => {
     expect(a.projected.ok).toBe(true);
   });
 
+  test("the device-only limits verdict, and a delete with no sha, are refused in the fleet's scope", () => {
+    refused((a) => (a.verdicts[1] = [1, "limits", null]));
+    refused((a) => a.deletes.push(["old/huge.bin", null]));
+  });
+
   test("verdict coverage: missing, duplicated, out of range, unknown", () => {
     refused((a) => a.verdicts.pop());
     refused((a) => (a.verdicts[2] = [1, "new", null]));
@@ -774,6 +779,7 @@ describe("device scope: the plan answer", () => {
     dest: { kind: "dir" },
     verdicts: [[0, "new", null], [1, "same", sha("b")], [2, "changed", sha("old c")]],
     deletes: [["old/x.js", sha("x")], ["old/y/z.js", sha("z")]],
+    keptSecret: 2,
     held: 40,
     have: [["c-" + "a".repeat(64), 1000], ["d-" + "b".repeat(64), 20]],
     limits: { files: 20000, bytes: 536870912, fileBytes: 268435456, putBytes: 655360 },
@@ -797,6 +803,7 @@ describe("device scope: the plan answer", () => {
   test("a good answer passes and is typed; free may be null and putBytes is optional", () => {
     const a = check(good());
     expect(a.held).toBe(40);
+    expect(a.keptSecret).toBe(2);
     expect(a.have).toEqual([["c-" + "a".repeat(64), 1000], ["d-" + "b".repeat(64), 20]]);
     expect(a.deletes.length).toBe(2);
     expect(a.limits.putBytes).toBe(655360);
@@ -805,6 +812,26 @@ describe("device scope: the plan answer", () => {
     delete noFree.limits.putBytes;
     expect(check(noFree).free).toBeNull();
     expect("putBytes" in check(noFree).limits).toBe(false);
+  });
+
+  test("the device-only limits verdict, and a delete with no sha (too large to hash), are accepted", () => {
+    const a = good();
+    a.verdicts[1] = [1, "limits", null];
+    a.deletes.push(["old/huge.bin", null]);
+    const checked = check(a);
+    expect(checked.verdicts[1]).toEqual([1, "limits", null]);
+    expect(checked.deletes[2]).toEqual(["old/huge.bin", null]);
+  });
+
+  test("the verdicts a device never sends are refused: ignored and secret", () => {
+    refused((a) => (a.verdicts[0] = [0, "ignored", null]), /unknown verdict/);
+    refused((a) => (a.verdicts[0] = [0, "secret", null]), /unknown verdict/);
+  });
+
+  test("keptSecret is an integer and is always there", () => {
+    refused((a) => delete a.keptSecret, /keptSecret/);
+    refused((a) => (a.keptSecret = -1), /keptSecret/);
+    refused((a) => (a.keptSecret = "2"), /keptSecret/);
   });
 
   test("a missing, extra, repeated or out-of-range verdict", () => {

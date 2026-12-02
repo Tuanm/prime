@@ -582,6 +582,12 @@ export function openManifestDoc(doc: Uint8Array, scope?: PushScope): OpenedManif
 
 export const VERDICTS = ["new", "same", "changed", "ignored", "secret", "type-conflict", "invalid", "nested-repo"] as const;
 export type Verdict = (typeof VERDICTS)[number];
+/**
+ * What a device says of an entry: the fleet's, except `ignored` and `secret` (the caller decides those before it sends a plan), and `limits`, which only
+ * a device says: a file at dest larger than `LIMITS.fileBytes`, which it did not hash. A fleet answer with `limits` is refused.
+ */
+export const DEVICE_VERDICTS = ["new", "same", "changed", "type-conflict", "invalid", "nested-repo", "limits"] as const;
+export type DeviceVerdict = (typeof DEVICE_VERDICTS)[number];
 
 export interface PlanAnswer {
   v: 1;
@@ -625,30 +631,30 @@ const refusePlan = (message: string): never => {
 };
 
 /** Every index 0..entries-1 appears exactly once in `verdicts`, with a known verdict. */
-function checkVerdicts(a: Record<string, unknown>, plan: Plan): PlanAnswer["verdicts"] {
+function checkVerdicts(a: Record<string, unknown>, plan: Plan, allowed: readonly string[]): Array<[number, string, string | null]> {
   const n = plan.entries.length;
   if (!Array.isArray(a.verdicts) || a.verdicts.length !== n) return refusePlan("verdicts do not cover every entry exactly once");
   const covered = new Array<boolean>(n).fill(false);
-  const verdicts: PlanAnswer["verdicts"] = [];
+  const verdicts: Array<[number, string, string | null]> = [];
   for (const row of a.verdicts) {
     if (!Array.isArray(row) || row.length !== 3) return refusePlan("a verdict is [index, verdict, sha256]");
     const [index, verdict, sha] = row as unknown[];
     if (!isInt(index, 0, n - 1) || covered[index]) return refusePlan("a verdict index is out of range or repeated");
-    if (!(VERDICTS as readonly unknown[]).includes(verdict)) return refusePlan("an unknown verdict");
+    if (typeof verdict !== "string" || !allowed.includes(verdict)) return refusePlan("an unknown verdict");
     if (sha !== null && !isHex64(sha)) return refusePlan("a verdict's sha256");
     covered[index] = true;
-    verdicts.push([index, verdict as Verdict, sha as string | null]);
+    verdicts.push([index, verdict, sha as string | null]);
   }
   return verdicts;
 }
 
 /** Every `deletes` path is a valid dest-relative path, appears once, is inside no other delete, and is not one of the plan's entries or above or below one. */
-function checkDeletes(a: Record<string, unknown>, plan: Plan): PlanAnswer["deletes"] {
+function checkDeletes(a: Record<string, unknown>, plan: Plan, nullSha: boolean): Array<[string, string | null]> {
   if (!Array.isArray(a.deletes)) return refusePlan("deletes");
   const seen = new Set<string>();
-  const deletes: PlanAnswer["deletes"] = [];
+  const deletes: Array<[string, string | null]> = [];
   for (const row of a.deletes) {
-    if (!Array.isArray(row) || row.length !== 2 || !isStr(row[0]) || !isHex64(row[1])) return refusePlan("a delete is [path, sha256]");
+    if (!Array.isArray(row) || row.length !== 2 || !isStr(row[0]) || !(isHex64(row[1]) || (nullSha && row[1] === null))) return refusePlan("a delete is [path, sha256]");
     const p = row[0];
     // Paths are relative to `dest`, so "under dest" is exactly "a valid relative path": no `..`, nothing absolute, no `.git`.
     if (!checkRelPath(p).ok) return refusePlan(`a delete is outside the destination: ${JSON.stringify(p)}`);
@@ -691,8 +697,8 @@ export function checkPlanAnswer(value: unknown, ctx: PlanCheckContext): PlanAnsw
   const limits = a.limits as { files?: unknown; bytes?: unknown; fileBytes?: unknown } | undefined;
   if (!limits || !isInt(limits.files) || !isInt(limits.bytes) || !isInt(limits.fileBytes)) refusePlan("the limits");
 
-  const verdicts = checkVerdicts(a, ctx.plan);
-  const deletes = checkDeletes(a, ctx.plan);
+  const verdicts = checkVerdicts(a, ctx.plan, VERDICTS) as PlanAnswer["verdicts"];
+  const deletes = checkDeletes(a, ctx.plan, false) as PlanAnswer["deletes"];
   // What the mirror leaves alone is only said to the person: it is checked for shape, and it changes nothing that is written.
   let kept: Array<[string, "kept-untracked"]> | undefined;
   if (a.kept !== undefined) {
@@ -731,8 +737,11 @@ export interface DevicePlanAnswer {
   pushId: string;
   member: string;
   dest: { kind: "dir" | "file" | null };
-  verdicts: PlanAnswer["verdicts"];
-  deletes: PlanAnswer["deletes"];
+  verdicts: Array<[index: number, verdict: DeviceVerdict, currentSha256: string | null]>;
+  /** The files under dest the device proposes to delete. A null sha is a file too large to hash (`LIMITS.fileBytes`): the caller deletes it only with force. */
+  deletes: Array<[path: string, sha256: string | null]>;
+  /** How many secret-named files only in dest the device left out of `deletes`. */
+  keptSecret: number;
   /** How many files and links the device holds under dest. */
   held: number;
   /** The objects already complete on the device for this push: `[name, bytes]`. */
@@ -751,7 +760,8 @@ export interface DevicePlanCheckContext {
 
 /**
  * The checks the caller makes on the (signed) answer to a device `plan` before it acts on it: the verdicts and deletes are checked as for a
- * fleet's (`checkPlanAnswer`), the member is the device that was called, and `held`, `have`, `limits` and `free` have their shapes. There is no
+ * fleet's (`checkPlanAnswer`) but over the device's verdicts (`DEVICE_VERDICTS`) and with a delete's sha allowed to be null, the member is the device
+ * that was called, and `keptSecret`, `held`, `have`, `limits` and `free` have their shapes. There is no
  * roster and no sequence number in a device scope.
  */
 export function checkDevicePlanAnswer(value: unknown, ctx: DevicePlanCheckContext): DevicePlanAnswer {
@@ -763,6 +773,7 @@ export function checkDevicePlanAnswer(value: unknown, ctx: DevicePlanCheckContex
   const dest = a.dest as { kind?: unknown } | undefined;
   if (!dest || (dest.kind !== "dir" && dest.kind !== "file" && dest.kind !== null)) refusePlan("dest.kind");
   if (!isInt(a.held)) refusePlan("held");
+  if (!isInt(a.keptSecret)) refusePlan("keptSecret");
   const limits = a.limits as { files?: unknown; bytes?: unknown; fileBytes?: unknown; putBytes?: unknown } | undefined;
   if (!limits || !isInt(limits.files) || !isInt(limits.bytes) || !isInt(limits.fileBytes) || (limits.putBytes !== undefined && !isInt(limits.putBytes))) refusePlan("the limits");
   if (a.free !== null && !isInt(a.free)) refusePlan("free");
@@ -775,8 +786,8 @@ export function checkDevicePlanAnswer(value: unknown, ctx: DevicePlanCheckContex
     names.add(row[0]);
     have.push([row[0], row[1]]);
   }
-  const verdicts = checkVerdicts(a, ctx.plan);
-  const deletes = checkDeletes(a, ctx.plan);
+  const verdicts = checkVerdicts(a, ctx.plan, DEVICE_VERDICTS) as DevicePlanAnswer["verdicts"];
+  const deletes = checkDeletes(a, ctx.plan, true);
   return {
     v: 1,
     pushId: a.pushId as string,
@@ -784,6 +795,7 @@ export function checkDevicePlanAnswer(value: unknown, ctx: DevicePlanCheckContex
     dest: { kind: dest!.kind as "dir" | "file" | null },
     verdicts,
     deletes,
+    keptSecret: a.keptSecret as number,
     held: a.held as number,
     have,
     limits: { files: limits!.files as number, bytes: limits!.bytes as number, fileBytes: limits!.fileBytes as number, ...(limits!.putBytes !== undefined ? { putBytes: limits!.putBytes as number } : {}) },
