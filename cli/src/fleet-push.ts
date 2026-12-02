@@ -38,7 +38,7 @@ import {
 import { entryHash, liveMembers, type VerifiedRoster } from "./fleet-roster.ts";
 import { rosterHeadWire } from "./fleet-push-apply.ts";
 import { AnswerError, newEpk, newPushId, openAnswer, type AnswerBody, type Epk, type PushOp } from "./push/answer.ts";
-import { destinationOf, planObjects, readChunkSource, sortAnswer, type ChunkSource, type KeptPath, type PartRef, type PlannedObject } from "./push/build.ts";
+import { buildManifest, destinationOf, planObjects, readChunkSource, sortAnswer, type ChunkSource, type KeptPath, type PartRef, type PlannedObject } from "./push/build.ts";
 import { encodeChunk, type EncodedChunk, type NamingContext } from "./push/chunk.ts";
 import { inlineEnvelope, sealEnvelope, type Recipient } from "./push/envelope.ts";
 import {
@@ -52,13 +52,12 @@ import {
   type ChunkRow,
   type Manifest,
   type ManifestDelete,
-  type ManifestEntry,
   type Plan,
   type PlanAnswer,
   type PlanEntry,
 } from "./push/format.ts";
 import { PushGateway, PushGatewayError, PushTransportError, type MintedPut } from "./push/gateway.ts";
-import { comparePaths, type PackPlan } from "./push/pack.ts";
+import type { PackPlan } from "./push/pack.ts";
 
 export { PushError } from "./fleet-push-messages.ts";
 
@@ -1047,56 +1046,26 @@ export class PushRun {
     sorted: { send: Array<{ entry: LocalEntry; ifMatch: string | null }>; deletes: ManifestDelete[] },
     up: { rows: Map<string, UploadedChunk>; parts: Map<string, PartRef[]> },
   ): { manifest: Manifest; signed: Buffer } {
-    // The chunk table in first-use order: uploads finish in any order, so the indices are given out here, walking the entries.
-    const order = new Map<string, number>();
-    const table: ChunkRow[] = [];
-    const entries: ManifestEntry[] = sorted.send
-      .map((s) => s.entry)
-      .sort((a, b) => comparePaths(a.path, b.path))
-      .map((e) => {
-        const ifMatch = sorted.send.find((s) => s.entry === e)!.ifMatch;
-        if (e.kind === "l") return { path: e.path, kind: "l" as const, mode: null, size: e.size, sha256: e.sha256, target: e.target, parts: null, ifMatch };
-        const partRefs = (up.parts.get(e.path) ?? []).map(([objectId, offset, length]) => {
-          let index = order.get(objectId);
-          if (index === undefined) {
-            index = table.length;
-            order.set(objectId, index);
-            table.push(up.rows.get(objectId)!.row);
-          }
-          return [index, offset, length] as [number, number, number];
-        });
-        return { path: e.path, kind: "f" as const, mode: e.mode, size: e.size, sha256: e.sha256, target: null, parts: partRefs, ifMatch };
-      });
     const createdAt = this.now();
-    const manifest: Manifest = {
-      fleet: this.deps.fleet,
-      incarnation: this.roster.incarnation,
-      pushId: this.pushId,
-      nonce: randomBytes(16).toString("base64url"),
-      createdAt,
-      expiresAt: Math.min(this.expiresAt, createdAt + LIMITS.maxExpirySpanMs),
-      callerSpub: this.deps.callerKey.publicKey.toString("base64url"),
-      rosterN: this.roster.head.n,
-      rosterHash: rosterHeadWire(this.roster.head).hash,
-      dest,
-      delete: this.req.delete === true,
-      force: this.req.force === true,
-      chunks: table,
-      entries,
-      deletes: sorted.deletes,
-      rootHash: "",
-    };
-    manifest.rootHash = computeRootHash(manifest);
-    const signed = signManifest(this.deps.callerKey.privateKey, manifest);
-    try {
-      // What the primary will check, checked here first: a manifest that this machine would refuse is not sent.
-      openManifestDoc(signed);
-    } catch (err) {
-      throw new PushError("limits", `the push's manifest is not acceptable: ${(err as Error).message}`);
-    }
-    this.signedDoc = signed;
-    this.builtManifest = manifest;
-    return { manifest, signed };
+    const built = buildManifest(
+      { kind: "fleet", fleet: this.deps.fleet, incarnation: this.roster.incarnation },
+      {
+        pushId: this.pushId,
+        createdAt,
+        expiresAt: this.expiresAt,
+        callerPublicKey: this.deps.callerKey.publicKey,
+        callerPrivateKey: this.deps.callerKey.privateKey,
+        dest,
+        delete: this.req.delete === true,
+        force: this.req.force === true,
+        roster: { n: this.roster.head.n, hash: rosterHeadWire(this.roster.head).hash },
+        sorted,
+        uploaded: up,
+      },
+    );
+    this.signedDoc = built.signed;
+    this.builtManifest = built.manifest;
+    return built;
   }
   private signedDoc: Buffer | undefined;
   private builtManifest: Manifest | undefined;

@@ -2,14 +2,29 @@
 // cut into chunk objects, and the signed manifest that names them. They are pure of the transport: nothing here talks to a gateway, a primary
 // or a device, and nothing here holds a push's state.
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import type { KeyObject } from "node:crypto";
 import { open } from "node:fs/promises";
 
 import { PushError } from "../fleet-push-messages.ts";
 import type { Collected, LocalEntry, SkippedPath } from "../fleet-push-collect.ts";
 import { chunkFile } from "./cdc.ts";
 import { encodeChunk, isCompressedExtension, type EncodedChunk, type NamingContext } from "./chunk.ts";
-import { sha256Hex, type ManifestDelete, type Plan } from "./format.ts";
+import {
+  LIMITS,
+  ZERO_ROSTER_HASH,
+  computeRootHash,
+  openManifestDoc,
+  scopeSlots,
+  sha256Hex,
+  signManifest,
+  type ChunkRow,
+  type Manifest,
+  type ManifestDelete,
+  type ManifestEntry,
+  type Plan,
+  type PushScope,
+} from "./format.ts";
 import { SMALL_FILE_BYTES, comparePaths, planPacks, readExact, type PackPlan } from "./pack.ts";
 import { checkDest } from "./paths.ts";
 
@@ -54,6 +69,8 @@ export interface Sorted {
   kept: KeptPath[];
   keptMore: number;
   protectedDeletes: number;
+  /** Delete candidates with no hash (too large to hash on the device) that were kept because the push is not forced. Always 0 for a fleet. */
+  tooLarge: number;
   unchanged: number;
   skipped: SkippedPath[];
   conflicts: string[];
@@ -62,7 +79,8 @@ export interface Sorted {
 /** The part of a checked plan answer that decides what is sent: the fleet's answer and a device's both have it. */
 export interface SortableAnswer {
   verdicts: ReadonlyArray<readonly [index: number, verdict: string, sha: string | null]>;
-  deletes: ReadonlyArray<readonly [path: string, sha: string]>;
+  /** A null sha is a file too large to hash (a device's answer only): it is deleted only with `force`. */
+  deletes: ReadonlyArray<readonly [path: string, sha: string | null]>;
   kept?: ReadonlyArray<readonly [path: string, reason: string]>;
   keptMore?: number;
 }
@@ -90,6 +108,7 @@ export function sortAnswer(plan: Pick<Plan, "dest">, answer: SortableAnswer, ent
   const send: SendEntry[] = [];
   const skipped: SkippedPath[] = [...collected.skipped];
   const conflicts: string[] = [];
+  const tooBig: string[] = [];
   let unchanged = 0;
   const verdicts = new Map(answer.verdicts.map(([i, v, sha]) => [i, { v, sha }] as const));
   entries.forEach((entry, i) => {
@@ -118,6 +137,11 @@ export function sortAnswer(plan: Pick<Plan, "dest">, answer: SortableAnswer, ent
       case "invalid":
         skipped.push({ path: shown, reason: `invalid path for the ${target}` });
         break;
+      case "limits":
+        // A device only: the file at dest is too large to hash, so what it holds cannot be compared. Only a forced push writes over it.
+        if (force) send.push({ entry, ifMatch: null, action: "change" });
+        else tooBig.push(shown);
+        break;
       case "type-conflict":
         if (force) send.push({ entry, ifMatch: null, action: "change" });
         else conflicts.push(shown);
@@ -131,8 +155,16 @@ export function sortAnswer(plan: Pick<Plan, "dest">, answer: SortableAnswer, ent
       target === "fleet" ? "Pass --force to replace them (a replaced directory is backed up on the primary's host)." : "Pass --force to replace them.",
     );
   }
+  if (tooBig.length > 0) {
+    throw new PushError(
+      "limits",
+      `${tooBig.length === 1 ? tooBig[0] : tooBig.length + " paths"} on the ${target} ${tooBig.length === 1 ? "is" : "are"} too large to compare${tooBig.length > 1 ? ": " + tooBig.slice(0, 5).join(", ") : ""}`,
+      "Pass --force to write over them without comparing, or push a different path.",
+    );
+  }
   let deletes: ManifestDelete[] = [];
   let protectedDeletes = 0;
+  let tooLarge = 0;
   if (opts.delete) {
     // The other side says what is tracked under dest and is not in the plan; the plan holds only what this machine sent. A path this machine left out
     // (excluded, ignored, unreadable, too big ...) is not "gone from the source", so it is not deleted: the signed manifest names the deletes, and
@@ -141,13 +173,16 @@ export function sortAnswer(plan: Pick<Plan, "dest">, answer: SortableAnswer, ent
     const isProtected = (path: string): boolean => opts.byRule.has(path) || guarded.some((g) => g === "" || path === g || path.startsWith(g + "/"));
     const wanted = answer.deletes.filter(([path]) => !isProtected(path));
     protectedDeletes = answer.deletes.length - wanted.length;
-    deletes = wanted.map(([path, sha]) => ({ path, ifMatch: force ? null : sha })).sort((a, b) => comparePaths(a.path, b.path));
+    // A candidate with no hash cannot be matched (`ifMatch: null` is for a forced push only): without force it is kept, and counted.
+    const matchable = wanted.filter(([, sha]) => force || sha !== null);
+    tooLarge = wanted.length - matchable.length;
+    deletes = matchable.map(([path, sha]) => ({ path, ifMatch: force ? null : sha })).sort((a, b) => comparePaths(a.path, b.path));
   }
   // What a mirror leaves alone because the other side does not track it (it says so; it is not a decision of this machine).
   const keptPrefix = plan.dest === "" ? "" : plan.dest + "/";
   const kept: KeptPath[] = opts.delete ? (answer.kept ?? []).map(([path, reason]) => ({ path: keptPrefix + path, reason })) : [];
   const keptMore = opts.delete ? (answer.keptMore ?? 0) : 0;
-  return { send, deletes, kept, keptMore, protectedDeletes, unchanged, skipped, conflicts };
+  return { send, deletes, kept, keptMore, protectedDeletes, tooLarge, unchanged, skipped, conflicts };
 }
 
 // ---- the objects -------------------------------------------------------------------------------------------------------------
@@ -257,4 +292,84 @@ export async function readChunkSource(s: ChunkSource): Promise<Buffer> {
   } finally {
     await handle.close();
   }
+}
+
+// ---- the manifest ------------------------------------------------------------------------------------------------------------
+
+export interface BuildManifestInput {
+  pushId: string;
+  /** Milliseconds since the epoch: the manifest's `createdAt`. */
+  createdAt: number;
+  /** The push's own expiry; the manifest's is no later than `LIMITS.maxExpirySpanMs` after `createdAt`. */
+  expiresAt: number;
+  /** The caller's raw Ed25519 public key (`callerSpub`) and its private key, which signs. */
+  callerPublicKey: Buffer;
+  callerPrivateKey: KeyObject;
+  dest: string;
+  delete: boolean;
+  force: boolean;
+  /** A fleet's verified roster head. A device has none: it must be left out, and the manifest's roster is `[0, "0"×64]`. */
+  roster?: { n: number; hash: string };
+  /** What is written (`sortAnswer`'s `send`) and what is deleted. */
+  sorted: { send: ReadonlyArray<{ entry: LocalEntry; ifMatch: string | null }>; deletes: ManifestDelete[] };
+  /** The chunk rows by object id and each file's parts, as `planObjects` and the upload made them. */
+  uploaded: { rows: ReadonlyMap<string, { row: ChunkRow }>; parts: ReadonlyMap<string, PartRef[]> };
+}
+
+/**
+ * The signed manifest document of a push, for `scope`. The chunk table is in first-use order: uploads finish in any order, so the indices are given
+ * out here, walking the entries in path order. What the other side will check of the document is checked here first: a manifest this machine
+ * would refuse is not sent (`limits`).
+ */
+export function buildManifest(scope: PushScope, input: BuildManifestInput): { manifest: Manifest; signed: Buffer } {
+  if (scope.kind === "fleet" && input.roster === undefined) throw new Error("a fleet manifest names a roster head");
+  if (scope.kind === "device" && input.roster !== undefined) throw new Error("a device manifest has no roster head");
+  const { sorted, uploaded: up } = input;
+  const order = new Map<string, number>();
+  const table: ChunkRow[] = [];
+  const ifMatchOf = new Map(sorted.send.map((s) => [s.entry, s.ifMatch] as const));
+  const entries: ManifestEntry[] = sorted.send
+    .map((s) => s.entry)
+    .sort((a, b) => comparePaths(a.path, b.path))
+    .map((e) => {
+      const ifMatch = ifMatchOf.get(e)!;
+      if (e.kind === "l") return { path: e.path, kind: "l" as const, mode: null, size: e.size, sha256: e.sha256, target: e.target, parts: null, ifMatch };
+      const partRefs = (up.parts.get(e.path) ?? []).map(([objectId, offset, length]) => {
+        let index = order.get(objectId);
+        if (index === undefined) {
+          index = table.length;
+          order.set(objectId, index);
+          table.push(up.rows.get(objectId)!.row);
+        }
+        return [index, offset, length] as [number, number, number];
+      });
+      return { path: e.path, kind: "f" as const, mode: e.mode, size: e.size, sha256: e.sha256, target: null, parts: partRefs, ifMatch };
+    });
+  const [slot1, slot2] = scopeSlots(scope);
+  const manifest: Manifest = {
+    fleet: slot1,
+    incarnation: slot2,
+    pushId: input.pushId,
+    nonce: randomBytes(16).toString("base64url"),
+    createdAt: input.createdAt,
+    expiresAt: Math.min(input.expiresAt, input.createdAt + LIMITS.maxExpirySpanMs),
+    callerSpub: input.callerPublicKey.toString("base64url"),
+    rosterN: input.roster?.n ?? 0,
+    rosterHash: input.roster?.hash ?? ZERO_ROSTER_HASH,
+    dest: input.dest,
+    delete: input.delete,
+    force: input.force,
+    chunks: table,
+    entries,
+    deletes: sorted.deletes,
+    rootHash: "",
+  };
+  manifest.rootHash = computeRootHash(manifest);
+  const signed = signManifest(input.callerPrivateKey, manifest, scope);
+  try {
+    openManifestDoc(signed, scope);
+  } catch (err) {
+    throw new PushError("limits", `the push's manifest is not acceptable: ${(err as Error).message}`);
+  }
+  return { manifest, signed };
 }
