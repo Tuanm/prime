@@ -98,7 +98,7 @@ prime devices push <device> --resume <pushId> | --abort <pushId>
 | `--allow-secret <glob>` | Send a secret-looking file whose path matches. Repeatable. Secret-named files are otherwise left out and never deleted. CLI only (not in `prime serve`). |
 | `--force` | Overwrite files that changed since the plan; replace a directory with a file; allow a mass delete; delete a file too large to check; hash a file on the device that is too large to hash. |
 | `--resume <pushId>` | Carry on with a push that was cut short. The id is printed on stderr. |
-| `--abort <pushId>` | Give up a cut-short push. The device rolls back what it had written. For a push that ended as `anomaly`, it clears the block on the root and keeps the backups in `b/` (see [Unfinished pushes](#unfinished-pushes-and-anomaly)). |
+| `--abort <pushId>` | Give up a cut-short push. The device rolls back what it had written. For an `anomaly` or a `rolled-back-kept` push, it acknowledges the push, which clears the block on the root, and keeps the backups in `b/` for 7 days (see [Unfinished pushes](#unfinished-pushes-and-anomaly)). |
 | `--json` | Machine-readable result. |
 | `--gateway`, `--gateway-token`, `--token`, `--timeout` | As for `connect`. `--timeout` is per request, in ms. |
 
@@ -180,16 +180,30 @@ Repository boundaries are judged relative to `<dest>`, not to the push root:
 
 - A `<dest>` inside a git checkout (for example `/root/work/repo/src`) works, `--delete` included.
 - Writing into or through any `.git` path is refused.
-- A directory under `<dest>` that holds its own `.git` is a nested repository. It is refused (`nested-repo`), and `--delete` skips it.
+- A directory strictly below `<dest>` that holds its own `.git` is a nested repository. Entries under it are refused (`nested-repo`), and `--delete` skips it.
 
 ## Unfinished pushes and anomaly
 
-A push that stops part way leaves its backups on the device and blocks new pushes to that root:
+A push that stops part way can leave its original files in `<root>/.prime-push/push/<pushId>/b/`. Two states keep those backups:
 
-- A new `hello` answers `busy` with `unfinished-push`. It names the push id and the backups path (`.prime-push/push/<pushId>/b`).
-- Clear it with `prime devices push <device> --abort <pushId>`.
-- For an `anomaly` (the root changed under the apply), `--abort` marks the push `acknowledged` and **keeps `b/`**. The next hourly recovery does not purge those backups. The device removes acknowledged backups only after 7 days.
-- Anything left unfinished is reported by `prime devices push` as `holds an unfinished push`, with the same backups path.
+| Phase | Meaning | Blocks a new push? |
+| --- | --- | --- |
+| `anomaly` | The root changed under the apply, so the device could not finish or roll back cleanly. | **Yes** |
+| `writing`, `written`, `rolling-back` | Recovery itself failed, and the push is unfinished. | **Yes** |
+| `rolled-back-kept` | Rolled back, but some originals stay in `b/` because someone changed the path after the push wrote it. The tree is consistent. | No |
+
+What you see:
+
+- A new `hello` to a blocked root answers `busy` with `unfinished-push`. The answer names the push id and the backups path. It is final: the CLI does not retry.
+- `prime devices push` lists unfinished pushes and their backups path, so you can find them.
+
+What to do:
+
+1. Check the files in `b/` against the journal (see [Recover backups by hand](#recover-backups-by-hand)).
+2. Clear the push with `prime devices push <device> --abort <pushId>`. For `anomaly` and `rolled-back-kept` this marks it `acknowledged` and **keeps `b/` and the journal**. Running it again is harmless and says `acknowledged` again.
+3. Push again. The root is free once the push is acknowledged or has no unfinished phase.
+
+Acknowledged backups are kept for **7 days** and then removed by the device's prune. Copy anything you need out of `b/` before then.
 
 ## Recover backups by hand
 
@@ -352,7 +366,7 @@ Documents are sealed to the device's push key. Answers are sealed to a per-push 
 | `bad-doc` / `bad-signature` | A document or signature is wrong. | Check that both sides run the same `prime` version. |
 | `rolled-back` (with `code`) | The apply was undone. `code` says why (for example `interrupted`, `timeout`, `no-space`). | Look at the code, then run again. |
 | `host-write-anomaly` | The root changed under the apply. Backups are kept. | See [Unfinished pushes](#unfinished-pushes-and-anomaly), then [Recover backups by hand](#recover-backups-by-hand). |
-| `unfinished-push` | An earlier push on this root has not been cleared. | `prime devices push <device> --abort <pushId>`, then push again. |
+| `unfinished-push` | An earlier push on this root is `anomaly` or unfinished, so the root is blocked. | Check its backups, run `prime devices push <device> --abort <pushId>`, then push again. |
 | `interrupted` | The device restarted during an apply, and it was rolled back. | Run again. |
 | `timeout` | The device did not answer in time. | Run again; it resumes where it stopped. |
 | `rate-limited` | The gateway kept limiting for 10 minutes. | Run later, with `--resume`. |
