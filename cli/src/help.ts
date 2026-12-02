@@ -38,7 +38,7 @@ COMMANDS
   spaces create --fleet <id> [--code <c>|--code -]   Put the space in a fleet; it joins and catches up (a code names its fleet), and the fleet agent runs as a login service
                  [--no-service] [--no-enrol]     ...unless told not to; --no-enrol leaves this machine's caller key out of the space
   spaces list|start|stop|delete|logs|enter|top  Manage the codespaces (local devices)
-  spaces upgrade <name>                 Move a space onto this build's image (keeps /root/work; the rest of the container is lost)
+  spaces upgrade <name>                   Move a space onto this build's image (keeps /root/work; the rest of the container is lost)
   vaults <cmd>                            Encrypted values, secrets and TOTP
   service install [options]               Run the device buddy as a user service (starts at
                                           login, restarts on failure)
@@ -165,7 +165,9 @@ ${bold("push")}
                              file too large to check, and a file on the device too
                              large to hash
     --resume <pushId>        Carry on with a push that was cut short (its id is on
-                             stderr)
+                             stderr). It carries on with the options the push was
+                             started with: --delete, --force, --exclude and
+                             --allow-secret given with it are ignored
     --abort <pushId>         Give up a push that was cut short; the device rolls
                              back what it had written
     --json                   Machine-readable result
@@ -414,6 +416,7 @@ OPTIONS FROM THE CONFIG
       callers: "/path/callers.json"
       caller-state: "/path/caller-auth"
       activity-log: "/path/activity.jsonl"
+      push-root: "/root/work"                # accept 'prime devices push' into this directory (what a push WRITES; not prime serve's --push-root, which limits what is read)
       push-in: "/run/prime-state/push-in"    # a fleet space: where jobs for the host's agent are written
       push-out: "/run/prime/push-out"        # and where its answers are read from
 
@@ -901,7 +904,7 @@ export function usageLine(topic: string, sub?: string): string {
   }
   if (topic === "devices") {
     if (sub === "connect") return "Usage: prime devices connect <device-id> [--token <t>] [--gateway <url>] [--expect-key <keyId>]";
-    if (sub === "push") return "Usage: prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--json]      |  prime devices push <device> --resume <pushId> | --abort <pushId>";
+    if (sub === "push") return "Usage: prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--json]\n       prime devices push <device> --resume <pushId> | --abort <pushId>";
     if (sub === "disconnect") return "Usage: prime devices disconnect <device-id>";
     if (sub === "status") return "Usage: prime devices status <device-id>";
     if (sub === "list") return "Usage: prime devices list";
