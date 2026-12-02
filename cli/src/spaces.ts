@@ -1647,8 +1647,8 @@ export async function refreshFleetSpaceImages(ctx: Ctx, version: string): Promis
 }
 
 /**
- * Live gate G4-M: a persistent space on Apple's runtime keeps its volume across `container rm`. It is the ship gate for upgrading such a space;
- * if the gate fails, this goes to false and `prime spaces upgrade` refuses them (an ephemeral space has no volume to lose).
+ * Whether a persistent space on Apple's runtime is known to keep its volume across `container rm` (checked on a real machine before a release). It is
+ * the ship condition for upgrading such a space; if the check fails, this goes to false and `prime spaces upgrade` refuses them (an ephemeral space has no volume to lose).
  */
 export const APPLE_PERSISTENT_UPGRADE = true;
 
@@ -1661,6 +1661,11 @@ export class UpgradeError extends CliError {
   ) {
     super(message, hint);
     this.name = "UpgradeError";
+  }
+
+  /** `--json` prints the code of the check that refused. */
+  get jsonFields(): { code: string } {
+    return { code: this.code };
   }
 }
 
@@ -1708,8 +1713,9 @@ export async function spacesUpgrade(ctx: Ctx, version: string, deps: UpgradeDeps
   const addNoLimits = bool(ctx.parsed, "allow-no-limits") && space.allow_no_limits !== true;
   const runtime = await runtimeFor(space.runtime, space.allow_rootful === true || addRootful);
   const info = containerInfo(runtime, space.container);
-  if (space.mode === "ephemeral" && info.state === "running" && !bool(ctx.parsed, "discard-work")) {
-    throw new UpgradeError("running-ephemeral", 'space "' + name + '" is ephemeral and running: its work is discarded when its container is recreated', "Pass --discard-work to upgrade it anyway.");
+  // An ephemeral container that is stopped still holds /root/work in its layer (a plain start resumes it), so only a container that is gone is free to upgrade.
+  if (space.mode === "ephemeral" && info.state !== "missing" && !bool(ctx.parsed, "discard-work")) {
+    throw new UpgradeError("running-ephemeral", 'space "' + name + '" is ephemeral and its container still holds its work (' + info.state + "): the work is discarded when the container is recreated", "Pass --discard-work to upgrade it anyway.");
   }
   if (runtime.kind === "apple" && space.mode === "persistent" && !(deps.applePersistent ?? APPLE_PERSISTENT_UPGRADE)) {
     throw new UpgradeError("apple-persistent", "upgrading a persistent space is not supported on Apple's runtime yet", "Delete the space and create it again, or use podman.");
@@ -1728,8 +1734,8 @@ export async function spacesUpgrade(ctx: Ctx, version: string, deps: UpgradeDeps
     else ctx.out(green("\u2713") + " space " + bold(name) + " is already on " + label);
     return;
   }
-  if (space.mode === "persistent" && space.volume && !volumeExists(runtime, space.volume)) {
-    throw new UpgradeError("volume-missing", "volume-missing: the volume " + space.volume + ' of space "' + name + '" does not exist', "Starting would make an empty /root/work. Nothing was changed; restore the volume, or delete the space and create it again.");
+  if (space.mode === "persistent" && (!space.volume || !volumeExists(runtime, space.volume))) {
+    throw new UpgradeError("volume-missing", "volume-missing: the volume " + (space.volume ?? "of the space") + ' of space "' + name + '" does not exist', "Starting would make an empty /root/work. Nothing was changed; restore the volume, or delete the space and create it again.");
   }
 
   let expired: { gateway: string; gatewayToken: string | undefined } | undefined;
@@ -1908,7 +1914,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
     if (run.code !== 0) {
       const why = ((run.err || run.out).slice(0, 400) + (runtime.kind === "podman" ? "\n" + (podmanFailureHint() ?? "") : "")).trim();
       // The upgrade removed the container before this, and what it kept is enough to finish: the same command does.
-      const again = options.upgrade === true ? "The space's work and identity are kept; run 'prime spaces upgrade " + name + "' again" + (allowNoLimits ? "." : ", with --allow-no-limits if this runtime cannot enforce limits.") : "";
+      const again = options.upgrade === true ? "The space's work and identity are kept; run 'prime spaces upgrade " + name + "' again" + (allowNoLimits || !isPodmanCgroupFailure(run.err + run.out) ? "." : ", with --allow-no-limits to accept a space without resource limits.") : "";
       fail("cannot start the space container", [why, again].filter(Boolean).join("\n") || undefined);
     }
   } else if (existing.state === "stopped") {

@@ -50,7 +50,7 @@ case "$sub" in
   volume) case "$2" in exists|inspect) [ -e "$FAKE_DIR/volumes/$3" ];; create) mkdir -p "$FAKE_DIR/volumes"; touch "$FAKE_DIR/volumes/$3";; esac;;
   network) exit 0;;
   inspect) [ -e "$FAKE_DIR/containers/$last" ] || exit 1; cat "$FAKE_DIR/containers/$last";;
-  rm) [ -e "$FAKE_DIR/config-at-rm" ] || cp "$FAKE_CONFIG" "$FAKE_DIR/config-at-rm" 2>/dev/null; rm -f "$FAKE_DIR/containers/$last";;
+  rm) [ -e "$FAKE_DIR/rmfail" ] && exit 1; [ -e "$FAKE_DIR/config-at-rm" ] || cp "$FAKE_CONFIG" "$FAKE_DIR/config-at-rm" 2>/dev/null; rm -f "$FAKE_DIR/containers/$last";;
   stop) [ -e "$FAKE_DIR/containers/$last" ] && echo exited > "$FAKE_DIR/containers/$last"; exit 0;;
   start) [ -e "$FAKE_DIR/containers/$last" ] && echo running > "$FAKE_DIR/containers/$last"; exit 0;;
   run)
@@ -311,6 +311,43 @@ describe.skipIf(process.platform === "win32")("what is refused or fails before a
     untouched(w, before);
   });
 
+  test("an ephemeral space whose container is stopped still holds its work: refused without --discard-work; one with no container is not", async () => {
+    const w = world({ container: "exited", space: { mode: "ephemeral", volume: undefined } });
+    const before = snapshot(w);
+    const err = await refusal(w, ["--yes"], "running-ephemeral", { portFree: true });
+    expect(err.message).toContain("still holds its work");
+    await refusal(w, ["--yes", "--json"], "running-ephemeral", { portFree: true });
+    untouched(w, before);
+    const gone = world({ container: "none", space: { mode: "ephemeral", volume: undefined } });
+    await gone.upgrade(["--yes"], { portFree: true });
+    expect(gone.runs()).toHaveLength(1);
+  });
+
+  test("a persistent entry that names no volume is refused as volume-missing", async () => {
+    const w = world({ space: { volume: undefined } });
+    const before = snapshot(w);
+    await refusal(w, ["--yes"], "volume-missing");
+    untouched(w, before);
+  });
+
+  test("a container that will not be removed: remove-failed, no run, the old image still recorded, the identity kept", async () => {
+    const w = world();
+    writeFileSync(join(w.fake, "rmfail"), "");
+    const before = w.identity();
+    await refusal(w, ["--yes"], "remove-failed");
+    expect(w.rms().length).toBeGreaterThan(0);
+    expect(w.runs()).toEqual([]);
+    expect(w.onDisk().spaces.dev!.image).toBe(OLD_IMAGE);
+    expect(w.identity()).toEqual(before);
+    expect(readFileSync(join(w.fake, "containers", w.space.container), "utf8").trim()).toBe("running");
+  });
+
+  test("the code of a refusal reaches --json (`jsonFields`)", async () => {
+    const w = world({ container: "exited" });
+    const err = await refusal(w, ["--yes", "--json"], "port-busy");
+    expect((err as unknown as { jsonFields: unknown }).jsonFields).toEqual({ code: "port-busy" });
+  });
+
   test("an ephemeral space that is running, without --discard-work", async () => {
     const w = world({ space: { mode: "ephemeral", volume: undefined } });
     const before = snapshot(w);
@@ -380,7 +417,11 @@ describe.skipIf(process.platform === "win32")("what is refused or fails before a
   test("without a terminal it needs --yes; a terminal that says no cancels; neither changes anything", async () => {
     const w = world();
     const before = snapshot(w);
+    // no terminal: nothing is asked (a stub that would say yes proves the guard, not a timeout)
+    let asks = 0;
+    usePrompts({ interactive: () => false, yesNo: async () => (asks++, true) });
     await refusal(w, [], "needs-yes");
+    expect(asks).toBe(0);
     untouched(w, before);
     let asked = "";
     usePrompts({ interactive: () => true, yesNo: async (q: string) => ((asked = q), false) });
@@ -604,7 +645,11 @@ describe.skipIf(process.platform === "win32")("an upgrade", () => {
   test("a run that stopped after the container was removed is finished by the same command, from the config on disk", async () => {
     const w = world();
     writeFileSync(join(w.fake, "runfail"), "");
-    await expect(w.upgrade(["--yes"])).rejects.toThrow(/cannot start the space container/);
+    const failed = (await w.upgrade(["--yes"]).then(() => undefined, (e: unknown) => e)) as Error & { hint?: string };
+    expect(failed.message).toContain("cannot start the space container");
+    // a failure that is not about limits does not suggest accepting none
+    expect(failed.hint).toContain("prime spaces upgrade dev");
+    expect(failed.hint).not.toContain("--allow-no-limits");
     expect(existsSync(join(w.fake, "containers", w.space.container))).toBe(false);
     rmSync(join(w.fake, "runfail"));
     await w.upgrade(["--yes"], { fresh: true, portFree: true });
