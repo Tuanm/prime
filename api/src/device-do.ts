@@ -111,7 +111,8 @@ export class DeviceDO extends DurableObject<Env> {
     }
   }
 
-  private allowAnon(ip: string, max: number, windowMs: number): boolean {
+  /** Whether a request of an anonymous device's client may go on; when not, the time left of the window (ms), so Retry-After is the wait that is needed, not the whole window. */
+  private allowAnon(ip: string, max: number, windowMs: number): { ok: true } | { ok: false; retryAfterMs: number } {
     const now = Date.now();
     if (this.anonBuckets.size > 1_000) {
       for (const [k, v] of this.anonBuckets) if (now > v.resetAt) this.anonBuckets.delete(k);
@@ -119,11 +120,11 @@ export class DeviceDO extends DurableObject<Env> {
     const bucket = this.anonBuckets.get(ip);
     if (!bucket || now > bucket.resetAt) {
       this.anonBuckets.set(ip, { count: 1, resetAt: now + windowMs });
-      return true;
+      return { ok: true };
     }
-    if (bucket.count >= max) return false;
+    if (bucket.count >= max) return { ok: false, retryAfterMs: bucket.resetAt - now };
     bucket.count++;
-    return true;
+    return { ok: true };
   }
 
   // ---- fetch(): all requests for this deviceId route here ----------------
@@ -215,13 +216,14 @@ export class DeviceDO extends DurableObject<Env> {
     const anonMax = Number(request.headers.get("x-anon-rate-max") || 0);
     if (anonMax > 0) {
       const windowMs = Number(request.headers.get("x-anon-rate-window-ms") || 60_000) || 60_000;
-      if (!this.allowAnon(request.headers.get("x-client-ip") || "unknown", anonMax, windowMs)) {
+      const allowed = this.allowAnon(request.headers.get("x-client-ip") || "unknown", anonMax, windowMs);
+      if (!allowed.ok) {
         return Response.json(
           {
             error: "rate limited",
             hint: "anonymous devices allow " + anonMax + " requests per " + Math.round(windowMs / 1000) + "s; register the device for more",
           },
-          { status: 429, headers: { "retry-after": String(Math.ceil(windowMs / 1000)) } },
+          { status: 429, headers: { "retry-after": String(Math.max(1, Math.ceil(allowed.retryAfterMs / 1000))) } },
         );
       }
     }
