@@ -13,7 +13,7 @@ const members = ["m3", "m1", "m2"].map((deviceId) => ({ deviceId, pair: generate
 const recipients: Recipient[] = members.map((m) => ({ deviceId: m.deviceId, xpub: m.pair.public.toString("base64") }));
 const doc = Buffer.from(JSON.stringify(["a plan or manifest", "x".repeat(5000)]));
 
-const open = (bytes: Uint8Array, who = members[1]!, over: Partial<Parameters<typeof openEnvelope>[1]> = {}) =>
+const open = (bytes: Uint8Array, who = members[1]!, over: Partial<{ kind: "plan" | "manifest"; fleet: string; incarnation: string; pushId: string; deviceId: string; secrets: Uint8Array[] }> = {}) =>
   openEnvelope(bytes, { kind: "plan", fleet, incarnation, pushId, deviceId: who.deviceId, secrets: [who.pair.secret], ...over });
 const seal = (over: Partial<Parameters<typeof sealEnvelope>[0]> = {}) => sealEnvelope({ kind: "plan", fleet, incarnation, pushId, recipients, docBytes: doc, ...over });
 

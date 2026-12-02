@@ -134,7 +134,7 @@ export function sealEnvelope(input: SealEnvelopeInput): Buffer {
 }
 
 /**
- * `deviceId` is this member's device id, needed in a fleet scope; in a device scope the device is the scope's and `deviceId` is not read.
+ * `deviceId` is this member's device id, needed in a fleet scope; in a device scope the device is the scope's and `deviceId` is not given.
  * `secrets` are the member's X25519 secret keys, current first, then `previous`: the wrap is matched by key id (in a device scope, by the
  * scope's key id).
  */
@@ -145,7 +145,7 @@ export type OpenEnvelopeInput = {
 } & (
   | { fleet: string; incarnation: string; deviceId: string; scope?: undefined }
   | { scope: Extract<PushScope, { kind: "fleet" }>; deviceId: string }
-  | { scope: Extract<PushScope, { kind: "device" }>; deviceId?: string }
+  | { scope: Extract<PushScope, { kind: "device" }>; deviceId?: never }
 );
 
 export interface OpenedEnvelope {

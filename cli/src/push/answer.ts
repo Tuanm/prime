@@ -13,8 +13,8 @@
 //   answerSigMsg = utf8(JSON.stringify(["prime-push-answer-v1", fleet, incarnation, pushId, op, member, callNonce, status, seq, hex(SHA-256(utf8(answerJson)))]))
 //
 // In a device scope the tag is "prime-push-dev-answer-v1" and slots 1 and 2 are the device id and the push key id; the member is the device id, and the
-// key id is "" for the answer to `hello` only (the caller does not know the key yet), so the same answer is bound to the key it was made under:
-// one made for `hello` does not open as one for any other call, and one for a key does not open for another key.
+// key id is "" for the answer to `hello` (the caller does not know the key yet) and a key id for every other op, so an answer is bound to the key it was
+// made under: one made for `hello` does not open as one for any other call, and one for a key does not open for another key.
 //
 // A caller accepts an answer only if it opens under its epk and the info of THIS call, the agent's signature verifies with the member's
 // signing key from the verified roster, and the clear status, seq and code that came with it are the signed ones. Whether the reply that
@@ -87,13 +87,14 @@ export function newPushId(): string {
   return randomBytes(16).toString("base64url");
 }
 
-/** Why a binding cannot be used, or undefined. Only a device scope is looked at: its member is its device id, and its key id is "" for `hello` and only for it. */
+/** Why a binding cannot be used, or undefined. Only a device scope is looked at: its member is its device id, and its key id is "" for `hello` and a key id for every other op. */
 function bindingProblem(b: AnswerBinding): string | undefined {
   const scope = scopeOf(b);
   if (scope.kind === "fleet") return undefined;
   if (typeof scope.deviceId !== "string" || !DEVICE_ID_RE.test(scope.deviceId)) return "the scope's device id";
   if (b.member !== scope.deviceId) return "the member is not the scope's device";
-  if (scope.keyId === "") return b.op === "hello" ? undefined : "only the answer to hello has no key id";
+  // The caller does not know the push key when it says hello, so that binding has no key id; every other binding has one.
+  if (b.op === "hello") return scope.keyId === "" ? undefined : "the answer to hello has no key id";
   if (typeof scope.keyId !== "string" || !KEY_ID_RE.test(scope.keyId)) return "the scope's key id";
   return undefined;
 }

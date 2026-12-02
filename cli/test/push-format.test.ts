@@ -523,7 +523,7 @@ describe("projected size", () => {
 /** The id of a push key (fleet-crypto's key id of its public half). */
 const pkId = (n: number): string => fleetKeyIdOf(Buffer.alloc(32, n).toString("base64"));
 
-// ---- device scope (D0) -----------------------------------------------------------------------
+// ---- device scope -----------------------------------------------------------------------
 
 /** The output of fleet code, made by the code of main before the scope existed, for the same fixed inputs: it must never change. */
 describe("fleet output is byte-identical to what it was before the scope", () => {
@@ -743,9 +743,11 @@ describe("device scope: plan and manifest", () => {
       refusedDoc(() => encodeManifest(m, dev));
       refusedDoc(() => signManifest(caller, m, dev));
     }
-    const v = JSON.parse(encodeManifest(devBuild(), dev).toString());
-    v[8] = [57, sha("roster")];
-    refusedDoc(() => decodeManifest(Buffer.from(JSON.stringify(v)), dev));
+    for (const roster of [[57, sha("roster")], [0, sha("roster")], [1, ZERO_ROSTER_HASH], [0, "0".repeat(63)], [0, null], ["0", ZERO_ROSTER_HASH]]) {
+      const v = JSON.parse(encodeManifest(devBuild(), dev).toString());
+      v[8] = roster;
+      refusedDoc(() => decodeManifest(Buffer.from(JSON.stringify(v)), dev));
+    }
   });
 });
 
@@ -850,6 +852,14 @@ describe("device scope: the plan answer", () => {
     refused((a) => (a.deletes = [["../escape", sha("a")]]), /outside/);
     refused((a) => (a.deletes = [["/abs", sha("a")]]), /outside/);
     refused((a) => (a.deletes = [["x", "nothex"]]), /\[path, sha256\]/);
+  });
+
+  test("have holds at most one object per chunk and the two documents", () => {
+    const names = (n: number) => Array.from({ length: n }, (_, i) => ["c-" + i.toString(16).padStart(64, "0"), 1]);
+    const atLimit = good();
+    atLimit.have = names(LIMITS.chunks + 2);
+    expect(check(atLimit).have.length).toBe(LIMITS.chunks + 2);
+    refused((a) => (a.have = names(LIMITS.chunks + 3)), /have/);
   });
 
   test("member, push, version, shape of held, have, limits and free", () => {

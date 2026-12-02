@@ -777,7 +777,8 @@ export function checkDevicePlanAnswer(value: unknown, ctx: DevicePlanCheckContex
   const limits = a.limits as { files?: unknown; bytes?: unknown; fileBytes?: unknown; putBytes?: unknown } | undefined;
   if (!limits || !isInt(limits.files) || !isInt(limits.bytes) || !isInt(limits.fileBytes) || (limits.putBytes !== undefined && !isInt(limits.putBytes))) refusePlan("the limits");
   if (a.free !== null && !isInt(a.free)) refusePlan("free");
-  if (!Array.isArray(a.have) || a.have.length > LIMITS.chunks + 8) return refusePlan("have");
+  // At most one object per chunk, and the two documents (the plan and the manifest) that go as `d-` objects.
+  if (!Array.isArray(a.have) || a.have.length > LIMITS.chunks + 2) return refusePlan("have");
   const names = new Set<string>();
   const have: DevicePlanAnswer["have"] = [];
   for (const row of a.have) {

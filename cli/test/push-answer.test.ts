@@ -195,13 +195,45 @@ describe("device scope answers", () => {
     refused(() => dopen(f.sealed, dbind()), /does not open/);
   });
 
-  test("hello has an empty key id, which does not open for the same call with a key id, and the reverse", () => {
+  /** An answer made by hand, as a malicious or buggy agent could: signed and sealed under exactly the binding fields given. */
+  const handSeal = (f: { slot1: string; slot2: string; pushId: string; op: string; member: string; callNonce: string }, status = "planned"): string => {
+    const json = JSON.stringify({ ...dbody, status });
+    const msg = Buffer.from(JSON.stringify(["prime-push-dev-answer-v1", f.slot1, f.slot2, f.pushId, f.op, f.member, f.callNonce, status, null, createHash("sha256").update(json).digest("hex")]));
+    const sig = cryptoSign(null, msg, agent).toString("base64url");
+    const info = Buffer.from(`prime-push-dev-answer-v1\n${f.slot1}\n${f.slot2}\n${f.pushId}\n${f.op}\n${f.member}\n${f.callNonce}`);
+    const { enc, ct } = sealBase(Buffer.from(epk.publicB64u, "base64url"), info, Buffer.alloc(0), zstdPack(Buffer.from(JSON.stringify([json, sig]))));
+    return enc.toString("base64url") + "." + ct.toString("base64url");
+  };
+  const fields = { slot1: "anon-0123456789ab", slot2: keyId, pushId: "P".repeat(22), op: "plan", member: "anon-0123456789ab", callNonce: "N".repeat(22) };
+
+  test("the hand-made well-formed answer for a good binding opens (the harness is sound)", () => {
+    expect(dopen(handSeal(fields), dbind()).answer.status).toBe("planned");
+  });
+
+  test("hello has an empty key id, and only hello does", () => {
     const hello = dbind({ op: "hello", scope: scopeOf("") });
     const s = sealAnswer(hello, epk.publicB64u, dbody, agent);
     expect(dopen(s.sealed, hello).answer).toEqual(dbody);
-    refused(() => dopen(s.sealed, dbind({ op: "hello", scope: scopeOf(keyId) })), /does not open/);
-    const keyed = sealAnswer(dbind({ op: "hello" }), epk.publicB64u, dbody, agent);
-    refused(() => dopen(keyed.sealed, hello), /does not open/);
+    // a hello with a key id, or another op with none, is no binding: refused when sealing and when opening
+    for (const b of [dbind({ op: "hello", scope: scopeOf(keyId) }), dbind({ op: "plan", scope: scopeOf("") })]) {
+      expect(() => sealAnswer(b, epk.publicB64u, dbody, agent)).toThrow(AnswerError);
+      refused(() => dopen(s.sealed, b), /key id/);
+    }
+  });
+
+  test("an answer made by hand for a binding that is not allowed is refused when opened, though it is signed and sealed correctly", () => {
+    // op plan with no key id: it would open under the info that is made from this binding, were the binding not refused first
+    const noKey = { ...fields, slot2: "" };
+    const forbidden = handSeal(noKey);
+    refused(() => dopen(forbidden, dbind({ scope: scopeOf("") })), /key id/);
+    // and it does not open for the proper binding either, since the info differs
+    refused(() => dopen(forbidden, dbind()), /does not open/);
+    // hello with a key id
+    const helloKeyed = handSeal({ ...fields, op: "hello" });
+    refused(() => dopen(helloKeyed, dbind({ op: "hello" })), /key id/);
+    // a member that is not the device
+    const otherMember = handSeal({ ...fields, member: "anon-other" });
+    refused(() => dopen(otherMember, dbind({ member: "anon-other" })), /member/);
   });
 
   test("an empty key id is for hello only, the member is the device, and the key id is a 12-character base64 id", () => {
