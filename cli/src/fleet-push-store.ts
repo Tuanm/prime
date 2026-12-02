@@ -1,4 +1,4 @@
-// What a caller keeps on its own machine for `push` (design §2.4), all under `~/.prime/push/` (mode 0700):
+// What a caller keeps on its own machine for `push` (design §2.4), all under `push/` beside the config file, `~/.prime/push/` by default (mode 0700):
 //
 //   <fleet>@<originId>.key          the per-caller secret K: 32 random bytes for one (gateway origin, fleet, incarnation), mode 0600. K names and
 //                                   keys the chunk objects, so a copy of it only gives the same names. It never leaves this machine and is never logged.
@@ -10,8 +10,8 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { defaultConfigPath } from "./config.ts";
+import { join } from "node:path";
+import { besideConfig } from "./config.ts";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 
@@ -28,11 +28,11 @@ export const CACHE_MAX_LINES = 200_000;
 /** A file whose mtime is this close to the time it was hashed may still be being written: its hash is not kept. */
 const RACY_MS = 2000;
 
-/** PRIME_PUSH_DIR, else `push` beside the config file (PRIME_CONFIG), so a scratch config keeps its resume files and stat cache to itself; ~/.prime/push by default. */
+/** PRIME_PUSH_DIR, else `push` beside the config file (`--config`, PRIME_CONFIG): a scratch config keeps its own store; one kept in ~/.prime/push is copied over once (see `besideConfig`). */
 export function pushHome(): string {
   const override = process.env.PRIME_PUSH_DIR;
   if (override && override.trim().length > 0) return override.trim();
-  return join(dirname(defaultConfigPath()), "push");
+  return besideConfig("push");
 }
 
 /** The origin as `new URL(origin).origin`, and the short id of it that names files. */

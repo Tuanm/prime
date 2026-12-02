@@ -1024,7 +1024,7 @@ prime fleets push acme ./site site --delete --dry-run   # what a mirror would do
 - What is sent is sealed for the members that read it: the gateway sees sizes and names that mean
   nothing. Every answer is signed by the member that gave it, and checked against the signed
   roster, so the gateway cannot turn a refusal into a success. The secret that names the objects is
-  made on first use under `~/.prime/push/` (directory `0700`, file `0600`).
+  made on first use under `push/` beside the config file, `~/.prime/push/` by default (directory `0700`, file `0600`). With a config elsewhere (`--config`, `PRIME_CONFIG`) the store is copied there once from `~/.prime/push/` if that exists, so the secret and the resume files are kept; `~/.prime/push/` is never written then. `PRIME_PUSH_DIR` overrides the place.
 - Never read, anywhere: `~/.prime`, `~/.ssh`, `~/.gnupg`. `PRIME_FLEET_PUSH=off` turns push off
   on this machine.
 

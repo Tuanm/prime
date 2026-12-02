@@ -1,7 +1,7 @@
 // Shared per-invocation context: parsed flags, loaded config, output helpers.
 
 import { type ParsedArgs, bool, num, str } from "./args.ts";
-import { type Config, defaultConfigPath, loadConfig } from "./config.ts";
+import { type Config, defaultConfigPath, loadConfig, useConfigPath } from "./config.ts";
 import { fleetCaller, resolveTarget, type Target, type TargetOverrides } from "./target.ts";
 
 export interface Ctx {
@@ -17,7 +17,9 @@ export interface Ctx {
 }
 
 export function makeCtx(parsed: ParsedArgs): Ctx {
-  const configPath = str(parsed, "config") ?? defaultConfigPath();
+  const given = str(parsed, "config");
+  const configPath = given ?? defaultConfigPath();
+  useConfigPath(given);
   const json = bool(parsed, "json");
   const quiet = bool(parsed, "quiet");
   return {

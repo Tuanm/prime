@@ -4,20 +4,21 @@
 // key can be compared out of band with the one the device shows (`prime devices callers`).
 
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { withDirLockSync } from "./dir-lock.ts";
 import { keyIdOf } from "./caller-key.ts";
-import { defaultConfigPath } from "./config.ts";
+import { besideConfig } from "./config.ts";
 
 /**
- * The pins file: PRIME_DEVICE_KEYS, else device-keys.json beside the config file (PRIME_CONFIG), so a scratch config keeps its pins to itself.
- * The default config is ~/.prime/config.yaml, so there the file is ~/.prime/device-keys.json as it always was.
+ * The pins file: PRIME_DEVICE_KEYS, else device-keys.json beside the config file (`--config`, PRIME_CONFIG), so a scratch config keeps its pins to itself.
+ * The default config is ~/.prime/config.yaml, so there the file is ~/.prime/device-keys.json as it always was; pins that were kept there for a config
+ * elsewhere are copied over once (see `besideConfig`), so no device is pinned afresh.
  */
 export function devicePinsPath(): string {
   const override = process.env.PRIME_DEVICE_KEYS;
   if (override && override.trim().length > 0) return override.trim();
-  return join(dirname(defaultConfigPath()), "device-keys.json");
+  return besideConfig("device-keys.json");
 }
 
 /** `unexpected`: a key was named for the device with `--expect-key` (`expectDeviceKey`), and this is not it: nothing is pinned. */

@@ -27,7 +27,7 @@
 // The file holds secrets, so it is created 0600 inside a 0700 directory, and
 // writes are atomic (temp file + rename) so a crash cannot truncate it.
 
-import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -141,6 +141,43 @@ export interface Config {
   spaces: Record<string, SpaceEntry>;
   /** The "code-mcp:" section. Kept verbatim (validated where it is used). */
   codeMcp: CodeMcpSection;
+}
+
+let stateConfigPath: string | undefined;
+
+/** `--config <path>` was given: the files kept beside the config (pins, the push store) follow it, as they follow PRIME_CONFIG. */
+export function useConfigPath(path: string | undefined): void {
+  stateConfigPath = path;
+}
+
+/** The directory of the config file in use (`--config`, else PRIME_CONFIG, else ~/.prime): where the files kept beside it live. */
+export function configDir(): string {
+  return dirname(stateConfigPath ?? defaultConfigPath());
+}
+
+/**
+ * Where a file that is kept beside the config lives. Under a config that is not in ~/.prime it is in the config's directory, so a scratch config keeps its own;
+ * a file that is there already is used. One that is not there yet but exists in ~/.prime is copied once (it is read, never written, in ~/.prime), so a
+ * user whose config was always elsewhere keeps what was kept for them: pins, and the secret K that names the chunks of a push.
+ */
+export function besideConfig(name: string): string {
+  const target = join(configDir(), name);
+  const legacy = join(process.env.HOME || process.env.USERPROFILE || homedir(), ".prime", name);
+  if (target === legacy || existsSync(target) || !existsSync(legacy)) return target;
+  const tmp = `${target}.copy-${process.pid}`;
+  try {
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    cpSync(legacy, tmp, { recursive: true, preserveTimestamps: true });
+    renameSync(tmp, target);
+  } catch {
+    // Not copied: the new place starts empty. The old one is never written.
+    try {
+      rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      // nothing more to do
+    }
+  }
+  return target;
 }
 
 export function defaultConfigPath(): string {
