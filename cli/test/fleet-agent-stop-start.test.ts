@@ -52,13 +52,14 @@ function agentScript(configPath: string): string {
     setInterval(() => {}, 1000);`;
 }
 
-function startAgent(configPath: string, env: Record<string, string | undefined> = {}): StartedAgent {
+type Spawned = StartedAgent & { exited: Promise<number> };
+function startAgent(configPath: string, env: Record<string, string | undefined> = {}): Spawned {
   const c = Bun.spawn([process.execPath, "-e", agentScript(configPath), "__fleet-agent"], { env: { ...process.env, ...env }, stdout: "ignore", stderr: "ignore" });
   cleanups.push(() => c.kill("SIGKILL"));
-  return c as unknown as StartedAgent;
+  return c as unknown as Spawned;
 }
 
-async function oldAgent(configPath: string, roundMs: string): Promise<StartedAgent> {
+async function oldAgent(configPath: string, roundMs: string): Promise<Spawned> {
   mkdirSync(fleetAgentDir(configPath), { recursive: true });
   const a = startAgent(configPath, { PRIME_FLEET_LOCK_WAIT_MS: "0", ROUND_MS: roundMs });
   expect(await until(() => existsSync(fleetAgentStatePath(configPath)))).toBe(true);
@@ -82,7 +83,8 @@ withProcesses("a start right after a stop", () => {
     const result = await stopFleetAgentManaged(configPath, hooks(8000), 8000);
     expect(result).toMatchObject({ stopped: true, via: "process" });
     expect(result.stopping).toBeUndefined();
-    // Gone, not asked to go: the process is not there and the lock is free.
+    // Gone, not asked to go: the process is not there (it is the test's child: reaped before it is looked for) and the lock is free.
+    await old.exited;
     expect(alive(old.pid)).toBe(false);
     expect(agentLockHolder(fleetAgentDir(configPath))).toBeUndefined();
     expect(existsSync(agentLockPath(fleetAgentDir(configPath)))).toBe(false);
@@ -102,6 +104,7 @@ withProcesses("a start right after a stop", () => {
     const began = Date.now();
     const state = await ensureFleetAgent(configPath, {}, hooks(8000, (env) => (fresh = startAgent(configPath, env))));
     // The new agent (told not to wait for the lock: it would leave) was started only after the old one was gone.
+    await old.exited;
     expect(alive(old.pid)).toBe(false);
     expect(Date.now() - began).toBeGreaterThanOrEqual(900);
     expect(state.pid).toBe(fresh!.pid);

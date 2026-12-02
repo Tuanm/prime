@@ -138,6 +138,8 @@ export interface OwnSpace {
 export interface RepairState {
   attempts: number;
   lastAt: number;
+  /** Spaces a step 2 has stopped (or is stopping) and has not yet started again: what an agent that finds them left starts. */
+  pending?: string[];
 }
 
 export interface RepairDeps {
@@ -181,6 +183,7 @@ export type RepairOutcome = "skipped" | "reloaded" | "restarted" | "failed";
 export class NetRepair {
   private attempts = 0;
   private lastAt = 0;
+  private pendingNames: string[] = [];
   private skipLogged = false;
   private readonly now: () => number;
 
@@ -192,6 +195,7 @@ export class NetRepair {
         this.attempts = Math.max(0, Math.floor(saved.attempts));
         // A time in the future is a clock that moved back: it is not a wait that never ends.
         this.lastAt = Math.min(saved.lastAt, this.now());
+        this.pendingNames = Array.isArray(saved.pending) ? saved.pending.filter((n): n is string => typeof n === "string") : [];
       }
     } catch {
       // Nothing kept, or unreadable: a fresh budget.
@@ -200,9 +204,49 @@ export class NetRepair {
 
   private save(): void {
     try {
-      this.deps.store?.write({ attempts: this.attempts, lastAt: this.lastAt });
+      this.deps.store?.write({ attempts: this.attempts, lastAt: this.lastAt, ...(this.pendingNames.length > 0 ? { pending: this.pendingNames } : {}) });
     } catch {
       // Kept in memory at least.
+    }
+  }
+
+  /** The spaces a repair has stopped and not started again (it is at work, or an agent was ended in the middle of it). */
+  pending(): string[] {
+    return [...this.pendingNames];
+  }
+
+  private setPending(name: string, on: boolean): void {
+    const had = this.pendingNames.includes(name);
+    if (on === had) return;
+    this.pendingNames = on ? [...this.pendingNames, name] : this.pendingNames.filter((n) => n !== name);
+    this.save();
+  }
+
+  /**
+   * What an earlier agent left: spaces that a step 2 stopped and that were never started again (the agent was ended in the
+   * middle of it). Each one that is of this configuration and does not run is started; the list is then cleared.
+   */
+  async resume(): Promise<void> {
+    const { log } = this.deps;
+    const names = this.pending();
+    if (names.length === 0) return;
+    const own = this.deps.ownSpaces();
+    for (const name of names) {
+      const space = own.find((s) => s.name === name);
+      if (space === undefined || this.deps.running(space)) {
+        this.setPending(name, false);
+        continue;
+      }
+      log("network repair: an earlier repair stopped " + name + " and did not start it again; starting it");
+      let r: { ok: boolean; detail?: string };
+      try {
+        r = await this.deps.startSpace(name);
+      } catch (err) {
+        r = { ok: false, detail: err instanceof Error ? err.message : String(err) };
+      }
+      log("network repair: " + name + (r.ok ? " started" : " did not start (" + (r.detail ?? "no reason given").slice(0, 200) + "); run: prime spaces start " + name));
+      // Tried once: a space that will not start is the person's to look at, not an agent's to try at every start.
+      this.setPending(name, false);
     }
   }
 
@@ -274,11 +318,14 @@ export class NetRepair {
           break;
         }
         if (!this.deps.running(s)) continue;
+        // Written down before the stop: an agent that is ended in the middle of it leaves the name for the next one to start.
+        this.setPending(s.name, true);
         log("network repair: stopping " + s.container + " (every running space of this configuration shares the broken netns; sessions inside end, and the space is started again)");
         const r = await this.deps.podman(["stop", "-t", "20", s.container], 90_000);
         if (r.code !== 0) log("network repair: stop of " + s.container + " failed (" + (r.err || r.out).trim().slice(0, 200) + ")");
         // Only one that is not running now has been stopped: a failed stop is not counted.
         if (!this.deps.running(s)) stopped.push(s);
+        else this.setPending(s.name, false);
       }
       await this.dropStaleNetns();
     } catch (err) {
@@ -295,7 +342,8 @@ export class NetRepair {
           r = { ok: false, detail: err instanceof Error ? err.message : String(err) };
         }
         if (!r.ok) ok = false;
-        log("network repair: " + s.name + (r.ok ? " started" : " did not start (" + (r.detail ?? "no reason given").slice(0, 200) + ")"));
+        log("network repair: " + s.name + (r.ok ? " started" : " did not start (" + (r.detail ?? "no reason given").slice(0, 200) + "); run: prime spaces start " + s.name));
+        this.setPending(s.name, false);
       }
     }
     return ok ? "restarted" : "failed";

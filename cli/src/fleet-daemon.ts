@@ -50,7 +50,7 @@ import {
   type PlaceAnswer,
   type ReplicaMode,
 } from "./fleet-replica.ts";
-import { fleetAgentServiceConfig, fleetAgentServiceRuns, fleetAgentServiceStatus, startFleetAgentTask, sameConfig, installFleetAgentService, restartFleetAgentService, stopFleetAgentService, uninstallFleetAgentService } from "./fleet-service.ts";
+import { STOP_TIMEOUT_SEC, fleetAgentServiceConfig, fleetAgentServiceRuns, fleetAgentServiceStatus, startFleetAgentTask, sameConfig, installFleetAgentService, restartFleetAgentService, stopFleetAgentService, uninstallFleetAgentService } from "./fleet-service.ts";
 import { commandRuns, runsProgram } from "./fleet-paths.ts";
 import { cacheLimitMb, collectStore, storeBytes } from "./fleet-store.ts";
 import { IgnoreFilter } from "./fleet-ignore.ts";
@@ -153,6 +153,8 @@ export interface FleetAgentOptions {
   settleMs?: number;
   /** How long a starting agent waits for another one that is stopping to let go. */
   lockWaitMs?: number;
+  /** Replaced in tests: how the container runtime is found, and the agent's look at the links. */
+  seams?: { detectRuntime?: () => Promise<RuntimeInfo | undefined>; linkTick?: (loops: Map<string, SpaceLoop>, runtime: RuntimeInfo | undefined) => LinkTick; shutdownWaitMs?: number };
   /**
    * This call speaks for the person at a shell (`prime fleets agent start`): the settings in
    * its environment are what they ask for, are remembered, and restart a running agent that
@@ -2780,8 +2782,42 @@ export function repairStartCommand(configPath: string, name: string, entry: Spac
   return { cmd: [...selfCommand(), "spaces", "start", name, "--config", resolve(configPath), ...flags], env: { ...env, [SPACE_START_NO_AGENT]: "1" } };
 }
 
-/** How long the agent waits, when it is asked to stop, for a repair that is at work (it puts back what it stopped). */
-export const REPAIR_SHUTDOWN_WAIT_MS = 6 * 60_000;
+/**
+ * How long the agent waits, when it is asked to stop, for a repair that is at work (it puts back what it stopped): what its manager
+ * gives it to leave (the service's TimeoutStopSec, or the grace of Windows), less a margin to release the lock and exit in.
+ */
+export function repairShutdownWaitMs(platform: string = process.platform): number {
+  return platform === "win32" ? WINDOWS_GRACE_MS - 15_000 : STOP_TIMEOUT_SEC * 1000 - 60_000;
+}
+
+/** What `makeLinkTick` gives the agent. */
+export interface LinkTick {
+  (): Promise<void>;
+  forget: (name: string) => void;
+  /** The agent is leaving: nothing new is begun. */
+  stop: () => void;
+  /** The look or repair that is at work now. */
+  settled: () => Promise<void>;
+  /** The spaces a repair has stopped and not started again. */
+  pending: () => string[];
+}
+
+/**
+ * Before the agent lets go of its lock: nothing new is begun, and a repair that is at work is waited for (at most `waitMs`), so
+ * that it puts back what it stopped and nothing of this agent runs beside the next one. When the wait runs out the spaces that may
+ * stay stopped are said, and the next agent starts them (they are kept in net-repair.json).
+ */
+export async function settleRepair(tick: Pick<LinkTick, "stop" | "settled" | "pending">, waitMs: number, log: (line: string) => void = logAgent): Promise<void> {
+  tick.stop();
+  let giveUp: ReturnType<typeof setTimeout> | undefined;
+  const patience = new Promise<"late">((resolve) => void (giveUp = setTimeout(() => resolve("late"), waitMs)));
+  const result = await Promise.race([tick.settled().then(() => "done" as const), patience]);
+  if (giveUp) clearTimeout(giveUp);
+  if (result === "late") {
+    const names = tick.pending();
+    log("network repair still at work after " + Math.round(waitMs / 1000) + " s; the agent leaves" + (names.length > 0 ? ". May stay stopped: " + names.join(", ") + " (the next agent starts them; or run: prime spaces start <name>)" : ""));
+  }
+}
 
 /** Where a repair keeps its attempts, so that a restart of the agent does not give it a fresh budget. */
 export function repairStatePath(configPath: string): string {
@@ -2793,7 +2829,7 @@ function repairStore(configPath: string): { read: () => RepairState | undefined;
     read: () => {
       try {
         const v = JSON.parse(readFileSync(repairStatePath(configPath), "utf8")) as Partial<RepairState>;
-        return typeof v.attempts === "number" && typeof v.lastAt === "number" ? { attempts: v.attempts, lastAt: v.lastAt } : undefined;
+        return typeof v.attempts === "number" && typeof v.lastAt === "number" ? { attempts: v.attempts, lastAt: v.lastAt, ...(Array.isArray(v.pending) ? { pending: v.pending.filter((n): n is string => typeof n === "string") } : {}) } : undefined;
       } catch {
         return undefined;
       }
@@ -2821,7 +2857,7 @@ export function makeLinkTick(
   now: () => number = Date.now,
   spawnStart: (name: string) => Promise<{ ok: boolean; detail?: string }> = (name) => startSpaceAgain(configPath, name),
   agentStopping: () => boolean = () => false,
-): { (): Promise<void>; forget: (name: string) => void; stop: () => void; settled: () => Promise<void> } {
+): LinkTick {
   let busy: Promise<void> | undefined;
   let leaving = false;
   let last = 0;
@@ -2870,8 +2906,14 @@ export function makeLinkTick(
     stopping: () => leaving || agentStopping(),
     store: repairStore(configPath),
   });
+  let resumed = false;
   const run = async (): Promise<void> => {
     try {
+      // What an agent that was ended in the middle of a repair left stopped is started first.
+      if (!resumed && runtime?.kind === "podman") {
+        resumed = true;
+        await repair.resume();
+      }
       for (const [name, loop] of [...loops]) {
         if (leaving || agentStopping()) return;
         await watch.check(name, loop.space);
@@ -2895,6 +2937,7 @@ export function makeLinkTick(
     forget: (name: string) => watch.forget(name),
     stop: () => void (leaving = true),
     settled: async () => void (await busy),
+    pending: () => repair.pending(),
   });
 }
 
@@ -2993,7 +3036,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
 
   // The runtime is found once: it is used to tell whether a space is
   // running, and looking it up on every round would be slow.
-  const runtimeFound = detectRuntime().catch(() => undefined);
+  const runtimeFound = (options.seams?.detectRuntime ?? (() => detectRuntime()))().catch(() => undefined);
   const startedAt = new Date().toISOString();
   let lastError: string | undefined;
   let lastAction: string | undefined;
@@ -3254,7 +3297,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
     write(spacesSeen);
   };
 
-  const linkTick = makeLinkTick(configPath, runtime, loops, (found) => void (links = found), () => write(spacesSeen), Date.now, undefined, () => stopping);
+  const linkTick = options.seams?.linkTick?.(loops, runtime) ?? makeLinkTick(configPath, runtime, loops, (found) => void (links = found), () => write(spacesSeen), Date.now, undefined, () => stopping);
   let spacesSeen = 0;
   let running = new Map<string, Promise<void>>();
   while (!stopping) {
@@ -3282,13 +3325,7 @@ async function runFleetAgentLocked(configPath: string, options: FleetAgentOption
   for (const task of running.values()) await task.catch(() => {});
   // A look at the links, or a repair that has stopped spaces, ends (and puts them back) before the lock is let go: nothing of
   // this agent runs beside the next one.
-  linkTick.stop();
-  {
-    let giveUp: ReturnType<typeof setTimeout> | undefined;
-    const patience = new Promise<void>((resolve) => void (giveUp = setTimeout(resolve, REPAIR_SHUTDOWN_WAIT_MS)));
-    await Promise.race([linkTick.settled(), patience]);
-    if (giveUp) clearTimeout(giveUp);
-  }
+  await settleRepair(linkTick, options.seams?.shutdownWaitMs ?? repairShutdownWaitMs());
 
   endStopWatch();
   for (const watcher of watchers.values()) watcher.stop();

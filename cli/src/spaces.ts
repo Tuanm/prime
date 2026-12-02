@@ -1594,6 +1594,24 @@ export function startNeedsAgent(space: Pick<SpaceEntry, "fleet">, env: Record<st
   return Boolean(space.fleet) && env[SPACE_START_NO_AGENT] !== "1";
 }
 
+/**
+ * A space in a fleet needs the agent that keeps it in step, so a start brings it up. Not a start that the agent itself makes to repair a
+ * network (`PRIME_SPACE_START_NO_AGENT`): it would be asked to restart the agent that is at work. That is said, so that a value left
+ * in a shell does not leave a fleet space without its agent in silence.
+ */
+export async function agentAfterStart(ctx: Pick<Ctx, "configPath" | "note">, space: Pick<SpaceEntry, "fleet">, env: Record<string, string | undefined> = process.env, ensure: (configPath: string) => Promise<unknown> = ensureFleetAgent): Promise<void> {
+  if (!startNeedsAgent(space, env)) {
+    if (space.fleet) ctx.note(dim("  the fleet agent is not started by this start (" + SPACE_START_NO_AGENT + " is set)"));
+    return;
+  }
+  try {
+    await ensure(ctx.configPath);
+  } catch (err) {
+    // A refusal to change the settings of an agent that is running is not a failure to start it.
+    ctx.note(yellow(err instanceof SettingsPendingError ? "  the fleet agent is running; settings pending: " + err.message : "  the fleet agent did not start: " + (err instanceof Error ? err.message : String(err))));
+  }
+}
+
 /** Start the named space, whatever the command that asked for it. */
 async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean; unattended?: boolean } = {}): Promise<void> {
   const space = requireSpace(ctx.config, name);
@@ -1684,15 +1702,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
   // fleet as itself again.
   restoreFleetDevice(ctx, name, space);
   saveConfig(ctx.configPath, ctx.config);
-  // A space in a fleet needs the agent that keeps it in step (not a start the agent itself makes to repair a network: it would be asked to restart the agent that is at work).
-  if (startNeedsAgent(space)) {
-    try {
-      await ensureFleetAgent(ctx.configPath);
-    } catch (err) {
-      // A refusal to change the settings of an agent that is running is not a failure to start it.
-      ctx.note(yellow(err instanceof SettingsPendingError ? "  the fleet agent is running; settings pending: " + err.message : "  the fleet agent did not start: " + (err instanceof Error ? err.message : String(err))));
-    }
-  }
+  await agentAfterStart(ctx, space);
   if (ctx.json) {
     printJson({
       started: true,

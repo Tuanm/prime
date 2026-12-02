@@ -8,9 +8,9 @@ import { join, resolve } from "node:path";
 
 import type { SpaceEntry } from "../src/config.ts";
 import { saveConfig } from "../src/config.ts";
-import { fleetAgentDir, linkDownText, liveLinksDown, makeLinkTick, repairStartCommand, writeAgentState } from "../src/fleet-daemon.ts";
+import { fleetAgentDir, linkDownText, liveLinksDown, makeLinkTick, repairShutdownWaitMs, repairStartCommand, settleRepair, writeAgentState } from "../src/fleet-daemon.ts";
 import { SPACE_START_NO_AGENT } from "../src/space-runtime.ts";
-import { startNeedsAgent, statusCell } from "../src/spaces.ts";
+import { agentAfterStart, startNeedsAgent, statusCell } from "../src/spaces.ts";
 import {
   LINK_DOWN_AFTER_MS,
   LinkWatch,
@@ -330,6 +330,82 @@ describe("an agent that is stopping while a repair is at work", () => {
   });
 });
 
+describe("what a repair that was ended in the middle leaves", () => {
+  const kept = () => {
+    let state: RepairState | undefined;
+    return { read: () => state, write: (s: RepairState) => void (state = s), get: () => state };
+  };
+
+  test("a space is written down before it is stopped and until it is started; the next agent starts what is still written", async () => {
+    const store = kept();
+    const never = new Promise<{ ok: boolean }>(() => {});
+    const t = rig({ podman: brokenNetns(), store, startSpace: () => never });
+    // The agent is ended while the first space is being started again: this attempt never returns.
+    void t.repair.attempt(down("a"));
+    for (let i = 0; i < 100 && !(t.lines.some((l) => l.includes("starting a"))); i++) await Bun.sleep(10);
+    expect(store.get()?.pending).toEqual(["a", "b"]);
+    expect(t.repair.pending()).toEqual(["a", "b"]);
+    // The next agent: the same files, and spaces that do not run.
+    const lines: string[] = [];
+    const started: string[] = [];
+    const entry = space();
+    const own: OwnSpace[] = [{ name: "a", container: "ca", entry }, { name: "b", container: "cb", entry }, { name: "c", container: "cc", entry }];
+    const next = new NetRepair({
+      log: (l) => void lines.push(l),
+      ownSpaces: () => own,
+      running: () => false,
+      podman: async () => ({ code: 0, out: "", err: "" }),
+      ownNetnsFile: async () => undefined,
+      isMounted: async () => true,
+      removeFile: () => {},
+      startSpace: async (name) => (started.push(name), { ok: true }),
+      store,
+    });
+    expect(next.pending()).toEqual(["a", "b"]);
+    await next.resume();
+    expect(started).toEqual(["a", "b"]);
+    expect(next.pending()).toEqual([]);
+    expect(store.get()?.pending).toBeUndefined();
+    expect(lines.join("\n")).toContain("an earlier repair stopped a");
+    // Nothing left: nothing is started again.
+    await next.resume();
+    expect(started).toEqual(["a", "b"]);
+  });
+
+  test("a name that runs again, or is no longer a space of the configuration, is dropped; one that does not start is said once and not tried at every start", async () => {
+    const store = kept();
+    store.write({ attempts: 1, lastAt: 1, pending: ["gone", "up", "bad"] });
+    const lines: string[] = [];
+    const started: string[] = [];
+    const entry = space();
+    const own: OwnSpace[] = [{ name: "up", container: "cu", entry }, { name: "bad", container: "cbad", entry }];
+    const repair = new NetRepair({
+      log: (l) => void lines.push(l),
+      ownSpaces: () => own,
+      running: (s) => s.name === "up",
+      podman: async () => ({ code: 0, out: "", err: "" }),
+      ownNetnsFile: async () => undefined,
+      isMounted: async () => true,
+      removeFile: () => {},
+      startSpace: async (name) => (started.push(name), { ok: false, detail: "no" }),
+      store,
+    });
+    await repair.resume();
+    expect(started).toEqual(["bad"]);
+    expect(lines.join("\n")).toContain("run: prime spaces start bad");
+    expect(repair.pending()).toEqual([]);
+    expect(store.get()).toMatchObject({ attempts: 1 });
+  });
+
+  test("a space that was started again is no longer written down, and a stop that failed is not either", async () => {
+    const store = kept();
+    const t = rig({ podman: (args) => (args[0] === "network" ? { code: 125, err: NETNS_MSG } : args[0] === "stop" && args[3] === "cb" ? { code: 1 } : { code: 0 }), store });
+    await t.repair.attempt(down("a"));
+    expect(t.repair.pending()).toEqual([]);
+    expect(store.get()?.pending).toBeUndefined();
+  });
+});
+
 describe("this storage's rootless netns file, and only that", () => {
   test("podman 4.9's name is the sha256 of the static directory, 20 hex digits", () => {
     expect(rootlessNetnsName("/home/acme/.local/share/containers/storage/libpod")).toBe("rootless-netns-5b6d222fc04b0cf7ef93");
@@ -530,6 +606,25 @@ esac
     expect(readFileSync(log, "utf8")).toBe(before);
   }, 20_000);
 
+  test("the first look of a new agent starts what an earlier repair left stopped, once", async () => {
+    const { bin } = fakePodman(false);
+    writeFileSync(join(dir, "stopped-c1"), "");
+    const entry = link();
+    const configPath = configOf({ a: entry });
+    mkdirSync(fleetAgentDir(configPath), { recursive: true });
+    writeFileSync(join(fleetAgentDir(configPath), "net-repair.json"), JSON.stringify({ attempts: 1, lastAt: 1, pending: ["a"] }));
+    const clock = { at: 10_000_000 };
+    const started: string[] = [];
+    const tick = makeLinkTick(configPath, { kind: "podman", bin }, new Map([["a", { space: entry }]]) as never, () => {}, () => {}, () => clock.at, async (name) => (started.push(name), { ok: true }));
+    await tick();
+    expect(started).toEqual(["a"]);
+    expect(tick.pending()).toEqual([]);
+    clock.at += 61_000;
+    await tick();
+    expect(started).toEqual(["a"]);
+    expect(JSON.parse(readFileSync(join(fleetAgentDir(configPath), "net-repair.json"), "utf8")).pending).toBeUndefined();
+  });
+
   test("an agent that is stopping never begins step 2, and the spaces are not touched", async () => {
     const { bin, log } = fakePodman(true);
     const entry = link();
@@ -573,5 +668,70 @@ describe("the status of a running space whose link is down", () => {
     expect(plain(statusCell("running", undefined))).toBe("running");
     expect(plain(statusCell("stopped", { space: "a", since: "x", dns: true }))).toBe("stopped");
     expect(plain(statusCell("unknown", undefined))).toBe("unknown");
+  });
+});
+
+describe("the agent leaves only when its repair has put the spaces back", () => {
+  test("the wait is what the manager gives the agent, less a margin", () => {
+    expect(repairShutdownWaitMs("linux")).toBe(240_000);
+    expect(repairShutdownWaitMs("darwin")).toBe(240_000);
+    expect(repairShutdownWaitMs("win32")).toBe(45_000);
+  });
+
+  test("a repair at work is waited for; one that outlasts the wait is left, with the spaces that may stay stopped said", async () => {
+    const lines: string[] = [];
+    let stopped = false;
+    let release: () => void = () => {};
+    const work = new Promise<void>((resolve) => void (release = resolve));
+    const tick = { stop: () => void (stopped = true), settled: () => work, pending: () => ["a", "b"] };
+    let done = false;
+    const leaving = settleRepair(tick, 5_000, (l) => void lines.push(l)).then(() => void (done = true));
+    await Bun.sleep(100);
+    expect(stopped).toBe(true);
+    expect(done).toBe(false);
+    release();
+    await leaving;
+    expect(done).toBe(true);
+    expect(lines).toEqual([]);
+    // One that is still at it after the wait.
+    const late = await (async () => {
+      const out: string[] = [];
+      await settleRepair({ stop: () => {}, settled: () => new Promise<void>(() => {}), pending: () => ["a", "b"] }, 100, (l) => void out.push(l));
+      return out;
+    })();
+    expect(late).toHaveLength(1);
+    expect(late[0]).toContain("May stay stopped: a, b");
+    expect(late[0]).toContain("prime spaces start");
+  });
+});
+
+describe("a start that the agent makes itself does not start the agent, and says so", () => {
+  const ctx = () => {
+    const notes: string[] = [];
+    return { notes, ctx: { configPath: "/tmp/acme/config.yaml", note: (t: string) => void notes.push(t) } };
+  };
+
+  test("a fleet space starts the agent; with the variable set it does not, and a dim line says why; a space outside a fleet has nothing to say", async () => {
+    const asked: string[] = [];
+    const ensure = async (p: string) => void asked.push(p);
+    const plain = ctx();
+    await agentAfterStart(plain.ctx, { fleet: "acme" }, {}, ensure);
+    expect(asked).toEqual(["/tmp/acme/config.yaml"]);
+    expect(plain.notes).toEqual([]);
+    const skipped = ctx();
+    await agentAfterStart(skipped.ctx, { fleet: "acme" }, { [SPACE_START_NO_AGENT]: "1" }, ensure);
+    expect(asked).toHaveLength(1);
+    expect(skipped.notes.join("")).toContain(SPACE_START_NO_AGENT);
+    const solo = ctx();
+    await agentAfterStart(solo.ctx, {}, { [SPACE_START_NO_AGENT]: "1" }, ensure);
+    await agentAfterStart(solo.ctx, {}, {}, ensure);
+    expect(asked).toHaveLength(1);
+    expect(solo.notes).toEqual([]);
+    // An agent that cannot be started is a note, not a failure of the start.
+    const failing = ctx();
+    await agentAfterStart(failing.ctx, { fleet: "acme" }, {}, async () => {
+      throw new Error("no way");
+    });
+    expect(failing.notes.join("")).toContain("the fleet agent did not start: no way");
   });
 });
