@@ -87,7 +87,7 @@ const DEVICES = `prime devices - manage device connections
 
 USAGE
   prime devices connect <device-id> [options]
-  prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--json]
+  prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--expect-key <keyId>] [--json]
   prime devices push <device> --resume <pushId> | --abort <pushId>
   prime devices disconnect <device-id>
   prime devices status <device-id> [--json]
@@ -140,9 +140,11 @@ ${bold("push")}
   prime that offers push: an older one answers device-too-old, and a space gets it
   with 'prime spaces upgrade <name>'.
   Your caller key must be allowed on the device ('prime devices allow-caller').
-  The device's replies must be signed: the first key it answers with is pinned
-  (compare it with 'prime devices callers --space <name>' on the space's host), or
-  name it beforehand with 'prime devices connect <device> --expect-key <keyId>'.
+  The device's replies must be signed, and the key it signs with must be pinned
+  before the first push: take its id from 'prime devices callers --space <name>' on
+  the space's host, and give it as --expect-key (here, or once with 'prime devices
+  connect <device> --expect-key <keyId>'). Without a pinned key the push is
+  refused (unpinned-device) and nothing is sent.
 
   <dest> is relative to the device's root. An absolute <dest> that starts with the
   root has that prefix stripped; any other absolute path is refused (outside-root).
@@ -164,6 +166,13 @@ ${bold("push")}
                              200 files and more than half of them), a delete of a
                              file too large to check, and a file on the device too
                              large to hash
+    --expect-key <keyId>     The reply key id (22 characters) of a device that has
+                             none pinned yet: the push is refused (unpinned-device)
+                             without it, and the key is pinned before anything is
+                             sent. Get it with 'prime devices callers --space <name>'
+                             on the space's host. A device pinned earlier (by
+                             'prime devices connect --expect-key', or a past call)
+                             needs nothing
     --resume <pushId>        Carry on with a push that was cut short (its id is on
                              stderr). It carries on with the options the push was
                              started with: --delete, --force, --exclude and
@@ -904,7 +913,7 @@ export function usageLine(topic: string, sub?: string): string {
   }
   if (topic === "devices") {
     if (sub === "connect") return "Usage: prime devices connect <device-id> [--token <t>] [--gateway <url>] [--expect-key <keyId>]";
-    if (sub === "push") return "Usage: prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--json]\n       prime devices push <device> --resume <pushId> | --abort <pushId>";
+    if (sub === "push") return "Usage: prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--expect-key <keyId>] [--json]\n       prime devices push <device> --resume <pushId> | --abort <pushId>";
     if (sub === "disconnect") return "Usage: prime devices disconnect <device-id>";
     if (sub === "status") return "Usage: prime devices status <device-id>";
     if (sub === "list") return "Usage: prime devices list";
