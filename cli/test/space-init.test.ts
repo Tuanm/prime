@@ -1,0 +1,140 @@
+// A space's container runs under an init. Without one, the orphans of a tool call (a browser, a build service, a background job) are re-parented
+// to the tool server as PID 1, which never waits for them: they stay as zombies until the container's process limit is reached and nothing can start.
+// Nothing here runs a container runtime: the arguments are read, and the bootstrap is run by `sh` with a fake init.
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { SpaceEntry } from "../src/config.ts";
+import { FLEET_PUSH_MIN_ENTRYPOINT } from "../src/fleet-push-host.ts";
+import { ENTRYPOINT_VERSION, SPACE_INIT, containerArgs, entrypointScript, initBootstrap, spaceNeedsRefresh } from "../src/spaces.ts";
+import { applyTestTimeout } from "./setup";
+
+applyTestTimeout();
+
+let dir: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "prime-space-init-"));
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+const persistent = { id: "s", runtime: "podman", image: "img", mode: "persistent", container: "c1", token: "t", port: 7777, volume: "v" } as SpaceEntry;
+const fleet = { ...persistent, fleet: "acme", gateway: "https://gw.acme.example", gateway_device: "dev-1" } as SpaceEntry;
+const exposed = { ...persistent, expose: true, gateway: "https://gw.acme.example", gateway_device: "dev-1" } as SpaceEntry;
+const RUNTIMES = [
+  { kind: "podman", bin: "podman" },
+  { kind: "docker", bin: "docker" },
+  { kind: "apple", bin: "container" },
+] as const;
+
+describe("the image", () => {
+  const dockerfile = readFileSync(join(import.meta.dir, "..", "spaces", "Dockerfile"), "utf8");
+
+  test("has tini, and its own entrypoint starts under it", () => {
+    expect(dockerfile).toMatch(/apt-get install[^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*\btini\b/);
+    expect(dockerfile).toContain('ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/bin/sh", "-c", "exec /usr/local/bin/prime code-mcp');
+    expect(dockerfile).toContain('--token \\"$PRIME_SPACE_TOKEN\\""]');
+    expect(SPACE_INIT).toBe("/usr/bin/tini");
+  });
+});
+
+describe("the container's command", () => {
+  test("is the init bootstrap and then the entrypoint script, on every runtime and every kind of space", () => {
+    for (const runtime of RUNTIMES) {
+      for (const space of [persistent, fleet, exposed]) {
+        for (const limits of [true, false]) {
+          const args = containerArgs(runtime, space, "img", join(dir, "secret"), limits, "acme");
+          const at = args.indexOf("img");
+          // --entrypoint is /bin/sh and what follows the image is `-c <bootstrap> <script>`: the script is $0 of the bootstrap
+          expect(args[args.indexOf("--entrypoint") + 1]).toBe("/bin/sh");
+          expect(args.slice(at + 1)).toEqual(["-c", initBootstrap("acme"), entrypointScript(space, "acme")]);
+          expect(args[at + 2]).toContain(SPACE_INIT + " -s -- /bin/sh -c");
+          // nothing replaces the entrypoint with a command that is not under the init
+          expect(args.filter((a) => a === "--entrypoint")).toHaveLength(1);
+        }
+      }
+    }
+  });
+
+  test("the script of the space is not changed by the init: it still reads its token file and execs the tool server", () => {
+    const script = entrypointScript(fleet, "acme");
+    expect(script).toContain("exec /usr/local/bin/prime code-mcp");
+    expect(script).toContain("/run/prime/token");
+    expect(script).not.toContain("tini");
+  });
+});
+
+// The bootstrap is a shell script of the container: it is run by `sh`, which is not on Windows.
+describe.skipIf(process.platform === "win32")("the bootstrap", () => {
+  /** Run the bootstrap with SPACE_INIT pointed at `init` (a file of the scratch directory, or one that is not there) and a script that prints a line. */
+  function boot(init: string): { code: number; out: string; err: string } {
+    const script = "echo script-ran \"$0\" >&2; echo script-out";
+    const text = initBootstrap("acme").replaceAll(SPACE_INIT, init);
+    const proc = Bun.spawnSync({ cmd: ["/bin/sh", "-c", text, script], stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 30_000 });
+    return { code: proc.exitCode ?? 1, out: proc.stdout.toString(), err: proc.stderr.toString() };
+  }
+
+  test("an image with the init runs the script as the init's child (the init gets -s -- /bin/sh -c <script>)", () => {
+    const init = join(dir, "tini");
+    const seen = join(dir, "seen");
+    // a fake init: it records what it was given, then runs the command after `--` as the real one does
+    writeFileSync(init, `#!/bin/sh\nprintf '%s\\n' "$@" > ${seen}\nwhile [ "$1" != -- ]; do shift; done; shift\nexec "$@"\n`);
+    chmodSync(init, 0o755);
+    const r = boot(init);
+    expect(r.code).toBe(0);
+    expect(r.out).toBe("script-out\n");
+    expect(r.err).not.toContain("no init");
+    expect(readFileSync(seen, "utf8").split("\n").slice(0, 4)).toEqual(["-s", "--", "/bin/sh", "-c"]);
+  });
+
+  test("an image made before the init was added still starts the script, and says what to run", () => {
+    const r = boot(join(dir, "not-there"));
+    expect(r.code).toBe(0);
+    expect(r.out).toBe("script-out\n");
+    expect(r.err).toContain("has no init");
+    expect(r.err).toContain("Run: prime spaces upgrade acme");
+  });
+
+  test("the exit status of the script is the status of the bootstrap, with and without the init", () => {
+    const init = join(dir, "tini");
+    writeFileSync(init, `#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done; shift\nexec "$@"\n`);
+    chmodSync(init, 0o755);
+    for (const path of [init, join(dir, "not-there")]) {
+      const text = initBootstrap("acme").replaceAll(SPACE_INIT, path);
+      const proc = Bun.spawnSync({ cmd: ["/bin/sh", "-c", text, "exit 78"], stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 30_000 });
+      expect(proc.exitCode).toBe(78);
+    }
+  });
+});
+
+// The real init, where the machine has one (the build of the image installs it; a developer's machine and a CI runner may not).
+const realInit = ["/usr/bin/tini", "/usr/local/bin/tini", "/usr/bin/tini-static"].find((p) => existsSync(p));
+describe.skipIf(process.platform !== "linux" || !realInit)("tini", () => {
+  test("reaps the orphan of a tool call that nothing waits for", () => {
+    // `sh` stands for the tool server: it starts a job that starts a grandchild and leaves, so the grandchild is an orphan; then it waits and counts
+    // the zombies that are children of the init (as the init is the subreaper of this process tree, an orphan is re-parented to it).
+    const script =
+      'init=$PPID; (sleep 0.2 & sleep 0.2 & sleep 0.2 &) ; sleep 1; ' +
+      'ps -eo ppid=,stat= | awk -v p="$init" \'$1 == p && $2 ~ /^Z/ { n++ } END { print n + 0 }\'';
+    const proc = Bun.spawnSync({ cmd: [realInit!, "-s", "--", "/bin/sh", "-c", script], stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 30_000 });
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stdout.toString().trim()).toBe("0");
+  });
+});
+
+describe("the version marker", () => {
+  test("is 6, so a container made without the init is recreated by an update and a plain space is told to upgrade", () => {
+    expect(ENTRYPOINT_VERSION).toBe(6);
+    // `prime update` recreates a fleet space whose container was made with 5 even when the image is the same; the container carries the new label
+    expect(spaceNeedsRefresh({ ...fleet, image: "img", entrypoint: 5 }, "img")).toBe(true);
+    expect(spaceNeedsRefresh({ ...fleet, image: "img", entrypoint: ENTRYPOINT_VERSION }, "img")).toBe(false);
+    expect(containerArgs({ kind: "podman", bin: "podman" }, fleet, "img", join(dir, "secret"))).toContain("prime.entrypoint=6");
+  });
+
+  test("a fleet space made with 5 keeps offering push: the minimum is not raised", () => {
+    expect(FLEET_PUSH_MIN_ENTRYPOINT).toBe(4);
+    expect(FLEET_PUSH_MIN_ENTRYPOINT).toBeLessThan(ENTRYPOINT_VERSION);
+  });
+});
