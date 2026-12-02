@@ -1,7 +1,7 @@
 // The code-mcp side of a device push: gates, the root checks, keys, put, plan, apply and their idempotency, with the worker child run for real.
 
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 
@@ -215,11 +215,36 @@ pdescribe("keys", () => {
   test("processes that start together and make the key at once end up with one key", async () => {
     const dir = join(world().dir, "race");
     const file = join(dir, "push-x25519.pem");
-    const script = `import { loadOrCreatePushKey } from ${JSON.stringify(join(process.cwd(), "src/device-push-serve.ts"))}; console.log(loadOrCreatePushKey(${JSON.stringify(file)}).pubB64);`;
-    const procs = Array.from({ length: 5 }, () => Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe", env: { ...process.env } }));
+    // each process waits for the same instant, so that they really do make the key together
+    const at = Date.now() + 1500;
+    const script = `import { loadOrCreatePushKey } from ${JSON.stringify(join(process.cwd(), "src/device-push-serve.ts"))}; while (Date.now() < ${at}); console.log(loadOrCreatePushKey(${JSON.stringify(file)}).pubB64);`;
+    const procs = Array.from({ length: 6 }, () => Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe", env: { ...process.env } }));
     const outs = await Promise.all(procs.map(async (p) => (await new Response(p.stdout as ReadableStream).text()).trim()));
     expect(new Set(outs).size).toBe(1);
     expect(outs[0]).toBe(loadOrCreatePushKey(file).pubB64);
+  });
+
+  test("a process that loses the race reads the winner's key and leaves none of its own behind; without hard links it still does not overwrite", () => {
+    const dir = join(world().dir, "race2");
+    const file = join(dir, "push-x25519.pem");
+    let winner = "";
+    // the winner makes its key between this process's check and its link
+    const a = loadOrCreatePushKey(file, {
+      link: (_existing, created) => {
+        winner = loadOrCreatePushKey(created + ".other").pubB64;
+        writeFileSync(created, readFileSync(created + ".other"), { mode: 0o600 });
+        const err = new Error("exists") as NodeJS.ErrnoException;
+        err.code = "EEXIST";
+        throw err;
+      },
+    });
+    expect(a.pubB64).toBe(winner);
+    expect(loadOrCreatePushKey(file).pubB64).toBe(winner);
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    const plain = join(dir, "other.pem");
+    const b = loadOrCreatePushKey(plain, { link: () => { throw Object.assign(new Error("no links"), { code: "EPERM" }); } });
+    expect(loadOrCreatePushKey(plain).pubB64).toBe(b.pubB64);
+    expect(statSync(plain).mode & 0o777).toBe(0o600);
   });
 
   test("hello makes the key again when the file went missing since start", async () => {
@@ -599,6 +624,23 @@ pdescribe("deletes", () => {
     expect(w.exists("site")).toBe(true);
     expect(w.exists("site/d")).toBe(false);
     expect(w.exists("other/z.txt")).toBe(true);
+  });
+
+  test("a file the plan listed for deletion that changed since is a conflict, and nothing is written or deleted; so is one that is gone, and nothing is deleted", async () => {
+    const w = world({ files: { "keep.txt": "k", "gone.txt": "g", "gone2.txt": "g2" } });
+    const c = w.client();
+    await c.plan({ "keep.txt": "k2", "n.txt": "n" }, { delete: true });
+    w.write("gone.txt", "edited meanwhile");
+    const r = await c.applyPlanned();
+    expect(r).toMatchObject({ status: "refused", code: "conflict" });
+    expect(r.body!.paths).toEqual(["gone.txt"]);
+    expect(w.tree()).toEqual({ "keep.txt": sha256Hex("k"), "gone.txt": sha256Hex("edited meanwhile"), "gone2.txt": sha256Hex("g2") });
+    const v = world({ files: { "keep.txt": "k", "gone.txt": "g" } });
+    const vc = v.client();
+    await vc.plan({ "keep.txt": "k2" }, { delete: true });
+    rmSync(v.abs("gone.txt"));
+    expect(await vc.applyPlanned()).toMatchObject({ status: "refused", code: "conflict" });
+    expect(v.tree()).toEqual({ "keep.txt": sha256Hex("k") });
   });
 
   test("a delete of everything under dest '' never removes the root", async () => {

@@ -181,7 +181,7 @@ function readPushKey(file: string): PushKey {
 /**
  * The device's push key: made once, 0600, PKCS#8, with a hard link (or `O_EXCL`) so that two processes that start together end up with the same key.
  */
-export function loadOrCreatePushKey(file: string): PushKey {
+export function loadOrCreatePushKey(file: string, hooks: { link?: (existing: string, created: string) => void } = {}): PushKey {
   if (existsSync(file)) return readPushKey(file);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const pem = generateKeyPairSync("x25519").privateKey.export({ format: "pem", type: "pkcs8" }) as string;
@@ -189,7 +189,7 @@ export function loadOrCreatePushKey(file: string): PushKey {
   try {
     writeFileSync(scratch, pem, { mode: 0o600 });
     try {
-      linkSync(scratch, file);
+      (hooks.link ?? linkSync)(scratch, file);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") return readPushKey(file);
       try {

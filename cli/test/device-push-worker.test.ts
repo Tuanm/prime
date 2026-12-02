@@ -392,6 +392,49 @@ pdescribe("faults", () => {
   });
 });
 
+pdescribe("the root lock", () => {
+  /** A process that holds the root lock until it is told to let go (a line on its stdin). */
+  async function holder(root: string): Promise<{ release: () => Promise<void> }> {
+    const script = `import { withDirLockSync } from ${JSON.stringify(join(process.cwd(), "src/dir-lock.ts"))};
+      import { lockPathOf, ensureGitDir } from ${JSON.stringify(join(process.cwd(), "src/device-push-worker.ts"))};
+      ensureGitDir(${JSON.stringify(root)});
+      withDirLockSync(lockPathOf(${JSON.stringify(root)}), () => { console.log("held"); require("node:fs").readSync(0, Buffer.alloc(1)); }, { waitMs: 1000 });`;
+    const proc = Bun.spawn([process.execPath, "-e", script], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toContain("held");
+    return {
+      release: async () => {
+        (proc.stdin as { write(t: string): void; end(): void }).write("x");
+        (proc.stdin as { end(): void }).end();
+        await proc.exited;
+      },
+    };
+  }
+
+  test("a lock a live process holds is waited for and then answered busy (retryable), never broken, for the plan and the apply; when it lets go the push goes on", async () => {
+    const w = world({ files: { "a.txt": "old" }, env: testEnv({ PRIME_DEVICE_PUSH_TEST_LOCK_WAIT_MS: "500" }) });
+    const c = w.client();
+    await c.hello();
+    const held = await holder(w.root);
+    const p = await c.plan({ "a.txt": "new" });
+    expect(p).toMatchObject({ status: "refused", code: "busy" });
+    expect(p.body!.retryAfterMs).toBeGreaterThan(0);
+    expect(existsSync(lockPathOf(w.root))).toBe(true);
+    await held.release();
+    const again = await c.plan({ "a.txt": "new" });
+    expect(again.status).toBe("planned");
+    const held2 = await holder(w.root);
+    const a = await c.applyPlanned();
+    expect(a).toMatchObject({ status: "refused", code: "busy" });
+    expect(w.read("a.txt")).toBe("old");
+    expect(existsSync(lockPathOf(w.root))).toBe(true);
+    await held2.release();
+    expect((await c.applyPlanned()).status).toBe("applied");
+    expect(w.read("a.txt")).toBe("new");
+  }, 60_000);
+});
+
 pdescribe("recovery and prune", () => {
   const craft = (w: World, phase: Journal["phase"], hours: number, { b = false } = {}): string => {
     const id = newPushId();
