@@ -1,6 +1,6 @@
 // The code-mcp side of a device push: gates, the root checks, keys, put, plan, apply and their idempotency, with the worker child run for real.
 
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
@@ -9,7 +9,7 @@ import { loadOrCreateCallerKey } from "../src/caller-key.ts";
 import { DevicePush, PUT_BYTES, checkPushRoot, loadOrCreatePushKey, type RootContext } from "../src/device-push-serve.ts";
 import { ensureGitDir, gitDirOf, objectsDirOf, pushDirOf } from "../src/device-push-worker.ts";
 import { LIMITS, sha256Hex } from "../src/push/format.ts";
-import { DEVICE, WORKER_CMD, World, sleep } from "./helpers/device-push-world.ts";
+import { DEVICE, WORKER_CMD, World, pdescribe, sleep } from "./helpers/device-push-world.ts";
 
 const worlds: World[] = [];
 function world(options: ConstructorParameters<typeof World>[0] = {}): World {
@@ -21,7 +21,7 @@ afterAll(() => {
   for (const w of worlds) w.cleanup();
 });
 
-describe("gates", () => {
+pdescribe("gates", () => {
   test("a call that no listed key signed, or that a fleet member's signature signed, gets -32001 in any mode and changes nothing", async () => {
     const w = world();
     const c = w.client();
@@ -128,7 +128,7 @@ describe("gates", () => {
   });
 });
 
-describe("the root", () => {
+pdescribe("the root", () => {
   const base = (over: Partial<RootContext> = {}): RootContext => {
     const home = join(homeDir(), "h");
     mkdirSync(home, { recursive: true });
@@ -199,7 +199,7 @@ describe("the root", () => {
   });
 });
 
-describe("keys", () => {
+pdescribe("keys", () => {
   test("the push key is X25519, PKCS#8, 0600, the same on every start, and its id is the fleet's 12 characters", () => {
     const w = world();
     const file = join(w.stateDir, "push-x25519.pem");
@@ -235,7 +235,7 @@ describe("keys", () => {
   });
 });
 
-describe("hello", () => {
+pdescribe("hello", () => {
   test("says the key, the root, the limits and what is unfinished, signed by the reply key; creates .prime-push with a .gitignore of *", async () => {
     const w = world();
     const h = await w.client().hello();
@@ -271,7 +271,7 @@ describe("hello", () => {
   });
 });
 
-describe("put", () => {
+pdescribe("put", () => {
   const name = (n: string): string => "c-" + n.repeat(64).slice(0, 64);
 
   test("4 concurrent puts to one object never corrupt it: the slices that are held are no-ops, a slice out of order is a gap, in order they append", async () => {
@@ -356,7 +356,7 @@ describe("put", () => {
   });
 });
 
-describe("plan, apply, and what comes of them", () => {
+pdescribe("plan, apply, and what comes of them", () => {
   test("a push applies: new, changed and same files, a link, a dest; the tree is what was sent and .prime-push holds no plaintext afterwards", async () => {
     const w = world({ files: { "site/same.txt": "same", "site/changed.txt": "old", "outside.txt": "o" } });
     const c = w.client();
@@ -448,7 +448,7 @@ describe("plan, apply, and what comes of them", () => {
   });
 });
 
-describe("apply: what is checked before anything is written", () => {
+pdescribe("apply: what is checked before anything is written", () => {
   async function planned(files: Record<string, string>, push: Record<string, string>, o: Record<string, unknown> = {}) {
     const w = world({ files });
     const c = w.client();
@@ -565,7 +565,7 @@ describe("apply: what is checked before anything is written", () => {
   });
 });
 
-describe("deletes", () => {
+pdescribe("deletes", () => {
   test("a mirror delete lists the files not in the push, never secret-named ones (counted), never .git, nested repos or .prime-push; with force the secret ones are listed; a file over fileBytes has a null sha", async () => {
     const w = world({
       files: { "keep.txt": "k", "gone.txt": "g", "sub/gone2.txt": "g2", ".env": "S=1", "id_rsa": "key", ".git/config": "x", "nested/.git/config": "x", "nested/file.txt": "n" },

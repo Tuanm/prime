@@ -1,6 +1,7 @@
 // A device with a push root, and a caller that builds real pushes with the primitives in src/push/: `DevicePush` (the code-mcp side) with the worker child
 // run for real (`bun src/device-push-worker.ts`, the test hook), real envelopes, chunks, signatures and sealed answers. Nothing in the engine is mocked.
 
+import { describe } from "bun:test";
 import { createHash, generateKeyPairSync, randomBytes, type KeyObject } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, lstatSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,13 +44,23 @@ export interface Reply {
   rpc?: { code: number; message: string; data?: any };
 }
 
+export interface SendOptions {
+  key: CallerKey;
+  keyId?: string | undefined;
+  fleet?: boolean;
+  nonce?: string | undefined;
+  noKey?: boolean;
+  /** Change the body after it was signed (a gateway that alters a frame). */
+  tamper?: (raw: string) => string;
+}
+
 /** What a caller talks to: the device in this process, or a real code-mcp behind a gateway. */
 export interface Device {
   readonly deviceId: string;
   /** The reply key (b64url raw): the one answers are opened with. */
   replySpub(): string;
   /** Send one call as the tunnel hands it over, signed by `key` unless `noKey`. */
-  send(request: unknown, opts: { key: CallerKey; keyId?: string | undefined; fleet?: boolean; nonce?: string | undefined; noKey?: boolean }): Promise<{ response: any; nonce: string }>;
+  send(request: unknown, opts: SendOptions): Promise<{ response: any; nonce: string }>;
 }
 
 export interface WorldOptions extends Partial<DevicePushOptions> {
@@ -106,7 +117,7 @@ export class World implements Device {
     return Buffer.from(der.subarray(der.length - 32)).toString("base64url");
   }
 
-  async send(request: unknown, opts: { key: CallerKey; keyId?: string | undefined; fleet?: boolean; nonce?: string | undefined; noKey?: boolean }): Promise<{ response: any; nonce: string }> {
+  async send(request: unknown, opts: SendOptions): Promise<{ response: any; nonce: string }> {
     const nonce = opts.nonce ?? randomBytes(16).toString("base64url");
     const response = await this.push.handle({
       request,
@@ -222,7 +233,7 @@ export class Client {
   }
 
   /** A call as the tunnel handler hands it to `DevicePush.handle`. */
-  async raw(args: Record<string, unknown>, opts: { keyId?: string | undefined; fleet?: boolean; nonce?: string | undefined; noKey?: boolean } = {}): Promise<{ response: any; nonce: string }> {
+  async raw(args: Record<string, unknown>, opts: Omit<SendOptions, "key"> = {}): Promise<{ response: any; nonce: string }> {
     const request = { jsonrpc: "2.0", id: ++counter, method: "tools/call", params: { name: "prime.push", arguments: { v: 1, pushId: this.pushId, epk: this.epk.publicB64u, ...args } } };
     const sent = await this.device.send(request, { key: this.key, ...opts });
     this.frames.push({ request, response: sent.response });
@@ -295,8 +306,13 @@ export class Client {
     }
     this.last = this.buildPlan(files, o);
     const r = await this.call("plan", { doc: { inline: this.last.planEnvelope.toString("base64url") }, waitMs: o.waitMs ?? 20_000 });
-    if (r.status === "planned") this.answer = checkDevicePlanAnswer(r.body, { plan: this.last.plan, deviceId: this.device.deviceId });
+    this.adopt(r);
     return r;
+  }
+
+  /** Check a `planned` reply as the caller checks the answer to a plan, and keep it for the manifest. */
+  adopt(r: Reply): void {
+    if (r.status === "planned") this.answer = checkDevicePlanAnswer(r.body, { plan: this.last!.plan, deviceId: this.device.deviceId });
   }
 
   /** Chunk the files (one chunk per file) into objects, and the manifest's rows. */
@@ -398,6 +414,7 @@ export class Client {
     };
     manifest.rootHash = computeRootHash(manifest);
     o.mutate?.(manifest);
+    manifest.rootHash = computeRootHash(manifest);
     const signed = signManifest((o.signer ?? this.key).privateKey, manifest, this.scope);
     const needed = new Map<string, Buffer>();
     for (const c of chunks) needed.set("c-" + c.objectId, objects.get("c-" + c.objectId)!);
@@ -439,3 +456,6 @@ export const isDir = (p: string): boolean => {
     return false;
   }
 };
+
+/** The device push is off on Windows (and these tests drive a POSIX file system, links and modes), so they run elsewhere. */
+export const pdescribe: typeof describe = process.platform === "win32" ? (describe.skip as typeof describe) : describe;
