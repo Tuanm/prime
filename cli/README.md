@@ -256,6 +256,18 @@ Knowing the fleet's name is never enough to join. A code is the invitation: it w
 
 A space in a fleet is not exposed, because the fleet is how it is reached. Only the space in charge takes edits; an edit made in a copy is thrown away when it mirrors.
 
+## Push files to a device
+
+`prime devices push` copies a file or directory from this machine into a device's push root: `/root/work` for an exposed space. Only changed files are sent, encrypted, and a re-push of an unchanged tree sends nothing.
+
+```bash
+prime devices push dev ./site site --dry-run     # show what would change
+prime devices push dev ./site site               # copy it
+prime spaces upgrade dev --yes                   # a space from before push: move it to this build
+```
+
+A grant on the space's host allows the key to push: `prime devices allow-caller <key> --space dev --tools prime.push`. `--delete` removes files under the destination that are not in the source, and that cannot be undone. Anonymous spaces are paced to about 17 MiB a minute. The full guide, with every flag, the error codes and the rules for host devices, is in [docs/devices-push.md](../docs/devices-push.md).
+
 ## Things people do with it
 
 - **Reach the machine at home from a cafe.** Run `prime connect` once on the desktop, then save it elsewhere with `prime devices connect desktop --token <token>`. A call like `prime tools call desktop.bash '{"command":"git status"}'` runs on the machine at home, and nothing was opened on the network to reach it.

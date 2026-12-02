@@ -1,0 +1,345 @@
+# Push files to a device
+
+`prime devices push` copies a file or a directory from this machine into a device's push root. For an exposed space that root is `/root/work`. For a host device it is the directory you pass to `code-mcp --push-root`.
+
+Only the files are sent, encrypted. The gateway sees sizes and timing, never paths or contents (see [What the gateway can see](#what-the-gateway-can-see)).
+
+> **Status.** This describes the push feature as built on the feature branches (`feat/device-push-serve`, `feat/device-push-caller`, `feat/spaces-upgrade`, `feat/device-push-wireup`). Check `prime devices push --help` in your build; the flags here are the ones in its help text.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Setup on machine A (the space's host)](#setup-on-machine-a-the-spaces-host)
+- [Setup on machine B (the caller)](#setup-on-machine-b-the-caller)
+- [`prime devices push`: every flag](#prime-devices-push-every-flag)
+- [`<device>__push` in `prime serve`](#device__push-in-prime-serve)
+- [`--delete`](#--delete)
+- [Recover backups by hand](#recover-backups-by-hand)
+- [Speed and rate limits](#speed-and-rate-limits)
+- [`prime spaces upgrade`](#prime-spaces-upgrade)
+- [Host devices and `--push-root`](#host-devices-and---push-root)
+- [What the gateway can see](#what-the-gateway-can-see)
+- [Troubleshooting by error code](#troubleshooting-by-error-code)
+
+## Quick start
+
+```bash
+# Machine A: a space the gateway can reach
+prime spaces create --name dev --expose --persistent
+prime devices callers --space dev                      # prints the reply key id (keyId)
+prime devices allow-caller <B-public-key> --space dev --tools prime.push
+
+# Machine B: pin the space's reply key, then push
+prime devices connect <device-id> --token <token> --expect-key <keyId>
+prime devices push <device-id> ./site site --dry-run
+prime devices push <device-id> ./site site
+```
+
+## Setup on machine A (the space's host)
+
+1. **Make the space exposed.** Push needs the space to be on the gateway (`--expose`) and to run a `prime` that offers push. A space created by this build does. An older space needs [`prime spaces upgrade`](#prime-spaces-upgrade).
+
+   ```bash
+   prime spaces create --name dev --expose --persistent
+   ```
+
+   `--persistent` keeps `/root/work` (a named volume) across stop and start. Without it the space is ephemeral and its work is lost when it stops.
+
+2. **Get the reply key id.** The space signs its answers with its reply key. B pins that key so it can trust answers.
+
+   ```bash
+   prime devices callers --space dev
+   ```
+
+   Give the `keyId` it prints to B. It is 22 characters.
+
+3. **Allow B's caller key, for push only.** A device accepts a call only from a key it lists. Use the public key of B's caller key. A refused call prints that key on B, so you can also ask B to try once.
+
+   ```bash
+   prime devices allow-caller <B-public-key> --space dev --tools prime.push
+   ```
+
+   `--tools` limits the key to the tools named. Without it the key may run every tool.
+
+> **Power of a push grant.** A push writes under `/root/work` and can delete files there. A key that may run all tools (including this host's own key) can push too, and can do no more than `bash` already can. Grant push only to keys you would trust with a shell.
+
+## Setup on machine B (the caller)
+
+1. **Connect the device, and pin its key before the first push.**
+
+   ```bash
+   prime devices connect <device-id> --token <token> --expect-key <keyId>
+   ```
+
+   - `<device-id>` and `<token>` come from the connect URL that `prime spaces create --expose` printed. The URL is a password: do not paste it into shared places.
+   - `--expect-key` names the reply key id from step A2.
+   - If another key is already pinned for this device, `connect` refuses (`key-mismatch`) and saves nothing.
+   - Without `--expect-key`, B pins the first key it sees and prints it. Compare it with `prime devices callers --space dev` on A.
+   - An answer that is unsigned or badly signed is refused, pinned or not.
+
+2. **Push.** See [the flags](#prime-devices-push-every-flag) below.
+
+## `prime devices push`: every flag
+
+```text
+prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--json]
+prime devices push <device> --resume <pushId> | --abort <pushId>
+```
+
+| Argument or flag | What it does |
+| --- | --- |
+| `<device>` | The device id (for a space, the anonymous id). A fleet is refused: use `prime fleets push`. |
+| `<src>` | A file or directory of this machine. |
+| `<dest>` | Where it goes, relative to the device's push root. An absolute `<dest>` that starts with the root has the prefix removed. Any other absolute path is refused (`outside-root`). If `<dest>` ends in `/`, a file goes into it as a directory, as `cp` does. |
+| `--delete` | Also remove files under `<dest>` that `<src>` does not have. **Cannot be undone.** See [`--delete`](#--delete). With `<dest>` `""` it mirrors the whole push root. |
+| `--dry-run` | Show what would change and change nothing. Also prints the undo warning. |
+| `--exclude <glob>` | Leave out matching paths. Repeatable. A glob with no `/` matches at any depth. |
+| `--allow-secret <glob>` | Send a secret-looking file whose path matches. Repeatable. Secret-named files are otherwise left out and never deleted. CLI only (not in `prime serve`). |
+| `--force` | Overwrite files that changed since the plan; replace a directory with a file; allow a mass delete; delete a file too large to check; hash a file on the device that is too large to hash. |
+| `--resume <pushId>` | Carry on with a push that was cut short. The id is printed on stderr. |
+| `--abort <pushId>` | Give up a cut-short push. The device rolls back what it had written. |
+| `--json` | Machine-readable result. |
+| `--gateway`, `--gateway-token`, `--token`, `--timeout` | As for `connect`. `--timeout` is per request, in ms. |
+
+Exit codes match `prime fleets push`.
+
+Other rules:
+
+- `--delete` cannot be used with a single-file `<src>` (`usage`).
+- `--dry-run` cannot be combined with `--resume`.
+- `PRIME_DEVICE_PUSH=off` turns the command off on this machine (`push-off-here`).
+- Files left out (secret names, special files, too big, outside links, excluded paths) are listed as `left out` with a reason. The reason is a plain string, for example `secret: .env` or `too big`.
+
+Example output:
+
+```text
+pushed ./site -> anon-…:site   (push q3F…9w)
+  added 41, changed 3, deleted 2, unchanged 812, skipped 3
+  2.1 MiB of changes, 1.4 MiB sent, 6 objects (1 resumed), 7.9 s
+  left out:
+    .env  secret: .env
+  kept (not deleted: left out of this push, secret-named, or too large to check): 5
+  deletes on the device cannot be undone
+```
+
+## `<device>__push` in `prime serve`
+
+`prime serve` can offer one push tool per device, so an agent can push through it.
+
+```bash
+prime serve dev --push-root ~/projects
+```
+
+- The tool is named `<device>__push` (for example `anon-…__push`).
+- It is listed **only** when all of these hold:
+  - the device is named on the command line;
+  - `--push-root` is given explicitly;
+  - the device is online, is on the gateway, and is not a fleet or a local URL;
+  - `PRIME_DEVICE_PUSH` is not `off`.
+- It is never derived from the current directory.
+- Its arguments match `prime devices push`, minus `--allow-secret`.
+- Its description says that `delete` cannot be undone.
+
+> **Two different `--push-root` flags.** On `prime serve` it limits what is **read** from this machine. On `code-mcp` (the device side, see [below](#host-devices-and---push-root)) it limits what is **written** to the device. Both help texts say which one they are.
+
+## `--delete`
+
+`--delete` makes `<dest>` match `<src>`. It removes files under `<dest>` that are not in `<src>`.
+
+**Deletes on a device cannot be undone.** The device keeps no snapshot. Every `--delete` run prints this warning, including `--dry-run`.
+
+### What is never deleted
+
+| Kept | Why |
+| --- | --- |
+| Files the push leaves out (excluded, a rule, something this machine could not send) | They are not part of the push, so they are not mirrored. |
+| Secret-named files that exist only on the device (for example `.env`) | Counted as `kept: secret`. Only `--force` could delete them. |
+| Files on the device too large to check | Kept as `kept: too large to check`. `--force` deletes them. |
+| `.git`, nested repositories, and `.prime-push` | Never listed as deletes. |
+
+### The mass-delete rule
+
+A delete is **mass** when it removes **more than 200 files and more than 50 %** of the files the push could touch. Such a push is refused (`limits`) before anything is uploaded, unless you pass `--force`.
+
+- The count is over the files the push could touch: files under `<dest>` minus the ones it leaves out or that are secret-named.
+- `--dry-run` says "needs --force" when the rule applies.
+
+Example: 300 of 400 files → refused without `--force`; with `--force`, the 300 are deleted.
+
+### Safe order
+
+```bash
+prime devices push dev ./site site --delete --dry-run   # read what would go
+prime devices push dev ./site site --delete             # then the real run
+```
+
+## Recover backups by hand
+
+Before an apply writes, the device moves each file it will overwrite or delete into `<root>/.prime-push/push/<pushId>/b/`. A normal apply finishes or rolls back by itself. You only need this when a push ends as `anomaly`, `host-write-anomaly`, or stays unfinished.
+
+Use `prime devices push <device> --abort <pushId>` first. It reruns recovery for unfinished pushes. Do it by hand only when that fails.
+
+1. **Stop the device's code-mcp first** (for a space, `prime spaces stop <name>`, which keeps a persistent space's volume). Nothing else should write to the root while you work.
+2. **Read the journal**: `<root>/.prime-push/push/<pushId>.journal`. It is JSON. Its `phase` tells you what happened. Each entry in `items` has:
+   - `rel`: the path relative to the push root;
+   - `kind`: `f` (file), `l` (link) or `x` (deletion);
+   - `backup`: the name under `b/` of what was there before, or `null`;
+   - `mode`: the mode to restore.
+3. **Put the originals back.** For each item with a `backup`, move `b/<backup>` to `<rel>` (replacing what the push wrote). For a `kind` `f` or `l` with `backup: null`, the push created the file, so remove it only if its content still matches `newSha256`.
+4. **Only when every file is back**, delete `<root>/.prime-push/push/<pushId>/` and `<root>/.prime-push/push/<pushId>.journal` yourself. Otherwise keep them.
+
+Do not guess. If `rel` is outside the root, or a file has changed since the journal was written, stop and keep `b/` intact.
+
+## Speed and rate limits
+
+| Item | Value |
+| --- | --- |
+| Anonymous device budget | 30 calls per minute per IP, per device (a fixed window). Other calls to the device share it, `tools/list` included. |
+| Registered (non-anonymous) device | 100 calls per minute. |
+| One upload slice | 640 KiB (655,360 bytes, compressed) |
+| Ceiling at 30 calls/min | 30 × 640 KiB ≈ **19 MiB/min** |
+| After the first `429` | The CLI paces to 90 % of the window, about **17 MiB/min** |
+| Objects in flight | At most 4; slices of one object go in order |
+| Give-up after `429`s | 10 minutes with no progress (`rate-limited`) |
+
+Plan on about **17 MiB/min** to an anonymous space. Unchanged files cost nothing, so a re-push of an unchanged tree sends no data. A push that is cut short resumes where it stopped (`--resume`).
+
+Today, without push, you can copy with the space's `write` tool or with base64 slices run through `bash`. That is signed and pinned, but the gateway carries every byte at about 15 MiB/min, and it has no skip or resume. Push replaces it.
+
+## `prime spaces upgrade`
+
+A space created before push existed (or on an older image) answers `device-too-old`. Upgrade it on its host:
+
+```bash
+prime update                           # the new CLI first
+prime spaces upgrade dev               # asks for y/N
+prime spaces upgrade dev --yes         # no terminal: --yes is required (--json implies it)
+```
+
+### What it does
+
+1. Checks everything first. Nothing is removed until every check passes.
+2. Prints a warning and asks.
+3. Removes the container and starts a new one on this build's image.
+
+### What is kept
+
+| Kept | Notes |
+| --- | --- |
+| `/root/work` on a persistent space | The volume is kept and re-attached. |
+| Token, port, network, limits, and recorded consent (`allow_rootful`, `allow_no_limits`) | Consent flags on the command only add; they never remove. |
+| The caller allowlist (`callers.json`), the device's reply key and the push key | The secret and state directories are never deleted on the upgrade path. |
+| The gateway device id and remote token | Unless the gateway says the anonymous id was `rejected`. |
+
+### What is lost
+
+- Anything outside `/root/work`: installed packages, files in `/root`, running jobs. The warning says so.
+- On an **ephemeral** space, `/root/work` too. Upgrading one that is running, or stopped with its container still present, needs `--discard-work`.
+
+### Refusals (nothing changed)
+
+| Code | Meaning |
+| --- | --- |
+| `fleet-space` | A fleet space: use `prime update`. |
+| `running-ephemeral` | An ephemeral space still holds its work. Pass `--discard-work`. |
+| `apple-persistent` | Persistent spaces on Apple's runtime are gated until a live check passes. Check the release notes for your build. |
+| `image-unavailable` | The image could not be pulled. |
+| `volume-missing` | The persistent volume does not exist. Starting would make an empty `/root/work`. |
+| `exposure-disabled` / `exposure-locked` | The gateway disabled, or temporarily locked, the anonymous device. |
+| `device-registration-failed` | The old anonymous id expired and a new one could not be registered (for example, the 5-per-hour cap). |
+| `port-busy` | `127.0.0.1:<port>` is in use. |
+| `needs-yes` | No terminal to ask, and no `--yes`. |
+| `cancelled` | You answered no. |
+| `remove-failed` | The old container could not be removed. Run the command again. |
+
+### Consent and anonymous ids
+
+- `--allow-rootful` and `--allow-no-limits` add consent and save it **before** the container is removed. `unattended` starts ignore the flags and use only the recorded consent.
+- If the gateway says the anonymous id was `rejected`, the upgrade registers a new one first and prints it. Machine B must connect to the new id and pin its key again. `--json` returns `device_changed: true`.
+
+### Known window (be aware)
+
+If the gateway cannot be reached, the probe answers `unknown` and the upgrade goes on with a warning. The space's own start may then register a new anonymous id after the container was removed, or fail on a disabled device. A persistent space can be left without a container. Run `prime spaces upgrade dev` again to finish: a space whose container is missing skips the "already on" check and is recreated. If the anonymous id changed, machine B must connect to it and pin its key again.
+
+Do not run `prime spaces start` or `prime spaces stop` on the same space while an upgrade runs. Those commands are not locked against an upgrade.
+
+## Host devices and `--push-root`
+
+A host device (a `prime connect` on a laptop or server, not a space) accepts pushes only when you give it a root:
+
+```bash
+prime connect --new -- --push-root /srv/push-target
+```
+
+- Without `--push-root`, push is off.
+- `--push-root` is the directory a push may **write** into. Choose a dedicated directory.
+- The root is checked when code-mcp starts. A refused root turns push off; code-mcp still starts. The reason goes to the code-mcp log, never to the caller.
+
+### Roots that are refused
+
+- a filesystem root;
+- `$HOME`, or any directory that contains `$HOME`;
+- a dot-directory of `$HOME`, or anything under one (for example `~/.config/x`);
+- anything under `~/Library`;
+- `~/.prime`, `~/.ssh`, `~/.gnupg`, or anything under them;
+- a directory that equals, contains or is inside the callers file's directory, the caller state directory, the config directory, the activity log, `--push-in`, `--push-out`, or the directory of the running `prime` binary.
+
+Push is also off:
+
+- on Windows (`windows`);
+- when `prime.push` is in `--disallowed-tools` (`disallowed`);
+- when `PRIME_DEVICE_PUSH=off` (`switched-off`).
+
+A space passes `--push-root /root/work` itself. Its trust state and binary are outside that root, so it always passes these checks.
+
+## What the gateway can see
+
+| The gateway can see | The gateway cannot see |
+| --- | --- |
+| Device id, push id | File paths and names |
+| Operation names (`hello`, `plan`, `put`, `apply`, `status`, `abort`) | File contents |
+| Object names (keyed hashes, not content hashes) | The plan's verdicts, or what is deleted |
+| Offsets, sizes, timing | Error text and reasons |
+| Clear status codes (`ok`, `gap`, `refused`) | Anything in an answer, which is sealed |
+
+Documents are sealed to the device's push key. Answers are sealed to a per-push key and signed by the device's reply key.
+
+## Troubleshooting by error code
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `not-a-caller` (-32001) | The device does not list your caller key, or the call is not signed. | On the device's machine, `prime devices allow-caller <key> --space <name> --tools prime.push`. |
+| `tool-not-allowed` | The key is listed, but not for `prime.push`. | Add `prime.push` to `--tools`. |
+| `use-fleet-push` | The target is a fleet. | `prime fleets push <fleet> <src> <dest>`. |
+| `push-needs-gateway` | The device is reached by a local URL. | Connect the device through the gateway. |
+| `push-off` | Push is off on the device. `reason` says why: `windows`, `no-push-root`, `disallowed`, `switched-off`. | See [Host devices](#host-devices-and---push-root). |
+| `push-off-here` | `PRIME_DEVICE_PUSH=off` on this machine. | Unset it. |
+| `device-too-old` | The device does not offer push. | For a space: `prime spaces upgrade <name>` on its host. For a host device: update, and start it with `--push-root`. |
+| `busy` | Another push is planning or applying, or recovery has not finished. | Wait `retryAfterMs` (up to 2 min), then run again. |
+| `no-such-push` | `--resume` or `--abort` names a push not made from this machine, for this device. | Start a new push. |
+| `unknown-push` | The device no longer knows the push (done, aborted, or pruned). | Run the push again. |
+| `device-rekeyed` | The device's push key changed. | The push restarts once under a new id. |
+| `key-mismatch` | The pinned reply key differs from the one you expected. | Check `prime devices callers --space <name>` on the host. To re-pin: `prime devices callers --device <id> --forget`. Nothing was saved. |
+| `unauthenticated` | An answer could not be verified. | Nothing was acted on, unless the message says it was applied. Check the device's root before you push again, or `--resume`. |
+| `outside-root` | `<dest>` is an absolute path outside the root. | Use a relative `<dest>`. |
+| `invalid-path` | The path is reserved (`.prime-push`), links out of the root, or two names differ only by case on a case-folding file system. | Rename the source path. |
+| `type-conflict` | A file would replace a directory, or the reverse. | Remove the conflicting path, or use `--force`. |
+| `limits` | A mass delete without `--force`; a file too large to hash; too many files for one plan; or an answer too large. | Use a narrower `<dest>`, or `--force` if the delete is intended. |
+| `no-space` | Not enough free space on the device (it needs about twice the total). | Free space and run again. |
+| `staging-cross-fs` | The device's staging area is on another file system. | Report it; this is a device-side setup problem. |
+| `chunk-missing` / `chunk-corrupt` | An object was lost or damaged in transit. | Run again; the CLI resends those objects once. |
+| `conflict` | A file changed on the device since the plan. | Push again, or use `--force`. |
+| `expired` | The push outlived its manifest's expiry. | Run the push again. |
+| `clock-skew` | The clocks differ by more than 10 minutes. | Fix the clock on one side. |
+| `bad-doc` / `bad-signature` | A document or signature is wrong. | Check that both sides run the same `prime` version. |
+| `rolled-back` (with `code`) | The apply was undone. `code` says why (for example `interrupted`, `timeout`, `no-space`). | Look at the code, then run again. |
+| `host-write-anomaly` | The root changed under the apply. Backups are kept. | See [Recover backups by hand](#recover-backups-by-hand). |
+| `interrupted` | The device restarted during an apply, and it was rolled back. | Run again. |
+| `timeout` | The device did not answer in time. | Run again; it resumes where it stopped. |
+| `rate-limited` | The gateway kept limiting for 10 minutes. | Run later, with `--resume`. |
+| `offline` | The device is not reachable. | Start it, then run again with `--resume`. |
+| `internal` | An unexpected error on the device. Detail is in the device's log. | Look at the device's log. |
+| `changed` | A file changed while it was being pushed. | Run the push again. |
+| `not-found` | `<src>` does not exist. | Check the path. |
+
+Upgrade codes (`prime spaces upgrade`) are listed in [its refusals](#refusals-nothing-changed).
