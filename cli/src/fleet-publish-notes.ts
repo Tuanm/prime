@@ -11,8 +11,11 @@ import { writeFileAtomic } from "./atomic-write.ts";
 import { withDirLockSync } from "./dir-lock.ts";
 import { describeDirs, formatBytes, type DirSize } from "./fleet-tree-size.ts";
 
-/** Why a publish does not go through: the work is too big for the fleet, the work dir is empty over a fleet that holds files, or it fails again and again for another reason. */
-export type BlockReason = "too-big" | "failing" | "empty";
+/**
+ * Why a publish does not go through: the work is too big for the fleet, the work dir is empty over a fleet that holds files, the snapshot
+ * would delete most of the fleet's files, or it fails again and again for another reason.
+ */
+export type BlockReason = "too-big" | "failing" | "empty" | "mass-delete";
 
 export interface PublishBlocked {
   reason: BlockReason;
@@ -30,6 +33,10 @@ export interface PublishBlocked {
   whole?: boolean;
   /** For `too-big`: where the bytes are. */
   top?: DirSize[];
+  /** For `mass-delete`: how many files the snapshot would delete, how many the fleet holds, and the first few of the files that would go. */
+  deleted?: number;
+  held?: number;
+  sample?: string[];
   hint: string;
   /** What the log was last told: the cause (without its numbers), when, and how many times. */
   said?: { key: string; at: number; times: number };
@@ -92,7 +99,7 @@ export function readPublishNotes(keyFile: string, now: number = Date.now()): Pub
     const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown> | null;
     const out: PublishNotes = {};
     const b = raw?.blocked as Partial<PublishBlocked> | undefined;
-    if (b && (b.reason === "too-big" || b.reason === "failing" || b.reason === "empty") && typeof b.message === "string" && isNumber(b.since) && isNumber(b.lastAt) && typeof b.hint === "string") {
+    if (b && (b.reason === "too-big" || b.reason === "failing" || b.reason === "empty" || b.reason === "mass-delete") && typeof b.message === "string" && isNumber(b.since) && isNumber(b.lastAt) && typeof b.hint === "string") {
       out.blocked = {
         reason: b.reason,
         message: b.message,
@@ -103,6 +110,9 @@ export function readPublishNotes(keyFile: string, now: number = Date.now()): Pub
         ...(isNumber(b.cap) ? { cap: b.cap } : {}),
         ...(typeof b.whole === "boolean" ? { whole: b.whole } : {}),
         ...(isDirs(b.top) ? { top: b.top } : {}),
+        ...(isNumber(b.deleted) ? { deleted: b.deleted } : {}),
+        ...(isNumber(b.held) ? { held: b.held } : {}),
+        ...(Array.isArray(b.sample) ? { sample: b.sample.filter((x): x is string => typeof x === "string") } : {}),
         hint: b.hint,
         ...(b.said && typeof b.said.key === "string" && isNumber(b.said.at) && isNumber(b.said.times) ? { said: { key: b.said.key, at: b.said.at, times: b.said.times } } : {}),
       };
@@ -173,6 +183,8 @@ export const TOO_BIG_HINT =
   "then add them to .gitignore (target/, node_modules/, a cache directory) so they do not come back; a file left out as a secret is handled with 'prime fleets secrets'; see \"When the work tree is too big\" in docs/fleets.md";
 export const EMPTY_HINT =
   "mount the work dir again (or restore its files): an empty work dir is almost always a mount that is missing, and publishing it would delete every file of every replica. To really delete everything, run 'prime fleets sync <fleet> --space <space> --allow-empty' on this member";
+export const MASS_DELETE_HINT =
+  "check that the work dir is the right one and is mounted, and restore the files if they were removed by mistake. To really delete them on every member, run 'prime fleets sync <fleet> --space <space> --allow-mass-delete' on this member (once; the agent never does)";
 export const FAILING_HINT = "the publish is tried again every round, and this member keeps the lease meanwhile; the error above says what stops it (docs/fleets.md, \"When a publish does not go through\")";
 
 export interface PublishFailure {
@@ -182,6 +194,9 @@ export interface PublishFailure {
   cap?: number;
   whole?: boolean;
   top?: DirSize[];
+  deleted?: number;
+  held?: number;
+  sample?: string[];
   /** When the first publish of the run of failures failed, and how many rounds that run has had, when the caller knows (a record that is first written late would start late). */
   since?: number;
   rounds?: number;
@@ -208,7 +223,10 @@ export function recordPublishFailure(keyFile: string, failure: PublishFailure, n
         ...(failure.cap !== undefined ? { cap: failure.cap } : {}),
         ...(failure.whole !== undefined ? { whole: failure.whole } : {}),
         ...(failure.top !== undefined && failure.top.length > 0 ? { top: failure.top } : {}),
-        hint: failure.reason === "too-big" ? TOO_BIG_HINT : failure.reason === "empty" ? EMPTY_HINT : FAILING_HINT,
+        ...(failure.deleted !== undefined ? { deleted: failure.deleted } : {}),
+        ...(failure.held !== undefined ? { held: failure.held } : {}),
+        ...(failure.sample !== undefined && failure.sample.length > 0 ? { sample: failure.sample } : {}),
+        hint: failure.reason === "too-big" ? TOO_BIG_HINT : failure.reason === "empty" ? EMPTY_HINT : failure.reason === "mass-delete" ? MASS_DELETE_HINT : FAILING_HINT,
         said: say ? { key, at: now, times: had?.said?.key === key ? had.said.times + 1 : 1 } : had!.said!,
       };
       return { notes: { ...notes, blocked }, result: say ? blockedLog(blocked, now) : [] };
@@ -237,6 +255,12 @@ function sizeWords(b: Pick<PublishBlocked, "bytes" | "cap" | "whole">): string |
   return (b.whole === false ? "change " : "tree ") + formatBytes(b.bytes) + " stored > cap " + formatBytes(b.cap);
 }
 
+/** What a mass deletion is said as: `412 of 600 files would be deleted (69%)`. */
+function deleteWords(b: Pick<PublishBlocked, "deleted" | "held">): string | undefined {
+  if (b.deleted === undefined || b.held === undefined) return undefined;
+  return b.deleted + " of " + b.held + " files would be deleted (" + (b.held > 0 ? Math.round((b.deleted / b.held) * 100) : 100) + "%)";
+}
+
 /** What a failure says without the directories and the way out that a too-big refusal appends (the notes say those themselves). */
 function brief(b: Pick<PublishBlocked, "reason" | "message">): string {
   const cut = b.reason === "too-big" ? b.message.indexOf(". Largest in the tree") : -1;
@@ -245,7 +269,7 @@ function brief(b: Pick<PublishBlocked, "reason" | "message">): string {
 
 /** The lines the agent's log gets for a blocked publish. */
 export function blockedLog(b: PublishBlocked, now: number): string[] {
-  const lines = ["PUBLISH BLOCKED since " + new Date(b.since).toISOString() + (sizeWords(b) ? ": " + sizeWords(b) : "") + " (" + b.rounds + " round" + (b.rounds === 1 ? "" : "s") + "): " + brief(b)];
+  const lines = ["PUBLISH BLOCKED since " + new Date(b.since).toISOString() + (sizeWords(b) ? ": " + sizeWords(b) : deleteWords(b) ? ": " + deleteWords(b) : "") + " (" + b.rounds + " round" + (b.rounds === 1 ? "" : "s") + "): " + brief(b)];
   if (b.top && b.top.length > 0) lines.push("largest in the tree (stored size): " + describeDirs(b.top));
   lines.push("this primary keeps the lease and holds unpublished changes since " + new Date(b.since).toISOString() + (now - b.since >= 60_000 ? " (" + ago(now - b.since) + ")" : "") + ": the fleet's other members do not have them");
   lines.push("to fix: " + b.hint);
@@ -254,7 +278,7 @@ export function blockedLog(b: PublishBlocked, now: number): string[] {
 
 /** The lines `prime fleets status` shows for a blocked publish. */
 export function blockedStatusLines(b: PublishBlocked, now: number): string[] {
-  const head = "PUBLISH BLOCKED since " + new Date(b.since).toISOString() + " (" + ago(now - b.since) + ")" + (sizeWords(b) ? ": " + sizeWords(b) : ": " + (b.reason === "failing" ? "the publish fails every round" : b.reason === "empty" ? "the work dir is empty and the fleet holds files" : "the snapshot is too big"));
+  const head = "PUBLISH BLOCKED since " + new Date(b.since).toISOString() + " (" + ago(now - b.since) + ")" + (sizeWords(b) ? ": " + sizeWords(b) : deleteWords(b) ? ": " + deleteWords(b) : ": " + (b.reason === "failing" ? "the publish fails every round" : b.reason === "empty" ? "the work dir is empty and the fleet holds files" : "the snapshot is too big"));
   const lines = [head];
   lines.push("  this primary holds unpublished changes since " + new Date(b.since).toISOString() + ": the fleet and its other members do not have them. It keeps the lease (letting go would hand the fleet to a member without them)");
   if (b.top && b.top.length > 0) {

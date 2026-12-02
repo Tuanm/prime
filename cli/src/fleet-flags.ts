@@ -142,6 +142,7 @@ const FLEET_SYNC_FLAGS: FlagSpec[] = [
   flag("force", "boolean", "Publish even when the workspace has not changed"),
   flag("full", "boolean", "Publish the whole tree, not the change since the last snapshot, so members that cannot follow the chain of snapshots start from it (primary only; once)"),
   flag("allow-empty", "boolean", "Publish an empty work dir over a fleet that holds files, which deletes them on every member (primary only; once). Without it an empty work dir is refused: it is usually a mount that is missing"),
+  flag("allow-mass-delete", "boolean", "Publish a snapshot that deletes most of the fleet's files (more than half of them, and more than 200), which deletes them on every member (primary only; once). Without it such a snapshot is refused: it is usually a bad mount or a wrong directory"),
 ];
 
 const FLEET_SET_FLAGS: FlagSpec[] = [

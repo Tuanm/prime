@@ -140,6 +140,15 @@ export async function countFiles(gitDir: string, tree: string): Promise<number |
   }
 }
 
+/** The files (and nested repositories) that `base` (a commit) holds and `tree` does not, or null when it cannot be told. */
+export async function deletedFiles(gitDir: string, base: string, tree: string): Promise<string[] | null> {
+  try {
+    return (await git(gitDir, ["diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=D", "-z", base + "^{tree}", tree])).toString("utf8").split("\u0000").filter((p) => p !== "");
+  } catch {
+    return null;
+  }
+}
+
 interface Node {
   bytes: number;
   children: Map<string, Node>;

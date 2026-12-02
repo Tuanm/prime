@@ -241,6 +241,21 @@ describe("prime fleets sync --full", () => {
     expect(await syncFleetSpace(configPath, "x", "p", entry)).toBe("unchanged");
   });
 
+  test("★ `prime fleets sync` refuses a mass deletion, and --allow-mass-delete publishes it once", async () => {
+    const { gateway, configPath, work, entry } = await primary();
+    for (let i = 0; i < 400; i++) writeFileSync(join(work, "f" + i + ".txt"), "n" + i + "\n");
+    expect(await syncFleetSpace(configPath, "x", "p", entry)).toBe("published 1");
+    for (let i = 0; i < 300; i++) rmSync(join(work, "f" + i + ".txt"));
+    await expect(syncFleetSpace(configPath, "x", "p", entry)).rejects.toThrow(/would delete 300 of the 400 files.*--allow-mass-delete/);
+    expect(gateway.head!.seq).toBe(1);
+    expect(await syncFleetSpace(configPath, "x", "p", entry, false, false, false, true)).toBe("published 2");
+    // Spent: another such deletion (80 of the 100 left is under the minimum, so grow the tree first).
+    for (let i = 400; i < 900; i++) writeFileSync(join(work, "f" + i + ".txt"), "n" + i + "\n");
+    expect(await syncFleetSpace(configPath, "x", "p", entry)).toBe("published 3");
+    for (let i = 400; i < 800; i++) rmSync(join(work, "f" + i + ".txt"));
+    await expect(syncFleetSpace(configPath, "x", "p", entry)).rejects.toThrow(/would delete 400 of the 600 files/);
+  });
+
   test("★ a device that is not the primary is told so, and nothing is published", async () => {
     const { gateway } = await primary();
     // The fake gateway gives the lease to whoever holds it: another device has it.

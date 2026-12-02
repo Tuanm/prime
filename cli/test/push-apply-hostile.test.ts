@@ -12,7 +12,7 @@ import { holdForPush, PUSH_HOLD_LEASE_MS, type SpaceLoop } from "../src/fleet-da
 import { readPushBlock } from "../src/fleet-push-block.ts";
 import { anomalies, clearHeldPush } from "../src/fleet-push-resolve.ts";
 import { startPushChannel } from "../src/fleet-push-host.ts";
-import { EmptyTreeRefusedError } from "../src/fleet-agent.ts";
+import { EmptyTreeRefusedError, MassDeleteRefusedError } from "../src/fleet-agent.ts";
 import { PublishAmbiguousError, PublishFencedError, PublishPostponed } from "../src/fleet-transport.ts";
 import { listJournals, lookAt, pushDir, readJournal, writeJournal } from "../src/push/apply-fs.ts";
 import { writePushBlock } from "../src/fleet-push-block.ts";
@@ -1104,3 +1104,38 @@ describe("a push and the empty tree", () => {
   });
 });
 
+
+describe("a push that deletes most of the fleet's files", () => {
+  const files = (): Record<string, string> => Object.fromEntries(Array.from({ length: 500 }, (_, i) => ["d/f" + String(i).padStart(3, "0") + ".txt", "x" + i + "\n"]));
+  const deletes = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => ({ path: "d/f" + String(from + i).padStart(3, "0") + ".txt", ifMatch: sha256Hex("x" + (from + i) + "\n") }));
+
+  test("★ `--delete` of 400 of 500 files is refused without --force, before anything is written", async () => {
+    const w = await world(files());
+    const { done } = await w.push([], { delete: true, deletes: deletes(0, 400) });
+    expect(done).toMatchObject({ status: "refused", code: "limits" });
+    expect(String((done as { reason?: string; body?: { reason?: string } }).reason ?? JSON.stringify(done))).toContain("--force");
+    expect(w.read("d/f000.txt")).toBe("x0\n");
+    expect(phases(w)).toEqual([]);
+    expect(w.gateway.head?.seq).toBe(1);
+  });
+
+  test("★ with --force it is published, and a smaller deletion needs no flag", async () => {
+    const w = await world(files());
+    const small = await w.push([], { delete: true, deletes: deletes(0, 100) });
+    expect(small.done?.status).toBe("published");
+    const forced = await w.push([], { delete: true, force: true, deletes: deletes(100, 400) });
+    expect(forced.done?.status).toBe("published");
+    expect(existsSync(join(w.work, "d/f100.txt"))).toBe(false);
+  });
+
+  test("a publish that the agent refuses as a mass deletion puts the files back and refuses the push", async () => {
+    const w = await world();
+    w.env.publish = async () => {
+      throw new MassDeleteRefusedError("the snapshot would delete 300 of 400 files", 400, 300, []);
+    };
+    const { done } = await w.push([{ path: "a.txt", content: "a\n" }]);
+    expect(done).toMatchObject({ status: "refused", code: "limits" });
+    expect(existsSync(join(w.work, "a.txt"))).toBe(false);
+    expect(phases(w)).toEqual([]);
+  });
+});

@@ -138,9 +138,9 @@ export function makePushEnv(loop: PushLoop, version: string, overrides: Partial<
       head = undefined as unknown as FleetHead;
       return m.seq === seq && m.fleet === fleet ? m.senderPublicKey : undefined;
     },
-    async publish(refs: PushRef[]) {
+    async publish(refs: PushRef[], options?: { allowMassDelete?: boolean }) {
       const now = state();
-      const result = await publish(creds, fleet, paths, now.base ?? null, now.seq ?? 0, now.memberCount ?? 0, now.roster, withChain(now, refs.length > 0 ? { push: refs } : {}));
+      const result = await publish(creds, fleet, paths, now.base ?? null, now.seq ?? 0, now.memberCount ?? 0, now.roster, withChain(now, { ...(refs.length > 0 ? { push: refs } : {}), ...(options?.allowMassDelete === true ? { allowMassDelete: true } : {}) }));
       await recordPublication(loop, now, result);
       return result;
     },

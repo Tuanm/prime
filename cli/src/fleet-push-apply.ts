@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { keyIdOf as callerKeyIdOf, type CallerEntry } from "./caller-key.ts";
 import { callersOfRoster } from "./fleet-callers.ts";
 import { keyIdOf, ledgerRefuses, LedgerFullError, carryPushes, pushEntryProblem, PUSH_LEDGER_GRACE_MS, PUSH_LEDGER_MAX, type PushEntry, type PushLedgerState } from "./fleet-crypto.ts";
-import { EmptyTreeRefusedError, type PushRef, type PublishResult } from "./fleet-agent.ts";
+import { EmptyTreeRefusedError, MASS_DELETE_MIN, MassDeleteRefusedError, deletedPercent, isMassDeletion, type PushRef, type PublishResult } from "./fleet-agent.ts";
 import { liveMembers, type VerifiedRoster } from "./fleet-roster.ts";
 import { PublishAmbiguousError, PublishFencedError, PublishPostponed, SnapshotTooBigError, type FleetHead } from "./fleet-transport.ts";
 import { sealAnswer, type AnswerBinding, type AnswerBody } from "./push/answer.ts";
@@ -89,7 +89,7 @@ export interface PushEnv {
   /** The key that published snapshot `seq` (its manifest's senderPublicKey), found by walking back from the head; undefined when it cannot be told. */
   publisherOf(seq: number): Promise<string | undefined>;
   /** `publish()` with this member's recorded state, and the bookkeeping a round publish does (recorded position and ledger). */
-  publish(refs: PushRef[]): Promise<PublishResult>;
+  publish(refs: PushRef[], options?: { allowMassDelete?: boolean }): Promise<PublishResult>;
   gateway(): PushGateway;
   /** A strict look at git's ignore rules: a path it cannot decide is an error. Paths are relative to the work tree. */
   checkIgnored(paths: string[]): Promise<Map<string, boolean>>;
@@ -132,6 +132,8 @@ interface Session {
   phase: string;
   bytes: number;
   publishing: boolean;
+  /** The push deletes most of the fleet's files and was sent with `--force`: its publish says so (see `PublishOptions.allowMassDelete`). */
+  massDelete?: boolean;
   /** Why the apply ended, when it did not publish: a re-sent apply starts again. */
   last?: { status: string; code?: string; extra?: Record<string, unknown> };
   prefetch?: Promise<void>;
@@ -162,6 +164,11 @@ export interface PushBlock {
   reason: "unresolved" | "host-write-anomaly" | "ledger-full" | "journal-unreadable" | "invalid-entry";
   detail: string;
   pushId?: string;
+}
+
+/** What a refused mass deletion says to the caller of a push. */
+function massDeleteRefusal(deleted: number, held: number): string {
+  return "the push would delete " + deleted + " of the " + held + " files the fleet holds (" + deletedPercent(held, deleted) + "%): if that is what is meant, run it again with --force; otherwise check the source directory";
 }
 
 function x25519Secret(pem: string): Buffer {
@@ -1052,6 +1059,19 @@ export class PushEngine {
           return failed(fail("refused", "limits", { reason: "the push would leave the work tree empty: the agent does not publish an empty tree over a fleet that holds files" }));
         }
       }
+      // A push that deletes most of the fleet's files (`--delete` of a big tree) is a deliberate deletion, but a wrong source directory looks the same:
+      // it goes through only when the caller said `--force`, and then its own publish is let through (what else is in the tree is still guarded).
+      const goneTracked = items.filter((i) => i.kind === "x").length;
+      if (goneTracked > MASS_DELETE_MIN) {
+        const held = (await this.env.trackedUnder("")).length;
+        if (isMassDeletion(held, goneTracked)) {
+          if (manifest.force !== true) {
+            this.purgeStaging(s.pushId);
+            return failed(fail("refused", "limits", { reason: massDeleteRefusal(goneTracked, held) }));
+          }
+          s.massDelete = true;
+        }
+      }
       const ref = refOf(manifest);
       const journal: Journal = {
         v: 1,
@@ -1154,7 +1174,7 @@ export class PushEngine {
       const refs = this.writtenRefs();
       let result: PublishResult;
       try {
-        result = await this.env.publish(refs);
+        result = await this.env.publish(refs, s.massDelete === true ? { allowMassDelete: true } : undefined);
       } catch (err) {
         wait = await this.afterFailedPublish(s, journal, err, fail);
         return wait === undefined ? undefined : { journal, waitMs: wait };
@@ -1175,7 +1195,7 @@ export class PushEngine {
       return;
     }
     try {
-      const again = await this.env.publish(this.writtenRefs());
+      const again = await this.env.publish(this.writtenRefs(), s.massDelete === true ? { allowMassDelete: true } : undefined);
       await this.finalize(journal, again.seq, s);
     } catch (second) {
       if (second instanceof PublishFencedError) {
@@ -1208,6 +1228,12 @@ export class PushEngine {
       // Nothing of the push is kept: the work tree is put back, and the push is refused as the check before the write would have.
       if (!(await this.undo(journal))) await fail("refused", "host-write-anomaly");
       else await fail("refused", "limits", { reason: "the push would leave the work tree empty: the agent does not publish an empty tree over a fleet that holds files" });
+      return;
+    }
+    if (err instanceof MassDeleteRefusedError) {
+      // The tree would lose most of the fleet's files for a reason that is not this push's own deletions (or the push was not forced): nothing is kept.
+      if (!(await this.undo(journal))) await fail("refused", "host-write-anomaly");
+      else await fail("refused", "limits", { reason: massDeleteRefusal(err.deleted, err.held) });
       return;
     }
     if (err instanceof LedgerFullError) {

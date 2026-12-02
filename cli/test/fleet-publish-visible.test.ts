@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { EmptyTreeRefusedError, hasLearntRefusal, loadOrCreateKeyPair, publish, RESEAL_MS, type MemberPaths } from "../src/fleet-agent";
+import { EmptyTreeRefusedError, MassDeleteRefusedError, MASS_DELETE_MIN, hasLearntRefusal, loadOrCreateKeyPair, publish, RESEAL_MS, type MemberPaths } from "../src/fleet-agent";
 import { notePublishFailure, notePublished, noteNoLongerPrimary, noteKept, type SpaceLoop } from "../src/fleet-daemon";
 import { preserveLocalChange, snapshot } from "../src/fleet-sync";
 import { forgetIncarnationAnswers } from "../src/fleet-trust";
@@ -462,5 +462,84 @@ describe("an empty work dir over a fleet that holds files", () => {
     rmSync(join(w.work, "x"));
     const second = await publish(credsFor("primary-device"), "acme", w.primary, first.commit, 1, 1, first.roster, { sinceWhole: first.sinceWhole });
     expect(second.seq).toBe(2);
+  });
+});
+
+describe("a snapshot that deletes most of the fleet's files", () => {
+  // `count` small files, in a few directories.
+  const many = (count: number): Array<[string, number]> => Array.from({ length: count }, (_, i) => ["d" + (i % 5) + "/f" + String(i).padStart(4, "0") + ".txt", 20] as [string, number]);
+  const drop = (work: string, from: number, to: number): void => {
+    for (let i = from; i < to; i++) rmSync(join(work, "d" + (i % 5), "f" + String(i).padStart(4, "0") + ".txt"));
+  };
+  const again = (w: World, first: Awaited<ReturnType<typeof publish>>, options: Parameters<typeof publish>[7] = {}) =>
+    publish(credsFor("primary-device"), "acme", w.primary, first.commit, first.seq, 1, first.roster, { sinceWhole: first.sinceWhole, ...options });
+
+  test("★ 60% of the files gone is refused: nothing is published, the lease is kept, and the record says how many go", async () => {
+    const w = world(4000 * KB, many(500));
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    drop(w.work, 0, 300);
+    const err = (await again(w, first).catch((e: unknown) => e)) as MassDeleteRefusedError;
+    expect(err).toBeInstanceOf(MassDeleteRefusedError);
+    expect(err).toMatchObject({ held: 500, deleted: 300 });
+    expect(err.sample).toHaveLength(5);
+    expect(err.message).toContain("would delete 300 of the 500 files the fleet holds (60%");
+    expect(err.message).toContain("prime fleets sync acme --space <space> --allow-mass-delete");
+    expect(w.gateway.head!.seq).toBe(1);
+    // The agent's round records it as a block, at once, and the status says what would go.
+    const loop = { name: "s1", primary: true, publishTried: true, paths: w.primary } as unknown as SpaceLoop;
+    notePublishFailure(loop, err);
+    const blocked = readPublishNotes(w.primary.keyFile).blocked!;
+    expect(blocked).toMatchObject({ reason: "mass-delete", rounds: 1, deleted: 300, held: 500 });
+    expect(blocked.sample).toEqual(err.sample);
+    expect(blocked.hint).toContain("--allow-mass-delete");
+    expect(logged.join("")).toContain("PUBLISH BLOCKED");
+    expect(logged.join("")).toContain("300 of 500 files would be deleted (60%)");
+    expect(blockedStatusLines(blocked, Date.now())[0]).toContain("300 of 500 files would be deleted (60%)");
+    // The agent never passes the flag: the next round is refused too.
+    expect(await again(w, first).catch((e: unknown) => e)).toBeInstanceOf(MassDeleteRefusedError);
+  });
+
+  test("10% of the files gone is published", async () => {
+    const w = world(4000 * KB, many(500));
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    drop(w.work, 0, 50);
+    expect((await again(w, first)).seq).toBe(2);
+  });
+
+  test("more than half of a small fleet, or more than the minimum but under half, is published", async () => {
+    // 100 of 120 gone: over half, but not more than the minimum of files.
+    const small = world(4000 * KB, many(120));
+    const s1 = await publish(credsFor("primary-device"), "acme", small.primary, null, 0, 1);
+    drop(small.work, 0, 100);
+    expect((await again(small, s1)).seq).toBe(2);
+    // The minimum is a count past which a deletion is looked at: exactly that many of a small tree is under it.
+    expect(MASS_DELETE_MIN).toBe(200);
+    const big = world(4000 * KB, many(600));
+    const b1 = await publish(credsFor("primary-device"), "acme", big.primary, null, 0, 1);
+    drop(big.work, 0, 250);
+    expect((await again(big, b1)).seq).toBe(2);
+  });
+
+  test("★ `allowMassDelete` (prime fleets sync --allow-mass-delete) publishes it once, and the next such deletion is guarded again", async () => {
+    const w = world(4000 * KB, many(1000));
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    drop(w.work, 0, 600);
+    expect(await again(w, first).catch((e: unknown) => e)).toBeInstanceOf(MassDeleteRefusedError);
+    const second = await again(w, first, { allowMassDelete: true });
+    expect(second.seq).toBe(2);
+    // The one-shot is spent: 250 of the 400 left is 62%.
+    drop(w.work, 600, 850);
+    const next = await again(w, second).catch((e: unknown) => e);
+    expect(next).toBeInstanceOf(MassDeleteRefusedError);
+    expect(next).toMatchObject({ held: 400, deleted: 250 });
+  });
+
+  test("an empty tree that `allowEmpty` publishes needs no second flag", async () => {
+    const w = world(4000 * KB, many(300));
+    const first = await publish(credsFor("primary-device"), "acme", w.primary, null, 0, 1);
+    rmSync(join(w.work, "d0"), { recursive: true });
+    for (const d of ["d1", "d2", "d3", "d4"]) rmSync(join(w.work, d), { recursive: true });
+    expect(await again(w, first).catch((e: unknown) => e)).toBeInstanceOf(EmptyTreeRefusedError);
+    expect((await again(w, first, { allowEmpty: true })).seq).toBe(2);
   });
 });

@@ -1526,9 +1526,9 @@ and a primary that goes on like that holds changes nobody else has.
   numbers differ. A publish that fails for another reason (the gateway, the witness fork stop, a full disk) is blocked once it has
   failed three rounds in a row, so a hiccup of the network is not. A publish that was postponed, or that lost the lease to another member, is not a failure.
   When one goes through, the log says it was blocked since.
-- *The record.* A per-space `publishBlocked` note (beside the member's key file, `<space>.key.publish.json`) with the reason (`too-big`, `empty` or
+- *The record.* A per-space `publishBlocked` note (beside the member's key file, `<space>.key.publish.json`) with the reason (`too-big`, `empty`, `mass-delete` or
   `failing`), `since` (the first failed round since the last good one, even when the record was written later: the member holds unpublished changes from
-  then), the last time, the rounds, the size and the cap in stored bytes, whether it was the whole tree or the change, the largest directories, and the hint. A publish
+  then), the last time, the rounds, the size and the cap in stored bytes, whether it was the whole tree or the change, the largest directories (for `mass-delete`: how many files would go, how many the fleet holds, and a sample of them), and the hint. A publish
   that goes through (or a tree that is back to what the fleet holds) clears it; a primary that loses the lease clears it too, and logs that what
   it could not publish is still only in its work tree.
 - *`prime fleets status`* (text and `--json`: `publishBlocked`, `treeHeadroom`, `movedAside`) says it first, before the role and the keys:
@@ -1593,6 +1593,22 @@ prime fleets sync <fleet> --space <space> --allow-empty   # once; not with --wat
 
 A fleet that holds nothing yet takes an empty work dir, as before. A work dir that holds only files the rules leave out (a `.DS_Store`, a
 log) is refused too, as it always was ("the snapshot produced an empty tree; nothing was added").
+
+### A snapshot that deletes most of the files
+
+A snapshot that deletes **more than half of the files the fleet holds, and more than 200 of them**, is far more often a bad mount, a wrong directory or a stray
+`rm -rf` than a clean-up, and publishing it would delete them on every replica. **The primary refuses it** the way it refuses an empty tree: the publish fails
+with `the snapshot would delete N of the M files the fleet holds (P%, for example a, b, c...)`, which is recorded at once as a blocked publish (reason
+`mass-delete`; the record has `deleted`, `held` and a `sample`), shown by `prime fleets status` as `PUBLISH BLOCKED ...: N of M files would be deleted (P%)`,
+and the primary keeps the lease. A smaller deletion (under half, or 200 files or fewer) is published as usual. To publish it on purpose, on the primary:
+
+```bash
+prime fleets sync <fleet> --space <space> --allow-mass-delete   # once; not with --watch
+```
+
+The agent never passes the flag, so the next such deletion is refused again. An empty tree that `--allow-empty` publishes needs no second flag. A push with
+`--delete` that removes more than that many files is refused `limits` before anything is written, unless it is sent with `--force`; what else the tree
+lost outside the push is still refused.
 
 ### When a publish does not go through
 
