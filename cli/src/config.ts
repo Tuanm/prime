@@ -27,9 +27,9 @@
 // The file holds secrets, so it is created 0600 inside a 0700 directory, and
 // writes are atomic (temp file + rename) so a crash cannot truncate it.
 
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { withDirLockSync } from "./dir-lock.ts";
 import { CliError } from "./errors.ts";
@@ -150,32 +150,55 @@ export function useConfigPath(path: string | undefined): void {
   stateConfigPath = path;
 }
 
-/** The directory of the config file in use (`--config`, else PRIME_CONFIG, else ~/.prime): where the files kept beside it live. */
+/** The config file in use (`--config`, else PRIME_CONFIG, else ~/.prime/config.yaml), as an absolute path: a relative one is the one of the directory the command runs in. */
+export function configFilePath(): string {
+  return resolve(stateConfigPath ?? defaultConfigPath());
+}
+
+/** The directory of the config file in use: where the files kept beside it live. */
 export function configDir(): string {
-  return dirname(stateConfigPath ?? defaultConfigPath());
+  return dirname(configFilePath());
+}
+
+/** The mode of what is copied: the directory for its owner only, and the files with no access for others. */
+function lockDown(path: string): void {
+  if (process.platform === "win32") return;
+  if (lstatSync(path).isDirectory()) {
+    chmodSync(path, 0o700);
+    for (const entry of readdirSync(path)) lockDown(join(path, entry));
+  } else {
+    chmodSync(path, 0o600);
+  }
 }
 
 /**
- * Where a file that is kept beside the config lives. Under a config that is not in ~/.prime it is in the config's directory, so a scratch config keeps its own;
- * a file that is there already is used. One that is not there yet but exists in ~/.prime is copied once (it is read, never written, in ~/.prime), so a
- * user whose config was always elsewhere keeps what was kept for them: pins, and the secret K that names the chunks of a push.
+ * Where a file that is kept beside the config lives: in the directory of the config file (`--config`, PRIME_CONFIG, else ~/.prime), so a scratch config keeps its own.
+ *
+ * A user whose config was always somewhere else kept these in ~/.prime: pins, and the push store with the secret K that names the chunks of a push. They are copied
+ * once to the config's directory (owner only: 0700 and 0600), under three conditions:
+ * - the config file is there (a config that exists, not a scratch directory that was just made up);
+ * - the new place does not exist, and no earlier copy was made (`<name>.migrated` is left beside it, so that deleting the copy does not bring the old pins back);
+ * - ~/.prime has it. ~/.prime is read, never written, and the path is absolute, so a relative `--config` cannot spread them into the directory it is run in.
+ * A copy that fails says so: the new place then starts empty, which for pins means that every device is pinned afresh on first use.
  */
 export function besideConfig(name: string): string {
   const target = join(configDir(), name);
   const legacy = join(process.env.HOME || process.env.USERPROFILE || homedir(), ".prime", name);
-  if (target === legacy || existsSync(target) || !existsSync(legacy)) return target;
+  const marker = `${target}.migrated`;
+  if (target === legacy || existsSync(target) || existsSync(marker) || !existsSync(legacy) || !existsSync(configFilePath())) return target;
   const tmp = `${target}.copy-${process.pid}`;
   try {
-    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
     cpSync(legacy, tmp, { recursive: true, preserveTimestamps: true });
+    lockDown(tmp);
     renameSync(tmp, target);
-  } catch {
-    // Not copied: the new place starts empty. The old one is never written.
+    writeFileSync(marker, new Date().toISOString() + "\n", { mode: 0o600 });
+  } catch (err) {
     try {
       rmSync(tmp, { recursive: true, force: true });
     } catch {
       // nothing more to do
     }
+    process.stderr.write(`prime: could not copy ${legacy} to ${target} (${err instanceof Error ? err.message : String(err)}); it starts empty there${name === "device-keys.json" ? ", so each device is pinned afresh on first use" : ""}\n`);
   }
   return target;
 }

@@ -1,10 +1,12 @@
 // Where the device pins file and the push store are: the env override, else beside the config file.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
+import { parseArgs } from "../src/args.ts";
 import { useConfigPath } from "../src/config.ts";
+import { makeCtx } from "../src/context.ts";
 import { checkDeviceKey, devicePinsPath, pinnedDeviceKey } from "../src/device-pins.ts";
 import { pushHome } from "../src/fleet-push-store.ts";
 
@@ -63,6 +65,7 @@ describe("a config that is not in ~/.prime, for a user who has files in ~/.prime
   let home: string;
   let scratch: string;
   let realHome: string | undefined;
+  const cwd = process.cwd();
   beforeEach(() => {
     useConfigPath(undefined);
     realHome = process.env.HOME;
@@ -70,10 +73,14 @@ describe("a config that is not in ~/.prime, for a user who has files in ~/.prime
     scratch = join(home, "elsewhere");
     process.env.HOME = home;
     mkdirSync(join(home, ".prime", "push"), { recursive: true, mode: 0o700 });
+    // a config that exists elsewhere: the user's own, not a scratch directory made up for a run
+    mkdirSync(scratch, { recursive: true });
+    writeFileSync(join(scratch, "config.yaml"), "");
   });
   afterEach(() => {
     if (realHome === undefined) delete process.env.HOME;
     else process.env.HOME = realHome;
+    process.chdir(cwd);
     rmSync(home, { recursive: true, force: true });
   });
 
@@ -135,6 +142,105 @@ describe("a config that is not in ~/.prime, for a user who has files in ~/.prime
     expect(devicePinsPath()).toBe(join(scratch, "device-keys.json"));
     expect(pushHome()).toBe(join(scratch, "push"));
     useConfigPath(undefined);
+    expect(devicePinsPath()).toBe(join(homedir(), ".prime", "device-keys.json"));
+  });
+});
+
+describe("what is copied, and what is not", () => {
+  let home: string;
+  let scratch: string;
+  let realHome: string | undefined;
+  const cwd = process.cwd();
+  beforeEach(() => {
+    useConfigPath(undefined);
+    for (const n of NAMES) delete process.env[n];
+    realHome = process.env.HOME;
+    home = realpathSync(mkdtempSync(join(tmpdir(), "acme-home-")));
+    scratch = join(home, "elsewhere");
+    process.env.HOME = home;
+    mkdirSync(join(home, ".prime", "push"), { recursive: true, mode: 0o755 });
+    writeFileSync(join(home, ".prime", "device-keys.json"), '{"laptop@https://gw.acme.test":"AAAA"}\n', { mode: 0o644 });
+    writeFileSync(join(home, ".prime", "push", "acme@0123456789abcdef.key"), "K", { mode: 0o644 });
+    mkdirSync(scratch, { recursive: true });
+  });
+  afterEach(() => {
+    useConfigPath(undefined);
+    process.chdir(cwd);
+    if (realHome === undefined) delete process.env.HOME;
+    else process.env.HOME = realHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  test("a config that is not there (a scratch directory made up for a run) gets nothing: not the pins, not the push store, not a marker", () => {
+    process.env.PRIME_CONFIG = join(scratch, "config.yaml");
+    expect(devicePinsPath()).toBe(join(scratch, "device-keys.json"));
+    expect(pushHome()).toBe(join(scratch, "push"));
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  test("what is copied is for its owner only, whatever the modes were", () => {
+    if (process.platform === "win32") return;
+    writeFileSync(join(scratch, "config.yaml"), "");
+    process.env.PRIME_CONFIG = join(scratch, "config.yaml");
+    const pins = devicePinsPath();
+    const store = pushHome();
+    expect(statSync(pins).mode & 0o777).toBe(0o600);
+    expect(statSync(store).mode & 0o777).toBe(0o700);
+    expect(statSync(join(store, "acme@0123456789abcdef.key")).mode & 0o777).toBe(0o600);
+  });
+
+  test("deleting the copy does not bring the old pins back: a marker records that it was made", () => {
+    writeFileSync(join(scratch, "config.yaml"), "");
+    process.env.PRIME_CONFIG = join(scratch, "config.yaml");
+    const pins = devicePinsPath();
+    expect(existsSync(pins)).toBe(true);
+    expect(existsSync(`${pins}.migrated`)).toBe(true);
+    rmSync(pins);
+    expect(devicePinsPath()).toBe(pins);
+    expect(existsSync(pins)).toBe(false);
+    rmSync(pushHome(), { recursive: true });
+    expect(existsSync(pushHome())).toBe(false);
+  });
+
+  test("a relative config path is made absolute first: the copy goes to where the config is, never into whatever directory the command runs in", () => {
+    const cwdDir = join(home, "work");
+    mkdirSync(cwdDir, { recursive: true });
+    process.chdir(cwdDir);
+    // no config file at that path: nothing is copied into the directory the command runs in
+    process.env.PRIME_CONFIG = "x.yaml";
+    expect(isAbsolute(devicePinsPath())).toBe(true);
+    expect(devicePinsPath()).toBe(join(realpathSync(cwdDir), "device-keys.json"));
+    expect(readdirSync(cwdDir)).toEqual([]);
+    // a config file there: it is the config's own directory, and the path is absolute
+    writeFileSync(join(cwdDir, "x.yaml"), "");
+    expect(isAbsolute(pushHome())).toBe(true);
+    expect(readdirSync(pushHome()).sort()).toEqual(["acme@0123456789abcdef.key"]);
+  });
+
+  test("a copy that fails says so on stderr, leaves nothing half made, and starts empty", () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    writeFileSync(join(scratch, "config.yaml"), "");
+    process.env.PRIME_CONFIG = join(scratch, "config.yaml");
+    chmodSync(join(home, ".prime", "device-keys.json"), 0o000);
+    const lines: string[] = [];
+    const write = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((text: string) => (lines.push(String(text)), true)) as typeof process.stderr.write;
+    try {
+      expect(devicePinsPath()).toBe(join(scratch, "device-keys.json"));
+    } finally {
+      process.stderr.write = write;
+      chmodSync(join(home, ".prime", "device-keys.json"), 0o600);
+    }
+    expect(lines.join("")).toMatch(/could not copy .*device-keys\.json.*each device is pinned afresh/);
+    expect(readdirSync(scratch).sort()).toEqual(["config.yaml"]);
+  });
+
+  test("--config given to a command (makeCtx) moves the files as PRIME_CONFIG does, and a command without it puts them back", () => {
+    writeFileSync(join(scratch, "other.yaml"), "");
+    makeCtx(parseArgs(["--config", join(scratch, "other.yaml")], []));
+    expect(devicePinsPath()).toBe(join(scratch, "device-keys.json"));
+    expect(pushHome()).toBe(join(scratch, "push"));
+    makeCtx(parseArgs([], []));
     expect(devicePinsPath()).toBe(join(homedir(), ".prime", "device-keys.json"));
   });
 });
