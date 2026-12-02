@@ -98,7 +98,8 @@ prime devices push <device> --resume <pushId> | --abort <pushId>
 | `--allow-secret <glob>` | Send a secret-looking file whose path matches. Repeatable. Secret-named files are otherwise left out and never deleted. CLI only (not in `prime serve`). |
 | `--force` | Overwrite files that changed since the plan; replace a directory with a file; allow a mass delete; delete a file too large to check; hash a file on the device that is too large to hash. |
 | `--resume <pushId>` | Carry on with a push that was cut short. The id is printed on stderr. |
-| `--abort <pushId>` | Give up a cut-short push. The device rolls back what it had written. For an `anomaly` or a `rolled-back-kept` push, it acknowledges the push, which clears the block on the root, and keeps the backups in `b/` for 7 days (see [Unfinished pushes](#unfinished-pushes-and-anomaly)). |
+| `--abort <pushId>` | Give up a cut-short push. The device rolls back what it had written. Works with or without the local resume file, but only for a push made with the same caller key (another key gets `not-owner`). For an `anomaly` or a `rolled-back-kept` push, it acknowledges the push, which clears the block on the root, and keeps the backups in `b/` for 7 days (see [Unfinished pushes](#unfinished-pushes-and-anomaly)). |
+| `--expect-key <keyId>` | Pin the device's reply key before the push, as `connect --expect-key` does. Needed the first time a device is pushed to, if it is not pinned yet (see `unpinned-device`). |
 | `--json` | Machine-readable result. |
 | `--gateway`, `--gateway-token`, `--token`, `--timeout` | As for `connect`. `--timeout` is per request, in ms. |
 
@@ -366,6 +367,8 @@ Documents are sealed to the device's push key. Answers are sealed to a per-push 
 | `bad-doc` / `bad-signature` | A document or signature is wrong. | Check that both sides run the same `prime` version. |
 | `rolled-back` (with `code`) | The apply was undone. `code` says why (for example `interrupted`, `timeout`, `no-space`). | Look at the code, then run again. |
 | `host-write-anomaly` | The root changed under the apply. Backups are kept. | See [Unfinished pushes](#unfinished-pushes-and-anomaly), then [Recover backups by hand](#recover-backups-by-hand). |
+| `unpinned-device` | The device's reply key is not pinned yet, so the push refuses before uploading anything. | On the device's host: `prime devices callers --space <name>` for the key id. Then run the push with `--expect-key <keyId>`. |
+| `not-owner` | `--abort` or `--resume` for a push that another caller key made. | Use the key that started the push. |
 | `unfinished-push` | An earlier push on this root is `anomaly` or unfinished, so the root is blocked. | Check its backups, run `prime devices push <device> --abort <pushId>`, then push again. |
 | `interrupted` | The device restarted during an apply, and it was rolled back. | Run again. |
 | `timeout` | The device did not answer in time. | Run again; it resumes where it stopped. |
