@@ -210,6 +210,20 @@ describe("an abort while the push is being downloaded", () => {
   });
 });
 
+describe("names a file system that folds case takes for one", () => {
+  for (const [a, b] of [["stra\u00DFe.txt", "strasse.txt"], ["\u03BB\u03CC\u03B3\u03BF\u03C2.txt", "\u03BB\u03CC\u03B3\u03BF\u03C3.txt"], ["\u017Fame.txt", "same.txt"], ["o\uFB00.txt", "off.txt"], ["\u00B5.txt", "\u03BC.txt"]] as const) {
+    test(`a fleet push of ${a} and ${b} to a folding work tree is refused as invalid-path, and writes neither`, async () => {
+      const w = new PushWorld({ foldsCase: () => true });
+      worlds.push(w);
+      await w.firstSnapshot();
+      const { done } = await w.push([{ path: "d/" + a, content: "one\n" }, { path: "d/" + b, content: "two\n" }]);
+      expect(done?.status).toBe("refused");
+      expect(done?.code).toBe("invalid-path");
+      expect(existsSync(join(w.work, "d"))).toBe(false);
+    });
+  }
+});
+
 describe("what a push may delete", () => {
   test("an ignored file that only this machine has is never deleted, not even with force", async () => {
     const w = await world();

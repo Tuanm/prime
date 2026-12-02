@@ -43,7 +43,7 @@ import {
 } from "./push/apply-fs.ts";
 import { ChunkError, decodeChunk, type DeviceScope } from "./push/chunk.ts";
 import { FormatError, LIMITS, decodeManifest, decodePlan, sha256Hex, type DeviceVerdict, type Manifest, type Plan } from "./push/format.ts";
-import { PathError, checkRelPath, fileModeFor, findFoldCollisions, inspectDirChain } from "./push/paths.ts";
+import { PathError, checkRelPath, fileModeFor, findFoldCollisions, inspectDirChain, isDotGitAlias } from "./push/paths.ts";
 
 // ---- layout and constants (shared with device-push-serve.ts) ----------------------------------------------------------------------
 
@@ -258,7 +258,9 @@ export class Tree {
   hasGit(dirRel: string): boolean {
     const known = this.repos.get(dirRel);
     if (known !== undefined) return known;
-    const has = existsSync(join(absOf(this.root, dirRel), ".git"));
+    // Any spelling of `.git` that a file system might take for it, as the walk of the delete candidates sees it.
+    const listed = this.names(dirRel);
+    const has = (listed !== undefined && [...listed].some(isDotGitAlias)) || existsSync(join(absOf(this.root, dirRel), ".git"));
     this.repos.set(dirRel, has);
     return has;
   }
@@ -313,11 +315,11 @@ function walkFiles(root: string, destRel: string, onFile: (rel: string) => void,
       if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") continue;
       throw err;
     }
-    if (dir !== destRel && entries.some((e) => e.name === ".git")) continue;
+    if (dir !== destRel && entries.some((e) => isDotGitAlias(e.name))) continue;
     for (const e of entries) {
       if (++visited > WALK_BUDGET) throw new Limits("the destination has too many entries to look at");
       tick?.();
-      if (e.name === ".git") continue;
+      if (isDotGitAlias(e.name)) continue;
       if (dir === "" && isReservedSegment(e.name)) continue;
       const rel = dir === "" ? e.name : dir + "/" + e.name;
       if (e.isDirectory()) stack.push(rel);

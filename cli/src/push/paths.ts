@@ -195,11 +195,18 @@ export function findPathConflict(a: readonly string[], b: readonly string[]): [s
   return undefined;
 }
 
+/**
+ * The key paths share when a file system that folds case takes them for one name. APFS folds with the full case folding of Unicode, not just lower case:
+ * the sharp s is `ss`, the final sigma is the sigma, the long s is `s`, ligatures are their letters, the micro sign is mu. Upper-casing first (which expands
+ * those) and then lower-casing gets all of them; canonical equivalence is taken out before and after.
+ */
+export const foldKey = (path: string): string => path.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD");
+
 /** Paths that are one name where the file system folds case (and, on macOS, normalization). Each group is two or more of the input. */
 export function findFoldCollisions(paths: readonly string[]): string[][] {
   const groups = new Map<string, string[]>();
   for (const p of paths) {
-    const key = p.normalize("NFD").toLowerCase();
+    const key = foldKey(p);
     const group = groups.get(key);
     if (group) group.push(p);
     else groups.set(key, [p]);

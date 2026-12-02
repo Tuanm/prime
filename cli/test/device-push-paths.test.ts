@@ -127,6 +127,59 @@ pdescribe("the reserved area", () => {
   });
 });
 
+pdescribe("names a folding file system takes for one", () => {
+  const pairs = [
+    ["stra\u00DFe.txt", "strasse.txt"],
+    ["\u03BB\u03CC\u03B3\u03BF\u03C2.txt", "\u03BB\u03CC\u03B3\u03BF\u03C3.txt"],
+    ["\u017Fame.txt", "same.txt"],
+    ["o\uFB00.txt", "off.txt"],
+    ["\u00B5.txt", "\u03BC.txt"],
+  ] as const;
+  for (const [a, b] of pairs) {
+    test(`two new entries ${a} and ${b} are invalid at plan, a forged manifest with both is invalid-path at apply, and the root is not left blocked`, async () => {
+      const w = world({ foldsCase: true });
+      const c = w.client();
+      const p = await c.plan({ ["d/" + a]: "one", ["d/" + b]: "two" });
+      expect(Object.values(verdictsOf(c, p))).toEqual(["invalid", "invalid"]);
+      await c.call("abort");
+      const f = w.client();
+      await f.plan({ "d/x.txt": "one", "d/y.txt": "two" });
+      const m = f.buildManifest({
+        mutate: (x) => {
+          // in the order the format needs, so that only the collision is wrong with the manifest
+          const [first, second] = ["d/" + a, "d/" + b].sort((p, q) => Buffer.compare(Buffer.from(p), Buffer.from(q)));
+          x.entries[0]!.path = first!;
+          x.entries[1]!.path = second!;
+        },
+      });
+      await f.upload(m.objects);
+      expect((await f.call("apply", { doc: { inline: m.envelope.toString("base64url") }, waitMs: 20_000 })).code).toBe("invalid-path");
+      expect(w.tree()).toEqual({});
+      await f.call("abort");
+      expect((await w.client().call("hello")).status).toBe("ready");
+    });
+  }
+});
+
+pdescribe("a repository whose git directory is spelled another way", () => {
+  test("the delete walk and the nested-repo verdict see .GIT as a git directory too", async () => {
+    const w = world({ files: { "repo/src/a.txt": "a", "repo/src/sub/.GIT/HEAD": "ref", "repo/src/sub/inner.txt": "inner", "repo/src/gone.txt": "g" } });
+    const c = w.client();
+    const p = await c.plan({ "a.txt": "a2", "sub/new.txt": "n" }, { dest: "repo/src", delete: true });
+    expect(verdictsOf(c, p)).toEqual({ "a.txt": "changed", "sub/new.txt": "nested-repo" });
+    expect(p.body!.deletes.map((d: [string]) => d[0])).toEqual(["gone.txt"]);
+    expect((await c.applyPlanned()).status).toBe("applied");
+    expect(w.read("repo/src/sub/inner.txt")).toBe("inner");
+  });
+
+  test("a git directory of dest itself, in any spelling, is never offered for deletion", async () => {
+    const w = world({ files: { "repo/.GIT/HEAD": "ref", "repo/.GIT/config": "c", "repo/gone.txt": "g", "repo/keep.txt": "k" } });
+    const c = w.client();
+    const p = await c.plan({ "keep.txt": "k" }, { dest: "repo", delete: true });
+    expect(p.body!.deletes.map((d: [string]) => d[0])).toEqual(["gone.txt"]);
+  });
+});
+
 pdescribe("recovery does not carry out a journal that names a path no push writes", () => {
   const planted = async (rels: string[], dest?: string): Promise<{ w: World; id: string; report: Awaited<ReturnType<World["push"]["recover"]>> }> => {
     const w = world({ files: { "repo/.git/HEAD": "ref", "repo/inside.txt": "keep", "other.txt": "other" } });

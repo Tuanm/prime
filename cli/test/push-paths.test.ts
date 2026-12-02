@@ -111,6 +111,24 @@ describe("wire paths", () => {
     expect(findFoldCollisions(["\u00e9", "e\u0301"])).toEqual([["\u00e9", "e\u0301"]]);
     expect(findFoldCollisions(["a", "b"])).toEqual([]);
   });
+
+  test("fold collisions use the full case folding a file system like APFS has: the sharp s, the sigmas, the long s, ligatures, the micro sign and the Greek symbol forms", () => {
+    const pairs: Array<[string, string]> = [
+      ["d/stra\u00DFe.txt", "d/strasse.txt"],
+      ["d/\u03BB\u03CC\u03B3\u03BF\u03C2.txt", "d/\u03BB\u03CC\u03B3\u03BF\u03C3.txt"],
+      ["d/\u017Fame.txt", "d/same.txt"],
+      ["d/o\uFB00.txt", "d/off.txt"],
+      ["d/\u00B5.txt", "d/\u03BC.txt"],
+      ["d/\u03D0.txt", "d/\u03B2.txt"],
+      ["d/\u03D5.txt", "d/\u03C6.txt"],
+      ["d/\u1E9B.txt", "d/\u1E61.txt"],
+      ["d/STRASSE.txt", "d/stra\u00DFe.txt"],
+    ];
+    for (const [a, b] of pairs) expect([a, b, findFoldCollisions([a, b])]).toEqual([a, b, [[a, b]]]);
+    expect(findFoldCollisions(["d/straße.txt", "d/strasse.txt", "d/other.txt"])).toEqual([["d/straße.txt", "d/strasse.txt"]]);
+    // names that differ are not collisions
+    expect(findFoldCollisions(["d/a.txt", "d/b.txt", "e/a.txt"])).toEqual([]);
+  });
 });
 
 describe("link targets", () => {
