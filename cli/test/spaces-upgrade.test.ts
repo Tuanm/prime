@@ -726,8 +726,8 @@ describe("what the upgrade is made of", () => {
     }
   });
 
-  test("the entrypoint probe passes --push-root /root/work to an image that lists it, for a space outside a fleet only; the version is 5", () => {
-    expect(ENTRYPOINT_VERSION).toBe(5);
+  test("the entrypoint probe passes --push-root /root/work to an image that lists it, for a space outside a fleet only; the version is 6", () => {
+    expect(ENTRYPOINT_VERSION).toBe(6);
     const base = { id: "i", runtime: "podman", image: "x", mode: "persistent", container: "c", token: "t" } as unknown as SpaceEntry;
     const plainScript = entrypointScript(base, "dev");
     expect(plainScript).toContain(`case "$help" in *'--push-root <dir>'*) set -- "$@" --push-root /root/work;; esac;`);

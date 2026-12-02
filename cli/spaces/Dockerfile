@@ -6,7 +6,7 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash ca-certificates curl git coreutils findutils grep sed gawk procps \
-      openssh-client unzip wget jq ripgrep python3 \
+      openssh-client unzip wget jq ripgrep python3 tini \
  && rm -rf /var/lib/apt/lists/*
 
 # bun has no apt package: it comes from its own installer, and is put on the
@@ -22,5 +22,8 @@ RUN chmod 0755 /usr/local/bin/prime && mkdir -p /root/work
 WORKDIR /root/work
 ENV HOME=/root
 
+# tini is PID 1: the tools of a space leave orphans (a browser, a build service, background jobs), and the tool
+# server does not reap them, so without an init they pile up as zombies until the process limit stops every tool.
+# 'prime spaces' starts the container with its own command, which runs under the same tini.
 # The space's token is injected at run time; nothing secret is baked in.
-ENTRYPOINT ["/bin/sh", "-c", "exec /usr/local/bin/prime code-mcp --bind 0.0.0.0 --port 7777 --token \"$PRIME_SPACE_TOKEN\""]
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/bin/sh", "-c", "exec /usr/local/bin/prime code-mcp --bind 0.0.0.0 --port 7777 --token \"$PRIME_SPACE_TOKEN\""]

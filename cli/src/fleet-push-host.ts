@@ -405,7 +405,7 @@ export function warmPushCaps(loop: { space: object; runtime?: RuntimeInfo | unde
 
 /**
  * The oldest entrypoint a space may have made its container with and still say `push1`. The entrypoint is raised for changes that do not touch a fleet
- * space (version 5 only adds an option for a space outside a fleet), so a fleet space whose image could not be refreshed keeps offering push.
+ * space (version 5 only adds an option for a space outside a fleet, version 6 runs the container under an init), so a fleet space whose image could not be refreshed keeps offering push.
  */
 export const FLEET_PUSH_MIN_ENTRYPOINT = 4;
 

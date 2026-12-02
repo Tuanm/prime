@@ -558,7 +558,27 @@ function networkDelete(runtime: RuntimeInfo, name: string | undefined): void {
  * is started with (the flags of its tool server, its mounts), so that a fleet space made by an older build is recreated by
  * `prime update` even when the image has not changed. It is recorded in the space's entry and on the container as a label.
  */
-export const ENTRYPOINT_VERSION = 5;
+export const ENTRYPOINT_VERSION = 6;
+
+/** The init of a space's image (Debian's `tini`): PID 1 of the container, it reaps the orphans of tool calls and passes signals on to the tool server. */
+export const SPACE_INIT = "/usr/bin/tini";
+
+/**
+ * What `sh -c` runs before the entrypoint script, which it gets as `$0`: the script is run under the init when the image has one, so that the
+ * tool server is not PID 1. PID 1 is where every orphan of a tool call (a browser, a build service, a background job) is re-parented, and a tool
+ * server does not wait for them: they stay as zombies until the container's process limit is reached and nothing can start. The container's
+ * stop signal goes to the init, which hands it to the tool server (its only child: the script `exec`s it); when the tool server ends, so does
+ * the init, and with it everything else in the container, as it did when the tool server was PID 1. An image made before the init was added is
+ * started as it always was, with a line that says what to do about it: a space is not made unable to start by the missing init.
+ */
+export function initBootstrap(name?: string): string {
+  const upgrade = "prime spaces upgrade " + (name ?? "<name>");
+  return (
+    "if [ -x " + SPACE_INIT + " ]; then exec " + SPACE_INIT + ' -s -- /bin/sh -c "$0"; fi; ' +
+    "echo " + shellArg("prime: this space's image has no init (" + SPACE_INIT + "), so the processes its tools leave behind are never reaped. Run: " + upgrade) + " >&2; " +
+    'exec /bin/sh -c "$0"'
+  );
+}
 
 function shellArg(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
@@ -891,7 +911,7 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
     args.push("-c", String(space.cpus ?? 2), "-m", space.memory ?? "4g");
     if (space.network) args.push("--network", space.network);
     if (space.volume) args.push("-v", space.volume + ":/root/work");
-    return args.concat([image, "-c", entrypointScript(space, name)]);
+    return args.concat([image, "-c", initBootstrap(name), entrypointScript(space, name)]);
   }
   const podmanNetwork = space.network && space.network !== "none" ? space.network : "none";
   args.push("--network", podmanNetwork);
@@ -899,7 +919,7 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
   if (limits) args.push("--cpus", String(space.cpus ?? 2), "--memory", space.memory ?? "4g");
   args.push(...(limits ? ["--pids-limit", "512"] : []), "--security-opt", "no-new-privileges");
   if (space.volume) args.push("-v", space.volume + ":/root/work");
-  return args.concat([image, "-c", entrypointScript(space, name)]);
+  return args.concat([image, "-c", initBootstrap(name), entrypointScript(space, name)]);
 }
 
 async function waitReady(url: string, token: string, quiet: boolean): Promise<void> {
