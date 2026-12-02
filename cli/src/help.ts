@@ -23,6 +23,7 @@ COMMANDS
   devices status <device-id>              Probe one device
   devices list                            List configured devices
   devices rotate-code <device-id>         Give an anonymous device a new 25-character code
+  devices push <device> <src> <dest>      Copy a file or directory of this machine into a device's push root (an exposed space's /root/work)
   devices allow-caller|callers|revoke-caller  Which keys may run this device's tools
   tools list <device-id>                  List a device's MCP tools
   tools view <device-id>.<tool-id>        Show one tool's schema
@@ -37,6 +38,7 @@ COMMANDS
   spaces create --fleet <id> [--code <c>|--code -]   Put the space in a fleet; it joins and catches up (a code names its fleet), and the fleet agent runs as a login service
                  [--no-service] [--no-enrol]     ...unless told not to; --no-enrol leaves this machine's caller key out of the space
   spaces list|start|stop|delete|logs|enter|top  Manage the codespaces (local devices)
+  spaces upgrade <name>                 Move a space onto this build's image (keeps /root/work; the rest of the container is lost)
   vaults <cmd>                            Encrypted values, secrets and TOTP
   service install [options]               Run the device buddy as a user service (starts at
                                           login, restarts on failure)
@@ -85,6 +87,8 @@ const DEVICES = `prime devices - manage device connections
 
 USAGE
   prime devices connect <device-id> [options]
+  prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--json]
+  prime devices push <device> --resume <pushId> | --abort <pushId>
   prime devices disconnect <device-id>
   prime devices status <device-id> [--json]
   prime devices list [--no-probe] [--json]
@@ -124,6 +128,52 @@ ${bold("connect")}
     --timeout <ms>           Per-request timeout (default 300000)
     --no-verify              Skip the reachability probe
     --set-default            Also write the given values into the defaults section
+    --expect-key <keyId>     Accept only the reply key with this id (22 characters;
+                             the device shows it). Nothing is saved when another key
+                             is already pinned for the device (key-mismatch)
+
+${bold("push")}
+  Copies a file or directory of THIS machine into a device's push root: for a
+  space made with 'prime spaces create --expose', that is /root/work. The device
+  must be on the gateway (a fleet is pushed to with 'prime fleets push'; a device
+  reached by a local URL cannot be pushed to) and must have been started by a
+  prime that offers push: an older one answers device-too-old, and a space gets it
+  with 'prime spaces upgrade <name>'.
+  Your caller key must be allowed on the device ('prime devices allow-caller').
+  The device's replies must be signed: the first key it answers with is pinned
+  (compare it with 'prime devices callers --space <name>' on the space's host), or
+  name it beforehand with 'prime devices connect <device> --expect-key <keyId>'.
+
+  <dest> is relative to the device's root. An absolute <dest> that starts with the
+  root has that prefix stripped; any other absolute path is refused (outside-root).
+  A file goes into <dest> as a directory when <dest> ends in '/', as 'cp' does.
+
+  Options:
+    --delete                 Remove the files under <dest> that the source does not
+                             have. THIS CANNOT BE UNDONE: the device keeps no
+                             snapshot. Check with --dry-run first. With an empty
+                             <dest> ("") it mirrors the whole push root.
+    --dry-run                Show what would change and change nothing
+    --exclude <glob>         Leave out matching paths (repeatable; a glob without a
+                             slash matches at any depth)
+    --allow-secret <glob>    Send a file that looks like a secret if its path matches
+                             (repeatable); secret-named files are otherwise left out
+                             and never deleted
+    --force                  Overwrite files that changed since the plan, replace a
+                             directory with a file, allow a mass delete (more than
+                             200 files and more than half of them), a delete of a
+                             file too large to check, and a file on the device too
+                             large to hash
+    --resume <pushId>        Carry on with a push that was cut short (its id is on
+                             stderr)
+    --abort <pushId>         Give up a push that was cut short; the device rolls
+                             back what it had written
+    --json                   Machine-readable result
+    --gateway, --gateway-token, --token, --timeout   As for connect
+
+  A push that is cut short can be resumed; uploads are paced to the gateway's
+  rate limit. PRIME_DEVICE_PUSH=off turns the command off on this machine.
+  Exit codes are those of 'prime fleets push'.
 
 ${bold("disconnect")}
   Removes the device's entry from the config file. It does not affect the device
@@ -312,11 +362,13 @@ OPTIONS
   --allow-remote           Required for a non-loopback --host. The server has NO
                            authentication: anyone who reaches it can run every
                            device's tools, shell included
-  --push-root <dir>        A directory the push tool of a fleet may read from
-                           (repeatable). Without it the tool reads from the
-                           directory prime serve was started in, and is not
-                           offered when that is /, $HOME or a parent of it;
-                           with --port it is not offered unless this is given
+  --push-root <dir>        A directory the push tools may READ from on this
+                           machine (repeatable; compare code-mcp's --push-root,
+                           which limits what a device WRITES). Without it the
+                           fleet tool reads from the directory prime serve was
+                           started in, and is not offered when that is /, $HOME
+                           or a parent of it; with --port it is not offered
+                           unless this is given
   --gateway, --gateway-token, --token, --timeout
                            Override the gateway/credentials for every device
                            (default gateway: https://prime.tuanm.workers.dev)
@@ -324,6 +376,14 @@ OPTIONS
 A device that is a fleet also gets <fleet>__push: it copies a file or directory
 of THIS machine (inside the push roots) into the fleet's work dir and publishes
 a snapshot. PRIME_FLEET_PUSH=off removes it.
+
+A device named on the command line also gets <device>__push, but only when
+--push-root is given (it is the one tool here that reads this machine's files,
+so it is never derived from the current directory): it copies a file or directory
+of THIS machine, inside the push roots, into the device's push root (an exposed
+space's /root/work). The device must be on the gateway, not a fleet and not
+reached by a local URL. 'delete' removes files under dest that are not in src and
+cannot be undone. PRIME_DEVICE_PUSH=off removes it.
 `;
 
 const CODE_MCP = `prime code-mcp - the bundled device buddy   (advanced)
@@ -667,6 +727,7 @@ USAGE
   prime spaces show <name> [--json]
   prime spaces top <name> [--once] [--json]
   prime spaces doctor [--json]
+  prime spaces upgrade <name> [--yes] [--discard-work] [--allow-rootful] [--allow-no-limits] [--gateway-token <token>] [--json]
 
 A space is a rootless Linux container that runs the device buddy (no gateway)
 and registers itself as a local device, so "prime devices list" and
@@ -744,6 +805,22 @@ TOP
   returns it as data, --interval and --limit adjust the refresh and row count.
   Commands that carry the space token are redacted.
 
+UPGRADE
+  prime spaces upgrade <name> recreates the space's container on the image of
+  this build, so that it gets what the build brings (for one, a push root at
+  /root/work for 'prime devices push'). WARNING: anything outside /root/work is
+  LOST: installed packages, files in /root, running jobs. /root/work is kept (a
+  persistent space keeps its volume); an ephemeral space discards it too, and one
+  whose container still exists needs --discard-work. The token, port, network,
+  limits, consent and the space's identity are kept. A space in a fleet is moved
+  by 'prime update'.
+  Everything that can fail (the image, the volume, the exposure, the port) is
+  checked before the container is removed. The command asks [y/N] at a terminal;
+  without one it needs --yes (--json implies it). If it stops half way, run it
+  again. --allow-rootful and --allow-no-limits add consent, and never take it away.
+  If the space's anonymous device has expired, a new one is registered: callers
+  must connect to it and pin its key again.
+
 OPTIONS (create)
   --name <name>       space name (default: a generated device id)
   --persistent        keep /root/work and the container across stop/start
@@ -773,6 +850,7 @@ EXAMPLES
   prime spaces start work                           # resumes the persistent space
   prime spaces delete work                          # container, volume, device entry
   prime spaces doctor                               # rootless? systemd? crun? limits?
+  prime spaces upgrade dev                          # new image; /root/work kept, the rest of the container is lost
   prime spaces enter dev                            # interactive shell inside the space
   prime spaces enter dev -- cat /etc/os-release     # or run one command
   prime spaces top dev                              # live cpu/mem/processes (q quits)
@@ -822,16 +900,17 @@ export function usageLine(topic: string, sub?: string): string {
     return "Usage: prime fleets <create|secure|invite|join|approve|pending|members|remove|leave|revoke|rotate-key|set|push|status> [args]";
   }
   if (topic === "devices") {
-    if (sub === "connect") return "Usage: prime devices connect <device-id> [--token <t>] [--gateway <url>]";
+    if (sub === "connect") return "Usage: prime devices connect <device-id> [--token <t>] [--gateway <url>] [--expect-key <keyId>]";
+    if (sub === "push") return "Usage: prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--json]      |  prime devices push <device> --resume <pushId> | --abort <pushId>";
     if (sub === "disconnect") return "Usage: prime devices disconnect <device-id>";
     if (sub === "status") return "Usage: prime devices status <device-id>";
     if (sub === "list") return "Usage: prime devices list";
     if (sub === "rotate-code") return "Usage: prime devices rotate-code <device-id> [--operator] [--gateway <url>]";
-    return "Usage: prime devices <connect|disconnect|status|list|rotate-code> [args]";
+    return "Usage: prime devices <connect|disconnect|status|list|rotate-code|push> [args]";
   }
   if (topic === "update" || topic === "upgrade") return "Usage: prime update [--check] [--force] [--to <path>]";
   if (topic === "connect") return "Usage: prime connect [--gateway <url>] [--new] [-- <device flags>]";
-  if (topic === "serve") return "Usage: prime serve [<device-id>...] [--port <n>] [--host <addr>]";
+  if (topic === "serve") return "Usage: prime serve [<device-id>...] [--port <n>] [--host <addr>] [--push-root <dir>]...";
   if (topic === "vaults") {
     if (sub === "set") return "Usage: prime vaults set <company> <value|secret|code> <name> [--value <v> | --stdin | --uri <otpauth://...>]";
     if (sub === "assign") return "Usage: prime vaults assign <space> <company...> [--all] [--clear]";
@@ -843,7 +922,8 @@ export function usageLine(topic: string, sub?: string): string {
     if (sub === "logs") return "Usage: prime spaces logs <name>";
     if (sub === "top") return "Usage: prime spaces top <name> [--once] [--json] [--interval <s>] [--limit <n>]";
     if (sub === "doctor") return "Usage: prime spaces doctor [--json]";
-    return "Usage: prime spaces <create|start|stop|delete|list|logs|doctor|top> [args]";
+    if (sub === "upgrade") return "Usage: prime spaces upgrade <name> [--yes] [--discard-work] [--allow-rootful] [--allow-no-limits] [--gateway-token <token>] [--json]      (anything outside /root/work is lost)";
+    return "Usage: prime spaces <create|start|stop|delete|list|logs|doctor|top|upgrade> [args]";
   }
   if (topic === "files" || topic === "upload" || topic === "download") {
     if (sub === "list") return "Usage: prime files list [--device <id>] [--json]";
