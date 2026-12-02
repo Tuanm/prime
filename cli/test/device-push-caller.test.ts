@@ -2,11 +2,11 @@
 // sealed answers; a file map for the device's root. What is asserted is what a person would see (the files on the device, what is said when something is not right)
 // and what the gateway would see (every frame).
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync as writeFile, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -19,12 +19,14 @@ import {
   type DevicePushDeps,
   type DevicePushResult,
 } from "../src/device-push.ts";
-import { deviceTargetProblem, openDevicePushDeps, renderDeviceResult } from "../src/device-push-cli.ts";
+import { ClientDeviceCaller, deviceTargetProblem, openDevicePushDeps, renderAbort, renderDeviceResult, requirePinnedDevice } from "../src/device-push-cli.ts";
+import { checkDeviceKey, expectDeviceKey, expectedDeviceKey } from "../src/device-pins.ts";
+import { UsageError } from "../src/errors.ts";
 import { DeviceReplyError, RateLimitedError } from "../src/client.ts";
 import { McpError, OfflineError, TimeoutError } from "../src/errors.ts";
 import type { GatewayClient } from "../src/client.ts";
 import { DEVICE_PUSH_TOOL_DEF, DEVICE_RUNNER, PUSH_TOOL, PushTool } from "../src/fleet-push-tool.ts";
-import { AggregateServer, devicePushSetup } from "../src/serve.ts";
+import { AggregateServer, devicePushSetup, makeDevicePushOpen } from "../src/serve.ts";
 import { parseArgs } from "../src/args.ts";
 import type { Ctx } from "../src/context.ts";
 import { callerWorld, DEVICE, FakeCaller, FakeDevice, ROOT, sha, type CallerWorld, type Frame } from "./helpers/device-push-fake.ts";
@@ -103,15 +105,19 @@ describe("a directory", () => {
     const big = randomBytes(1_400_000);
     writeFileSync(join(dir, "big.bin"), big);
     await run(c, dir, "");
-    const before = putsOf(c);
+    const before = c.device.puts.length;
     const next = randomBytes(1_400_000);
     writeFileSync(join(dir, "big.bin"), next);
     c.caller.calls.length = 0;
     const r = await run(c, dir, "");
     expect(r.files).toEqual({ added: 0, changed: 1, deleted: 0, unchanged: 1, skipped: 0 });
-    // one object of about the file's size (it is incompressible), in slices of at most 655,360 bytes
-    const sizes = c.device.puts.slice(before).reduce((n, p) => n + p.length, 0);
-    expect(putsOf(c)).toBe(Math.ceil(sizes / 655_360));
+    // the objects the file was cut into (one or two, whatever the cut), each in slices of at most 655,360 bytes
+    const objects = new Map<string, number>();
+    for (const x of c.caller.calls) if (x.op === "put") objects.set(String(x.args.name), Number(x.args.total));
+    expect(objects.size).toBeGreaterThan(0);
+    expect([...objects.values()].reduce((n, t) => n + t, 0)).toBeGreaterThanOrEqual(1_400_000);
+    expect(putsOf(c)).toBe([...objects.values()].reduce((n, t) => n + Math.ceil(t / 655_360), 0));
+    expect(before).toBeGreaterThan(0);
     expect(c.device.files.get("big.bin")!.equals(next)).toBe(true);
   });
 
@@ -475,6 +481,21 @@ describe("a push that is cut short", () => {
     expect(c.notes.join("\n")).toMatch(/starts over.*device-rekeyed/);
   });
 
+  test("a re-keyed device found while waiting for an applying push starts it over: the push it holds is not this device's", async () => {
+    const c = setup();
+    c.deps.hooks = {
+      afterApplySent: () => {
+        throw new Error("killed");
+      },
+    };
+    const e = await fails(run(c, c.src("rekey2", { "a.txt": "A\n" }), ""));
+    c.deps.hooks = undefined;
+    const fresh = new FakeDevice(c.deps.callerKey, {});
+    const r = await pushToDevice({ ...c.deps, caller: new FakeCaller(fresh) }, { src: "", dest: "", resume: e.pushId! });
+    expect(r.pushId).not.toBe(e.pushId);
+    expect(c.notes.join("\n")).toMatch(/device-rekeyed/);
+  });
+
   test("a device that does not know the push any more starts it over once", async () => {
     const c = setup();
     let n = 0;
@@ -499,7 +520,11 @@ describe("a push that is cut short", () => {
     expect(done.status).toBe("aborted");
     expect(c.device.pushes.get(e.pushId!)!.phase).toBe("aborted");
     expect(resumeFiles(c)).toEqual([]);
-    expect((await fails(abortDevicePush(c.deps, e.pushId!))).code).toBe("no-such-push");
+    // with no resume file the device is asked all the same (a push is aborted from the caller key that made it): it says again what it said
+    expect((await abortDevicePush(c.deps, e.pushId!)).status).toBe("aborted");
+    // a push neither this machine nor the device knows
+    expect((await fails(abortDevicePush(c.deps, "N".repeat(22)))).code).toBe("no-such-push");
+    expect(resumeFiles(c)).toEqual([]);
   });
 
   test("an abort of a push that was applied says so", async () => {
@@ -561,7 +586,10 @@ describe("the gateway's limit on an anonymous device", () => {
     c.caller.meddle.fail = (_op, _a, n) => (n > 2 ? new RateLimitedError("rate limited by the gateway (429)", 60_000, 30, 60_000) : undefined);
     const e = await fails(run(c, c.src("rate3", manyFiles(6)), ""));
     expect(e.code).toBe("rate-limited");
-    expect(c.clock.slept.reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(10 * 60_000);
+    // it does not sleep past the time it gives up: the wait it would not finish is not started
+    const slept = c.clock.slept.reduce((a, b) => a + b, 0);
+    expect(slept).toBeGreaterThanOrEqual(9 * 60_000);
+    expect(slept).toBeLessThanOrEqual(10 * 60_000);
     expect(e.pushId).toBeDefined();
     expect(resumeFiles(c)).toEqual([e.pushId + ".json"]);
     c.caller.meddle.fail = undefined;
@@ -1111,5 +1139,293 @@ describe("prime serve with a device", () => {
       const got = devicePushSetup(ctxOf([root]), o(["anon-1"]))!;
       expect(got.roots).toEqual([realpathSync.native(root)]);
     });
+  });
+});
+
+// ---- a device held by an unfinished push, and what is kept of it --------------------------------------------------------------
+
+describe("a push the device holds backups of", () => {
+  const held = (id: string) => [{ pushId: id, phase: "anomaly", backups: `.prime-push/push/${id}/b`, items: 2 }];
+
+  test("a busy answered in the clear with unfinished-push is final: nothing is waited for, and it names the push, the backups and the abort", async () => {
+    const c = setup();
+    const id = "q".repeat(22);
+    c.caller.meddle.fail = (op) => (op === "hello" ? new McpError(-32004, "busy", { code: "unfinished-push", retryAfterMs: null, unfinished: held(id) }) : undefined);
+    const e = await fails(run(c, c.src("clear", { "a.txt": "A\n" }), ""));
+    expect(e.code).toBe("unfinished-push");
+    expect(e.final).toBe(true);
+    expect(e.message).toContain(`.prime-push/push/${id}/b`);
+    expect(e.message).toContain(`prime devices push ${DEVICE} --abort ${id}`);
+    expect(c.caller.calls).toHaveLength(1);
+    expect(c.clock.slept).toEqual([]);
+    // a plain busy is still waited for
+    c.caller.meddle.fail = (op, _a, n) => (op === "hello" && n < 3 ? new McpError(-32004, "busy", { code: "busy", retryAfterMs: 2000 }) : undefined);
+    expect((await run(c, c.src("clear2", { "a.txt": "A\n" }), "")).status).toBe("applied");
+    expect(c.clock.slept.length).toBeGreaterThan(0);
+  });
+
+  test("a push that stopped on an anomaly keeps a resume file that is not pruned, however long ago it expired; an ordinary one is", async () => {
+    const c = setup();
+    c.device.anomalyOnApply = true;
+    const e = await fails(run(c, c.src("keep", { "a.txt": "A\n" }), ""));
+    const cut = await fails((async () => {
+      c.device.blocked = [];
+      c.caller.meddle.fail = (op) => (op === "put" ? new TimeoutError("no") : undefined);
+      return run(c, c.src("keep2", { "b.txt": "B\n" }), "");
+    })());
+    expect(resumeFiles(c).sort()).toEqual([e.pushId + ".json", cut.pushId + ".json"].sort());
+    expect(JSON.parse(readFileSync(join(c.storeDir, e.pushId + ".json"), "utf8")).unacknowledged).toBe(true);
+    expect(JSON.parse(readFileSync(join(c.storeDir, cut.pushId + ".json"), "utf8")).unacknowledged).toBeUndefined();
+    // a month on, a push starts: the old files are looked at
+    c.caller.meddle.fail = undefined;
+    c.clock.now += 30 * 24 * 60 * 60_000;
+    await run(c, c.src("keep3", { "c.txt": "C\n" }), "");
+    expect(resumeFiles(c)).toEqual([e.pushId + ".json"]);
+  });
+
+  test("--abort needs no resume file: the device takes it from the caller key, the answer is sealed to a new epk, and the device takes pushes again", async () => {
+    const c = setup();
+    c.device.anomalyOnApply = true;
+    const e = await fails(run(c, c.src("nofile", { "a.txt": "A\n" }), ""));
+    rmSync(join(c.storeDir, e.pushId + ".json"));
+    const out = await abortDevicePush(c.deps, e.pushId!);
+    expect(out).toMatchObject({ status: "acknowledged", backups: `.prime-push/push/${e.pushId}/b`, pruneAfter: "7 days" });
+    expect(c.device.blocked).toEqual([]);
+    expect((await run(c, c.src("nofile2", { "b.txt": "B\n" }), "")).status).toBe("applied");
+  });
+
+  test("--abort with no resume file and a device that does not name its key says where it has to be run", async () => {
+    const c = setup();
+    c.device.anomalyOnApply = true;
+    const e = await fails(run(c, c.src("nokey", { "a.txt": "A\n" }), ""));
+    rmSync(join(c.storeDir, e.pushId + ".json"));
+    c.device.namesKey = false;
+    const f = await fails(abortDevicePush(c.deps, e.pushId!));
+    expect(f.code).toBe("unfinished-push");
+    expect(f.hint).toMatch(/machine that made the push/);
+    expect(c.device.blocked).toHaveLength(1);
+  });
+
+  test("the key a refusal names is believed only if it is the id of the key it names", async () => {
+    const c = setup();
+    c.device.anomalyOnApply = true;
+    const e = await fails(run(c, c.src("badkey", { "a.txt": "A\n" }), ""));
+    rmSync(join(c.storeDir, e.pushId + ".json"));
+    const real = c.device.keyId;
+    Object.defineProperty(c.device, "keyId", { value: "x".repeat(12), configurable: true });
+    const f = await fails(abortDevicePush(c.deps, e.pushId!));
+    Object.defineProperty(c.device, "keyId", { value: real, configurable: true });
+    expect(f.code).toBe("unfinished-push");
+    expect(f.hint).toMatch(/machine that made the push/);
+  });
+
+  test("a rolled-back push that kept originals is listed unfinished and marked unacknowledged in its resume file", async () => {
+    const c = setup();
+    c.device.keptOnApply = true;
+    const e = await fails(run(c, c.src("keptfile", { "a.txt": "A\n" }), ""));
+    expect(JSON.parse(readFileSync(join(c.storeDir, e.pushId + ".json"), "utf8")).unacknowledged).toBe(true);
+    void held;
+  });
+
+  test("what --abort says: acknowledged with where the backups are and when they go, an anomaly found again, a running push", () => {
+    const text = (s: string, o: object = {}) => renderAbort("laptop", "P".repeat(22), { status: s, ...o }).replace(/\x1b\[[0-9;]*m/g, "");
+    expect(text("acknowledged", { backups: ".prime-push/push/p/b", pruneAfter: "7 days" })).toBe(`push ${"P".repeat(22)} acknowledged, backups kept at .prime-push/push/p/b under the push root  (laptop takes pushes again; it removes them after 7 days)`);
+    expect(text("acknowledged")).toContain("backups kept at the push's backups directory");
+    expect(text("anomaly", { backups: "b" })).toContain("again, once you have looked");
+    expect(text("running")).toContain("--resume");
+    expect(text("aborted")).toBe(`push ${"P".repeat(22)} aborted`);
+    expect(text("rolled-back")).toContain("rolled back");
+    expect(text("applied")).toContain("applied already");
+  });
+});
+
+// ---- a device that is not pinned ----------------------------------------------------------------------------------------------
+
+describe("a device whose key is not pinned", () => {
+  let pins = "";
+  const gw = "https://gw.test";
+  beforeEach(() => {
+    pins = join(mkdtempSync(join(tmpdir(), "dpush-pins-")), "pins.json");
+    process.env.PRIME_DEVICE_KEYS = pins;
+  });
+  afterEach(() => {
+    delete process.env.PRIME_DEVICE_KEYS;
+  });
+  const KEY = "k".repeat(22);
+
+  test("is refused as unpinned-device with how to pin it; nothing is asked of the device", () => {
+    let err: PushError | undefined;
+    try {
+      requirePinnedDevice(gw, "anon-1", undefined);
+    } catch (e) {
+      err = e as PushError;
+    }
+    expect(err).toBeInstanceOf(PushError);
+    expect(err!.code).toBe("unpinned-device");
+    expect(err!.hint).toContain("prime devices callers --space <name>");
+    expect(err!.hint).toContain("--expect-key");
+    expect(existsSync(pins)).toBe(false);
+  });
+
+  test("is let through when it is pinned, or when its key was named earlier", () => {
+    checkDeviceKey(gw, "anon-1", Buffer.alloc(32, 7));
+    requirePinnedDevice(gw, "anon-1", undefined);
+    expectDeviceKey(gw, "anon-2", KEY);
+    requirePinnedDevice(gw, "anon-2", undefined);
+    expect(() => requirePinnedDevice(gw, "anon-3", undefined)).toThrow(PushError);
+    expect(() => requirePinnedDevice("https://other.test", "anon-1", undefined)).toThrow(PushError);
+  });
+
+  test("--expect-key names it, is written before anything is asked, and a different key already pinned is key-mismatch", () => {
+    requirePinnedDevice(gw, "anon-1", KEY);
+    expect(expectedDeviceKey(gw, "anon-1")).toBe(KEY);
+    checkDeviceKey(gw, "anon-2", Buffer.alloc(32, 9));
+    const e = (() => {
+      try {
+        requirePinnedDevice(gw, "anon-2", KEY);
+      } catch (x) {
+        return x as PushError;
+      }
+    })();
+    expect(e?.code).toBe("key-mismatch");
+    expect(expectedDeviceKey(gw, "anon-2")).toBeUndefined();
+    expect(() => requirePinnedDevice(gw, "anon-3", "nope")).toThrow(UsageError);
+  });
+
+  test("a pins file that cannot be read is not judged here: the client refuses every answer", () => {
+    writeFileSync(pins, "{ nope");
+    requirePinnedDevice(gw, "anon-1", undefined);
+  });
+
+  test("the command and the serve tool refuse before a client or a key is made", async () => {
+    const parsed = parseArgs([], []);
+    const ctx = { parsed, config: { devices: {}, defaults: {} }, note: () => undefined } as unknown as Ctx;
+    const target = { deviceId: "anon-1", gateway: gw, timeoutMs: 1000 };
+    const e = await openDevicePushDeps(ctx, "anon-1", { resolveSrc: (s) => s }, target).then(() => undefined, (x: unknown) => x as PushError);
+    expect(e?.code).toBe("unpinned-device");
+    const named = await openDevicePushDeps(ctx, "anon-1", { resolveSrc: (s) => s, expectKey: KEY }, target).then((d) => d, (x: unknown) => x);
+    expect((named as DevicePushDeps).deviceId).toBe("anon-1");
+    expect(expectedDeviceKey(gw, "anon-1")).toBe(KEY);
+  });
+});
+
+// ---- what the device says of itself ---------------------------------------------------------------------------------------
+
+describe("the limits the device names, the plan it answers", () => {
+  test("a push over the device's files or bytes is refused as limits before the plan", async () => {
+    const c = setup();
+    c.device.tweakHello = (b) => ({ ...b, limits: { ...(b.limits as object), files: 3, bytes: 100 } });
+    const many = await fails(run(c, c.src("many4", { "a": "1", "b": "2", "c": "3", "d": "4" }), ""));
+    expect(many.code).toBe("limits");
+    expect(many.message).toMatch(/4 files is more than a push may hold \(3\)/);
+    const big = await fails(run(c, c.src("big200", { "a": "x".repeat(200) }), ""));
+    expect(big.code).toBe("limits");
+    expect(big.message).toMatch(/is more than a push may hold/);
+    expect(c.caller.calls.map((x) => x.op)).toEqual(["hello", "hello"]);
+  });
+
+  test("the slice of a put is the device's putBytes, and never more than 655,360", async () => {
+    const c = setup();
+    const file = randomBytes(300_000);
+    c.device.tweakHello = (b) => ({ ...b, limits: { ...(b.limits as object), putBytes: 100_000 } });
+    await run(c, c.src("slice1", { "x.bin": file }), "");
+    const sizes = c.caller.calls.filter((x) => x.op === "put").map((x) => Buffer.from(String(x.args.data), "base64url").length);
+    expect(Math.max(...sizes)).toBe(100_000);
+    const d = setup();
+    d.device.tweakHello = (b) => ({ ...b, limits: { ...(b.limits as object), putBytes: 50_000_000 } });
+    await run(d, d.src("slice2", { "x.bin": randomBytes(1_500_000) }), "");
+    expect(Math.max(...d.caller.calls.filter((x) => x.op === "put").map((x) => Buffer.from(String(x.args.data), "base64url").length))).toBe(655_360);
+  });
+
+  test("what the caller left out because it cannot read it, or a repository under the source, is not deleted by --delete", async () => {
+    const c = setup({ files: { "site/sub/x.txt": "device\n", "site/old.txt": "o\n" } });
+    const src = c.src("nestedsrc", { "a.txt": "A\n", "sub/x.txt": "local\n", "sub/.git/HEAD": "ref\n" });
+    const r = await run(c, src, "site", { delete: true });
+    expect(r.status).toBe("applied");
+    expect(c.device.read("site/sub/x.txt")).toBe("device\n");
+    expect(c.device.list().includes("site/old.txt")).toBe(false);
+    expect(r.kept.protected).toBeGreaterThan(0);
+  });
+
+  test("a held count the device understates does not make a mass delete look small", async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 250; i++) files[`site/f${i}.txt`] = "x\n";
+    const c = setup({ files });
+    c.device.heldOverride = 0;
+    const e = await fails(run(c, c.src("heldlie", { "keep.txt": "k\n" }), "site", { delete: true }));
+    expect(e.code).toBe("limits");
+    expect(e.message).toMatch(/250 of the 250/);
+    expect(c.device.files.size).toBe(250);
+  });
+
+  test("an object held in part is carried on from where it stands", async () => {
+    const c = setup();
+    c.device.partialHave = true;
+    const file = randomBytes(1_400_000);
+    c.caller.meddle.fail = (op, a) => (op === "put" && (a.offset as number) > 0 ? new TimeoutError("no") : undefined);
+    const e = await fails(run(c, c.src("partial", { "p.bin": file }), ""));
+    c.caller.meddle.fail = undefined;
+    c.caller.calls.length = 0;
+    const r = await pushToDevice(c.deps, { src: "", dest: "", resume: e.pushId! });
+    expect(r.status).toBe("applied");
+    const first = c.caller.calls.find((x) => x.op === "put")!;
+    expect(first.args.offset).toBe(655_360);
+    expect(c.device.files.get("p.bin")!.equals(file)).toBe(true);
+  });
+});
+
+// ---- the secrets the serve tool never reads --------------------------------------------------------------------------------
+
+describe("the serve tool and secrets", () => {
+  test("a resume file that allowed a secret-named file does not let the tool send it", async () => {
+    const c = setup();
+    const src = c.src("sec", { "a.txt": "A\n", ".env": "KEY=1\n" });
+    c.caller.meddle.fail = (op) => (op === "put" ? new TimeoutError("no") : undefined);
+    const e = await fails(run(c, src, "", { allowSecret: [".env"] }));
+    c.caller.meddle.fail = undefined;
+    expect(JSON.parse(readFileSync(join(c.storeDir, e.pushId + ".json"), "utf8")).options.allowSecret).toEqual([".env"]);
+    const tool = { ...c.deps, allowSecret: false };
+    const r = await pushToDevice(tool, { src: "", dest: "", resume: e.pushId! });
+    expect(r.status).toBe("applied");
+    expect(c.device.list()).toEqual(["a.txt"]);
+  });
+
+  test("the tool opens a device's deps with no --allow-secret, whatever the command line says", async () => {
+    const seen: Array<{ allowSecret?: boolean }> = [];
+    const open = makeDevicePushOpen({} as Ctx, new Map(), (async (_c: Ctx, _d: string, io: { allowSecret?: boolean }) => {
+      seen.push(io);
+      return {} as DevicePushDeps;
+    }) as never);
+    await open("anon-1", { resolveSrc: (s) => s, allowSecret: true });
+    expect(seen).toEqual([expect.objectContaining({ allowSecret: false })]);
+  });
+
+  test("an offline device is not offered the tool", async () => {
+    const c = setup();
+    const { tool } = (() => {
+      const root = realpathSync.native(mkdtempSync(join(tmpdir(), "dpush-off-")));
+      worlds.push({ cleanup: () => rmSync(root, { recursive: true, force: true }) } as CallerWorld);
+      return { tool: new PushTool({ roots: [root], cwd: root, home: join(root, "h"), note: () => undefined, open: async () => c.deps }, DEVICE_RUNNER) };
+    })();
+    const server = new AggregateServer({
+      deviceIds: ["anon-1"],
+      clientFor: () => ({ withHandshake: async (f: () => Promise<unknown>) => f(), rpc: async () => { throw new Error("unreachable"); }, callTool: async () => ({ content: [] }) }) as unknown as GatewayClient,
+      version: "t",
+      note: () => undefined,
+      listTtlMs: 0,
+      devicePush: { devices: new Set(["anon-1"]), tool },
+    });
+    const listed = ((await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/list" })) as any).result.tools as Array<{ name: string }>;
+    expect(listed).toEqual([]);
+  });
+});
+
+describe("an answer without the device behind it", () => {
+  test("a reply that carries no reply key is not the device's: unauthenticated, not device-too-old", async () => {
+    const client = { callToolDetailed: async () => ({ result: { structuredContent: { v: 1, status: "ready" } }, nonce: "n" }) } as unknown as GatewayClient;
+    const e = await new ClientDeviceCaller(client).call({}, { timeoutMs: 1 }).then(() => undefined, (x: unknown) => x as PushError);
+    expect(e?.code).toBe("unauthenticated");
+    const none = { callToolDetailed: async () => ({ result: {} }) } as unknown as GatewayClient;
+    expect((await new ClientDeviceCaller(none).call({}, { timeoutMs: 1 }).then(() => undefined, (x: unknown) => x as PushError))?.code).toBe("device-too-old");
   });
 });

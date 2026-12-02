@@ -20,7 +20,7 @@ import { basename } from "node:path";
 
 import type { CallerKey } from "./caller-key.ts";
 import { DeviceReplyError, RateLimitedError } from "./client.ts";
-import { McpError, OfflineError, TimeoutError, AuthError } from "./errors.ts";
+import { McpError, OfflineError, TimeoutError, AuthError, UsageError } from "./errors.ts";
 import { deletedPercent, isMassDeletion } from "./fleet-mass-delete.ts";
 import { keyIdOf } from "./fleet-crypto.ts";
 import { collect, protectedByRules, type Collected, type LocalEntry, type SkippedPath } from "./fleet-push-collect.ts";
@@ -38,7 +38,7 @@ import {
 } from "./fleet-push-store.ts";
 import type { PushProgress } from "./fleet-push.ts";
 import { AnswerError, newEpk, newPushId, openAnswer, type Epk, type PushOp } from "./push/answer.ts";
-import { buildManifest, destinationOf, planObjects, readChunkSource, sortAnswer, type ChunkSource, type PartRef, type PlannedObject } from "./push/build.ts";
+import { buildManifest, checkLimits, destinationOf, localEntries, planObjects, readChunkSource, sortAnswer, type ChunkSource, type PartRef, type PlannedObject } from "./push/build.ts";
 import { encodeChunk, type DeviceScope, type NamingContext } from "./push/chunk.ts";
 import { inlineEnvelope, sealEnvelope } from "./push/envelope.ts";
 import {
@@ -46,6 +46,7 @@ import {
   PlanAnswerError,
   checkDevicePlanAnswer,
   encodePlan,
+  isPushId,
   type ChunkRow,
   type DevicePlanAnswer,
     type Plan,
@@ -205,7 +206,6 @@ interface Ready {
 interface UploadedChunk {
   row: ChunkRow;
   source: ChunkSource;
-  object: Buffer;
 }
 
 interface Summary {
@@ -229,8 +229,6 @@ function unverifiedHint(op: PushOp | "put", applySent: boolean): string {
     ? "Nothing was acted on. The gateway may have changed the answer; the push stopped."
     : "The gateway may have changed the answer, and the step may have been done: look at what is in the device's root before you push again (the push can be resumed with --resume).";
 }
-
-const mib = (n: number): string => (n / (1024 * 1024)).toFixed(1) + " MiB";
 
 const list = (v: unknown, max = 8): string => {
   const items = Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
@@ -558,6 +556,7 @@ export class DevicePushRun {
       // believed says nothing about whether the device applied it, so --resume and --abort must still know the push.
       // A push that stopped on an anomaly stays known on this machine too: its --abort is how the device is cleared, and the device only takes it from the caller that made the push.
       const keepsBackups = e.code === "host-write-anomaly" || (typeof e.detail?.backups === "string" && e.detail.backups !== "");
+      if (keepsBackups) this.holdResume();
       if (!RESUMABLE.has(e.code) && !keepsBackups && (e.final || !this.applySent)) removeResume(deps.storeDir, this.pushId);
       else if (this.pushId !== "" && this.safeReadResume() !== undefined) e.pushId = this.pushId;
       throw e;
@@ -576,6 +575,23 @@ export class DevicePushRun {
     } catch {
       return undefined;
     }
+  }
+
+  /** The device holds backups of this push until it is aborted: its resume file is not pruned meanwhile. */
+  private holdResume(): void {
+    const file = this.safeReadResume();
+    if (!file || file.unacknowledged === true) return;
+    try {
+      writeResume(this.deps.storeDir, { ...file, unacknowledged: true });
+    } catch {
+      // the file stays as it was: the abort still works from the caller key
+    }
+  }
+
+  /** The push key id a refusal of hello names, when it names one that is the id of the key it names. */
+  private keyOfRefusal(err: PushError): string | undefined {
+    const d = err.detail ?? {};
+    return typeof d.pushKey === "string" && typeof d.keyId === "string" && /^[A-Za-z0-9+/]{43}=$/.test(d.pushKey) && keyIdOf(d.pushKey) === d.keyId ? d.keyId : undefined;
   }
 
   /** Any failure as a `PushError` that says what to do. */
@@ -655,11 +671,13 @@ export class DevicePushRun {
       } catch (err) {
         if (err instanceof RateLimitedError) {
           this.pacer.limited(err);
-          if (this.now() - this.lastProgressAt > RATE_LIMIT_GIVE_UP_MS) {
+          const wait = Math.min(Math.max(err.retryAfterMs, 1000), RATE_LIMIT_GIVE_UP_MS);
+          // Not after a wait that would take it past the time it gives up: it stops there, where the push can be resumed.
+          if (this.now() + wait - this.lastProgressAt > RATE_LIMIT_GIVE_UP_MS) {
             throw new PushError("rate-limited", `the gateway kept limiting the calls to ${this.deps.deviceId} for ${Math.round(RATE_LIMIT_GIVE_UP_MS / 60_000)} minutes`, "Run the push again later; it resumes where it stopped (--resume). A registered device is allowed more.");
           }
           // A 429 was refused at the gateway and never forwarded: the same call is made again after the wait it names (the full window).
-          await this.sleep(Math.min(Math.max(err.retryAfterMs, 1000), RATE_LIMIT_GIVE_UP_MS));
+          await this.sleep(wait);
           continue;
         }
         if (err instanceof DeviceReplyError) {
@@ -699,6 +717,13 @@ export class DevicePushRun {
     if (err.code === -32601 || /unknown tool/i.test(err.message)) return refuse("device-too-old");
     if (err.code === -32002) return refuse("use-fleet-push");
     if (err.code === -32003) return refuse("push-off", { reason: data.reason });
+    // A device held by a push that did not finish: nothing to wait for.
+    if (err.code === -32004 && (data.code === "unfinished-push" || data.reason === "unfinished-push")) {
+      const d = describeDeviceRefusal("unfinished-push", err.data as Record<string, unknown>, device);
+      const e = new PushError("unfinished-push", d.message, d.hint, err.data as Record<string, unknown>);
+      e.final = true;
+      return e;
+    }
     if (err.code === -32004) return new Busy(typeof data.retryAfterMs === "number" ? data.retryAfterMs : undefined);
     if (err.code === -32602) {
       const e = new PushError("device-too-old", `${device} did not accept the arguments of the push`, "Both ends should run the same prime: `prime update` here and on the device's host.");
@@ -775,7 +800,7 @@ export class DevicePushRun {
       });
       const body = opened.answer as Record<string, unknown>;
       // A device held by a push that did not finish says `busy`, with no time to wait: that one is never waited for.
-      const unfinished = clear.code === "unfinished-push" || (clear.code === "busy" && body.retryAfterMs === null && Array.isArray(body.unfinished));
+      const unfinished = clear.code === "unfinished-push" || body.reason === "unfinished-push" || (clear.code === "busy" && body.retryAfterMs === null && Array.isArray(body.unfinished));
       if (unfinished) return { status, code: "unfinished-push", body };
       if (body.pushId !== undefined && body.pushId !== this.pushId) bad("it is for another push");
       if (body.member !== undefined && body.member !== device) bad("it names another device than the one called");
@@ -842,14 +867,14 @@ export class DevicePushRun {
     const typed = destRelativeToRoot(destTyped, ready.root);
     const dest = destinationOf(kind, typed, kind === "file" ? basename(srcReal) : "");
     this.checkDestName(dest.dest);
-    let entries = this.localEntries(collected, dest.entry);
-    this.checkLimits(entries, ready.limits);
+    let entries = localEntries(collected, dest.entry);
+    checkLimits(entries, ready.limits);
     this.progress("plan", `planning ${entries.length} files`);
     let planned = await this.plan(entries, kind, dest.dest, collected.excluded);
     // `cp a.txt docs` with `docs/` there: the file goes into the directory, under its own name (one new plan decides).
     if (kind === "file" && dest.alt && planned.answer.verdicts.some(([, v]) => v === "type-conflict")) {
       this.checkDestName(dest.alt.dest);
-      entries = this.localEntries(collected, basename(srcReal));
+      entries = localEntries(collected, basename(srcReal));
       planned = await this.plan(entries, kind, dest.alt.dest, collected.excluded);
     }
 
@@ -869,7 +894,7 @@ export class DevicePushRun {
     // path it left out, a file too large to check, a secret-named file) is not counted as held: it cannot be deleted, so it must not dilute the share.
     if (req.delete === true && req.force !== true) {
       const untouchable = answer.deletes.length - sorted.deletes.length + answer.keptSecret;
-      const held = Math.max(0, answer.held - untouchable);
+      const held = Math.max(sorted.deletes.length, answer.held - untouchable);
       if (isMassDeletion(held, sorted.deletes.length)) {
         const said = `this push would delete ${sorted.deletes.length} of the ${held} files it could touch under ${planned.plan.dest === "" ? "the push root" : planned.plan.dest} on ${deps.deviceId} (${deletedPercent(held, sorted.deletes.length)}%)`;
         if (!req.dryRun) throw new PushError("limits", said, "If that is what is meant, send it with --force; otherwise check the source directory.");
@@ -937,19 +962,6 @@ export class DevicePushRun {
 
   private checkDestName(dest: string): void {
     if (dest.split("/")[0]!.toLowerCase() === ".prime-push") throw new PushError("invalid-path", ".prime-push is the device's own and cannot be a destination");
-  }
-
-  private localEntries(c: Collected, entryName: string | null): LocalEntry[] {
-    if (c.srcKind === "file" && entryName !== null) return c.entries.map((e) => ({ ...e, path: entryName }));
-    return c.entries;
-  }
-
-  private checkLimits(entries: LocalEntry[], limits: { files: number; bytes: number }): void {
-    const files = Math.min(limits.files, LIMITS.entries);
-    if (entries.length > files) throw new PushError("limits", `${entries.length} files is more than a push may hold (${files})`, "Push a smaller directory, or use --exclude.");
-    const total = entries.reduce((n, e) => n + e.size, 0);
-    const bytes = Math.min(limits.bytes, LIMITS.bytes);
-    if (total > bytes) throw new PushError("limits", `${mib(total)} is more than a push may hold (${mib(bytes)})`, "Push a smaller directory, or use --exclude.");
   }
 
   /** Deletes on a device cannot be undone: there is no snapshot. */
@@ -1082,7 +1094,6 @@ export class DevicePushRun {
       rows.set(chunk.objectId, {
         row: { objectId: chunk.objectId, codec: chunk.codec, cipherSha256: chunk.cipherSha256, cipherLen: chunk.cipherLen, plainSha256: chunk.plainSha256, plainLen: chunk.plainLen, chunkKey: chunk.chunkKey.toString("base64url") },
         source,
-        object: chunk.object,
       });
       this.totalObjects++;
       if (failure !== undefined) throw failure;
@@ -1128,7 +1139,9 @@ export class DevicePushRun {
   /** One object, in slices in order. A slice that is held already is a no-op; a `gap` says where the device is, and the next slice starts there. */
   private async putObject(name: string, bytes: Buffer, have: ReadonlyMap<string, number>): Promise<void> {
     const total = bytes.length;
-    let offset = have.get(name) === total ? total : 0;
+    // The device lists what it holds of an object: all of it, or the start of it, which the first slice carries on from.
+    const held = have.get(name);
+    let offset = held !== undefined && held > 0 && held <= total ? held : 0;
     let gaps = 0;
     while (offset < total) {
       const slice = bytes.subarray(offset, Math.min(total, offset + this.putBytes));
@@ -1267,34 +1280,52 @@ export class DevicePushRun {
 
   // ---- abort ------------------------------------------------------------------------------------------------------------------
 
-  /** Stop a push: the device purges its staging (and puts back what was written but not finished), and the resume file goes. */
-  async abort(pushId: string): Promise<{ pushId: string; status: string; device: string; backups?: string }> {
+  /**
+   * Stop a push: the device purges its staging (and puts back what was written but not finished), and the resume file goes. A push that stopped on an anomaly
+   * (or left originals behind) is acknowledged: the device keeps its backups. It works without the resume file too: the device takes the abort of a push from the
+   * caller key that made it, with any epk, and the answer is sealed to a new one.
+   */
+  async abort(pushId: string): Promise<{ pushId: string; status: string; device: string; backups?: string; pruneAfter?: string | number }> {
     const { deps } = this;
+    if (!isPushId(pushId)) throw new UsageError(`"${pushId}" is not a push id: it is 22 characters of letters, digits, - and _`);
     const file = readResume(deps.storeDir, pushId);
-    if (!file) throw new PushError("no-such-push", `there is no push ${pushId} to abort on this machine`);
-    if (file.fleet !== this.fleetName || file.origin !== originOf(deps.gatewayOrigin)) throw new PushError("no-such-push", `push ${pushId} was not made for ${deps.deviceId} at this gateway`);
-    this.pushId = file.pushId;
-    this.epk = { secret: Buffer.from(file.epkSecret, "base64url"), publicB64u: file.epkPublic };
-    this.expiresAt = file.expiresAt;
-    this.applySent = file.phase === "applying";
+    if (file && (file.fleet !== this.fleetName || file.origin !== originOf(deps.gatewayOrigin))) throw new PushError("no-such-push", `push ${pushId} was not made for ${deps.deviceId} at this gateway`);
+    if (file) {
+      this.pushId = file.pushId;
+      this.epk = { secret: Buffer.from(file.epkSecret, "base64url"), publicB64u: file.epkPublic };
+      this.expiresAt = file.expiresAt;
+      this.applySent = file.phase === "applying";
+    } else {
+      // The hello is for a push of its own (the device may hold another's): only then is the push to abort named.
+      this.pushId = newPushId();
+      this.epk = newEpk();
+      this.applySent = true;
+    }
     try {
       let ready: Ready | undefined;
       try {
         ready = await this.hello();
       } catch (err) {
-        // A device held by a push that did not finish refuses every hello, this push's own too. The abort is how it is cleared, so it goes on with the key
-        // this push was made under (it is the one every answer to it is sealed for); the answer is checked as any other.
+        // A device held by a push that did not finish refuses every hello, this push's own too. The abort is how it is cleared, so it goes on with the key the push
+        // was made under: the one in its resume file, or the one the refusal names. The answer is checked as any other.
         if (!(err instanceof PushError && err.code === "unfinished-push")) throw err;
-        this.keyId = file.incarnation;
+        const named = this.keyOfRefusal(err);
+        const keyId = file?.incarnation ?? named;
+        if (keyId === undefined) {
+          throw new PushError("unfinished-push", err.message, "This machine has no record of that push and the device did not name its key, so it cannot be cleared from here: run the abort on the machine that made the push.");
+        }
+        this.keyId = keyId;
       }
       if (ready) this.useDevice(ready);
-      if (ready && file.incarnation !== ready.keyId) {
+      if (ready && file && file.incarnation !== ready.keyId) {
         // The device has another push key: it is not the device that held this push, and holds nothing of it.
         removeResume(deps.storeDir, pushId);
         return { pushId, status: "aborted", device: deps.deviceId };
       }
+      this.pushId = pushId;
       const r = await this.exchange("abort", {});
       if (r.status === "refused" && r.code === "unknown-push") {
+        if (!file) throw new PushError("no-such-push", `neither this machine nor ${deps.deviceId} knows a push ${pushId} to abort`);
         removeResume(deps.storeDir, pushId);
         return { pushId, status: "aborted", device: deps.deviceId };
       }

@@ -319,6 +319,8 @@ export interface ResumeFile {
   options: { delete: boolean; force: boolean; exclude: string[]; allowSecret: string[] };
   /** How far it got: `started` (nothing the primary holds), `applying` (the manifest is out and apply was sent). */
   phase: "started" | "applying";
+  /** A device push that stopped on an anomaly (or left originals behind): the device keeps its backups until `--abort`, so this file is never pruned. */
+  unacknowledged?: true;
   /** Once applying: the manifest's document, as the apply call names it, and what the result will say. */
   applying?: { doc: { ref: string; sha256: string; bytes: number } | { inline: string }; rootHash: string; summary: unknown };
 }
@@ -358,7 +360,7 @@ export function removeResume(dir: string, pushId: string): void {
   rmSync(resumeFilePath(dir, pushId), { force: true });
 }
 
-/** Delete resume files that expired more than a day ago (a push cannot be resumed after its expiry). */
+/** Delete resume files that expired more than a day ago (a push cannot be resumed after its expiry), except those of a push the device still holds backups of. */
 export function pruneResumes(dir: string, now: number): void {
   let names: string[];
   try {
@@ -369,7 +371,8 @@ export function pruneResumes(dir: string, now: number): void {
   for (const n of names) {
     if (!/^[A-Za-z0-9_-]{22}\.json$/.test(n)) continue;
     try {
-      const v = JSON.parse(readFileSync(join(dir, n), "utf8")) as { expiresAt?: unknown };
+      const v = JSON.parse(readFileSync(join(dir, n), "utf8")) as { expiresAt?: unknown; unacknowledged?: unknown };
+      if (v.unacknowledged === true) continue;
       if (typeof v.expiresAt === "number" && v.expiresAt + 24 * 60 * 60 * 1000 < now) rmSync(join(dir, n), { force: true });
     } catch {
       // not ours to judge

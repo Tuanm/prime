@@ -1,7 +1,7 @@
 // `connect --expect-key` and the replies a push requires to be signed: the pins file, the client, and the command.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -255,6 +255,24 @@ describe("a reply a push requires to be signed", () => {
     const notices: string[] = [];
     await client(notices).callToolDetailed("prime.push", { v: 1 }, { handshake: "never" });
     expect(notices.join("")).toMatch(/cannot check the keys pinned/);
+  });
+
+  test("a key that cannot be pinned (the pins cannot be written) is refused, and nothing is accepted on trust", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const locked = join(scratch(), "locked");
+    mkdirSync(locked);
+    process.env.PRIME_DEVICE_KEYS = join(locked, "sub", "pins.json");
+    chmodSync(locked, 0o500);
+    try {
+      device(newAuth());
+      expect(await reason(strict(client([])))).toBe("pins-unreadable");
+      // without the option it is a warning, as it was
+      const notices: string[] = [];
+      await client(notices).callToolDetailed("prime.push", { v: 1 }, { handshake: "never" });
+      expect(notices.join("")).toMatch(/cannot pin the key/);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
   });
 
   test("a call that was not signed has no reply to check: refused", async () => {

@@ -87,6 +87,12 @@ export class FakeDevice {
   blockedAs: "busy" | "unfinished-push" = "unfinished-push";
   /** Paths (relative to dest) that are inside a repository below dest: their verdict is `nested-repo`. */
   nested = new Set<string>();
+  /** Whether the answer that a push did not finish names the device's push key (so that a caller with no record of the push can still abort it). */
+  namesKey = true;
+  /** What the plan answer says it holds under dest (a lie, when set). */
+  heldOverride: number | undefined;
+  /** The plan answer lists an object that is held in part, with how much of it is held. */
+  partialHave = false;
   /** The next apply is rolled back, with originals it could not put back. */
   keptOnApply = false;
   kept = false;
@@ -148,7 +154,10 @@ export class FakeDevice {
         }
         if (this.blocked.length > 0) {
           if (fresh) this.pushes.delete(pushId);
-          body = this.blockedAs === "busy" ? { status: "refused", code: "busy", retryAfterMs: null, unfinished: this.blocked } : { status: "busy", code: "unfinished-push", retryAfterMs: null, unfinished: this.blocked };
+          {
+            const named = this.namesKey ? { pushKey: this.pushKey, keyId: this.keyId } : {};
+            body = this.blockedAs === "busy" ? { status: "refused", code: "busy", retryAfterMs: null, unfinished: this.blocked, ...named } : { status: "busy", code: "unfinished-push", retryAfterMs: null, unfinished: this.blocked, ...named };
+          }
         } else if (this.busyHellos > 0) {
           this.busyHellos--;
           this.pushes.delete(pushId);
@@ -244,9 +253,9 @@ export class FakeDevice {
         deletes.push([rel, this.big.has(f) ? null : sha(this.files.get(f)!)]);
       }
     }
-    const have: Array<[string, number]> = [...p.objects].filter(([, o]) => o.have === o.total).map(([n, o]): [string, number] => [n, o.total]);
+    const have: Array<[string, number]> = [...p.objects].filter(([, o]) => this.partialHave ? o.have > 0 : o.have === o.total).map(([n, o]): [string, number] => [n, o.have]);
     const kind = plan.dest === "" ? "dir" : this.files.has(plan.dest) ? "file" : this.under(plan.dest).length > 0 ? "dir" : null;
-    return { status: "planned", code: null, dest: { kind }, verdicts, deletes, keptSecret, held: this.under(plan.dest).length, have, limits: { files: LIMITS.entries, bytes: LIMITS.bytes, fileBytes: LIMITS.fileBytes, putBytes: 655_360 }, free: 10 ** 12 };
+    return { status: "planned", code: null, dest: { kind }, verdicts, deletes, keptSecret, held: this.heldOverride ?? this.under(plan.dest).length, have, limits: { files: LIMITS.entries, bytes: LIMITS.bytes, fileBytes: LIMITS.fileBytes, putBytes: 655_360 }, free: 10 ** 12 };
   }
 
   private apply(p: Push, args: Record<string, unknown>): { status: string; code?: string | null; [k: string]: unknown } {

@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 
 import { bool, str, strList } from "./args.ts";
 import { CallSigner } from "./caller-key.ts";
+import { expectDeviceKey, expectedDeviceKey, pinnedDeviceKey, PinsFileError } from "./device-pins.ts";
 import { GatewayClient } from "./client.ts";
 import { type Ctx, overridesFrom, targetFor } from "./context.ts";
 import { CliError, UsageError } from "./errors.ts";
@@ -31,6 +32,10 @@ export class ClientDeviceCaller implements DevicePushCaller {
     const result = detailed.result as { structuredContent?: unknown } | undefined;
     const sc = result?.structuredContent;
     if (typeof sc !== "object" || sc === null || Array.isArray(sc) || detailed.nonce === undefined || detailed.replyKey === undefined) {
+      // No reply key or nonce: the gateway answered without the device (a 204, a local target). Nothing it says is the device's.
+      if (typeof sc === "object" && sc !== null && !Array.isArray(sc) && (detailed.nonce === undefined || detailed.replyKey === undefined)) {
+        throw new PushError("unauthenticated", "the answer was not signed by the device", "Nothing was acted on by this answer. Push to the device through a gateway.");
+      }
       throw new PushError("device-too-old", "the device did not answer with a push answer", "For a space: `prime update`, then `prime spaces upgrade <name>` on its host. For a host device: `prime update`, and start it with --push-root <dir>.");
     }
     return { structured: sc as Record<string, unknown>, nonce: detailed.nonce, replyKey: detailed.replyKey };
@@ -44,6 +49,38 @@ export interface DevicePushIo {
   /** False for the surface that has no `--allow-secret` (the tool of `prime serve`). */
   allowSecret?: boolean;
   note?: (text: string) => void;
+  /** `--expect-key`: the reply key id the device must answer with, which names the device's key when none is pinned yet. */
+  expectKey?: string;
+}
+
+/**
+ * A device whose reply key is not pinned (and not named with `--expect-key`) is not pushed to: the plan and every chunk are sealed to the push key the first
+ * answer names, and the first answer is the one a gateway that stands in for the device would make. Nothing is asked of the device before this.
+ */
+export function requirePinnedDevice(gateway: string, device: string, expectKey: string | undefined): void {
+  try {
+    if (expectKey !== undefined) {
+      const verdict = expectDeviceKey(gateway, device, expectKey);
+      if (verdict.status === "key-mismatch") {
+        throw new PushError("key-mismatch", `another key is pinned for ${device} (${verdict.pinnedKeyId}), not ${expectKey}`, `If the device really has a new key: prime devices callers --device ${device} --forget, then push again with --expect-key.`);
+      }
+      return;
+    }
+    if (pinnedDeviceKey(gateway, device) !== undefined || expectedDeviceKey(gateway, device) !== undefined) return;
+  } catch (err) {
+    if (err instanceof PushError) throw err;
+    if (err instanceof PinsFileError) {
+      // A key id that is not one is a mistake of the person; a pins file that cannot be read is refused by the client before any answer is believed.
+      if (expectKey !== undefined && /is not a key id/.test(err.message)) throw new UsageError(err.message);
+      return;
+    }
+    throw err;
+  }
+  throw new PushError(
+    "unpinned-device",
+    `the reply key of ${device} is not pinned yet, so this machine cannot tell it from a gateway that answers for it`,
+    `On the device's host run \`prime devices callers --space <name>\` to get its key id, then push with --expect-key <keyId> (or \`prime devices connect ${device} --expect-key <keyId>\`).`,
+  );
 }
 
 /** Why a target cannot be pushed to as a device, or undefined. */
@@ -65,6 +102,7 @@ export async function openDevicePushDeps(ctx: Ctx, deviceRef: string, io: Device
   const t = target ?? targetFor(ctx, device, overridesFrom(ctx.parsed));
   const problem = deviceTargetProblem(device, t);
   if (problem) throw problem;
+  requirePinnedDevice(t.gateway, device, io.expectKey);
   const note = io.note ?? ((text: string) => ctx.note(text));
   const signer = new CallSigner({ warn: note });
   const callerKey = signer.callerKey();
@@ -126,8 +164,33 @@ export function renderDeviceResult(r: DevicePushResult): string {
   return lines.join("\n");
 }
 
+/** What `--abort` says of what became of the push. */
+export function renderAbort(device: string, pushId: string, done: { status: string; backups?: string; pruneAfter?: string | number }): string {
+  switch (done.status) {
+    case "applied":
+      return `push ${pushId} had been applied already`;
+    case "running":
+      return yellow(`push ${pushId} could not be stopped: ${device} is applying it`) + dim(`  (prime devices push ${device} --resume ${pushId} waits for it)`);
+    case "acknowledged":
+      return (
+        yellow(`push ${pushId} acknowledged, backups kept at ${done.backups ?? "the push's backups directory"} under the push root`) +
+        dim(`  (${device} takes pushes again${done.pruneAfter !== undefined ? `; it removes them after ${String(done.pruneAfter)}` : ""})`)
+      );
+    case "anomaly":
+      return (
+        yellow(`push ${pushId} was stopped part way: ${device} found its root changing under it`) +
+        (done.backups ? dim(`  (the files it overwrote are in ${done.backups} under the push root)`) : "") +
+        dim(`  (prime devices push ${device} --abort ${pushId} again, once you have looked)`)
+      );
+    case "rolled-back":
+      return `push ${pushId} was rolled back`;
+    default:
+      return `push ${pushId} aborted`;
+  }
+}
+
 const USAGE =
-  "Usage: prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--json]\n       prime devices push <device> --resume <pushId> | --abort <pushId>";
+  "Usage: prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--expect-key <keyId>] [--json]\n       prime devices push <device> --resume <pushId> | --abort <pushId>";
 
 /** `prime devices push <device> <src> <dest> [--delete] [--dry-run] [--exclude <glob>]... [--allow-secret <glob>]... [--force] [--json] [--resume <id>] [--abort <id>]` */
 export async function devicesPush(ctx: Ctx): Promise<void> {
@@ -164,16 +227,11 @@ export async function devicesPush(ctx: Ctx): Promise<void> {
       if (p[3] === undefined || p[3] === "" || p[4] === undefined) throw new UsageError(p[3] === undefined || p[3] === "" ? "missing <src>" : "missing <dest>", USAGE);
       resolveCliSource(p[3], cwd);
     }
-    const deps = await openDevicePushDeps(ctx, device, { resolveSrc: (s) => resolveCliSource(s, cwd), onProgress: progress });
+    const deps = await openDevicePushDeps(ctx, device, { resolveSrc: (s) => resolveCliSource(s, cwd), onProgress: progress, ...(str(ctx.parsed, "expect-key") !== undefined ? { expectKey: str(ctx.parsed, "expect-key")! } : {}) });
     if (abort !== undefined) {
       const done = await abortDevicePush(deps, abort);
       if (ctx.json) printJson({ ok: true, ...done });
-      else if (done.status === "applied") ctx.out(`push ${abort} had been applied already`);
-      else if (done.status === "running") ctx.out(yellow(`push ${abort} could not be stopped: ${device} is applying it`) + dim(`  (prime devices push ${device} --resume ${abort} waits for it)`));
-      else if (done.status === "acknowledged") ctx.out(yellow(`push ${abort} acknowledged, backups kept at ${done.backups ?? "the push's backups directory"} under the push root`) + dim(`  (${device} takes pushes again${done.pruneAfter !== undefined ? `; it removes them after ${String(done.pruneAfter)}` : ""})`));
-      else if (done.status === "anomaly") ctx.out(yellow(`push ${abort} was stopped part way: ${device} found its root changing under it`) + (done.backups ? dim(`  (the files it overwrote are in ${done.backups} under the push root)`) : "") + dim(`  (prime devices push ${device} --abort ${abort} again, once you have looked)`));
-      else if (done.status === "rolled-back") ctx.out(`push ${abort} was rolled back`);
-      else ctx.out(`push ${abort} aborted`);
+      else ctx.out(renderAbort(device, abort, done));
       return;
     }
     const result = await pushToDevice(deps, {
@@ -190,7 +248,7 @@ export async function devicesPush(ctx: Ctx): Promise<void> {
     else ctx.out(renderDeviceResult(result));
   } catch (err) {
     if (err instanceof PushError && err.code === "unauthenticated") ctx.note(yellow("the push stopped: " + err.message));
-    if (err instanceof PushError && err.pushId) ctx.note(`the push ${err.pushId} can be carried on: prime devices push ${given} --resume ${err.pushId}`);
+    if (err instanceof PushError && err.pushId && err.code !== "host-write-anomaly" && typeof err.detail?.backups !== "string") ctx.note(`the push ${err.pushId} can be carried on: prime devices push ${given} --resume ${err.pushId}`);
     throw cliErrorOf(err);
   }
 }
