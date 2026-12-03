@@ -82,6 +82,8 @@ export interface SpaceEntry {
   id: string;
   runtime: string;
   image: string;
+  /** The image variant the space was made with (full or slim); absent on a space made before variants, which is a full one. */
+  variant?: "full" | "slim";
   mode: "persistent" | "ephemeral";
   container: string;
   volume?: string;
@@ -281,6 +283,7 @@ export function parseConfig(text: string, source: string): Config {
       mode,
       container: asString(entry.container) ?? "",
       token: asString(entry.token) ?? "",
+      ...(entry.variant === "full" || entry.variant === "slim" ? { variant: entry.variant } : {}),
       ...(asString(entry.volume) ? { volume: asString(entry.volume) } : {}),
       ...(asString(entry.network) ? { network: asString(entry.network) } : {}),
       ...(typeof entry.port === "number" ? { port: entry.port } : {}),
@@ -424,6 +427,7 @@ export function serializeConfig(config: Config): string {
         ["id", space.id],
         ["runtime", space.runtime],
         ["image", space.image],
+        ["variant", space.variant],
         ["mode", space.mode],
         ["container", space.container],
         ["volume", space.volume],

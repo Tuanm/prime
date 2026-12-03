@@ -71,7 +71,8 @@ listed.
 prime spaces create --name dev                 # ephemeral: stop wipes it
 prime spaces create --name work --persistent   # keeps /root/work across stop and start
 prime spaces list
-prime spaces top dev                           # live cpu and memory
+prime spaces top dev                           # live cpu, memory and disk
+prime spaces create --name lean --image slim   # smaller image: no git, python3, bun
 ```
 
 A space is a rootless Linux container with its own network and its own limits. On

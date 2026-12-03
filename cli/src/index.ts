@@ -39,7 +39,7 @@ import { EXIT, exitCodeOf, hintOf, UsageError } from "./errors.ts";
 import { TOPIC_HINT, helpFor, rootHelp, usageLine } from "./help.ts";
 import { dim, initColor, red } from "./output.ts";
 import { toolsCall, toolsList, toolsView } from "./tools.ts";
-import { fleetSpaceNames, isSpaceCommand, spacesCreate, spacesRefreshFleet, spacesShow, spacesDelete, spacesDoctor, spacesEnter, spacesList, spacesLogs, spacesStart, spacesStop, spacesTop, spacesUpgrade } from "./spaces.ts";
+import { fleetSpaceNames, isSpaceCommand, spacesCreate, spacesRefreshFleet, spacesShow, spacesDelete, spacesDoctor, spacesEnter, spacesList, spacesLogs, spacesPruneImages, spacesStart, spacesStop, spacesTop, spacesUpgrade } from "./spaces.ts";
 import {
   fleetsAgent,
   fleetsApprove,
@@ -179,6 +179,10 @@ const SPACE_LIFECYCLE_FLAGS: FlagSpec[] = [
 const SPACE_ENTER_FLAGS: FlagSpec[] = [
   flag("allow-rootful", "boolean", "Permit rootful docker (not recommended)"),
   flag("shell", "string", "Shell to open (default: /bin/bash)", { placeholder: "<path>" }),
+];
+
+const SPACE_PRUNE_FLAGS: FlagSpec[] = [
+  flag("yes", "boolean", "Delete the images (without it nothing is deleted: it lists what would be)"),
 ];
 
 const SPACE_LIST_FLAGS: FlagSpec[] = [
@@ -515,8 +519,10 @@ async function main(argv: string[]): Promise<void> {
           return spacesRefreshFleet(ctx, VERSION);
         case "upgrade":
           return spacesUpgrade(ctx, VERSION);
+        case "prune-images":
+          return spacesPruneImages(ctx, VERSION);
         default:
-          throw new UsageError(`unknown spaces command "${sub}"`, `Valid: create, start, stop, delete, list, show, logs, enter, doctor, top, upgrade. ${usageLine("spaces")}`);
+          throw new UsageError(`unknown spaces command "${sub}"`, `Valid: create, start, stop, delete, list, show, logs, enter, doctor, prune-images, top, upgrade. ${usageLine("spaces")}`);
       }
     case "files":
       switch (sub) {
@@ -639,6 +645,7 @@ function flagsFor(topic: string, sub: string | undefined): FlagSpec[] {
     if (sub === "enter") return SPACE_ENTER_FLAGS;
     if (sub === "show") return [];
     if (sub === "upgrade") return SPACE_UPGRADE_FLAGS;
+    if (sub === "prune-images") return SPACE_PRUNE_FLAGS;
     if (isSpaceCommand(sub) || sub === "refresh-fleet") return SPACE_LIFECYCLE_FLAGS;
     return [];
   }

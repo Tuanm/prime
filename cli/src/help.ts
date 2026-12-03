@@ -39,6 +39,7 @@ COMMANDS
                  [--no-service] [--no-enrol]     ...unless told not to; --no-enrol leaves this machine's caller key out of the space
   spaces list|start|stop|delete|logs|enter|top  Manage the codespaces (local devices)
   spaces upgrade <name>                   Move a space onto this build's image (keeps /root/work; the rest of the container is lost)
+  spaces prune-images [--yes]             Delete the space images no space uses (a dry run without --yes)
   vaults <cmd>                            Encrypted values, secrets and TOTP
   service install [options]               Run the device buddy as a user service (starts at
                                           login, restarts on failure)
@@ -748,6 +749,7 @@ USAGE
   prime spaces show <name> [--json]
   prime spaces top <name> [--once] [--json]
   prime spaces doctor [--json]
+  prime spaces prune-images [--yes] [--json]
   prime spaces upgrade <name> [--yes] [--discard-work] [--allow-rootful] [--allow-no-limits] [--gateway-token <token>] [--json]
 
 A space is a rootless Linux container that runs the device buddy (no gateway)
@@ -824,7 +826,35 @@ TOP
   and a process list from inside the space (ps), sorted by cpu. It refreshes every
   2 seconds; press q or Ctrl-C to quit. --once prints a single snapshot, --json
   returns it as data, --interval and --limit adjust the refresh and row count.
-  Commands that carry the space token are redacted.
+  Commands that carry the space token are redacted. It also shows the disk the
+  space takes (podman/docker): the container's writable layer plus its work
+  volume, read when it starts and every 30 seconds (not on Apple's runtime).
+
+IMAGES
+  A space image carries labels that say its version, its variant (full or slim)
+  and the tools it has; they are read once per image and kept, and an image
+  without them (an older one) is probed at each start as it always was.
+  --image slim is the smaller image (no git, python3, bun, openssh, perl): a
+  create on it installs nothing and says which tools are missing. --image full
+  is the default. 'prime spaces upgrade' keeps the variant a space was made
+  with; show and list --json report it (variant).
+  prime spaces prune-images deletes the prime-space images that no space uses.
+  An image any space refers to (running or stopped) is kept, and so is the
+  image of this build. It only lists them unless --yes is given; --json prints
+  the plan (or the result with --yes).
+
+DOCTOR
+  prime spaces doctor reports the runtime, systemd, cgroups and the limits of
+  each space. For rootless podman it also warns when a second storage is in
+  use under the same user (another graph root or run root, or an aardvark-dns
+  outside the rootless network namespace): the spaces' DNS goes through one
+  aardvark-dns per user, and a second one makes name lookups in the spaces fail.
+  The safe repair is to stop every space and start them again (an ephemeral space
+  loses /root/work when it stops).
+  It also flags podman's rootless-netns directory when it is empty or partial
+  while containers run (every new start then fails with "failed to mount ...
+  rootless netns"), and prints a repair that needs no space stopped: it is
+  printed, never run.
 
 UPGRADE
   prime spaces upgrade <name> recreates the space's container on the image of
@@ -845,12 +875,15 @@ UPGRADE
 OPTIONS (create)
   --name <name>       space name (default: a generated device id)
   --persistent        keep /root/work and the container across stop/start
-  --image <image>     default: the image published with this release, by
-                      digest (ghcr.io/tuanm/prime-space@sha256:...)
+  --image <image>     slim, full or an image reference; default full: the image
+                      published with this release, by digest
+                      (ghcr.io/tuanm/prime-space@sha256:...)
   --cpus <n>          default 2
   --memory <size>     default 4g, e.g. 512m, 2g
   --offline           internal network only (no internet), host still connects
-  --expose            publish through the gateway as an anonymous device
+  --expose            publish through the gateway as an anonymous device; the
+                      create returns once it is registered, the tunnel comes up
+                      a few seconds later (--wait-online waits for it)
   --fleet <id>        put the space in this fleet; it joins and takes its place
   --code <code>       invite code, when joining a fleet that already exists (- reads it at a prompt that does not echo; a code names its fleet: no --fleet needed)
   --vault <company>   let the run tool use a company's values/secrets/codes (repeatable)
@@ -871,6 +904,8 @@ EXAMPLES
   prime spaces start work                           # resumes the persistent space
   prime spaces delete work                          # container, volume, device entry
   prime spaces doctor                               # rootless? systemd? crun? limits?
+  prime spaces create --name lean --image slim      # the smaller image: no git, python3, bun
+  prime spaces prune-images                         # which images no space uses (add --yes to delete)
   prime spaces upgrade dev                          # new image; /root/work kept, the rest of the container is lost
   prime spaces enter dev                            # interactive shell inside the space
   prime spaces enter dev -- cat /etc/os-release     # or run one command
@@ -943,8 +978,9 @@ export function usageLine(topic: string, sub?: string): string {
     if (sub === "logs") return "Usage: prime spaces logs <name>";
     if (sub === "top") return "Usage: prime spaces top <name> [--once] [--json] [--interval <s>] [--limit <n>]";
     if (sub === "doctor") return "Usage: prime spaces doctor [--json]";
+    if (sub === "prune-images") return "Usage: prime spaces prune-images [--yes] [--json]      (without --yes nothing is deleted)";
     if (sub === "upgrade") return "Usage: prime spaces upgrade <name> [--yes] [--discard-work] [--allow-rootful] [--allow-no-limits] [--gateway-token <token>] [--json]      (anything outside /root/work is lost)";
-    return "Usage: prime spaces <create|start|stop|delete|list|logs|doctor|top|upgrade> [args]";
+    return "Usage: prime spaces <create|start|stop|delete|list|logs|doctor|prune-images|top|upgrade> [args]";
   }
   if (topic === "files" || topic === "upload" || topic === "download") {
     if (sub === "list") return "Usage: prime files list [--device <id>] [--json]";

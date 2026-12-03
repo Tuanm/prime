@@ -33,10 +33,14 @@ import { fleetKeyFile } from "./fleets.ts";
 import { ENV, fleetCallExample, resolveGateway } from "./target.ts";
 import { allVaultCompanies, brokerScopeFor } from "./vaults.ts";
 import { type BrokerScope, ensureBroker, registerBrokerScope, unregisterBrokerScope } from "./vault-broker.ts";
+import { SPACE_IMAGE_REPO, absentTools, imageHas, parseImageList, planPrune, readImageMeta, removalTargets, type ImageMeta, type ImageRow, type SpaceVariant } from "./space-image.ts";
+import { findSecondStorage, isRootlessNetnsFailure, netnsRepair, readRootlessNetns, readRootlessNetnsFiles, readStorageProcesses, storageAdvice, type StorageFinding, type StorageSnapshot } from "./space-storage.ts";
 
 const SPACE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const CONTAINER_PORT = 7777;
 const READY_TIMEOUT_MS = 90_000;
+/** How often a starting space is asked whether it answers: the wait ends within this of the tool server listening. */
+export const READY_POLL_MS = 25;
 
 export type RuntimeKind = "apple" | "podman" | "docker";
 
@@ -152,13 +156,17 @@ const SPACE_TOOL_PACKAGES = [
  * the same place here, so a space made today has the same toolbox as one made
  * after the image was rebuilt.
  */
-function ensureSpaceTools(runtime: RuntimeInfo, container: string, ctx: Ctx): void {
+export function ensureSpaceTools(runtime: RuntimeInfo, container: string, ctx: Ctx, meta?: ImageMeta, wanted: readonly string[] = SPACE_TOOLS): string[] {
+  // An image that says which tools it has is believed: nothing is probed, and nothing is installed (a slim image is slim on purpose, and
+  // an install here would put python3, git and bun back). The tools it lacks are returned, for the caller to say.
+  const absent = imageHas(meta, "tools") ? absentTools(meta, wanted) : undefined;
+  if (absent !== undefined) return absent;
   const probe = runtimeExec(
     runtime,
     ["exec", container, "sh", "-c", SPACE_TOOLS.map((t) => "command -v " + t).join(" >/dev/null 2>&1 && ") + " >/dev/null 2>&1 && echo ready"],
     60_000,
   );
-  if (probe.code === 0 && probe.out.includes("ready")) return;
+  if (probe.code === 0 && probe.out.includes("ready")) return [];
   ctx.note(dim("  installing the space tools (git, ssh, jq, ripgrep, python3, bun ...)"));
   const install = runtimeExec(
     runtime,
@@ -184,6 +192,7 @@ function ensureSpaceTools(runtime: RuntimeInfo, container: string, ctx: Ctx): vo
   if (bun.code !== 0) {
     fail("cannot install bun in the space", (bun.err || bun.out).slice(0, 400).trim() || undefined);
   }
+  return [];
 }
 
 /** Run the operator's script inside the space, as the space's own user. */
@@ -301,7 +310,10 @@ function isWsl2(): boolean {
 }
 
 /** A hint shown only when the fallbacks also failed. */
-function podmanFailureHint(): string | undefined {
+function podmanFailureHint(output = ""): string | undefined {
+  if (isRootlessNetnsFailure(output)) {
+    return "podman cannot mount its rootless network namespace directory (a second storage under this user usually emptied it). 'prime spaces doctor' says what is wrong. " + netnsRepair(process.env.XDG_RUNTIME_DIR);
+  }
   if (!isWsl2()) return undefined;
   const crun = hasCrun()
     ? "crun is installed, so prime forces engine.runtime=crun and retries with --cgroups=disabled (limits unenforced)."
@@ -389,6 +401,35 @@ export function defaultImage(version: string, built: string | undefined = proces
   if (built && SPACE_IMAGE_RE.test(built) && !/-dev$/.test(version)) return built;
   const tag = version.replace(/-dev$/, "");
   return "ghcr.io/tuanm/prime-space:" + tag;
+}
+
+/**
+ * The variant `prime spaces create` makes when `--image` is not given. One constant: the default can change in one place.
+ * A space made before variants existed has none recorded and is a full one (see `spaceVariant`), whatever this says.
+ */
+export const DEFAULT_VARIANT: SpaceVariant = "full";
+
+/** The image of a variant for a build: `full` is the image published with the release (`defaultImage`), `slim` is its `-slim` tag. */
+export function variantImage(version: string, variant: SpaceVariant, built: string | undefined = process.env.PRIME_SPACE_IMAGE): string {
+  if (variant === "full") return defaultImage(version, built);
+  return "ghcr.io/tuanm/prime-space:" + version.replace(/-dev$/, "") + "-slim";
+}
+
+/** What `--image` names: `slim` and `full` are the variants of this build, anything else is an image reference as it is (its variant is whatever its labels say). */
+export function resolveImageArg(arg: string | undefined, version: string): { image: string; variant?: SpaceVariant } {
+  const word = arg === undefined ? DEFAULT_VARIANT : arg;
+  if (word === "slim" || word === "full") return { image: variantImage(version, word), variant: word };
+  return { image: word };
+}
+
+/** The variant a space was made with: a space with none recorded predates variants, and is a full one. */
+export function spaceVariant(space: Pick<SpaceEntry, "variant">): SpaceVariant {
+  return space.variant ?? "full";
+}
+
+/** The image a space moves to when it is upgraded: this build's, of the variant the space has. */
+export function imageForSpace(space: Pick<SpaceEntry, "variant">, version: string): string {
+  return variantImage(version, spaceVariant(space));
 }
 
 /** What to call an image in a message: its tag, or the start of its digest. */
@@ -669,17 +710,21 @@ const SPACE_WORK_DIR = "/root/work";
  * fleet stays on its image when `prime update` runs): each option is passed only if the image's `prime` lists it, so
  * an old image starts as it always did.
  */
-function spaceAuthProbe(pushRoot: boolean): string {
+export function spaceAuthProbe(pushRoot: boolean, knownFlags = false): string {
+  // An image that carries the image contract's labels was built for a CLI that knows all of these options (the host read the labels once,
+  // see space-image.ts), so nothing is asked of its `prime` at each start: the options are given as they are. An image without the labels is asked.
+  const has = (option: string): string => (knownFlags ? "" : `case "$help" in *'${option}'*) `);
+  const end = knownFlags ? "" : ";; esac";
   return (
-  'help=$(/usr/local/bin/prime code-mcp --help 2>&1) || true; set --; ' +
-  // The callers file is on a read-only mount, so it comes with a state directory of its own or not at all: an image that knows --callers
-  // and not --caller-state would keep its reply key beside the callers file, where it cannot write it.
-  `case "$help" in *'--caller-state <dir>'*) set -- "$@" --callers ${SPACE_CALLERS_FILE} --caller-state ${SPACE_STATE_DIR}/caller-auth;; esac; ` +
-  `case "$help" in *'--activity-log <file>'*) set -- "$@" --activity-log ${SPACE_STATE_DIR}/activity.jsonl;; esac; ` +
-  // A fleet push: jobs go to a directory of the state mount (the host makes it), answers come from the read-only secret mount.
-  `case "$help" in *'--push-in <dir>'*) set -- "$@" --push-in ${SPACE_STATE_DIR}/push-in --push-out ${SPACE_SECRET_DIR}/push-out;; esac; ` +
-  // A push to the space itself (`prime devices push`): the work directory is its root. Not for a space of a fleet, which is pushed to through the fleet.
-  (pushRoot ? `case "$help" in *'--push-root <dir>'*) set -- "$@" --push-root ${SPACE_WORK_DIR};; esac; ` : "")
+    (knownFlags ? "set --; " : 'help=$(/usr/local/bin/prime code-mcp --help 2>&1) || true; set --; ') +
+    // The callers file is on a read-only mount, so it comes with a state directory of its own or not at all: an image that knows --callers
+    // and not --caller-state would keep its reply key beside the callers file, where it cannot write it.
+    has("--caller-state <dir>") + `set -- "$@" --callers ${SPACE_CALLERS_FILE} --caller-state ${SPACE_STATE_DIR}/caller-auth` + end + "; " +
+    has("--activity-log <file>") + `set -- "$@" --activity-log ${SPACE_STATE_DIR}/activity.jsonl` + end + "; " +
+    // A fleet push: jobs go to a directory of the state mount (the host makes it), answers come from the read-only secret mount.
+    has("--push-in <dir>") + `set -- "$@" --push-in ${SPACE_STATE_DIR}/push-in --push-out ${SPACE_SECRET_DIR}/push-out` + end + "; " +
+    // A push to the space itself (`prime devices push`): the work directory is its root. Not for a space of a fleet, which is pushed to through the fleet.
+    (pushRoot ? has("--push-root <dir>") + `set -- "$@" --push-root ${SPACE_WORK_DIR}` + end + "; " : "")
   );
 }
 
@@ -962,8 +1007,8 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
   return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name)]);
 }
 
-async function waitReady(url: string, token: string, quiet: boolean): Promise<void> {
-  const deadline = Date.now() + READY_TIMEOUT_MS;
+export async function waitReady(url: string, token: string, quiet: boolean, pollMs = READY_POLL_MS, timeoutMs = READY_TIMEOUT_MS): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const res = await fetch(url + "/mcp", {
@@ -977,7 +1022,7 @@ async function waitReady(url: string, token: string, quiet: boolean): Promise<vo
         return;
       }
     } catch {}
-    await Bun.sleep(100);
+    await Bun.sleep(pollMs);
   }
   if (!quiet) process.stderr.write(dim("  the space is still booting; 'prime spaces list' will show it when ready") + "\n");
   throw new CliError("the space did not answer on " + url, "Inspect its logs: prime spaces logs <name>.");
@@ -1377,7 +1422,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
       throw new UsageError("--setup script is too large", "Keep it under 64 KiB, or copy a file in with 'prime spaces enter'.");
     }
   }
-  const image = str(ctx.parsed, "image") ?? defaultImage(version);
+  const { image, variant: wantedVariant } = resolveImageArg(str(ctx.parsed, "image"), version);
   const cpus = num(ctx.parsed, "cpus") ?? 2;
   const memory = str(ctx.parsed, "memory") ?? "4g";
   if (cpus <= 0) throw new UsageError("--cpus must be a positive number");
@@ -1415,6 +1460,10 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
   };
 
   await ensureImage(runtime, image, (text) => ctx.note(text));
+  // The labels of the image, read once per digest: they say its variant and its tools, and whether the entrypoint has to ask it about its options.
+  const imageMeta = readImageMeta(runtime, image, ctx.configPath);
+  const variant = wantedVariant ?? imageMeta?.variant;
+  if (variant !== undefined) space.variant = variant;
   if (volume && !fleetWork) volumeCreate(runtime, volume);
   networkCreate(runtime, network, offline);
   const secretDir = secretDirFor(ctx, container);
@@ -1503,7 +1552,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
     if (volume && !fleetWork) volumeDelete(runtime, volume);
     networkDelete(runtime, network);
     removeSecret(secretDir);
-    fail("cannot start the space container", ((run.err || run.out).slice(0, 400) + (runtime.kind === "podman" ? "\n" + (podmanFailureHint() ?? "") : "")).trim() || undefined);
+    fail("cannot start the space container", ((run.err || run.out).slice(0, 400) + (runtime.kind === "podman" ? "\n" + (podmanFailureHint(run.err + run.out) ?? "") : "")).trim() || undefined);
   }
   if (run.cgroup === "disabled" && !bool(ctx.parsed, "allow-no-limits")) {
     runtimeExec(runtime, ["rm", "-f", container], 120_000);
@@ -1517,7 +1566,8 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
     url = requireRunningAddress(runtime, space);
     if (!url) fail("the space container started but has no address yet");
     await waitReady(url, token, ctx.quiet);
-    ensureSpaceTools(runtime, container, ctx);
+    const absent = ensureSpaceTools(runtime, container, ctx, imageMeta);
+    if (absent.length > 0) ctx.note(dim("  this " + (imageMeta?.variant ?? "") + " image does not have " + absent.join(", ") + " (--image full has them)"));
     if (setupScript !== undefined) runSetupScript(runtime, container, setupScript, ctx);
   } catch (err) {
     runtimeExec(runtime, ["rm", "-f", container], 120_000);
@@ -1531,9 +1581,11 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
   space.cgroup_mode = run.cgroup;
   wipeSecretFiles(secretDir);
   const bootMs = Date.now() - started;
+  // The device is registered, and the tunnel inside the space connects by itself in the seconds after the tool server listens: one look at the
+  // gateway says whether it already has; the create does not wait for it (--wait-online does, as it always did).
   let exposedOnline = false;
   if (expose && exposed) {
-    exposedOnline = await waitGatewayOnline(gateway!, exposed.deviceId, exposed.token, gatewayToken);
+    exposedOnline = await waitGatewayOnline(gateway!, exposed.deviceId, exposed.token, gatewayToken, bool(ctx.parsed, "wait-online") ? 8_000 : 0);
   }
   registerDevice(ctx.config, name, space, url);
   ctx.config.spaces[name] = space;
@@ -1557,6 +1609,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
               gateway: gateway!,
               connect_url: secretOr(ctx, connectUrlFor(gateway!, exposed.deviceId, exposed.token)),
               online: exposedOnline,
+              tunnel: exposedOnline ? "online" : "starting",
               ...(exposed.rateLimit ? { rate_limit: exposed.rateLimit } : {}),
             },
           }
@@ -1593,6 +1646,7 @@ export async function spacesShow(ctx: Ctx): Promise<void> {
     mode: space.mode,
     container: space.container,
     ...(space.fleet ? { fleet: space.fleet } : {}),
+    variant: spaceVariant(space),
     entrypoint: space.entrypoint ?? null,
     created_at: space.created_at ?? null,
     // what a person allowed when they started it, which `prime update` repeats when it moves the space and nothing else does
@@ -1677,13 +1731,13 @@ export function fleetSpaceNames(config: Config): string[] {
 }
 
 export async function refreshFleetSpaceImages(ctx: Ctx, version: string): Promise<void> {
-  const image = defaultImage(version);
   const names = fleetSpaceNames(ctx.config);
   if (names.length === 0) return;
   ctx.out(bold("  spaces"));
   let moved = 0;
   for (const name of names) {
     const space = ctx.config.spaces[name]!;
+    const image = imageForSpace(space, version);
     if (!spaceNeedsRefresh(space, image)) {
       ctx.out(dim("  " + name + " " + green("already on " + imageLabel(image))));
       continue;
@@ -1703,7 +1757,7 @@ export async function refreshFleetSpaceImages(ctx: Ctx, version: string): Promis
       ctx.out(yellow("  " + name + " could not be moved: " + (err instanceof Error ? err.message : String(err))));
     }
   }
-  if (moved > 0) ctx.out(dim("  " + moved + " space(s) now on " + image));
+  if (moved > 0) ctx.out(dim("  " + moved + " space(s) now on the image of this build"));
 }
 
 /**
@@ -1781,7 +1835,7 @@ export async function spacesUpgrade(ctx: Ctx, version: string, deps: UpgradeDeps
     throw new UpgradeError("apple-persistent", "upgrading a persistent space is not supported on Apple's runtime yet", "Delete the space and create it again, or use podman.");
   }
 
-  const image = defaultImage(version);
+  const image = imageForSpace(space, version);
   try {
     await ensureImage(runtime, image, (text) => ctx.note(text));
   } catch (err) {
@@ -1928,6 +1982,8 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
   const runtime = await runtimeFor(space.runtime, space.allow_rootful === true);
   const allowNoLimits = space.allow_no_limits === true;
   await ensureImage(runtime, space.image, (text) => ctx.note(text));
+  // The labels of the image are read here (once per digest), so that the entrypoint of the container made below is built from what they say.
+  readImageMeta(runtime, space.image, ctx.configPath);
   const existing = containerInfo(runtime, space.container);
   if (existing.state !== "missing") {
     if (runtime.kind !== "apple" && space.cgroup_mode !== "systemd" && space.cgroup_mode !== "cgroupfs" && !allowNoLimits) {
@@ -1974,7 +2030,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
     }
     if (run.code === 0) space.entrypoint = ENTRYPOINT_VERSION;
     if (run.code !== 0) {
-      const why = ((run.err || run.out).slice(0, 400) + (runtime.kind === "podman" ? "\n" + (podmanFailureHint() ?? "") : "")).trim();
+      const why = ((run.err || run.out).slice(0, 400) + (runtime.kind === "podman" ? "\n" + (podmanFailureHint(run.err + run.out) ?? "") : "")).trim();
       // The upgrade removed the container before this, and what it kept is enough to finish: the same command does.
       const again = options.upgrade === true ? "The space's work and identity are kept; run 'prime spaces upgrade " + name + "' again" + (allowNoLimits || !isPodmanCgroupFailure(run.err + run.out) ? "." : ", with --allow-no-limits to accept a space without resource limits.") : "";
       fail("cannot start the space container", [why, again].filter(Boolean).join("\n") || undefined);
@@ -1993,7 +2049,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
         rmSync(dir, { recursive: true, force: true });
       }
     }
-    if (start.code !== 0) fail("cannot start the space", ((start.err || start.out).slice(0, 400) + "\n" + (podmanFailureHint() ?? "")).trim());
+    if (start.code !== 0) fail("cannot start the space", ((start.err || start.out).slice(0, 400) + "\n" + (podmanFailureHint(start.err + start.out) ?? "")).trim());
   }
   await activateBroker(ctx, pendingBroker);
   const url = requireRunningAddress(runtime, space);
@@ -2317,6 +2373,7 @@ export async function spacesList(ctx: Ctx): Promise<void> {
       spaces: rows.map((row) => ({
         name: row.name,
         ...redactSpace(row.space, bool(ctx.parsed, "show-secrets")),
+        variant: spaceVariant(row.space),
         state: row.state,
         url: row.url,
         device: row.space.id,
@@ -2363,7 +2420,21 @@ export async function spacesLogs(ctx: Ctx): Promise<void> {
 
 /** Print what a space will actually get: runtime, rootless?, user systemd,
  *  OCI runtime, crun, and whether the existing spaces enforce limits. */
-export async function spacesDoctor(ctx: Ctx): Promise<void> {
+export interface DoctorDeps {
+  /** What is running under this user (tests); read from /proc on Linux otherwise. */
+  storage?: (store: { graphRoot?: string; runRoot?: string }) => StorageSnapshot | undefined;
+}
+
+function readStorageSnapshot(store: { graphRoot?: string; runRoot?: string }): StorageSnapshot | undefined {
+  const uid = process.getuid?.();
+  if (uid === undefined || process.platform !== "linux") return undefined;
+  const runtimeDir = process.env.XDG_RUNTIME_DIR ?? "/run/user/" + uid;
+  const netns = readRootlessNetns(uid, runtimeDir);
+  const files = readRootlessNetnsFiles(runtimeDir);
+  return { ...store, runtimeDir, ...(netns !== undefined ? { rootlessNetns: netns } : {}), ...(files !== undefined ? { rootlessNetnsFiles: files } : {}), processes: readStorageProcesses(uid) };
+}
+
+export async function spacesDoctor(ctx: Ctx, deps: DoctorDeps = {}): Promise<void> {
   const wsl = isWsl2();
   const platform = process.platform === "darwin" ? "macOS" : wsl ? "Linux (WSL2)" : process.platform;
   const podman = whichRuntime("podman");
@@ -2371,6 +2442,7 @@ export async function spacesDoctor(ctx: Ctx): Promise<void> {
   let cgroupManager: string | undefined;
   let ociRuntime: string | undefined;
   let podmanVersion: string | undefined;
+  let store: { graphRoot?: string; runRoot?: string } = {};
   if (podman) {
     podmanVersion = podmanExec(["--version"], 10_000).out.trim();
     const info = podmanExec(["info", "--format", "json"], 30_000);
@@ -2378,7 +2450,9 @@ export async function spacesDoctor(ctx: Ctx): Promise<void> {
       try {
         const d = JSON.parse(info.out) as {
           host?: { security?: { rootless?: boolean }; cgroupManager?: string; ociRuntime?: { name?: string } };
+          store?: { graphRoot?: string; runRoot?: string };
         };
+        store = { ...(typeof d.store?.graphRoot === "string" ? { graphRoot: d.store.graphRoot } : {}), ...(typeof d.store?.runRoot === "string" ? { runRoot: d.store.runRoot } : {}) };
         rootless = d.host?.security?.rootless;
         cgroupManager = d.host?.cgroupManager;
         ociRuntime = d.host?.ociRuntime?.name;
@@ -2430,6 +2504,18 @@ export async function spacesDoctor(ctx: Ctx): Promise<void> {
     if (!crun) hints.push("No crun: without systemd cgroups, runc cannot disable cgroups. Install crun (sudo apt install crun) as the fallback.");
   }
   if (rootless === false) hints.push("podman is running rootful; prime only accepts rootless podman.");
+  // More than one storage under the same user breaks the DNS of every space (one rootless namespace and one aardvark-dns per user).
+  let storageFindings: StorageFinding[] = [];
+  let snapshot: StorageSnapshot | undefined;
+  if (podman && rootless !== false) {
+    snapshot = (deps.storage ?? readStorageSnapshot)(store);
+    if (snapshot !== undefined) storageFindings = findSecondStorage(snapshot);
+  }
+  if (storageFindings.length > 0) {
+    hints.push("More than one container storage is in use under this user: " + storageFindings.map((f) => f.detail).join("; ") + ". " + storageAdvice().join(" "));
+    // The repair that needs no space stopped: for an emptied rootless-netns directory, or an aardvark-dns outside the namespace.
+    if (storageFindings.some((f) => f.kind === "rootless-netns-incomplete" || f.kind === "aardvark-outside-netns")) hints.push(netnsRepair(snapshot?.runtimeDir));
+  }
   if (spaces.some((space) => space.limits_enforced === false)) {
     hints.push("Some spaces were created with cgroups disabled; cpu/memory limits are not enforced for them. Delete and recreate after fixing systemd, or start them with --allow-no-limits.");
   }
@@ -2450,6 +2536,7 @@ export async function spacesDoctor(ctx: Ctx): Promise<void> {
       crun,
       apple_container: apple,
       docker,
+      storage: { ok: storageFindings.length === 0, findings: storageFindings },
       spaces,
       hints,
     });
@@ -2479,6 +2566,107 @@ export async function spacesDoctor(ctx: Ctx): Promise<void> {
   }
 }
 
+
+// ---- spaces prune-images ----------------------------------------------------
+
+/** The ids of the images the containers of these spaces were made from, running or stopped (a space that has no container yet has none). */
+function containerImageIds(runtime: RuntimeInfo, spaces: SpaceEntry[]): string[] {
+  const ids: string[] = [];
+  for (const space of spaces) {
+    if (!space.container) continue;
+    if (runtime.kind === "apple") {
+      // Apple's list names the image by reference; the references of the spaces are already kept by name.
+      continue;
+    }
+    const r = runtimeExec(runtime, ["inspect", "--format", "{{.Image}}", space.container], 30_000);
+    const id = r.code === 0 ? r.out.trim() : "";
+    if (/^(sha256:)?[0-9a-f]{12,64}$/.test(id)) ids.push(id);
+  }
+  return ids;
+}
+
+function listImages(runtime: RuntimeInfo): ImageRow[] {
+  const args = runtime.kind === "podman" ? ["images", "--format", "json"] : runtime.kind === "docker" ? ["image", "ls", "--digests", "--no-trunc", "--format", "{{json .}}"] : ["image", "list", "--format", "json"];
+  const r = runtimeExec(runtime, args, 60_000);
+  if (r.code !== 0) fail("cannot list the images", (r.err || r.out).slice(0, 300));
+  return parseImageList(runtime.kind, r.out);
+}
+
+function removeImageArgs(runtime: RuntimeInfo, targets: string[]): string[] {
+  return runtime.kind === "apple" ? ["image", "delete", ...targets] : ["rmi", ...targets];
+}
+
+interface PruneReport {
+  runtime: RuntimeKind;
+  keep: Array<{ id: string; names: string[]; reason: string }>;
+  remove: Array<{ id: string; names: string[]; size?: number }>;
+  removed: string[];
+  failed: Array<{ id: string; error: string }>;
+}
+
+/**
+ * `prime spaces prune-images [--yes] [--json]`: delete the `prime-space` images that no space uses.
+ *
+ * An image any space refers to (running or stopped, by the config's reference or as the image its container was made from) stays, and so does the
+ * newest image of this build's version. Without --yes nothing is deleted: it says what would be. No image is removed with --force, so a runtime
+ * that still has a container on one refuses it.
+ */
+export async function spacesPruneImages(ctx: Ctx, version: string): Promise<void> {
+  const yes = bool(ctx.parsed, "yes");
+  const spaces = Object.values(ctx.config.spaces);
+  const kinds = [...new Set(spaces.map((space) => space.runtime))];
+  const runtimes: RuntimeInfo[] = [];
+  if (kinds.length === 0) runtimes.push(await detectRuntime(str(ctx.parsed, "runtime"), false));
+  for (const kind of kinds) runtimes.push(await runtimeFor(kind, spaces.some((s) => s.runtime === kind && s.allow_rootful === true)));
+  const reports: PruneReport[] = [];
+  for (const runtime of runtimes) {
+    const mine = spaces.filter((space) => space.runtime === runtime.kind);
+    const rows = listImages(runtime);
+    const tag = version.replace(/-dev$/, "");
+    const plan = planPrune(rows, {
+      spaceImages: mine.map((space) => space.image),
+      containerImageIds: containerImageIds(runtime, mine),
+      current: { full: [variantImage(version, "full"), SPACE_IMAGE_REPO + ":" + tag], slim: [variantImage(version, "slim")] },
+    });
+    const report: PruneReport = {
+      runtime: runtime.kind,
+      keep: plan.keep.map((k) => ({ id: k.image.id.slice(0, 12), names: k.image.names, reason: k.reason })),
+      remove: plan.remove.map((row) => ({ id: row.id.slice(0, 12), names: row.names, ...(row.size !== undefined ? { size: row.size } : {}) })),
+      removed: [],
+      failed: [],
+    };
+    if (yes) {
+      for (const row of plan.remove) {
+        const r = runtimeExec(runtime, removeImageArgs(runtime, removalTargets(row)), 120_000);
+        if (r.code === 0) report.removed.push(row.id.slice(0, 12));
+        else report.failed.push({ id: row.id.slice(0, 12), error: (r.err || r.out).trim().slice(0, 300) });
+      }
+    }
+    reports.push(report);
+  }
+  const reclaimed = reports.reduce((sum, r) => sum + r.remove.filter((row) => r.removed.includes(row.id)).reduce((n, row) => n + (row.size ?? 0), 0), 0);
+  if (ctx.json) {
+    printJson({ dry_run: !yes, runtimes: reports, ...(yes ? { reclaimed_bytes: reclaimed } : {}) });
+    if (reports.some((r) => r.failed.length > 0)) process.exitCode = 1;
+    return;
+  }
+  for (const report of reports) {
+    ctx.out(bold(report.runtime) + ": keeping " + report.keep.length + ", " + (yes ? "removing " : "would remove ") + report.remove.length + " image(s)");
+    for (const k of report.keep) ctx.out(dim("  keep    " + k.id + "  " + (k.names[0] ?? "(no tag)") + "  " + k.reason));
+    for (const row of report.remove) {
+      const gone = report.removed.includes(row.id);
+      const bad = report.failed.find((f) => f.id === row.id);
+      ctx.out("  " + (gone ? green("removed ") : bad ? red("failed  ") : yellow("remove  ")) + row.id + "  " + (row.names[0] ?? "(no tag)") + (row.size !== undefined ? "  " + formatBytes(row.size) : "") + (bad ? "  " + bad.error : ""));
+    }
+  }
+  if (!yes) {
+    const total = reports.reduce((n, r) => n + r.remove.length, 0);
+    ctx.out(total === 0 ? dim("nothing to remove") : dim("dry run: nothing was deleted. Run it again with --yes to delete these images."));
+  } else if (reclaimed > 0) {
+    ctx.out(green("\u2713") + " freed " + formatBytes(reclaimed));
+  }
+  if (reports.some((r) => r.failed.length > 0)) process.exitCode = 1;
+}
 
 // ---- spaces top (activity monitor) -----------------------------------------
 
@@ -2637,6 +2825,57 @@ function captureTopStats(runtime: RuntimeInfo, space: SpaceEntry): TopStats | un
   return r.code === 0 ? parseDockerStats(r.out.trim()) : undefined;
 }
 
+/** What a space takes on disk: the writable layer of its container and its work volume. */
+export interface TopDisk {
+  rw_bytes?: number;
+  volume_bytes?: number;
+}
+
+/** The size of a container's writable layer, from `inspect --size --format {{.SizeRw}}` ("<no value>" or "null" when the runtime does not know). */
+export function parseSizeRw(raw: string): number | undefined {
+  const text = raw.trim();
+  return /^[0-9]+$/.test(text) ? Number(text) : undefined;
+}
+
+/** The bytes `du -sk` reports (its first number is in KiB). */
+export function parseDuKib(raw: string): number | undefined {
+  const match = /^\s*([0-9]+)\b/.exec(raw);
+  return match ? Number(match[1]) * 1024 : undefined;
+}
+
+/**
+ * The disk a space uses. Reading a layer's size walks it, so this is not part of every frame (see `spacesTop`). Apple's runtime keeps every container in
+ * one store and has no per-container size to ask for: nothing is returned for it.
+ */
+export function captureTopDisk(runtime: RuntimeInfo, space: SpaceEntry): TopDisk | undefined {
+  if (runtime.kind === "apple") return undefined;
+  const disk: TopDisk = {};
+  const rw = runtimeExec(runtime, ["inspect", "--size", "--format", "{{.SizeRw}}", space.container], 30_000);
+  const rwBytes = rw.code === 0 ? parseSizeRw(rw.out) : undefined;
+  if (rwBytes !== undefined) disk.rw_bytes = rwBytes;
+  // The volume's directory on the host, or the host directory of a fleet space's work tree.
+  let dir = space.work_dir;
+  if (dir === undefined && space.volume) {
+    const v = runtimeExec(runtime, ["volume", "inspect", "--format", "{{.Mountpoint}}", space.volume], 15_000);
+    dir = v.code === 0 && v.out.trim().startsWith("/") ? v.out.trim() : undefined;
+  }
+  if (dir !== undefined) {
+    const du = exec("du", ["-sk", dir], 20_000);
+    const bytes = du.code === 0 ? parseDuKib(du.out) : undefined;
+    if (bytes !== undefined) disk.volume_bytes = bytes;
+  }
+  return disk.rw_bytes === undefined && disk.volume_bytes === undefined ? undefined : disk;
+}
+
+/** One line for the disk of a space: "disk 12 MiB layer + 1.2 GiB work = 1.2 GiB". */
+export function diskLine(disk: TopDisk | undefined): string {
+  if (!disk) return dim("disk -");
+  const parts: string[] = [];
+  if (disk.rw_bytes !== undefined) parts.push(formatBytes(disk.rw_bytes) + " layer");
+  if (disk.volume_bytes !== undefined) parts.push(formatBytes(disk.volume_bytes) + " work");
+  return "disk " + parts.join(" + ") + (parts.length > 1 ? " = " + formatBytes((disk.rw_bytes ?? 0) + (disk.volume_bytes ?? 0)) : "");
+}
+
 function captureTopProcesses(runtime: RuntimeInfo, space: SpaceEntry): TopProcess[] {
   const ps = ["ps", "-eo", "pid,ppid,stat,pcpu,pmem,rss,args"];
   const r = runtime.kind === "apple"
@@ -2673,6 +2912,7 @@ function renderTopFrame(
   limit: number,
   interval: number,
   clear: boolean,
+  disk?: TopDisk,
 ): string {
   const width = Math.min(Math.max(process.stdout.columns ?? 100, 60), 200);
   const lines: string[] = [];
@@ -2680,6 +2920,7 @@ function renderTopFrame(
   lines.push(bold("prime spaces top ") + space.id + "  [" + runtime.kind + "]  " + name);
   if (space.local_url) lines.push(dim(space.local_url) + "   cgroup " + (space.cgroup_mode ?? "-"));
   lines.push(topBar(stats));
+  if (runtime.kind !== "apple") lines.push(diskLine(disk));
   lines.push("");
   lines.push(dim("  PID  PPID STAT   CPU%   MEM%      RSS COMMAND"));
   const rows = processes.slice(0, limit);
@@ -2706,6 +2947,15 @@ export async function spacesTop(ctx: Ctx): Promise<void> {
   const interval = Math.max(1, Math.round(num(ctx.parsed, "interval") ?? 2));
   const limit = Math.max(1, Math.round(num(ctx.parsed, "limit") ?? 15));
   let previous: { usec: number; at: number } | undefined;
+  // The disk is read when top starts and then every 30 s: sizing a layer walks it.
+  let disk: TopDisk | undefined;
+  let diskAt = 0;
+  const sampleDisk = () => {
+    if (Date.now() - diskAt < 30_000 && diskAt !== 0) return disk;
+    disk = captureTopDisk(runtime, space);
+    diskAt = Date.now();
+    return disk;
+  };
   const sample = () => {
     const stats = captureTopStats(runtime, space);
     const processes = captureTopProcesses(runtime, space);
@@ -2717,7 +2967,7 @@ export async function spacesTop(ctx: Ctx): Promise<void> {
       }
       previous = { usec: stats.cpu_usec, at: now };
     }
-    return { stats, processes };
+    return { stats, processes, disk: sampleDisk() };
   };
   if (once) {
     let snapshot = sample();
@@ -2735,11 +2985,12 @@ export async function spacesTop(ctx: Ctx): Promise<void> {
         memory: space.memory,
         cgroup_mode: space.cgroup_mode ?? null,
         stats: snapshot.stats ?? null,
+        disk: snapshot.disk ?? null,
         processes: snapshot.processes,
       });
       return;
     }
-    process.stdout.write(renderTopFrame(name, space, runtime, snapshot.stats, snapshot.processes, limit, interval, false));
+    process.stdout.write(renderTopFrame(name, space, runtime, snapshot.stats, snapshot.processes, limit, interval, false, snapshot.disk));
     return;
   }
   const tty = Boolean(process.stdout.isTTY);
@@ -2759,7 +3010,7 @@ export async function spacesTop(ctx: Ctx): Promise<void> {
     process.on("SIGINT", onSignal);
     while (!stopped) {
       const snapshot = sample();
-      process.stdout.write(renderTopFrame(name, space, runtime, snapshot.stats, snapshot.processes, limit, interval, true));
+      process.stdout.write(renderTopFrame(name, space, runtime, snapshot.stats, snapshot.processes, limit, interval, true, snapshot.disk));
       await Bun.sleep(interval * 1000);
     }
   } finally {
@@ -2772,7 +3023,7 @@ export async function spacesTop(ctx: Ctx): Promise<void> {
     }
   }
 }
-export const SPACE_COMMANDS = ["create", "start", "stop", "delete", "list", "show", "logs", "enter", "doctor", "top", "upgrade"] as const;
+export const SPACE_COMMANDS = ["create", "start", "stop", "delete", "list", "show", "logs", "enter", "doctor", "top", "upgrade", "prune-images"] as const;
 
 /** `prime spaces refresh-fleet`: what `prime update` runs in the build it has just installed (not listed in the help). */
 export async function spacesRefreshFleet(ctx: Ctx, version: string): Promise<void> {
