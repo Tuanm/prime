@@ -19,6 +19,7 @@ import {
   cachedImageMeta,
   compareVersions,
   forgetImageMeta,
+  FLAGS_SINCE,
   imageAtLeast,
   imageHas,
   imageStorePath,
@@ -30,13 +31,14 @@ import {
   type ImageMeta,
   type ImageRow,
 } from "../src/space-image.ts";
-import { findSecondStorage, graphRootsFromMountinfo, isRootlessNetnsFailure, netnsRepair, readRootlessNetnsFiles, requiredNetnsEntries, runRootOf, type StorageProcess } from "../src/space-storage.ts";
+import { conmonRoots, findSecondStorage, graphRootsFromMountinfo, isRootlessNetnsFailure, netnsRepair, readRootlessNetnsFiles, requiredNetnsEntries, runRootOf, type StorageProcess } from "../src/space-storage.ts";
 import { useScopeProbe } from "../src/space-runtime.ts";
 import {
   DEFAULT_VARIANT,
   READY_POLL_MS,
   captureTopDisk,
   diskLine,
+  ENTRYPOINT_VERSION,
   ensureSpaceTools,
   imageForSpace,
   parseDuKib,
@@ -50,6 +52,7 @@ import {
   spacesPruneImages,
   spacesShow,
   spacesStart,
+  refreshFleetSpaceImages,
   spacesTop,
   spacesUpgrade,
   variantImage,
@@ -260,7 +263,7 @@ const labelled = (extra: Record<string, string> = {}, digest = DIGEST) => [
   {
     Id: digest.slice(7),
     Digest: digest,
-    Config: { Labels: { [LABEL_VERSION]: "1.2.3", [LABEL_VARIANT]: "full", [LABEL_TOOLS]: "git ssh unzip curl wget jq rg python3 bun", ...extra } },
+    Config: { Labels: { [LABEL_VERSION]: "26.12.5", [LABEL_VARIANT]: "full", [LABEL_TOOLS]: "git ssh unzip curl wget jq rg python3 bun", ...extra } },
   },
 ];
 const unlabelled = (digest = DIGEST) => [{ Id: digest.slice(7), Digest: digest, Config: { Labels: { maintainer: "x" } } }];
@@ -300,7 +303,7 @@ describe.skipIf(process.platform === "win32")("the labels of an image", () => {
     const w = world({ inspect: labelled() });
     const ref = REPO + "@" + DIGEST;
     const first = readImageMeta(podman(), ref, w.configPath)!;
-    expect(first).toEqual({ digest: DIGEST, version: "1.2.3", variant: "full", tools: ["git", "ssh", "unzip", "curl", "wget", "jq", "rg", "python3", "bun"] });
+    expect(first).toEqual({ digest: DIGEST, version: "26.12.5", variant: "full", tools: ["git", "ssh", "unzip", "curl", "wget", "jq", "rg", "python3", "bun"] });
     expect(inspects(w)).toHaveLength(1);
     expect(readImageMeta(podman(), ref, w.configPath)).toEqual(first);
     forgetImageMeta(); // a new process
@@ -329,7 +332,11 @@ describe.skipIf(process.platform === "win32")("the labels of an image", () => {
 
   test("the feature helpers: flags need the version label, tools the tools label; versions compare by number", () => {
     const meta: ImageMeta = { digest: DIGEST, version: "26.12.5", tools: ["curl"] };
+    expect(FLAGS_SINCE).toBe("26.12.5");
     expect(imageHas(meta, "flags")).toBe(true);
+    // an image labelled with an older version than the one that has every option is asked, as an unlabelled one is
+    expect(imageHas({ digest: DIGEST, version: "26.12.4" }, "flags")).toBe(false);
+    expect(imageHas({ digest: DIGEST, version: "26.12.6-dev" }, "flags")).toBe(true);
     expect(imageHas({ digest: DIGEST, tools: [] }, "flags")).toBe(false);
     expect(imageHas({ digest: DIGEST, tools: [] }, "tools")).toBe(true);
     expect(imageHas(undefined, "flags")).toBe(false);
@@ -491,12 +498,12 @@ describe.skipIf(process.platform === "win32")("--image slim|full|<ref>", () => {
     expect(w.json().space.variant).toBe("full");
   });
 
-  test("a start reads the labels of the image once, so the entrypoint of the container it makes can use them", async () => {
+  test("a start reads the labels of the image once and keeps them, where the entrypoint can read them (nothing uses them yet)", async () => {
     const w = world({ inspect: labelled(), spaces: { dev: { mode: "persistent", volume: "prime-space-dev-work", image: REPO + ":1.2.3" } } });
     writeFileSync(join(w.fake, "containers", "prime-space-dev"), "exited\n");
     expect(cachedImageMeta(podman(), REPO + ":1.2.3")).toBeUndefined();
     await w.capture(() => spacesStart(w.ctx(["spaces", "start", "dev", "--json"], [])));
-    expect(cachedImageMeta(podman(), REPO + ":1.2.3")?.version).toBe("1.2.3");
+    expect(cachedImageMeta(podman(), REPO + ":1.2.3")?.version).toBe("26.12.5");
     expect(inspects(w)).toHaveLength(1);
   });
 
@@ -558,18 +565,62 @@ describe.skipIf(process.platform === "win32")("create --expose", () => {
 // ---- doctor: a second storage ------------------------------------------------
 
 describe.skipIf(process.platform === "win32")("the second storage of a user", () => {
-  const aardvark = (pid: number, runRoot: string, netns = "net:[1]"): StorageProcess => ({ pid, comm: "aardvark-dns", cmdline: ["/usr/lib/podman/aardvark-dns", "--config", runRoot + "/networks/aardvark-dns", "-p", "53", "run"], netns });
-  const conmon = (pid: number, graph: string, runRoot = "/run/user/1000/containers"): StorageProcess => ({
-    pid,
-    comm: "conmon",
-    cmdline: ["/usr/bin/conmon", "--exit-dir", runRoot + "/libpod/exits"],
-    mountinfo: "612 600 0:55 / / rw - overlay overlay rw,lowerdir=" + graph + "/overlay/l/AAAA:" + graph + "/overlay/l/BBBB,upperdir=" + graph + "/overlay/abc123/diff,workdir=" + graph + "/overlay/abc123/work\n",
-  });
-  const own = { graphRoot: "/home/acme/.local/share/containers/storage", runRoot: "/run/user/1000/containers", rootlessNetns: "net:[1]" };
+  const HOST_NETNS = "net:[4026531833]";
+  const ROOTLESS_NETNS = "net:[4026533794]";
+  const aardvark = (pid: number, runRoot: string, netns = ROOTLESS_NETNS): StorageProcess => ({ pid, comm: "aardvark-dns", cmdline: ["/usr/libexec/podman/aardvark-dns", "--config", runRoot + "/networks/aardvark-dns", "-p", "53", "run"], netns });
+  const ID = "0123456789abcdef".repeat(4);
+  /**
+   * A conmon as podman 4.9.3 (rootless, netavark, crun) starts it, argument for argument as read from a healthy host, with the names changed:
+   * the exit dir is podman's tmp dir, the roots come in the exit command, the bundle and the pid file are under the two roots' `overlay-containers`.
+   */
+  const conmonArgv = (graph: string, run: string, tmp = "/run/user/1000/libpod/tmp"): string[] => {
+    const exit = (...values: string[]) => values.flatMap((v) => ["--exit-command-arg", v]);
+    return [
+      "/usr/bin/conmon", "--api-version", "1", "-c", ID, "-u", ID, "-r", "/usr/bin/crun",
+      "-b", graph + "/overlay-containers/" + ID + "/userdata", "-p", run + "/overlay-containers/" + ID + "/userdata/pidfile",
+      "-n", "prime-space-acme", "--exit-dir", tmp + "/exits", "--full-attach", "-s", "-l", "journald", "--log-level", "warning", "--syslog",
+      "--runtime-arg", "--log-format=json", "--runtime-arg", "--log", "--runtime-arg=" + run + "/overlay-containers/" + ID + "/userdata/oci-log",
+      "--conmon-pidfile", run + "/overlay-containers/" + ID + "/userdata/conmon.pid", "--exit-command", "/usr/bin/podman",
+      ...exit("--root", graph, "--runroot", run, "--log-level", "warning", "--cgroup-manager", "systemd", "--tmpdir", tmp, "--network-config-dir", "", "--network-backend", "netavark", "--volumepath", graph + "/volumes", "--db-backend", "sqlite", "--transient-store=false", "--runtime", "crun", "--storage-driver", "overlay"),
+    ];
+  };
+  /** The mount table of a container's process: its overlay root, and the files podman binds in from the RUN root's overlay-containers (a relative root, as seen from the run root's tmpfs). */
+  const containerMounts = (graph: string, runRelative = "/containers"): string =>
+    "612 600 0:55 / / rw,relatime - overlay overlay rw,lowerdir=" + graph + "/overlay/l/AAAA:" + graph + "/overlay/l/BBBB,upperdir=" + graph + "/overlay/abc123/diff,workdir=" + graph + "/overlay/abc123/work,userxattr\n" +
+    "613 612 0:30 " + runRelative + "/overlay-containers/" + ID + "/userdata/resolv.conf /etc/resolv.conf rw,nosuid,nodev,relatime - tmpfs tmpfs rw,size=1000k\n" +
+    "614 612 0:30 " + runRelative + "/overlay-containers/" + ID + "/userdata/hosts /etc/hosts rw,nosuid,nodev,relatime - tmpfs tmpfs rw,size=1000k\n" +
+    "615 612 0:30 " + runRelative + "/overlay-containers/" + ID + "/userdata/.containerenv /run/.containerenv rw,nosuid,nodev,relatime - tmpfs tmpfs rw,size=1000k\n";
+  const conmon = (pid: number, graph: string, run = "/run/user/1000/containers", tmp?: string): StorageProcess => ({ pid, comm: "conmon", cmdline: conmonArgv(graph, run, tmp), mountinfo: containerMounts(graph) });
+  const own = { graphRoot: "/home/acme/.local/share/containers/storage", runRoot: "/run/user/1000/containers", hostNetns: HOST_NETNS };
   const graph = own.graphRoot;
 
-  test("one storage, one aardvark-dns inside the rootless namespace: no finding", () => {
-    expect(findSecondStorage({ ...own, processes: [aardvark(10, own.runRoot), conmon(11, graph), conmon(12, graph)] })).toEqual([]);
+  test("a healthy rootless podman 4 (the real conmon shape, its bind mounts, one aardvark-dns in the rootless namespace): no finding", () => {
+    const healthy = { ...own, processes: [aardvark(10, own.runRoot), conmon(11, graph), conmon(12, graph)] };
+    expect(findSecondStorage(healthy)).toEqual([]);
+    // the roots are read from the exit command, not from the exit dir (podman's tmp dir)
+    expect(conmonRoots(conmonArgv(graph, own.runRoot))).toEqual({ graphRoot: graph, runRoot: own.runRoot });
+    expect(runRootOf(conmon(1, graph))).toBe(own.runRoot);
+    // the container's own files are bound in from the run root: they say nothing about the graph root
+    expect(graphRootsFromMountinfo(containerMounts(graph))).toEqual([graph]);
+    expect(graphRootsFromMountinfo(containerMounts(graph, "/run/user/1000/containers"))).toEqual([graph]);
+  });
+
+  test("a healthy podman 5 shows no finding either (no rootless-netns directory, the same exit command, the sqlite store)", () => {
+    // Modelled on podman 5's source, not read from a host: the conmon arguments are built by the same code, and its network helpers keep no libpod/tmp/rootless-netns.
+    const argv = conmonArgv(graph, own.runRoot, "/run/user/1000/libpod/tmp").map((a) => (a === "journald" ? "journald" : a));
+    const p5: StorageProcess = { pid: 11, comm: "conmon", cmdline: argv, mountinfo: containerMounts(graph) };
+    expect(findSecondStorage({ ...own, runtimeDir: "/run/user/1000", processes: [aardvark(10, own.runRoot), p5] })).toEqual([]);
+    expect(findSecondStorage({ ...own, runtimeDir: "/run/user/1000", rootlessNetnsFiles: undefined, processes: [p5] })).toEqual([]);
+  });
+
+  test("the roots come from the bundle and the pid file when the exit command does not name them", () => {
+    const argv = conmonArgv(graph, own.runRoot);
+    const cut = argv.slice(0, argv.indexOf("--exit-command"));
+    expect(conmonRoots(cut)).toEqual({ graphRoot: graph, runRoot: own.runRoot });
+    expect(conmonRoots(["/usr/bin/conmon", "--exit-dir", "/run/user/1000/libpod/tmp/exits"])).toEqual({});
+    // and from the exit command alone when the bundle and the pid file are somewhere else
+    const moved = argv.map((a) => (a.includes("/overlay-containers/") && !a.startsWith("--runtime-arg") ? "/elsewhere/x" : a));
+    expect(conmonRoots(moved)).toEqual({ graphRoot: graph, runRoot: own.runRoot });
   });
 
   test("another graph root and another run root are found", () => {
@@ -579,12 +630,14 @@ describe.skipIf(process.platform === "win32")("the second storage of a user", ()
     expect(found.find((f) => f.kind === "run-root")!.detail).toContain("/tmp/scratch/run");
   });
 
-  test("two aardvark-dns, and one outside the rootless namespace, are found", () => {
-    const found = findSecondStorage({ ...own, processes: [aardvark(10, own.runRoot), aardvark(20, "/tmp/scratch/run", "net:[9]")] });
-    expect(found.map((f) => f.kind).sort()).toEqual(["aardvark-count", "aardvark-outside-netns", "run-root"]);
-    expect(found.find((f) => f.kind === "aardvark-outside-netns")!.detail).toContain("pid 20");
-    const alone = findSecondStorage({ ...own, processes: [aardvark(30, own.runRoot, "net:[9]")] });
-    expect(alone.map((f) => f.kind)).toEqual(["aardvark-outside-netns"]);
+  test("two aardvark-dns are found; one in the host's own network namespace is found; one in another namespace alone is not", () => {
+    const two = findSecondStorage({ ...own, processes: [aardvark(10, own.runRoot), aardvark(20, "/tmp/scratch/run", "net:[9]")] });
+    expect(two.map((f) => f.kind).sort()).toEqual(["aardvark-count", "run-root"]);
+    const inHost = findSecondStorage({ ...own, processes: [aardvark(30, own.runRoot, HOST_NETNS)] });
+    expect(inHost.map((f) => f.kind)).toEqual(["aardvark-outside-netns"]);
+    expect(inHost[0]!.detail).toContain("pid 30");
+    // from the host the rootless namespace has no id to compare: whatever namespace it is in, an aardvark-dns that is not the host's own is left alone
+    expect(findSecondStorage({ ...own, processes: [aardvark(31, own.runRoot, "net:[123]")] })).toEqual([]);
   });
 
   test("without podman's own roots, two different roots still count; trailing slashes do not", () => {
@@ -600,13 +653,13 @@ describe.skipIf(process.platform === "win32")("the second storage of a user", ()
     const snap = (rootlessNetnsFiles: string[] | undefined, processes: StorageProcess[] = [conmon(11, graph)]) => ({ ...own, runtimeDir: RUN, rootlessNetnsFiles, processes: [aardvark(10, own.runRoot), ...processes] });
 
     test("empty or partial while containers run is found; whole, absent, or with no container running is not", () => {
-      expect(requiredNetnsEntries(RUN)).toEqual(["resolv.conf", "run/systemd", "run/user/1000/netns"]);
+      expect(requiredNetnsEntries()).toEqual(["resolv.conf", "run", "var"]);
       expect(findSecondStorage(snap(whole))).toEqual([]);
       const empty = findSecondStorage(snap([]));
       expect(empty.map((f) => f.kind)).toEqual(["rootless-netns-incomplete"]);
       expect(empty[0]!.detail).toContain("empty");
       const partial = findSecondStorage(snap(["run", "run/systemd"]));
-      expect(partial[0]!.detail).toContain("missing resolv.conf, run/user/1000/netns");
+      expect(partial[0]!.detail).toContain("missing resolv.conf, var");
       expect(findSecondStorage(snap(undefined))).toEqual([]);
       expect(findSecondStorage(snap([], []))).toEqual([]);
     });
@@ -657,21 +710,30 @@ describe.skipIf(process.platform === "win32")("the second storage of a user", ()
     });
   });
 
-  test("doctor says it, and why, and the repair; --json carries the findings", async () => {
+  test("doctor says it, and why, and leads with the repair that stops nothing; stopping the spaces is the last resort, with its warning", async () => {
     const w = world();
-    const snapshot = { ...own, processes: [aardvark(10, own.runRoot), aardvark(20, "/tmp/scratch/run", "net:[9]")] };
+    const snapshot = { ...own, runtimeDir: "/run/user/1000", processes: [aardvark(10, own.runRoot), aardvark(20, "/tmp/scratch/run", HOST_NETNS)] };
     await w.capture(() => spacesDoctor(w.ctx(["spaces", "doctor", "--json"]), { storage: () => snapshot }));
     const out = w.json();
     expect(out.storage.ok).toBe(false);
     expect(out.storage.findings.map((f: { kind: string }) => f.kind)).toContain("aardvark-outside-netns");
-    const hint = out.hints.join(" ");
-    expect(hint).toContain("DNS");
-    expect(hint).toContain("stop every space");
-    expect(hint).toContain("and start them again");
-    expect(hint).toContain("loses /root/work");
-    await w.capture(() => spacesDoctor(w.ctx(["spaces", "doctor", "--json"]), { storage: () => ({ ...own, processes: [aardvark(10, own.runRoot)] }) }));
+    const hints: string[] = out.hints;
+    const repair = hints.findIndex((h) => h.includes("Repair without stopping the spaces"));
+    const last = hints.findIndex((h) => h.includes("stop every space"));
+    expect(hints[0]).toContain("DNS");
+    expect(repair).toBeGreaterThan(-1);
+    expect(last).toBeGreaterThan(repair);
+    expect(hints[last]).toMatch(/^Last resort/);
+    expect(hints[last]!.indexOf("loses /root/work")).toBeLessThan(hints[last]!.indexOf("copy out"));
+    expect(hints[last]).toContain("and start them again");
+    expect(hints.slice(0, repair).join(" ")).not.toContain("stop every space");
+  });
+
+  test("doctor on a healthy podman 4 prints no storage warning at all", async () => {
+    const w = world();
+    await w.capture(() => spacesDoctor(w.ctx(["spaces", "doctor", "--json"]), { storage: () => ({ ...own, runtimeDir: "/run/user/1000", rootlessNetnsFiles: ["resolv.conf", "run", "run/systemd", "var"], processes: [aardvark(10, own.runRoot), conmon(11, graph)] }) }));
     expect(w.json().storage).toEqual({ ok: true, findings: [] });
-    expect(w.json().hints.join(" ")).not.toContain("DNS");
+    expect(w.json().hints.join(" ")).not.toMatch(/stop every space|DNS|Repair/);
   });
 });
 
@@ -720,7 +782,7 @@ describe.skipIf(process.platform === "win32")("prune-images", () => {
     expect(out.dry_run).toBe(false);
     const gone = out.runtimes[0].remove.map((r: { id: string }) => r.id).sort();
     expect(gone).toEqual(["222222222222", "555555555555", "999999999999"]);
-    expect(out.runtimes[0].removed.sort()).toEqual(gone);
+    expect(out.runtimes[0].removed.map((id: string) => id.slice(0, 12)).sort()).toEqual(gone);
     expect(out.reclaimed_bytes).toBe(3 * 450_000_000);
     expect(rmis(w).sort()).toEqual(["rmi " + REPO + ":0.6.0", "rmi " + REPO + ":0.8.0", "rmi " + "9".repeat(64)].sort());
     const kept = Object.fromEntries(out.runtimes[0].keep.map((k: { id: string; reason: string }) => [k.id, k.reason]));
@@ -804,5 +866,121 @@ describe.skipIf(process.platform === "win32")("the disk of a space in top", () =
     writeFileSync(join(w.fake, "sizerw"), "777\n");
     await w.capture(() => spacesTop(w.ctx(["spaces", "top", "dev", "--once", "--json"], [])));
     expect(w.json().disk).toEqual({ rw_bytes: 777 });
+  });
+});
+
+// ---- the edges -----------------------------------------------------------------
+
+describe.skipIf(process.platform === "win32")("the edges of the cache, of prune and of an update", () => {
+  test("a stored entry that is not valid counts as missing: the image is inspected and the labels it says are used", () => {
+    const w = world({ inspect: labelled() });
+    const ref = REPO + "@" + DIGEST;
+    const bad: Array<Record<string, unknown>> = [
+      { tools: "git ssh unzip curl wget jq rg python3 bun", version: "26.12.5" },
+      { variant: "huge" },
+      { tools: ["git", 5] },
+      { tools: ["git ssh"] },
+      { version: 5 },
+    ];
+    for (const entry of bad) {
+      forgetImageMeta();
+      writeFileSync(imageStorePath(w.configPath), JSON.stringify({ version: 1, images: { ["podman:" + DIGEST]: entry } }));
+      const before = inspects(w).length;
+      const meta = readImageMeta(podman(), ref, w.configPath)!;
+      expect(inspects(w).length).toBe(before + 1);
+      expect(meta.tools).toEqual(["git", "ssh", "unzip", "curl", "wget", "jq", "rg", "python3", "bun"]);
+      expect(absentTools(meta, ["git", "bun"])).toEqual([]);
+    }
+    // a store that is not an object at all is read as empty
+    forgetImageMeta();
+    writeFileSync(imageStorePath(w.configPath), JSON.stringify({ version: 1, images: ["x"] }));
+    expect(readImageMeta(podman(), ref, w.configPath)?.version).toBe("26.12.5");
+  });
+
+  test("a tools label is believed without a version label (nothing is probed or installed)", () => {
+    const w = world();
+    const meta: ImageMeta = { digest: DIGEST, tools: ["curl", "jq"] };
+    expect(ensureSpaceTools(podman(), "c1", w.ctx([]), meta, ["curl", "git"])).toEqual(["git"]);
+    expect(w.log()).toEqual([]);
+  });
+
+  test("an image with no name and no digest is never a prune candidate", () => {
+    const rows = parseImageList("podman", JSON.stringify([{ Id: "f".repeat(64), Names: null, RepoDigests: null, Created: 1 }]));
+    expect(rows).toHaveLength(1);
+    expect(planPrune(rows, { spaceImages: [], containerImageIds: [], current: { full: [], slim: [] } })).toEqual({ keep: [], remove: [] });
+    expect(planPrune([{ id: "e".repeat(64), names: [], digests: [], created: 0 }], { spaceImages: [], containerImageIds: [], current: { full: [], slim: [] } }).remove).toEqual([]);
+  });
+
+  test("a container's image id matches by prefix, in either direction, and a short or different id does not", () => {
+    const full = "c".repeat(64);
+    const row: ImageRow = { id: full, names: [REPO + ":0.1.0"], digests: [], created: 1 };
+    const plan = (ids: string[]) => planPrune([row], { spaceImages: [], containerImageIds: ids, current: { full: [], slim: [] } });
+    expect(plan([full.slice(0, 12)]).keep).toHaveLength(1);
+    expect(plan(["sha256:" + full]).keep).toHaveLength(1);
+    expect(plan(["c".repeat(11)]).keep).toHaveLength(0);
+    expect(plan(["d".repeat(64)]).keep).toHaveLength(0);
+    expect(planPrune([{ ...row, id: full.slice(0, 12) }], { spaceImages: [], containerImageIds: [full], current: { full: [], slim: [] } }).keep).toHaveLength(1);
+  });
+
+  test("Apple's list: the digest is read from descriptor.digest, wrapped in configuration or not; rows that share the start of a reference stay apart", () => {
+    const d1 = "sha256:" + "1".repeat(64);
+    const d2 = "sha256:" + "2".repeat(64);
+    const rows = parseImageList(
+      "apple",
+      JSON.stringify([
+        { reference: REPO + ":0.8.0", descriptor: { digest: d1, mediaType: "x", size: 1 } },
+        { configuration: { descriptor: { digest: d2 }, name: REPO + ":0.9.0" }, id: "ignored", variants: [] },
+      ]),
+    );
+    expect(rows.map((r) => r.id)).toEqual(["1".repeat(64), "2".repeat(64)]);
+    expect(rows.map((r) => r.names)).toEqual([[REPO + ":0.8.0"], [REPO + ":0.9.0"]]);
+    expect(rows[0]!.digests).toEqual([REPO + "@" + d1]);
+    const plan = planPrune(rows, { spaceImages: [REPO + ":0.9.0"], containerImageIds: [], current: { full: [], slim: [] } });
+    expect(plan.remove.map((r) => r.id)).toEqual(["1".repeat(64)]);
+    expect(plan.keep.map((k) => k.image.id)).toEqual(["2".repeat(64)]);
+  });
+
+  test("prune reports by the whole id: two images that share their first 12 characters are told apart", async () => {
+    const w = world({ spaces: { dev: { image: REPO + ":9.9.9" } } });
+    const a = "a".repeat(12) + "1".repeat(52);
+    const b = "a".repeat(12) + "2".repeat(52);
+    writeFileSync(join(w.fake, "images.json"), JSON.stringify([
+      { Id: a, Names: [REPO + ":0.1.0"], RepoDigests: [], Created: 1, Size: 10 },
+      { Id: b, Names: [REPO + ":0.2.0"], RepoDigests: [], Created: 2, Size: 20 },
+    ]));
+    await w.capture(() => spacesPruneImages(w.ctx(["spaces", "prune-images", "--yes", "--json"]), VERSION));
+    const out = w.json().runtimes[0];
+    expect(out.remove.map((r: { image_id: string }) => r.image_id).sort()).toEqual([a, b]);
+    expect(out.removed.sort()).toEqual([a, b]);
+    expect(out.remove[0].id).toBe(out.remove[1].id);
+  });
+
+  test("prime update keeps a fleet space on the slim image of the build", async () => {
+    const slim = REPO + ":" + VERSION + "-slim";
+    const w = world({ spaces: { fl: { fleet: "acme", variant: "slim", image: slim, entrypoint: ENTRYPOINT_VERSION } } });
+    await refreshFleetSpaceImages(w.ctx([]), VERSION);
+    expect(plain(w.said)).toContain("already on");
+    expect(w.log().filter((l) => /^(rm|run|start|pull)/.test(l))).toEqual([]);
+  });
+
+  test("an exposed create whose tunnel is not up says what to run; start --json says the tunnel too", async () => {
+    const w = world({ inspect: labelled() });
+    w.serveSpaces();
+    await w.capture(() => spacesCreate(w.ctx(["spaces", "create", "--runtime", "podman", "--name", "pub", "--expose", "--gateway", w.gateway]), VERSION));
+    const note = plain(w.notes);
+    expect(note).toContain("prime spaces show pub");
+    expect(note).toContain("prime spaces logs pub");
+    const s = world({ spaces: { dev: { expose: true } }, gateway: { onlineAfterMs: 0 } });
+    Object.assign(s.config.spaces.dev!, { gateway: s.gateway, gateway_device: "anon-acme", remote_token: "rt-acme" });
+    writeFileSync(join(s.fake, "containers", "prime-space-dev"), "exited\n");
+    await s.capture(() => spacesStart(s.ctx(["spaces", "start", "dev", "--json"], [])));
+    expect(s.json().exposed).toMatchObject({ device: "anon-acme", online: true, tunnel: "online" });
+  });
+
+  test("the create note names no variant it does not know", async () => {
+    const w = world({ inspect: labelled({ [LABEL_VARIANT]: "", [LABEL_TOOLS]: "curl" }) });
+    w.serveSpaces();
+    await w.capture(() => spacesCreate(w.ctx(["spaces", "create", "--runtime", "podman", "--name", "box", "--json"]), VERSION));
+    expect(plain(w.notes)).toContain("  this image does not have git");
   });
 });

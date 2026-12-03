@@ -57,7 +57,7 @@ A service starts with almost no environment, so `install` carries the proxy sett
 
 Under WSL2 a space needs a user systemd session for its limits, or the fallback runtime. `prime spaces doctor` says which piece is missing.
 
-Never run two podman storages (a different `HOME` or storage root) as the same user: they share one rootless network namespace and one DNS helper, and a container teardown in one breaks the spaces of the other. `prime spaces doctor` flags it (another graph root or run root, an aardvark-dns outside the rootless namespace); the safe repair is to stop every space and start them again, and an ephemeral space loses its work on stop. It also flags an empty or partial rootless-netns directory (starts fail with "failed to mount ... rootless netns") and prints a repair that stops nothing; it never runs it.
+Never run two podman storages (a different `HOME` or storage root) as the same user: they share one rootless network namespace and one DNS helper, and a container teardown in one breaks the spaces of the other. `prime spaces doctor` flags it (another graph root or run root, several aardvark-dns); it prints a repair that stops nothing first, and stopping every space and starting them again is the last resort (an ephemeral space loses its work on stop). It also flags an empty or partial rootless-netns directory (starts fail with "failed to mount ... rootless netns") and prints a repair that stops nothing first; it never runs it.
 
 ## Connect a machine
 

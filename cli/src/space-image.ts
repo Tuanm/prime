@@ -27,7 +27,13 @@ export interface ImageMeta {
   tools?: string[];
 }
 
-/** What an image can be asked to have: `flags` (the `prime code-mcp` options of this build are all there, so no `--help` probe is needed) and `tools` (the tools label is a complete answer). */
+/**
+ * The first version whose images carry the labels and have every `prime code-mcp` option the entrypoint passes. Raise it whenever the entrypoint
+ * starts to pass an option that the images of an earlier version do not know: an image labelled with an older version is then asked again.
+ */
+export const FLAGS_SINCE = "26.12.5";
+
+/** What an image can be asked to have: `flags` (the image is at least `FLAGS_SINCE`, so every option is there and no `--help` probe is needed) and `tools` (the tools label is a complete answer). */
 export type ImageFeature = "flags" | "tools";
 
 const SHA256 = /^sha256:[0-9a-f]{64}$/;
@@ -96,12 +102,38 @@ interface StoredMeta {
   tools?: string[];
 }
 
+/** A stored entry as the labels would give it, or undefined when it is not one (a wrong type, an unknown variant): an entry that is not valid counts as missing. */
+function validStored(entry: unknown): StoredMeta | undefined {
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+  const e = entry as Record<string, unknown>;
+  const out: StoredMeta = {};
+  if (e.version !== undefined) {
+    if (typeof e.version !== "string" || e.version.trim() === "") return undefined;
+    out.version = e.version;
+  }
+  if (e.variant !== undefined) {
+    if (e.variant !== "full" && e.variant !== "slim") return undefined;
+    out.variant = e.variant;
+  }
+  if (e.tools !== undefined) {
+    if (!Array.isArray(e.tools) || e.tools.some((t) => typeof t !== "string" || t === "" || /\s/.test(t))) return undefined;
+    out.tools = e.tools as string[];
+  }
+  return out;
+}
+
 function loadStore(configPath: string): Record<string, StoredMeta> {
+  const out: Record<string, StoredMeta> = {};
   try {
-    const parsed = JSON.parse(readFileSync(imageStorePath(configPath), "utf8")) as { images?: Record<string, StoredMeta> };
-    if (parsed && typeof parsed === "object" && parsed.images && typeof parsed.images === "object") return parsed.images;
+    const parsed = JSON.parse(readFileSync(imageStorePath(configPath), "utf8")) as { images?: Record<string, unknown> };
+    if (parsed && typeof parsed === "object" && parsed.images && typeof parsed.images === "object" && !Array.isArray(parsed.images)) {
+      for (const [key, entry] of Object.entries(parsed.images)) {
+        const valid = validStored(entry);
+        if (valid !== undefined) out[key] = valid;
+      }
+    }
   } catch {}
-  return {};
+  return out;
 }
 
 function saveStore(configPath: string, images: Record<string, StoredMeta>): void {
@@ -203,7 +235,7 @@ export function imageAtLeast(meta: ImageMeta | undefined, version: string): bool
 /** Does the image answer for itself? An image without the labels never does. */
 export function imageHas(meta: ImageMeta | undefined, feature: ImageFeature): boolean {
   if (meta === undefined) return false;
-  if (feature === "flags") return meta.version !== undefined;
+  if (feature === "flags") return imageAtLeast(meta, FLAGS_SINCE);
   return meta.tools !== undefined;
 }
 
@@ -287,12 +319,19 @@ export function parseImageList(kind: string, raw: string): ImageRow[] {
       const created = typeof row.CreatedAt === "string" ? Math.floor(Date.parse(row.CreatedAt) / 1000) : 0;
       out.push({ id: id.replace(/^sha256:/, ""), names: tag ? [row.Repository + tag] : [], digests: digest, created: Number.isFinite(created) ? created : 0 });
     } else {
-      const reference = typeof row.reference === "string" ? row.reference : typeof row.name === "string" ? row.name : undefined;
-      const digest = typeof row.digest === "string" ? row.digest : undefined;
+      // Apple's `container image list --format json`: a row is the image's description (`reference`, `descriptor.digest`), or wraps it in `configuration`.
+      const conf = row.configuration !== null && typeof row.configuration === "object" ? (row.configuration as Record<string, unknown>) : {};
+      const descriptor = (value: Record<string, unknown>): string | undefined => {
+        const d = value.descriptor !== null && typeof value.descriptor === "object" ? (value.descriptor as Record<string, unknown>).digest : undefined;
+        return typeof d === "string" ? d : undefined;
+      };
+      const str = (...values: unknown[]): string | undefined => values.find((v): v is string => typeof v === "string" && v !== "");
+      const reference = str(row.reference, row.name, conf.reference, conf.name, row.id);
+      const digest = str(row.digest, descriptor(row), descriptor(conf));
       if (reference === undefined) continue;
       const byDigest = reference.includes("@sha256:");
       out.push({
-        id: (digest ?? reference).replace(/^sha256:/, ""),
+        id: (digest ?? str(row.id) ?? reference).replace(/^sha256:/, ""),
         names: byDigest ? [] : [reference],
         digests: byDigest ? [reference] : digest !== undefined ? [repoOf(reference) + "@" + digest] : [],
         created: typeof row.created === "number" ? row.created : 0,

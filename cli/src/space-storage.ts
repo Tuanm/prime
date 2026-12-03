@@ -21,13 +21,13 @@ export interface StorageSnapshot {
   /** The storage podman reports for this user (`podman info`: store.graphRoot, store.runRoot). */
   graphRoot?: string;
   runRoot?: string;
-  /** The user's rootless network namespace (`net:[inode]` of /run/user/<uid>/netns/rootless-netns*), when there is one. */
-  rootlessNetns?: string;
+  /** The network namespace of the host itself (`readlink /proc/self/ns/net`): an aardvark-dns in it is not in the rootless namespace. */
+  hostNetns?: string;
   /** The user's run directory (`$XDG_RUNTIME_DIR`, /run/user/<uid>). */
   runtimeDir?: string;
   /**
    * What is under podman's `libpod/tmp/rootless-netns` (paths relative to it, directories and files, no leading slash), or undefined when
-   * there is no such directory. A healthy one holds `resolv.conf`, `run/systemd` and `run<runtimeDir>/netns`.
+   * there is no such directory (podman 5 has none). A healthy podman 4 one holds `resolv.conf`, `run` and `var`.
    */
   rootlessNetnsFiles?: string[];
   /** The processes of this user. */
@@ -45,15 +45,17 @@ function trimSlash(path: string): string {
   return path.length > 1 ? path.replace(/\/+$/, "") : path;
 }
 
-/** The graph roots a mount table shows: the overlay (or vfs) directories of the containers' layers. */
+/**
+ * The graph roots a mount table shows: the overlay (or vfs) directories of a container's layers. Bind mounts of a container's own files
+ * (`/etc/resolv.conf` and the like) come from the run root's `overlay-containers` directory and say nothing about the graph root: not read.
+ */
 export function graphRootsFromMountinfo(text: string): string[] {
   const roots = new Set<string>();
   for (const match of text.matchAll(/(?:lowerdir|upperdir|workdir)=([^,\s]+)/g)) {
     const first = match[1]!.split(":")[0]!;
-    const at = first.search(/\/(overlay|overlay-containers|vfs|vfs-containers)\//);
+    const at = first.search(/\/(overlay|vfs)\//);
     if (at > 0) roots.add(trimSlash(first.slice(0, at)));
   }
-  for (const match of text.matchAll(/(\/[^\s]+?)\/(?:overlay-containers|vfs-containers)\/[0-9a-f]{12,}\//g)) roots.add(trimSlash(match[1]!));
   return [...roots];
 }
 
@@ -68,6 +70,38 @@ function option(cmdline: string[], names: string[]): string | undefined {
   return undefined;
 }
 
+/** The values of conmon's `--exit-command-arg` options, in order: the command line podman runs when the container exits. */
+function exitCommandArgs(cmdline: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < cmdline.length; i++) {
+    if (cmdline[i] === "--exit-command-arg" && i + 1 < cmdline.length) out.push(cmdline[++i]!);
+  }
+  return out;
+}
+
+/**
+ * The storage a conmon belongs to. podman gives the container's exit command its own `--root` and `--runroot`; where an older one does not, the
+ * container's bundle (`-b`) and pid file (`-p`) are under `<graph root>/overlay-containers` and `<run root>/overlay-containers`. (`--exit-dir` is
+ * podman's tmp dir, not the run root.)
+ */
+export function conmonRoots(cmdline: string[]): { graphRoot?: string; runRoot?: string } {
+  const args = exitCommandArgs(cmdline);
+  const after = (name: string): string | undefined => {
+    const at = args.indexOf(name);
+    const value = at === -1 ? undefined : args[at + 1];
+    return value !== undefined && value.startsWith("/") ? trimSlash(value) : undefined;
+  };
+  const prefix = (flag: string): string | undefined => {
+    const at = cmdline.indexOf(flag);
+    const value = at === -1 ? undefined : cmdline[at + 1];
+    const cut = value === undefined ? -1 : value.search(/\/(overlay|vfs)-containers\//);
+    return value !== undefined && cut > 0 ? trimSlash(value.slice(0, cut)) : undefined;
+  };
+  const graphRoot = after("--root") ?? prefix("-b");
+  const runRoot = after("--runroot") ?? prefix("-p");
+  return { ...(graphRoot !== undefined ? { graphRoot } : {}), ...(runRoot !== undefined ? { runRoot } : {}) };
+}
+
 /** The run root an aardvark-dns or a conmon was started under. */
 export function runRootOf(process: StorageProcess): string | undefined {
   if (process.comm === "aardvark-dns") {
@@ -75,11 +109,7 @@ export function runRootOf(process: StorageProcess): string | undefined {
     const at = config === undefined ? -1 : config.indexOf("/networks/aardvark-dns");
     return config !== undefined && at > 0 ? trimSlash(config.slice(0, at)) : undefined;
   }
-  if (process.comm === "conmon") {
-    const exits = option(process.cmdline, ["--exit-dir"]);
-    const at = exits === undefined ? -1 : exits.search(/\/(libpod\/)?exits\/?$/);
-    return exits !== undefined && at > 0 ? trimSlash(exits.slice(0, at)) : undefined;
-  }
+  if (process.comm === "conmon") return conmonRoots(process.cmdline).runRoot;
   return undefined;
 }
 
@@ -87,7 +117,13 @@ export function runRootOf(process: StorageProcess): string | undefined {
 export function findSecondStorage(snapshot: StorageSnapshot): StorageFinding[] {
   const findings: StorageFinding[] = [];
   const graph = new Set<string>();
-  for (const p of snapshot.processes) if (p.mountinfo !== undefined) for (const root of graphRootsFromMountinfo(p.mountinfo)) graph.add(root);
+  for (const p of snapshot.processes) {
+    if (p.mountinfo !== undefined) for (const root of graphRootsFromMountinfo(p.mountinfo)) graph.add(root);
+    if (p.comm === "conmon") {
+      const root = conmonRoots(p.cmdline).graphRoot;
+      if (root !== undefined) graph.add(root);
+    }
+  }
   const ownGraph = snapshot.graphRoot === undefined ? undefined : trimSlash(snapshot.graphRoot);
   const otherGraph = [...graph].filter((root) => ownGraph === undefined || root !== ownGraph).sort();
   if ((ownGraph !== undefined && otherGraph.length > 0) || (ownGraph === undefined && graph.size > 1)) {
@@ -107,17 +143,19 @@ export function findSecondStorage(snapshot: StorageSnapshot): StorageFinding[] {
   if (aardvark.length > 1) {
     findings.push({ kind: "aardvark-count", detail: aardvark.length + " aardvark-dns processes are running (pids " + aardvark.map((p) => p.pid).sort((a, b) => a - b).join(", ") + "); there should be one" });
   }
-  if (snapshot.rootlessNetns !== undefined) {
-    const outside = aardvark.filter((p) => p.netns !== undefined && p.netns !== snapshot.rootlessNetns);
+  // From the host the rootless namespace cannot be told from another one (its file is a plain tmpfs file there, and the helper processes
+  // live in the host's and the containers' namespaces), so an aardvark-dns is only out of place when it runs in the host's own namespace.
+  if (snapshot.hostNetns !== undefined) {
+    const outside = aardvark.filter((p) => p.netns !== undefined && p.netns === snapshot.hostNetns);
     if (outside.length > 0) {
-      findings.push({ kind: "aardvark-outside-netns", detail: "aardvark-dns (pid " + outside.map((p) => p.pid).join(", ") + ") runs outside the rootless network namespace" });
+      findings.push({ kind: "aardvark-outside-netns", detail: "aardvark-dns (pid " + outside.map((p) => p.pid).join(", ") + ") runs in the host's network namespace, not the rootless one" });
     }
   }
   // Containers are running and the directory podman builds the rootless namespace's view from is empty or partial: every container started
   // from now on fails to mount it ("failed to mount runtime directory for rootless netns").
   if (snapshot.rootlessNetnsFiles !== undefined && snapshot.processes.some((p) => p.comm === "conmon")) {
     const have = new Set(snapshot.rootlessNetnsFiles.map((f) => f.replace(/^\/+|\/+$/g, "")));
-    const missing = requiredNetnsEntries(snapshot.runtimeDir).filter((f) => !have.has(f));
+    const missing = requiredNetnsEntries().filter((f) => !have.has(f));
     if (missing.length > 0) {
       findings.push({ kind: "rootless-netns-incomplete", detail: "podman's rootless-netns directory is " + (have.size === 0 ? "empty" : "incomplete (missing " + missing.join(", ") + ")") + " while containers are running" });
     }
@@ -125,10 +163,9 @@ export function findSecondStorage(snapshot: StorageSnapshot): StorageFinding[] {
   return findings;
 }
 
-/** What podman's rootless-netns directory holds when it is whole. */
-export function requiredNetnsEntries(runtimeDir: string | undefined): string[] {
-  const base = (runtimeDir ?? "").replace(/^\/+|\/+$/g, "");
-  return ["resolv.conf", "run/systemd", (base === "" ? "run/user" : base) + "/netns"];
+/** What podman 4's rootless-netns directory holds when it is whole (a healthy one, read on a real host: `resolv.conf`, `run`, `var`). */
+export function requiredNetnsEntries(): string[] {
+  return ["resolv.conf", "run", "var"];
 }
 
 /** Does this podman error say the rootless namespace's directory could not be mounted? */
@@ -151,14 +188,16 @@ export function netnsRepair(runtimeDir: string | undefined): string {
   );
 }
 
-/** Why it matters, and the repair that is known to be safe (no network reload, no migrate, no reset). */
-export function storageAdvice(): string[] {
-  return [
-    "Rootless podman keeps one network namespace and one aardvark-dns per user, which every space's DNS goes through. A second storage under the same user",
-    "(another --root/--runroot, another storage.conf) starts its own aardvark-dns or takes the namespace over, so name lookups inside the spaces fail.",
-    "Repair: stop every space ('prime spaces stop <name>' for each) and start them again; podman rebuilds the namespace and aardvark-dns at the next start.",
-    "An ephemeral space loses /root/work when it is stopped: copy out what you need first. Do not run 'podman network reload', 'podman system migrate' or 'podman system reset' to repair this.",
-  ];
+/** What to tell about a second storage: why it breaks the spaces, and the last resort (the repair that stops nothing is `netnsRepair`). */
+export function storageAdvice(): { why: string; lastResort: string } {
+  return {
+    why:
+      "Rootless podman keeps one network namespace and one aardvark-dns per user, which every space's DNS goes through. A second storage under the same user " +
+      "(another --root/--runroot, another storage.conf) starts its own aardvark-dns or empties the namespace's directory, so name lookups inside the spaces fail and new starts fail.",
+    lastResort:
+      "Last resort, if that does not bring it back: stop every space ('prime spaces stop <name>' for each) and start them again; podman rebuilds the namespace and aardvark-dns at the next start. " +
+      "WARNING: an ephemeral space loses /root/work when it is stopped: copy out what you need first. Do not run 'podman network reload', 'podman system migrate' or 'podman system reset' to repair this.",
+  };
 }
 
 // ---- reading the real system (Linux) ---------------------------------------
@@ -210,16 +249,13 @@ function readConmonChildMounts(procDir: string, pid: number): string | undefined
   return undefined;
 }
 
-/** The inode of the user's rootless network namespace, in the form `readlink /proc/<pid>/ns/net` gives. */
-export function readRootlessNetns(uid: number, runDir = "/run/user/" + uid): string | undefined {
-  const dir = join(runDir, "netns");
-  if (!existsSync(dir)) return undefined;
+/** The network namespace of this process, as `readlink /proc/self/ns/net` gives it. */
+export function readHostNetns(procDir = "/proc"): string | undefined {
   try {
-    for (const name of readdirSync(dir)) {
-      if (name.startsWith("rootless-netns")) return "net:[" + statSync(join(dir, name)).ino + "]";
-    }
-  } catch {}
-  return undefined;
+    return readlinkSync(join(procDir, "self", "ns", "net"));
+  } catch {
+    return undefined;
+  }
 }
 
 /** The files under podman's rootless-netns directory, relative to it; undefined when it is not there. */

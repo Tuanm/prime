@@ -831,13 +831,16 @@ TOP
   volume, read when it starts and every 30 seconds (not on Apple's runtime).
 
 IMAGES
-  A space image carries labels that say its version, its variant (full or slim)
-  and the tools it has; they are read once per image and kept, and an image
-  without them (an older one) is probed at each start as it always was.
-  --image slim is the smaller image (no bun, git, python3, ssh, perl): a create on
-  it installs nothing and says which tools are missing, so a --setup script
-  that uses git or python3 fails there. --image full is the default. 'prime spaces upgrade' keeps the variant a space was made
-  with; show and list --json report it (variant).
+  A space image carries labels that say its version, its variant (full or
+  slim) and the tools it has. They are read once per image digest and kept: an
+  image named by digest is not inspected again, a tag is inspected at each
+  create or start. An image without labels (an older one) is probed as it
+  always was.
+  --image slim is the smaller image (no bun, git, python3, ssh, perl). A create
+  on it installs nothing and says which tools are missing, so a --setup script
+  that uses git, python3 or bun fails there. --image full is the default.
+  'prime spaces upgrade' keeps the variant a space was made with; show and
+  list --json report it (variant).
   prime spaces prune-images deletes the prime-space images that no space uses.
   An image any space refers to (running or stopped) is kept, and so is the
   image of this build. It only lists them unless --yes is given; --json prints
@@ -845,16 +848,14 @@ IMAGES
 
 DOCTOR
   prime spaces doctor reports the runtime, systemd, cgroups and the limits of
-  each space. For rootless podman it also warns when a second storage is in
-  use under the same user (another graph root or run root, or an aardvark-dns
-  outside the rootless network namespace): the spaces' DNS goes through one
-  aardvark-dns per user, and a second one makes name lookups in the spaces fail.
-  The safe repair is to stop every space and start them again (an ephemeral space
-  loses /root/work when it stops).
-  It also flags podman's rootless-netns directory when it is empty or partial
-  while containers run (every new start then fails with "failed to mount ...
-  rootless netns"), and prints a repair that needs no space stopped: it is
-  printed, never run.
+  each space. For rootless podman it also warns when the user's storage looks
+  wrong: another graph root or run root, several aardvark-dns, one in the
+  host's own network namespace, or podman's rootless-netns directory empty or
+  partial while containers run (new starts then fail with "failed to mount ...
+  rootless netns"). The spaces' DNS goes through one aardvark-dns per user.
+  It prints a repair that stops nothing first; stopping every space and
+  starting them again is the last resort (an ephemeral space loses /root/work
+  when it stops). The repairs are printed, never run.
 
 UPGRADE
   prime spaces upgrade <name> recreates the space's container on the image of

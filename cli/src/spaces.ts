@@ -34,7 +34,7 @@ import { ENV, fleetCallExample, resolveGateway } from "./target.ts";
 import { allVaultCompanies, brokerScopeFor } from "./vaults.ts";
 import { type BrokerScope, ensureBroker, registerBrokerScope, unregisterBrokerScope } from "./vault-broker.ts";
 import { SPACE_IMAGE_REPO, absentTools, imageHas, parseImageList, planPrune, readImageMeta, removalTargets, type ImageMeta, type ImageRow, type SpaceVariant } from "./space-image.ts";
-import { findSecondStorage, isRootlessNetnsFailure, netnsRepair, readRootlessNetns, readRootlessNetnsFiles, readStorageProcesses, storageAdvice, type StorageFinding, type StorageSnapshot } from "./space-storage.ts";
+import { findSecondStorage, isRootlessNetnsFailure, netnsRepair, readHostNetns, readRootlessNetnsFiles, readStorageProcesses, storageAdvice, type StorageFinding, type StorageSnapshot } from "./space-storage.ts";
 
 const SPACE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const CONTAINER_PORT = 7777;
@@ -1571,7 +1571,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
     if (!url) fail("the space container started but has no address yet");
     await waitReady(url, token, ctx.quiet);
     const absent = ensureSpaceTools(runtime, container, ctx, imageMeta);
-    if (absent.length > 0) ctx.note(dim("  this " + (imageMeta?.variant ?? "") + " image does not have " + absent.join(", ") + " (--image full has them)"));
+    if (absent.length > 0) ctx.note(dim("  this " + (imageMeta?.variant ? imageMeta.variant + " " : "") + "image does not have " + absent.join(", ") + " (--image full has them)"));
     if (setupScript !== undefined) runSetupScript(runtime, container, setupScript, ctx);
   } catch (err) {
     runtimeExec(runtime, ["rm", "-f", container], 120_000);
@@ -1590,6 +1590,9 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
   let exposedOnline = false;
   if (expose && exposed) {
     exposedOnline = await waitGatewayOnline(gateway!, exposed.deviceId, exposed.token, gatewayToken, bool(ctx.parsed, "wait-online") ? 8_000 : 0);
+  }
+  if (expose && exposed && !exposedOnline) {
+    ctx.note(dim("  the tunnel is not online yet: 'prime spaces show " + name + "' and 'prime spaces logs " + name + "' say more; --wait-online waits for it"));
   }
   registerDevice(ctx.config, name, space, url);
   ctx.config.spaces[name] = space;
@@ -1986,7 +1989,8 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
   const runtime = await runtimeFor(space.runtime, space.allow_rootful === true);
   const allowNoLimits = space.allow_no_limits === true;
   await ensureImage(runtime, space.image, (text) => ctx.note(text));
-  // The labels of the image are read here (once per digest), so that the entrypoint of the container made below is built from what they say.
+  // The labels of the image are read here (kept per digest: an image named by digest is not inspected again, a tag costs one inspect). Nothing in
+  // this file uses them yet: `cachedImageMeta` is where the entrypoint of the container made below can read them.
   readImageMeta(runtime, space.image, ctx.configPath);
   const existing = containerInfo(runtime, space.container);
   if (existing.state !== "missing") {
@@ -2085,6 +2089,7 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
               gateway: space.gateway,
               connect_url: secretOr(ctx, connectUrlFor(space.gateway, space.gateway_device, space.remote_token)),
               online: exposedOnline,
+              tunnel: exposedOnline ? "online" : "starting",
             },
           }
         : {}),
@@ -2433,9 +2438,9 @@ function readStorageSnapshot(store: { graphRoot?: string; runRoot?: string }): S
   const uid = process.getuid?.();
   if (uid === undefined || process.platform !== "linux") return undefined;
   const runtimeDir = process.env.XDG_RUNTIME_DIR ?? "/run/user/" + uid;
-  const netns = readRootlessNetns(uid, runtimeDir);
+  const hostNetns = readHostNetns();
   const files = readRootlessNetnsFiles(runtimeDir);
-  return { ...store, runtimeDir, ...(netns !== undefined ? { rootlessNetns: netns } : {}), ...(files !== undefined ? { rootlessNetnsFiles: files } : {}), processes: readStorageProcesses(uid) };
+  return { ...store, runtimeDir, ...(hostNetns !== undefined ? { hostNetns } : {}), ...(files !== undefined ? { rootlessNetnsFiles: files } : {}), processes: readStorageProcesses(uid) };
 }
 
 export async function spacesDoctor(ctx: Ctx, deps: DoctorDeps = {}): Promise<void> {
@@ -2516,18 +2521,11 @@ export async function spacesDoctor(ctx: Ctx, deps: DoctorDeps = {}): Promise<voi
     if (snapshot !== undefined) storageFindings = findSecondStorage(snapshot);
   }
   if (storageFindings.length > 0) {
-    hints.push("More than one container storage is in use under this user: " + storageFindings.map((f) => f.detail).join("; ") + ". " + storageAdvice().join(" "));
-    // The repair that needs no space stopped: for an emptied rootless-netns directory, or an aardvark-dns outside the namespace.
-    if (storageFindings.some((f) => f.kind === "rootless-netns-incomplete" || f.kind === "aardvark-outside-netns")) hints.push(netnsRepair(snapshot?.runtimeDir));
-  }
-  if (spaces.some((space) => space.limits_enforced === false)) {
-    hints.push("Some spaces were created with cgroups disabled; cpu/memory limits are not enforced for them. Delete and recreate after fixing systemd, or start them with --allow-no-limits.");
-  }
-  if (spaces.some((space) => space.limits_enforced === null)) {
-    hints.push("Some spaces predate limit tracking; recreate them to record and enforce limits.");
-  }
-  if (spaces.some((space) => !space.token_in_file)) {
-    hints.push("Some spaces keep their token in the container config (legacy); recreate them to mount it as a read-only file instead.");
+    const advice = storageAdvice();
+    hints.push("The container storage of this user looks wrong: " + storageFindings.map((f) => f.detail).join("; ") + ". " + advice.why);
+    // The repair that stops nothing comes first; stopping the spaces is the last resort, and it loses an ephemeral space's work.
+    hints.push(netnsRepair(snapshot?.runtimeDir));
+    hints.push(advice.lastResort);
   }
   if (ctx.json) {
     printJson({
@@ -2602,10 +2600,11 @@ function removeImageArgs(runtime: RuntimeInfo, targets: string[]): string[] {
 
 interface PruneReport {
   runtime: RuntimeKind;
-  keep: Array<{ id: string; names: string[]; reason: string }>;
-  remove: Array<{ id: string; names: string[]; size?: number }>;
+  /** `id` is the first 12 characters, `image_id` the whole id (what `removed` and `failed` name: two images can share a short one). */
+  keep: Array<{ id: string; image_id: string; names: string[]; reason: string }>;
+  remove: Array<{ id: string; image_id: string; names: string[]; size?: number }>;
   removed: string[];
-  failed: Array<{ id: string; error: string }>;
+  failed: Array<{ image_id: string; error: string }>;
 }
 
 /**
@@ -2634,21 +2633,21 @@ export async function spacesPruneImages(ctx: Ctx, version: string): Promise<void
     });
     const report: PruneReport = {
       runtime: runtime.kind,
-      keep: plan.keep.map((k) => ({ id: k.image.id.slice(0, 12), names: k.image.names, reason: k.reason })),
-      remove: plan.remove.map((row) => ({ id: row.id.slice(0, 12), names: row.names, ...(row.size !== undefined ? { size: row.size } : {}) })),
+      keep: plan.keep.map((k) => ({ id: k.image.id.slice(0, 12), image_id: k.image.id, names: k.image.names, reason: k.reason })),
+      remove: plan.remove.map((row) => ({ id: row.id.slice(0, 12), image_id: row.id, names: row.names, ...(row.size !== undefined ? { size: row.size } : {}) })),
       removed: [],
       failed: [],
     };
     if (yes) {
       for (const row of plan.remove) {
         const r = runtimeExec(runtime, removeImageArgs(runtime, removalTargets(row)), 120_000);
-        if (r.code === 0) report.removed.push(row.id.slice(0, 12));
-        else report.failed.push({ id: row.id.slice(0, 12), error: (r.err || r.out).trim().slice(0, 300) });
+        if (r.code === 0) report.removed.push(row.id);
+        else report.failed.push({ image_id: row.id, error: (r.err || r.out).trim().slice(0, 300) });
       }
     }
     reports.push(report);
   }
-  const reclaimed = reports.reduce((sum, r) => sum + r.remove.filter((row) => r.removed.includes(row.id)).reduce((n, row) => n + (row.size ?? 0), 0), 0);
+  const reclaimed = reports.reduce((sum, r) => sum + r.remove.filter((row) => r.removed.includes(row.image_id)).reduce((n, row) => n + (row.size ?? 0), 0), 0);
   if (ctx.json) {
     printJson({ dry_run: !yes, runtimes: reports, ...(yes ? { reclaimed_bytes: reclaimed } : {}) });
     if (reports.some((r) => r.failed.length > 0)) process.exitCode = 1;
@@ -2658,8 +2657,8 @@ export async function spacesPruneImages(ctx: Ctx, version: string): Promise<void
     ctx.out(bold(report.runtime) + ": keeping " + report.keep.length + ", " + (yes ? "removing " : "would remove ") + report.remove.length + " image(s)");
     for (const k of report.keep) ctx.out(dim("  keep    " + k.id + "  " + (k.names[0] ?? "(no tag)") + "  " + k.reason));
     for (const row of report.remove) {
-      const gone = report.removed.includes(row.id);
-      const bad = report.failed.find((f) => f.id === row.id);
+      const gone = report.removed.includes(row.image_id);
+      const bad = report.failed.find((f) => f.image_id === row.image_id);
       ctx.out("  " + (gone ? green("removed ") : bad ? red("failed  ") : yellow("remove  ")) + row.id + "  " + (row.names[0] ?? "(no tag)") + (row.size !== undefined ? "  " + formatBytes(row.size) : "") + (bad ? "  " + bad.error : ""));
     }
   }
