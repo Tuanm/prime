@@ -40,11 +40,14 @@ import {
   diskLine,
   ENTRYPOINT_VERSION,
   ensureSpaceTools,
+  entrypointFeatures,
+  entrypointScript,
   imageForSpace,
   parseDuKib,
   parseSizeRw,
   resolveImageArg,
   spaceAuthProbe,
+  spaceRunArgs,
   spaceVariant,
   spacesCreate,
   spacesDoctor,
@@ -498,7 +501,7 @@ describe.skipIf(process.platform === "win32")("--image slim|full|<ref>", () => {
     expect(w.json().space.variant).toBe("full");
   });
 
-  test("a start reads the labels of the image once and keeps them, where the entrypoint can read them (nothing uses them yet)", async () => {
+  test("a start reads the labels of the image once and keeps them, where the container made from it takes them", async () => {
     const w = world({ inspect: labelled(), spaces: { dev: { mode: "persistent", volume: "prime-space-dev-work", image: REPO + ":1.2.3" } } });
     writeFileSync(join(w.fake, "containers", "prime-space-dev"), "exited\n");
     expect(cachedImageMeta(podman(), REPO + ":1.2.3")).toBeUndefined();
@@ -1009,5 +1012,88 @@ describe.skipIf(process.platform === "win32")("the edges of the cache, of prune 
     w.serveSpaces();
     await w.capture(() => spacesCreate(w.ctx(["spaces", "create", "--runtime", "podman", "--name", "box", "--json"]), VERSION));
     expect(plain(w.notes)).toContain("  this image does not have git");
+  });
+});
+
+// ---- what the labels decide about the entrypoint ----------------------------
+
+describe.skipIf(process.platform === "win32")("the token files and the options probe follow what the image's labels say", () => {
+  const space = { id: "s", runtime: "podman", image: "img", mode: "ephemeral", container: "c", token: "t", port: 7777, expose: true, gateway: "https://gw.acme.example", gateway_device: "anon-1" } as SpaceEntry;
+
+  test("entrypointFeatures: decided from the version label, and flags are known only where the token files are decided", () => {
+    expect(entrypointFeatures({ digest: DIGEST, version: "26.12.5" })).toEqual({ tokenFiles: true, knownFlags: true });
+    expect(entrypointFeatures({ digest: DIGEST, version: "26.12.9-dev" })).toEqual({ tokenFiles: true, knownFlags: true });
+    expect(entrypointFeatures({ digest: DIGEST, version: "26.12.4" })).toEqual({ tokenFiles: false, knownFlags: false });
+    expect(entrypointFeatures({ digest: DIGEST, version: "25.1.0", tools: ["curl"] })).toEqual({ tokenFiles: false, knownFlags: false });
+    // not known: no labels, labels without a version, nothing read
+    expect(entrypointFeatures({ digest: DIGEST })).toEqual({ tokenFiles: undefined, knownFlags: false });
+    expect(entrypointFeatures({ digest: DIGEST, tools: ["curl"], variant: "full" })).toEqual({ tokenFiles: undefined, knownFlags: false });
+    expect(entrypointFeatures(undefined)).toEqual({ tokenFiles: undefined, knownFlags: false });
+  });
+
+  test("a script never skips the help probe while the token files are left to it, whatever it is told", () => {
+    const script = entrypointScript(space, "acme", undefined, true);
+    expect(script).toContain("code-mcp --help");
+    expect(script).toContain('case "$help" in *\'--token-file <path>\'*)');
+    expect(entrypointScript(space, "acme", undefined, false)).toBe(script);
+    expect(entrypointScript(space, "acme")).toBe(script);
+    // decided and told it: no probe at all; decided and not told: the probe of the other options stays
+    expect(entrypointScript(space, "acme", true, true)).not.toContain("--help");
+    expect(entrypointScript(space, "acme", false, true)).not.toContain("--help");
+    expect(entrypointScript(space, "acme", true, false)).toContain("code-mcp --help");
+    expect(entrypointScript(space, "acme", true, false)).not.toContain('case "$help" in *\'--token-file');
+  });
+
+  test("every runtime's container is made through spaceRunArgs, which takes the labels it is given", () => {
+    const secret = join(tmpdir(), "prime-secret-dir");
+    for (const runtime of [{ kind: "podman", bin: "podman" }, { kind: "apple", bin: "container", capDrop: true }] as const) {
+      const last = (meta: ImageMeta | undefined) => spaceRunArgs(runtime, space, "img", secret, true, "acme", meta).at(-1)!;
+      expect(last({ digest: DIGEST, version: "26.12.5" })).toBe(entrypointScript(space, "acme", true, true));
+      expect(last({ digest: DIGEST, version: "26.12.4" })).toBe(entrypointScript(space, "acme", false, false));
+      expect(last(undefined)).toBe(entrypointScript(space, "acme"));
+    }
+    // and nothing else makes one
+    const text = readFileSync(join(import.meta.dir, "..", "src", "spaces.ts"), "utf8");
+    expect(text.match(/[^\w]containerArgs\(/g)?.length).toBe(2); // its definition and the one call in spaceRunArgs
+    expect(text.match(/spaceRunArgs\(runtime/g)?.length).toBe(2);
+  });
+
+  /** The command line of the container that `prime spaces create --expose` made, as the fake runtime recorded it. */
+  async function created(inspect: object | false): Promise<string> {
+    const w = world(inspect === false ? {} : { inspect });
+    w.serveSpaces();
+    await w.capture(() => spacesCreate(w.ctx(["spaces", "create", "--runtime", "podman", "--name", "box", "--expose", "--gateway", w.gateway, "--json"]), VERSION));
+    return readFileSync(join(w.fake, "run-args"), "utf8");
+  }
+
+  test("an image labelled with the release that has the token files: the files, and no probe", async () => {
+    const run = await created(labelled());
+    expect(run).toContain("--token-file /run/prime/token");
+    expect(run).toContain("--gateway-token-file /run/prime/gateway-token");
+    expect(run).not.toContain("--help");
+    expect(run).not.toContain('case "$help"');
+    expect(run).not.toContain("cat /run/prime/token");
+    expect(run).not.toContain("PRIME_CHILD_DEVICE_TOKEN");
+    expect(run).toContain("--cap-drop SETPCAP");
+  });
+
+  test("an image labelled with an older release: the old way, never the option its prime does not know; the other options are still asked", async () => {
+    const run = await created([{ Id: DIGEST.slice(7), Digest: DIGEST, Config: { Labels: { [LABEL_VERSION]: "26.12.4", [LABEL_VARIANT]: "full", [LABEL_TOOLS]: "git curl" } } }]);
+    expect(run).not.toContain("--token-file");
+    expect(run).not.toContain("--gateway-token-file");
+    expect(run).toContain("cat /run/prime/token");
+    expect(run).toContain("export PRIME_CHILD_DEVICE_TOKEN=$(cat /run/prime/gateway-token)");
+    expect(run).toContain("code-mcp --help");
+  });
+
+  test("an image without labels: asked at the start, as before", async () => {
+    const run = await created(unlabelled());
+    expect(run).toContain("code-mcp --help");
+    expect(run).toContain('case "$help" in *\'--token-file <path>\'*)');
+    expect(run).toContain("cat /run/prime/token");
+    expect(run).toContain("--token-file /run/prime/token");
+    // and an image that could not be inspected at all is no different
+    const none = await created(false);
+    expect(none).toContain('case "$help" in *\'--token-file <path>\'*)');
   });
 });

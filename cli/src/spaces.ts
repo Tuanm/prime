@@ -33,7 +33,7 @@ import { fleetKeyFile } from "./fleets.ts";
 import { ENV, fleetCallExample, resolveGateway } from "./target.ts";
 import { allVaultCompanies, brokerScopeFor } from "./vaults.ts";
 import { type BrokerScope, ensureBroker, registerBrokerScope, unregisterBrokerScope } from "./vault-broker.ts";
-import { SPACE_IMAGE_REPO, absentTools, imageHas, parseImageList, planPrune, readImageMeta, removalTargets, type ImageMeta, type ImageRow, type SpaceVariant } from "./space-image.ts";
+import { FLAGS_SINCE, SPACE_IMAGE_REPO, absentTools, cachedImageMeta, imageAtLeast, imageHas, parseImageList, planPrune, readImageMeta, removalTargets, type ImageMeta, type ImageRow, type SpaceVariant } from "./space-image.ts";
 import { findSecondStorage, isRootlessNetnsFailure, netnsRepair, readHostNetns, readRootlessNetnsFiles, readStorageProcesses, storageAdvice, type StorageFinding, type StorageSnapshot } from "./space-storage.ts";
 
 const SPACE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -566,7 +566,7 @@ function runContainer(
   const dir = mkdtempSync(join(tmpdir(), "prime-space-"));
   try {
     if (runtime.kind !== "podman") {
-      return runtimeExec(runtime, containerArgs(runtime, space, image, secretDir, true, name), 300_000);
+      return runtimeExec(runtime, spaceRunArgs(runtime, space, image, secretDir, true, name), 300_000);
     }
     // Rootless podman wants a user systemd for cgroup handling. WSL2 often has
     // none: try the default, then cgroupfs, then disabled cgroups (no limits).
@@ -598,7 +598,7 @@ function runContainer(
     for (const attempt of attempts) {
       // containerArgs already starts with "run": globals go before it, the
       // run-only flags (--cgroups) right after it.
-      const base = containerArgs(runtime, space, image, secretDir, attempt.limits, name);
+      const base = spaceRunArgs(runtime, space, image, secretDir, attempt.limits, name);
       const env = attempt.crun ? crunEnv(dir) : undefined;
       last = runtimeExec(runtime, [...attempt.globals, base[0]!, ...attempt.flags, ...base.slice(1)], 300_000, env);
       if (last.code === 0) return { ...last, cgroup: attempt.mode };
@@ -745,8 +745,10 @@ function shellArg(value: string): string {
  * starts, from the help text of the `prime` inside, as the other options are). An image that does not read them is
  * started as it always was, with the token in the argument and the gateway token in the environment, so that a CLI that
  * drives an old image still works; that is the one case in which a token is visible inside the space.
+ *
+ * `knownFlags` drops the `--help` probe of the other options (the image's labels say it has them); it counts only with `tokenFiles` decided.
  */
-export function entrypointScript(space: SpaceEntry, name?: string, tokenFiles?: boolean): string {
+export function entrypointScript(space: SpaceEntry, name?: string, tokenFiles?: boolean, knownFlags?: boolean): string {
   // The token files are on the host only while prime starts the space (they are removed once it is ready, so that nothing
   // inside can read them): a container that the runtime restarts by itself (podman restart, a reboot) finds none, and says
   // what to run instead of a bare "cat: No such file".
@@ -768,7 +770,9 @@ export function entrypointScript(space: SpaceEntry, name?: string, tokenFiles?: 
     'export PRIME_VAULT_FILE=/run/prime/vault.json; ' +
     // Marks the process as a space's tool server: it is given --push-root /root/work, and that must not make it enforce from the start (caller-auth.ts).
     'export PRIME_SPACE=1; ' +
-    spaceAuthProbe(space.fleet === undefined) +
+    // The help text is skipped only when the options are known (`knownFlags`) AND so is what the token options are: the choice of the token
+    // files reads $help, and a script that does not ask must not leave it empty (that would silently take the old way).
+    spaceAuthProbe(space.fleet === undefined, knownFlags === true && tokenFiles !== undefined) +
     localToken;
   // A space that is exposed, and a space that is in a fleet, both talk to
   // the gateway: a fleet's primary has to be reachable, or a client that
@@ -1102,10 +1106,39 @@ export const SPACE_DROPPED_CAPS: Readonly<Record<"podman" | "apple", readonly st
 };
 
 /**
- * The arguments of `run` for a space's container. `tokenFiles` is passed to `entrypointScript`: whether the image's prime reads its
- * tokens from files (known from the image's labels), or undefined to find out when the container starts.
+ * What the entrypoint of a container may take for granted about its image, from the image's labels (undefined when this process has not read them,
+ * or the image has none: every image made before the contract). `tokenFiles` is decided only for an image that says which release it was built for:
+ * true from `FLAGS_SINCE` (its `prime` has `--token-file`), false for an older labelled one (it has not: giving it the option would stop the
+ * container). `knownFlags` (no `--help` probe of the other options) holds only where `tokenFiles` is decided, so that a script never skips the
+ * probe that the choice of the token files would read.
  */
-export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: string, secretDir: string, limits = true, name?: string, tokenFiles?: boolean): string[] {
+export function entrypointFeatures(meta: ImageMeta | undefined): { tokenFiles: boolean | undefined; knownFlags: boolean } {
+  const tokenFiles = meta?.version ? imageAtLeast(meta, FLAGS_SINCE) : undefined;
+  return { tokenFiles, knownFlags: tokenFiles !== undefined && imageHas(meta, "flags") };
+}
+
+/**
+ * The arguments of `run` for a space's container as it is made: what the image's labels say (read by the caller once the image is there, see
+ * `readImageMeta`) decides how the entrypoint hands the tokens over and whether it asks the image about its options. Every container is made through it.
+ */
+export function spaceRunArgs(
+  runtime: RuntimeInfo,
+  space: SpaceEntry,
+  image: string,
+  secretDir: string,
+  limits = true,
+  name?: string,
+  meta: ImageMeta | undefined = cachedImageMeta(runtime, image),
+): string[] {
+  const features = entrypointFeatures(meta);
+  return containerArgs(runtime, space, image, secretDir, limits, name, features.tokenFiles, features.knownFlags);
+}
+
+/**
+ * The arguments of `run` for a space's container. `tokenFiles` and `knownFlags` are passed to `entrypointScript` (see `entrypointFeatures`):
+ * what the image's labels say its `prime` has, or undefined to find out when the container starts.
+ */
+export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: string, secretDir: string, limits = true, name?: string, tokenFiles?: boolean, knownFlags?: boolean): string[] {
   const args: string[] = ["run", "-d", "--name", space.container, "--label", "prime.space=" + space.id, "--label", "prime.entrypoint=" + ENTRYPOINT_VERSION];
   args.push("--entrypoint", "/bin/sh");
   args.push("-v", secretDir + ":/run/prime:ro");
@@ -1117,7 +1150,7 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
     // Apple's `container` is a VM per space and has no no-new-privileges. It takes --cap-drop from 0.12.0 (RuntimeInfo.capDrop); an older one
     // refuses the flag and the container is not made, so without that knowledge no drop is passed.
     if (runtime.capDrop === true) for (const cap of SPACE_DROPPED_CAPS.apple) args.push("--cap-drop", cap);
-    return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name, tokenFiles)]);
+    return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name, tokenFiles, knownFlags)]);
   }
   const podmanNetwork = space.network && space.network !== "none" ? space.network : "none";
   args.push("--network", podmanNetwork);
@@ -1126,7 +1159,7 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
   args.push(...(limits ? ["--pids-limit", "512"] : []), "--security-opt", "no-new-privileges");
   for (const cap of SPACE_DROPPED_CAPS.podman) args.push("--cap-drop", cap);
   if (space.volume) args.push("-v", space.volume + ":/root/work");
-  return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name, tokenFiles)]);
+  return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name, tokenFiles, knownFlags)]);
 }
 
 export async function waitReady(url: string, token: string, quiet: boolean, pollMs = READY_POLL_MS, timeoutMs = READY_TIMEOUT_MS): Promise<void> {
@@ -2107,8 +2140,8 @@ async function startSpace(ctx: Ctx, name: string, options: { recreate?: boolean;
   const runtime = await runtimeFor(space.runtime, space.allow_rootful === true);
   const allowNoLimits = space.allow_no_limits === true;
   await ensureImage(runtime, space.image, (text) => ctx.note(text));
-  // The labels of the image are read here (kept per digest: an image named by digest is not inspected again, a tag costs one inspect). Nothing in
-  // this file uses them yet: `cachedImageMeta` is where the entrypoint of the container made below can read them.
+  // The labels of the image are read here (kept per digest: an image named by digest is not inspected again, a tag costs one inspect):
+  // `runContainer` takes from them how the entrypoint of the container made below hands over its tokens and whether it probes the image.
   readImageMeta(runtime, space.image, ctx.configPath);
   const existing = containerInfo(runtime, space.container);
   if (existing.state !== "missing") {
