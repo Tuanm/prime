@@ -532,7 +532,7 @@ export async function devicesCallers(ctx: Ctx): Promise<void> {
   }
   if (callers.length === 0) {
     ctx.out(dim(`No callers allowed in ${path}`));
-    ctx.out(dim("A device with no callers runs every call; allow one with: prime devices allow-caller <public-key>"));
+    ctx.out(dim("A device with no callers runs every call (one started with --push-root refuses unsigned calls from the start); allow one with: prime devices allow-caller <public-key>"));
   } else {
     ctx.out(table(["KEY", "LABEL", "ADDED", "TOOLS"], callers.map((c) => [bold(c.keyId), c.label || dim("-"), dim(c.addedAt || "-"), c.tools ? c.tools.join(", ") : dim("all")])));
   }
@@ -561,7 +561,7 @@ export async function devicesRevokeCaller(ctx: Ctx): Promise<void> {
   if (left === 0) {
     ctx.note(
       yellow("  no key is allowed now: a device that reads this file runs every call again, and logs the ones that are not signed") +
-        dim("\n  (the default for a device with no keys). To keep refusing them, start the device with --caller-auth enforce."),
+        dim("\n  (the default for a device with no keys, except one started with --push-root, which keeps refusing them). To keep refusing them on any other device, start it with --caller-auth enforce."),
     );
   }
 }

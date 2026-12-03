@@ -474,7 +474,7 @@ What the gateway can still do, whatever a member checks:
   and a device that has a key in its callers file refuses a call that none of them signed, a replay of a
   signed call, a signed call that was meant for another device, and a call whose body the gateway changed
   (error -32001). A space made with `prime spaces create` starts with the creating machine's key allowed. What
-  stays open: a device with no key in its callers file runs every call (and logs the unsigned ones), as does
+  stays open: a device with no key in its callers file runs every call (and logs the unsigned ones), unless it was started with `--push-root`, which enforces from the start (see [devices-push.md](devices-push.md#who-may-call-a-device-that-has-a-push-root)), as does
   one started with `--caller-auth warn` or `off`; a client that cannot sign (a raw gateway URL as its MCP
   address) is refused by a device that checks; an older prime on the device does not check; and what a
   call asks and what it returns still pass through the gateway in the clear, so what a space is asked to read

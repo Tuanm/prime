@@ -12,7 +12,8 @@
 //
 // With no mode given (the default) a device enforces as soon as its callers file lists a key, and warns while it
 // lists none: a device that nobody has enrolled a key on keeps working, and one that has been told whom to trust
-// does not run what anybody else sends.
+// does not run what anybody else sends. A device that was given `--push-root` (it accepts pushes into a directory) enforces from the start,
+// whether or not a key is allowed yet (`enforceFromStart`); an explicit mode still overrides that, as an opt-out.
 
 import { createHash, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
@@ -129,8 +130,17 @@ export type Admission =
     };
 
 export interface CallerAuthOptions {
-  /** Absent: enforce while the callers file lists a key (or cannot be read), warn otherwise. */
+  /**
+   * Absent: enforce while the callers file lists a key (or cannot be read), warn otherwise; with `enforceFromStart` it enforces
+   * from the start. A mode given here always wins, so `warn` and `off` stay an opt-out of `enforceFromStart`.
+   */
   mode?: CallerAuthMode;
+  /**
+   * Enforce even while no caller is allowed (used when the device was given `--push-root`: a device that takes files from the
+   * gateway must not trust whoever holds its code until someone has been allowed). Only the default is changed: it does not
+   * fall back to warn when the last key is revoked, and an explicit `mode` overrides it.
+   */
+  enforceFromStart?: boolean;
   /** The id the device is registered as: the target a signature must name. */
   deviceId: string;
   callersFile: string;
@@ -257,7 +267,7 @@ export class CallerAuth {
   /** The mode in force now: the one that was asked for, or what the callers file says (see the top of this file). */
   get mode(): CallerAuthMode {
     if (this.opts.mode) return this.opts.mode;
-    const mode: CallerAuthMode = this.hasCallers() ? "enforce" : "warn";
+    const mode: CallerAuthMode = this.opts.enforceFromStart || this.hasCallers() ? "enforce" : "warn";
     // A device whose mode follows its files says when it changes (a key was allowed, or the last one revoked, or a roster signed).
     if (this.modeSeen !== undefined && this.modeSeen !== mode) {
       this.opts.log?.(
@@ -274,6 +284,14 @@ export class CallerAuth {
   describeMode(): string {
     const mode = this.mode;
     if (this.opts.mode) return `caller-auth: ${mode} (--caller-auth)`;
+    if (this.opts.enforceFromStart && !this.hasCallers()) {
+      return "caller-auth: enforce (--push-root is given, so this device enforces even though no caller is allowed yet: every call that is not signed by an allowed key is refused). "
+        + "To allow a caller, run 'prime devices callers' on the caller's machine for its public key, then 'prime devices allow-caller <public-key>' here (--callers <file> if this device reads another callers file; "
+        + "'prime devices allow-caller --self' allows the machine this runs on); no restart is needed. --caller-auth warn runs such calls and logs them instead";
+    }
+    if (this.opts.enforceFromStart) {
+      return "caller-auth: enforce (--push-root is given: a call that is not signed by an allowed key is refused, and this stays so if the last key is revoked; --caller-auth warn runs such calls and logs them)";
+    }
     return mode === "enforce"
       ? "caller-auth: enforce (the callers file, or the fleet's signed roster, lists keys: a call that none of them signed is refused; --caller-auth warn runs such calls and logs them)"
       : "caller-auth: warn (no key is allowed yet, so every call runs and the unsigned ones are logged; once 'prime devices allow-caller' has allowed a key, unsigned calls are refused)";

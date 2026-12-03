@@ -155,7 +155,9 @@ Options:
   --caller-auth <mode>   Tool calls that come through the gateway: off (not
                          checked), warn (a call not signed by a trusted key runs
                          and is logged) or enforce (refused). Default: enforce
-                         once the callers file lists a key, warn until then
+                         once the callers file lists a key, warn until then; with
+                         --push-root, enforce from the start, even with no key
+                         allowed yet (--caller-auth warn opts out)
   --callers <file>       Keys trusted to sign calls (default: callers.json beside
                          the config); edit it with 'prime devices allow-caller'
   --caller-state <dir>   Where the device keeps its reply key and the log of calls that
@@ -168,7 +170,8 @@ Options:
   --push-out <dir>       Where the host's answers to those jobs are read from (read-only here)
   --push-root <dir>      Accept 'prime devices push' into this directory (what a push WRITES; not
                          the same as 'prime serve --push-root', which limits what is read). Off
-                         without it; refused for a directory that holds this device's own keys or binary
+                         without it; refused for a directory that holds this device's own keys or binary.
+                         Also makes the device enforce caller-auth from the start (see --caller-auth)
   -h, --help             Show this help and exit`;
 
 // Bare --gateway (no value) connects to the default managed gateway.
@@ -233,7 +236,7 @@ const gatewayToken: string | undefined = args["gateway-token"] ?? token;
 const activityJournal = typeof args["activity-log"] === "string" && args["activity-log"] ? new ActivityJournal(resolve(args["activity-log"]), { onError: (message) => console.error(message) }) : undefined;
 // Calls still queued when the process leaves cleanly are written then.
 if (activityJournal) process.on("exit", () => activityJournal.flushSync());
-// Without --caller-auth the device decides by its callers file: enforce once it lists a key, warn until then.
+// Without --caller-auth the device decides by its callers file (enforce once it lists a key, warn until then), or enforces from the start when --push-root is given.
 const callerAuthMode = args["caller-auth"] === undefined ? undefined : parseCallerAuthMode(args["caller-auth"]);
 if (args["caller-auth"] !== undefined && !callerAuthMode) {
   console.error(`error: invalid --caller-auth: ${args["caller-auth"]} (use off, warn or enforce)`);
@@ -6223,6 +6226,8 @@ if (gatewayDomain) {
   const callersFile = typeof args.callers === "string" ? resolve(args.callers) : callersPath();
   const callerAuth = new CallerAuth({
     ...(callerAuthMode ? { mode: callerAuthMode } : {}),
+    // --push-root (given, whether or not it is later refused: the operator meant to take pushes) enforces from the start; --caller-auth overrides it.
+    ...(args["push-root"] !== undefined ? { enforceFromStart: true } : {}),
     deviceId,
     callersFile,
     ...(typeof args["caller-state"] === "string" && args["caller-state"] ? { stateDir: resolve(args["caller-state"]) } : {}),

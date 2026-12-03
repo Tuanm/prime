@@ -322,8 +322,35 @@ prime connect -- --push-root /srv/push-target
 ```
 
 - Without `--push-root`, push is off.
+- A device with `--push-root` also checks who calls it from the start (see [below](#who-may-call-a-device-that-has-a-push-root)): allow your caller key first.
 - `--push-root` is the directory a push may **write** into. Choose a dedicated directory.
 - The root is checked when code-mcp starts. A refused root turns push off; code-mcp still starts. The reason goes to the code-mcp log, never to the caller. Callers then see `push-off`: with reason `no-push-root` if no root was given, and with reason `root-refused` and a one-word class if one was (`empty`, `missing`, `not-a-directory`, `unreadable`, `too-broad`, `dot-directory`, `trust-directory`, `no-key`). The class never holds a path.
+
+### Who may call a device that has a push root
+
+A device started with `--push-root` **enforces caller-auth from the start**, even while no caller is allowed yet. Without it, a device with an empty or missing callers file would run every call, `bash` included, for anyone who holds its code. Now a call that is not signed by an allowed key is refused (`-32001`, the same refusal as always). Nobody can call the device until a key is allowed:
+
+```bash
+prime devices callers                 # on the caller's machine: prints "this machine's caller key"
+prime devices allow-caller <public-key> --label <name>   # on the device's machine
+prime devices allow-caller --self     # on the device's machine, for that machine's own key
+```
+
+`allow-caller` needs no restart: the device re-reads its callers file. Use `--callers <file>` if the device reads a callers file other than the default.
+
+- `--caller-auth warn` or `--caller-auth off` (on the command line or in the config) wins over this. It is the opt-out: such a device runs calls that are not signed, as a device without `--push-root` does while its callers file is empty.
+- The rule follows the flag, not the result: a root that is refused (see below) leaves push off but the device still enforces. You gave `--push-root`, so the device is meant to take pushes.
+- Revoking the last key (`prime devices revoke-caller`) does **not** put such a device back to `warn`. It refuses every call until a key is allowed again.
+- Without `--push-root` nothing changes: a device enforces once its callers file lists a key and warns until then.
+- Calls that do not come through the gateway (the local MCP address of `prime connect` or `code-mcp` on `127.0.0.1`) are not checked by caller-auth, with or without `--push-root`.
+
+At start the device logs one line. With no key allowed it is:
+
+```text
+caller-auth: enforce (--push-root is given, so this device enforces even though no caller is allowed yet: every call that is not signed by an allowed key is refused). To allow a caller, run 'prime devices callers' on the caller's machine for its public key, then 'prime devices allow-caller <public-key>' here (...)
+```
+
+With a key already allowed it is `caller-auth: enforce (--push-root is given: a call that is not signed by an allowed key is refused, and this stays so if the last key is revoked; ...)`. With `--caller-auth` it is `caller-auth: <mode> (--caller-auth)`.
 
 ### Roots that are refused
 
@@ -359,7 +386,7 @@ Documents are sealed to the device's push key. Answers are sealed to a per-push 
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `not-a-caller` (-32001) | The device does not list your caller key, or the call is not signed. | On the device's machine, `prime devices allow-caller <key> --space <name> --tools prime.push`. |
+| `not-a-caller` (-32001) | The device does not list your caller key, or the call is not signed. A host device with `--push-root` refuses every call until a key is allowed. | On the device's machine, `prime devices allow-caller <key> --space <name> --tools prime.push` (for a host device: `prime devices allow-caller <key> --tools prime.push`, no `--space`). Get the key with `prime devices callers` on your machine. |
 | `tool-not-allowed` | The key is listed, but not for `prime.push`. | Add `prime.push` to `--tools`. |
 | `use-fleet-push` | The target is a fleet. | `prime fleets push <fleet> <src> <dest>`. |
 | `push-needs-gateway` | The device is reached by a local URL. | Connect the device through the gateway. |

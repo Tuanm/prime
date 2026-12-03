@@ -29,7 +29,7 @@ const NONCE = "bm9uY2Vub25jZW5vbmNlMQ"; // 22 characters, as a real one is
 const BASH = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bash", arguments: { command: "id" } } });
 const LIST = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" });
 
-function setup(mode: CallerAuthMode | undefined, options: { now?: () => number } = {}) {
+function setup(mode: CallerAuthMode | undefined, options: { now?: () => number; enforceFromStart?: boolean } = {}) {
   const dir = scratch();
   const callers = join(dir, "callers.json");
   const key = loadOrCreateCallerKey(join(dir, "me.pem"));
@@ -110,6 +110,63 @@ describe("CallerAuth: the policy", () => {
     removeCaller(t.callers, t.key.keyId);
     expect(t.auth.mode).toBe("warn");
     expect(t.auth.admit(t.frame(LIST)).action).toBe("run");
+  });
+
+  test("--push-root: with no mode the device enforces from the start, with no key allowed, and keeps enforcing when the last key is revoked", () => {
+    const t = setup(undefined, { enforceFromStart: true });
+    // no callers file at all
+    expect(existsSync(t.callers)).toBe(false);
+    expect(t.auth.mode).toBe("enforce");
+    expect(t.auth.describeMode()).toContain("--push-root is given");
+    expect(t.auth.describeMode()).toContain("no caller is allowed yet");
+    expect(t.auth.describeMode()).toContain("prime devices allow-caller");
+    expect(t.auth.describeMode()).toContain("prime devices callers");
+    // an unsigned call is refused with the usual refusal, and a call signed by a key that is not allowed too
+    const unsigned = t.auth.admit(t.frame(BASH));
+    expect(refusedWith(unsigned)).toBe("unsigned");
+    expect(unsigned.action === "refuse" && unsigned.response.error.code).toBe(-32001);
+    expect(refusedWith(t.auth.admit(t.frame(BASH, t.sign(BASH, "device:laptop", { nonce: "bm9uY2Vub25jZW5vbmNlMg" }))))).toBe("invalid");
+    // a file that lists nobody (what the last revoke leaves) is the same
+    writeFileSync(t.callers, JSON.stringify({ version: 1, callers: [] }));
+    expect(t.auth.mode).toBe("enforce");
+    expect(refusedWith(t.auth.admit(t.frame(BASH)))).toBe("unsigned");
+    // listing tools never needs a signature
+    expect(t.auth.admit(t.frame(LIST)).action).toBe("run");
+    // a key is allowed while the device runs: its signed call runs, no restart
+    addCaller(t.callers, { pub: t.key.publicKey });
+    expect(t.auth.mode).toBe("enforce");
+    expect(t.auth.describeMode()).toContain("a call that is not signed by an allowed key is refused");
+    expect(t.auth.admit(t.frame(BASH, t.sign(BASH))).action).toBe("run");
+    // the last key revoked: still enforcing (no warn transition, nothing logged about one)
+    removeCaller(t.callers, t.key.keyId);
+    expect(t.auth.mode).toBe("enforce");
+    expect(refusedWith(t.auth.admit(t.frame(BASH)))).toBe("unsigned");
+    expect(t.logs.some((l) => l.includes("now warn"))).toBe(false);
+  });
+
+  test("--push-root with an explicit --caller-auth: warn and off opt out, enforce is the same", () => {
+    const warn = setup("warn", { enforceFromStart: true });
+    expect(warn.auth.mode).toBe("warn");
+    expect(warn.auth.describeMode()).toBe("caller-auth: warn (--caller-auth)");
+    expect(warn.auth.admit(warn.frame(BASH)).action).toBe("run");
+    const off = setup("off", { enforceFromStart: true });
+    expect(off.auth.mode).toBe("off");
+    expect(off.auth.admit(off.frame(BASH)).action).toBe("run");
+    const enforce = setup("enforce", { enforceFromStart: true });
+    expect(refusedWith(enforce.auth.admit(enforce.frame(BASH)))).toBe("unsigned");
+  });
+
+  test("without --push-root nothing changes: warn with no key, and back to warn when the last one is revoked", () => {
+    for (const options of [{}, { enforceFromStart: false }]) {
+      const t = setup(undefined, options);
+      expect(t.auth.mode).toBe("warn");
+      expect(t.auth.admit(t.frame(BASH)).action).toBe("run");
+      addCaller(t.callers, { pub: t.key.publicKey });
+      expect(t.auth.mode).toBe("enforce");
+      removeCaller(t.callers, t.key.keyId);
+      expect(t.auth.mode).toBe("warn");
+      expect(t.logs.some((l) => l.includes("now warn"))).toBe(true);
+    }
   });
 
   test("without a mode, a missing callers file, one that lists nobody, and a fleet file that lists nobody and does not say enforce never make a device enforce", () => {
@@ -1195,6 +1252,51 @@ describe("code-mcp behind a gateway that sends frames", () => {
       expect(existsSync(join(dir, "d3.txt"))).toBe(true);
     } finally {
       r.stop();
+    }
+  });
+
+  test("--push-root: with no --caller-auth and no key allowed the device refuses an unsigned call, and runs one signed by a key that is allowed later", async () => {
+    const dir = scratch();
+    const callers = join(dir, "callers.json");
+    const call = (n: number) => ({ jsonrpc: "2.0", id: n, method: "tools/call", params: { name: "write", arguments: { cwd: dir, path: join(dir, `p${n}.txt`), content: "x" } } });
+    const r = await run("default", callers, ["--push-root", scratch()]);
+    try {
+      const first = await r.send({ request: call(1) });
+      expect(first.response.error.code).toBe(-32001);
+      expect(existsSync(join(dir, "p1.txt"))).toBe(false);
+      const key = loadOrCreateCallerKey(join(dir, "me.pem"));
+      addCaller(callers, { pub: key.publicKey, label: "me" });
+      const raw = JSON.stringify(call(2));
+      const signed = await r.send({ raw, callerSig: signCall(key, "device:laptop", raw) });
+      expect(JSON.parse(signed.responseText ?? JSON.stringify(signed.response)).error).toBeUndefined();
+      expect(existsSync(join(dir, "p2.txt"))).toBe(true);
+      // the last key revoked: the device still refuses
+      removeCaller(callers, key.keyId);
+      const third = await r.send({ request: call(3) });
+      expect(third.response.error.code).toBe(-32001);
+      expect(existsSync(join(dir, "p3.txt"))).toBe(false);
+    } finally {
+      r.stop();
+    }
+  });
+
+  test("--push-root that was refused at start still enforces; --caller-auth warn opts out", async () => {
+    const dir = scratch();
+    const call = (n: number) => ({ jsonrpc: "2.0", id: n, method: "tools/call", params: { name: "write", arguments: { cwd: dir, path: join(dir, `r${n}.txt`), content: "x" } } });
+    const refusedRoot = join(dir, "no-such-root");
+    const refused = await run("default", join(dir, "callers.json"), ["--push-root", refusedRoot]);
+    try {
+      expect((await refused.send({ request: call(1) })).response.error.code).toBe(-32001);
+      expect(existsSync(join(dir, "r1.txt"))).toBe(false);
+    } finally {
+      refused.stop();
+    }
+    const optOut = await run("warn", join(dir, "callers.json"), ["--push-root", scratch()]);
+    try {
+      expect((await optOut.send({ request: call(2) })).response.error).toBeUndefined();
+      expect(existsSync(join(dir, "r2.txt"))).toBe(true);
+    } finally {
+      optOut.stop();
     }
   });
 

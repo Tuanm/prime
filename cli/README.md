@@ -266,7 +266,7 @@ prime devices push <device-id> ./site site               # copy it
 prime spaces upgrade dev --yes                   # a space from before push: move it to this build
 ```
 
-A grant on the space's host allows the key to push: `prime devices allow-caller <key> --space dev --tools prime.push`. `--delete` removes files under the destination that are not in the source, and that cannot be undone. Anonymous spaces run at about 17 MiB a minute. The full guide, with every flag, the error codes and the rules for host devices, is in [docs/devices-push.md](../docs/devices-push.md).
+A host device takes pushes only when it is started with `prime connect -- --push-root <dir>`, and then it refuses every call that is not signed by an allowed key from the start: allow yours first, with `prime devices callers` on your machine for its key and `prime devices allow-caller <key>` on the device's. `--caller-auth warn` opts out. A grant on the space's host allows the key to push: `prime devices allow-caller <key> --space dev --tools prime.push`. `--delete` removes files under the destination that are not in the source, and that cannot be undone. Anonymous spaces run at about 17 MiB a minute. The full guide, with every flag, the error codes and the rules for host devices, is in [docs/devices-push.md](../docs/devices-push.md).
 
 ## Things people do with it
 
