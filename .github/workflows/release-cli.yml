@@ -102,6 +102,11 @@ jobs:
       packages: write
     env:
       VERSION: ${{ needs.test.outputs.version }}
+    # What the job that signs the images signs (they are empty for a dispatch run, which builds no image).
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+      digest: ${{ steps.image.outputs.digest }}
+      slim-digest: ${{ steps.image.outputs.slim-digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -157,7 +162,15 @@ jobs:
             mv "dist/prime-linux-$arch" "image-bin/prime-$VERSION-linux-$arch"
           done
 
-      - name: Build and push the space image
+      # Two images from one Dockerfile: the full toolbox at :<version> (the one the CLI names by digest) and the
+      # slim one at :<version>-slim. Each is built per architecture and joined into a manifest list, so the tag works
+      # on both. The Dockerfile lives in the source tree; its package layers are shared between the two builds.
+      #
+      # The apt packages are not pinned to a snapshot.debian.org date. Measured on the same list of packages, the
+      # install took 23 s from the snapshot against 7 s from the mirror, and that archive is rate limited and goes
+      # down now and then: a release must not wait on it. The base image is pinned by digest, the prime binary is
+      # the one this run built, and /usr/share/prime-space/packages in each image lists the exact versions it got.
+      - name: Build and push the space images
         id: image
         if: github.ref_type == 'tag'
         working-directory: cli
@@ -168,24 +181,56 @@ jobs:
           set -euo pipefail
           # OCI repository names are lowercase; GitHub logins are not.
           IMAGE="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/prime-space"
-          # One image per architecture, then a manifest list so the tag works on
-          # both. The Dockerfile lives in the source tree.
-          docker buildx build --platform linux/amd64 \
-            --build-arg BIN=prime-$VERSION-linux-x64 \
-            -f spaces/Dockerfile -t "$IMAGE:$VERSION-amd64" --push image-bin
-          docker buildx build --platform linux/arm64 \
-            --build-arg BIN=prime-$VERSION-linux-arm64 \
-            -f spaces/Dockerfile -t "$IMAGE:$VERSION-arm64" --push image-bin
-          docker buildx imagetools create -t "$IMAGE:$VERSION" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
-          # The digest of the manifest list: what 'prime spaces' will pull, by content.
-          DIGEST="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "unexpected image digest: $DIGEST" >&2
-            exit 1
-          fi
-          echo "pushed $IMAGE:$VERSION = $IMAGE@$DIGEST (linux/amd64, linux/arm64)"
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "ref=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
+          for target in full slim; do
+            # :<version> is the full image, :<version>-slim the slim one.
+            suffix=""
+            if [ "$target" = slim ]; then suffix="-slim"; fi
+            for pair in amd64:x64 arm64:arm64; do
+              arch="${pair%%:*}"
+              docker buildx build --platform "linux/$arch" --target "$target" \
+                --build-arg "BIN=prime-$VERSION-linux-${pair#*:}" --build-arg "VERSION=$VERSION" \
+                -f spaces/Dockerfile -t "$IMAGE:$VERSION$suffix-$arch" --push image-bin
+            done
+            docker buildx imagetools create -t "$IMAGE:$VERSION$suffix" "$IMAGE:$VERSION$suffix-amd64" "$IMAGE:$VERSION$suffix-arm64"
+            # The digest of the manifest list: what 'prime spaces' will pull, by content.
+            DIGEST="$(docker buildx imagetools inspect "$IMAGE:$VERSION$suffix" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+              echo "unexpected image digest for $target: $DIGEST" >&2
+              exit 1
+            fi
+            echo "pushed $IMAGE:$VERSION$suffix = $IMAGE@$DIGEST (linux/amd64, linux/arm64)"
+            if [ "$target" = full ]; then
+              echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+              echo "ref=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
+            else
+              echo "slim-digest=$DIGEST" >> "$GITHUB_OUTPUT"
+              echo "slim-ref=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
+            fi
+          done
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      # Digests and compressed sizes, where a person reads the run. Only a report: it fails nothing.
+      - name: Summarize the space images
+        if: github.ref_type == 'tag'
+        continue-on-error: true
+        working-directory: cli
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+          FULL_REF: ${{ steps.image.outputs.ref }}
+          SLIM_REF: ${{ steps.image.outputs.slim-ref }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Space images"
+            echo
+            echo "| image | platform | variant | version | compressed | bytes | layers |"
+            echo "| --- | --- | --- | --- | --- | --- | --- |"
+            sh spaces/image-report.sh "\`:$VERSION\`" registry "$FULL_REF"
+            sh spaces/image-report.sh "\`:$VERSION-slim\`" registry "$SLIM_REF"
+            echo
+            echo "- full: \`$FULL_REF\`"
+            echo "- slim: \`$SLIM_REF\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       # Public is what makes 'prime spaces' work without a registry login. A
       # token without package scopes cannot flip it, so this is best effort; the
@@ -216,6 +261,7 @@ jobs:
         env:
           VERSION: ${{ needs.test.outputs.version }}
           SPACE_IMAGE_REF: ${{ steps.image.outputs.ref }}
+          SPACE_IMAGE_SLIM_REF: ${{ steps.image.outputs.slim-ref }}
         run: |
           set -euo pipefail
           rm -f prime-e2e
@@ -244,6 +290,7 @@ jobs:
             echo "version $VERSION"
             echo "sha256sums $(sha256sum SHA256SUMS | cut -d' ' -f1)"
             if [ -n "${SPACE_IMAGE_REF:-}" ]; then echo "space-image $SPACE_IMAGE_REF"; fi
+            if [ -n "${SPACE_IMAGE_SLIM_REF:-}" ]; then echo "space-image-slim $SPACE_IMAGE_SLIM_REF"; fi
           } > RELEASE
           ls -la
           cat SHA256SUMS RELEASE
@@ -331,3 +378,52 @@ jobs:
           # with the signature, then the draft is published). 'prime update' does not
           # see a draft, and refuses a release without a valid signature.
           gh release create "$TAG" --draft --verify-tag --title "prime $VERSION" --notes-file RELEASE_NOTES.md prime-* SHA256SUMS RELEASE
+
+  # The images are signed by a job of their own: it runs no project code, so what holds the keyless identity
+  # (id-token: write) is only cosign, never the build or the dependencies of the build. The identity is this
+  # workflow at this tag; the signatures go next to the images in the registry.
+  #
+  #   cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  #     --certificate-identity-regexp '^https://github.com/<owner>/<repo>/\.github/workflows/release-cli\.yml@refs/tags/prime-v' \
+  #     ghcr.io/<owner>/prime-space:<version>        (or :<version>-slim)
+  sign:
+    name: Sign the space images
+    needs: release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      id-token: write
+    env:
+      IMAGE: ${{ needs.release.outputs.image }}
+      DIGESTS: ${{ needs.release.outputs.digest }} ${{ needs.release.outputs.slim-digest }}
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Signs each manifest list by digest (a tag can move; a digest cannot), then verifies the signature the way a
+      # user would, against this workflow's identity: a signature that does not verify fails the job.
+      - name: Sign and verify both images
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          for digest in $DIGESTS; do
+            if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+              echo "unexpected image digest: $digest" >&2
+              exit 1
+            fi
+            cosign sign --yes "$IMAGE@$digest"
+            cosign verify \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "https://github.com/$WORKFLOW_REF" \
+              "$IMAGE@$digest" > /dev/null
+            echo "signed and verified $IMAGE@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

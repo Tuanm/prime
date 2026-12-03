@@ -496,7 +496,8 @@ describe("the workflows", () => {
 
   test("the base image and the builders are named by digest", () => {
     const dockerfile = readFileSync(join(ROOT, "spaces", "Dockerfile"), "utf8");
-    expect(dockerfile).toMatch(/^FROM debian:bookworm-slim@sha256:[0-9a-f]{64}$/m);
+    expect(dockerfile).toMatch(/^ARG BASE=debian:bookworm-slim@sha256:[0-9a-f]{64}$/m);
+    expect(dockerfile).toContain("FROM ${BASE} AS slim-tools");
     expect(release).toMatch(/image: tonistiigi\/binfmt@sha256:[0-9a-f]{64}/);
     expect(release).toMatch(/image=moby\/buildkit@sha256:[0-9a-f]{64}/);
   });

@@ -34,8 +34,8 @@ describe("the image", () => {
 
   test("has tini, and its own entrypoint starts under it", () => {
     expect(dockerfile).toMatch(/apt-get install[^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*\btini\b/);
-    expect(dockerfile).toContain('ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/bin/sh", "-c", "exec /usr/local/bin/prime code-mcp');
-    expect(dockerfile).toContain('--token \\"$PRIME_SPACE_TOKEN\\""]');
+    expect(dockerfile).toContain('ENTRYPOINT ["/usr/bin/tini", "-s", "--"]');
+    expect(dockerfile).toContain('exec /usr/local/bin/prime code-mcp --bind 0.0.0.0 --port 7777 --token \\"$PRIME_SPACE_TOKEN\\""]');
     expect(SPACE_INIT).toBe("/usr/bin/tini");
   });
 });

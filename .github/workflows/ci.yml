@@ -31,6 +31,7 @@ jobs:
     outputs:
       api: ${{ steps.filter.outputs.api }}
       cli: ${{ steps.filter.outputs.cli }}
+      space-image: ${{ steps.filter.outputs.space-image }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
@@ -48,6 +49,11 @@ jobs:
               - *workflows
               - 'cli/**'
               - 'api/**'
+            # The codespace images: what builds them, or the job here that checks them.
+            space-image:
+              - 'cli/spaces/**'
+              - '.github/workflows/release-cli.yml'
+              - '.github/workflows/ci.yml'
 
   test:
     name: Typecheck + unit and smoke tests
@@ -406,11 +412,110 @@ jobs:
           set -euo pipefail
           bun src/code-mcp.ts --help | head -1
 
+  # The codespace images (cli/spaces/Dockerfile: full and slim), built as the release builds them but not pushed,
+  # and run through cli/spaces/smoke.sh. Only for a change to the images or to the workflows that build them; it
+  # runs beside the other jobs and holds none of them up. One architecture (amd64): the arm64 build is the same
+  # Dockerfile under an emulator, which costs minutes and finds nothing the release does not. The layers of the
+  # packages are cached between runs (keyed by the Dockerfile), so only the binary layer is built on a rerun.
+  space-image:
+    name: Space images (full, slim)
+    needs: changes
+    if: needs.changes.outputs.space-image == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache bun
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('cli/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install CLI dependencies without running their scripts
+        working-directory: cli
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      # The binary that goes into the image, as the release builds it for the images.
+      - name: Build the binary for the images
+        working-directory: cli
+        run: |
+          set -euo pipefail
+          bun run build --no-bundle --target linux-x64
+          mkdir image-bin
+          mv dist/prime-linux-x64 image-bin/prime-linux-x64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # The builder image, by digest (the same as the release's).
+          driver-opts: image=moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+
+      - name: Cache the image layers
+        id: layers
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /tmp/space-image-cache
+          key: space-image-${{ hashFiles('cli/spaces/Dockerfile') }}
+          restore-keys: space-image-
+
+      - name: Build, load and check both images
+        working-directory: cli
+        env:
+          LAYERS_HIT: ${{ steps.layers.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          VERSION="$(jq -r .version package.json)"
+          for target in full slim; do
+            args=(--platform linux/amd64 --target "$target" --build-arg BIN=prime-linux-x64 --build-arg "VERSION=$VERSION"
+                  -f spaces/Dockerfile --cache-from type=local,src=/tmp/space-image-cache)
+            # The packages of the slim image are layers of the full one: one export holds both.
+            if [ "$target" = full ] && [ "${LAYERS_HIT:-}" != true ]; then
+              args+=(--cache-to type=local,dest=/tmp/space-image-cache-new,mode=max)
+            fi
+            docker buildx build "${args[@]}" --load -t "space-image-test:$target" image-bin
+            sh spaces/smoke.sh "$target" "space-image-test:$target"
+          done
+          # Swap in the new cache only when there is one: an exact hit is not written again.
+          if [ -d /tmp/space-image-cache-new ]; then rm -rf /tmp/space-image-cache && mv /tmp/space-image-cache-new /tmp/space-image-cache; fi
+
+      # What a pull downloads: the compressed layers, from an export of the images just built (all cached).
+      - name: Report the compressed sizes
+        working-directory: cli
+        run: |
+          set -euo pipefail
+          VERSION="$(jq -r .version package.json)"
+          {
+            echo "### Space images (linux/amd64, not pushed)"
+            echo
+            echo "| image | platform | variant | version | compressed | bytes | layers |"
+            echo "| --- | --- | --- | --- | --- | --- | --- |"
+            for target in full slim; do
+              docker buildx build --platform linux/amd64 --target "$target" --build-arg BIN=prime-linux-x64 --build-arg "VERSION=$VERSION" \
+                -f spaces/Dockerfile --cache-from type=local,src=/tmp/space-image-cache --output "type=oci,dest=$RUNNER_TEMP/$target.tar" image-bin
+              mkdir "$RUNNER_TEMP/$target"
+              tar -xf "$RUNNER_TEMP/$target.tar" -C "$RUNNER_TEMP/$target"
+              sh spaces/image-report.sh "$target" oci "$RUNNER_TEMP/$target"
+            done
+            echo
+            # On disk once unpacked (KiB, what the runtime stores), not what a pull downloads.
+            for target in full slim; do
+              echo "- unpacked $target: $(docker run --rm --entrypoint /bin/sh "space-image-test:$target" -c 'du -xsk / | cut -f1') KiB"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
   # One required check for the whole workflow: the shard matrix has many job
   # names, and a skipped job (nothing relevant changed) must not read as red.
   ci-result:
     name: CI result
-    needs: [changes, test, browser, cli-unit, cli-checks, cli-service, device-server]
+    needs: [changes, test, browser, cli-unit, cli-checks, cli-service, device-server, space-image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
