@@ -198,7 +198,7 @@ function world(opts: { spaces?: Record<string, Partial<SpaceEntry>>; inspect?: o
       entrypoint: 6,
       ...partial,
     } as SpaceEntry;
-    mkdirSync(spaces[name]!.secret_dir!, { recursive: true });
+    if (spaces[name]!.secret_dir) mkdirSync(spaces[name]!.secret_dir!, { recursive: true });
   }
   const config: Config = { defaults: {}, devices: {}, spaces, codeMcp: {} };
   saveConfig(configPath, config);
@@ -694,7 +694,7 @@ describe.skipIf(process.platform === "win32")("the second storage of a user", ()
       }
     });
 
-    test("doctor prints the repair for it (and only for it); a start that fails with the error names it too", async () => {
+    test("doctor prints the repair for it; a start that fails with the error names it too", async () => {
       const w = world({ spaces: { dev: {} } });
       await w.capture(() => spacesDoctor(w.ctx(["spaces", "doctor", "--json"]), { storage: () => snap([]) }));
       const hints: string[] = w.json().hints;
@@ -727,6 +727,33 @@ describe.skipIf(process.platform === "win32")("the second storage of a user", ()
     expect(hints[last]!.indexOf("loses /root/work")).toBeLessThan(hints[last]!.indexOf("copy out"));
     expect(hints[last]).toContain("and start them again");
     expect(hints.slice(0, repair).join(" ")).not.toContain("stop every space");
+  });
+
+  test("the repair that stops nothing is printed for the namespace and the aardvark-dns, not for another graph or run root", async () => {
+    const w = world();
+    const run = async (processes: StorageProcess[]) => {
+      await w.capture(() => spacesDoctor(w.ctx(["spaces", "doctor", "--json"]), { storage: () => ({ ...own, runtimeDir: "/run/user/1000", processes }) }));
+      return w.json().hints.join("\n") as string;
+    };
+    const roots = await run([aardvark(10, own.runRoot), conmon(11, graph), conmon(12, "/tmp/scratch/containers/storage", "/tmp/scratch/run")]);
+    expect(roots).toContain("looks wrong");
+    expect(roots).not.toContain("Repair without stopping");
+    expect(roots).toContain("Last resort");
+    const dns = await run([aardvark(10, own.runRoot), aardvark(20, own.runRoot)]);
+    expect(dns).toContain("Repair without stopping");
+  });
+
+  test("the other hints of doctor are kept, one per condition, after the storage hints", async () => {
+    const w = world({ spaces: { off: { cgroup_mode: "disabled" }, old: { cgroup_mode: undefined }, legacy: { secret_dir: undefined } } });
+    await w.capture(() => spacesDoctor(w.ctx(["spaces", "doctor", "--json"]), { storage: () => ({ ...own, runtimeDir: "/run/user/1000", processes: [aardvark(10, own.runRoot), aardvark(20, own.runRoot)] }) }));
+    const hints: string[] = w.json().hints;
+    const at = (text: string) => hints.findIndex((h) => h.startsWith(text));
+    expect(hints[at("Some spaces were created with cgroups disabled")]).toBe("Some spaces were created with cgroups disabled; cpu/memory limits are not enforced for them. Delete and recreate after fixing systemd, or start them with --allow-no-limits.");
+    expect(hints[at("Some spaces predate limit tracking")]).toBe("Some spaces predate limit tracking; recreate them to record and enforce limits.");
+    expect(hints[at("Some spaces keep their token")]).toBe("Some spaces keep their token in the container config (legacy); recreate them to mount it as a read-only file instead.");
+    expect(at("Last resort")).toBeGreaterThan(-1);
+    expect(at("Some spaces were created")).toBeGreaterThan(at("Last resort"));
+    expect(at("Some spaces keep")).toBeGreaterThan(at("Some spaces predate"));
   });
 
   test("doctor on a healthy podman 4 prints no storage warning at all", async () => {
@@ -968,8 +995,8 @@ describe.skipIf(process.platform === "win32")("the edges of the cache, of prune 
     w.serveSpaces();
     await w.capture(() => spacesCreate(w.ctx(["spaces", "create", "--runtime", "podman", "--name", "pub", "--expose", "--gateway", w.gateway]), VERSION));
     const note = plain(w.notes);
-    expect(note).toContain("prime spaces show pub");
     expect(note).toContain("prime spaces logs pub");
+    expect(note).not.toContain("prime spaces show");
     const s = world({ spaces: { dev: { expose: true } }, gateway: { onlineAfterMs: 0 } });
     Object.assign(s.config.spaces.dev!, { gateway: s.gateway, gateway_device: "anon-acme", remote_token: "rt-acme" });
     writeFileSync(join(s.fake, "containers", "prime-space-dev"), "exited\n");

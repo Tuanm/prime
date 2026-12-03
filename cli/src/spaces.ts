@@ -1592,7 +1592,7 @@ export async function spacesCreate(ctx: Ctx, version: string): Promise<void> {
     exposedOnline = await waitGatewayOnline(gateway!, exposed.deviceId, exposed.token, gatewayToken, bool(ctx.parsed, "wait-online") ? 8_000 : 0);
   }
   if (expose && exposed && !exposedOnline) {
-    ctx.note(dim("  the tunnel is not online yet: 'prime spaces show " + name + "' and 'prime spaces logs " + name + "' say more; --wait-online waits for it"));
+    ctx.note(dim("  the tunnel is not online yet: 'prime spaces logs " + name + "' says more; --wait-online waits for it"));
   }
   registerDevice(ctx.config, name, space, url);
   ctx.config.spaces[name] = space;
@@ -2524,8 +2524,18 @@ export async function spacesDoctor(ctx: Ctx, deps: DoctorDeps = {}): Promise<voi
     const advice = storageAdvice();
     hints.push("The container storage of this user looks wrong: " + storageFindings.map((f) => f.detail).join("; ") + ". " + advice.why);
     // The repair that stops nothing comes first; stopping the spaces is the last resort, and it loses an ephemeral space's work.
-    hints.push(netnsRepair(snapshot?.runtimeDir));
+    // only for what it repairs: the namespace and its DNS helper (a second graph or run root is not helped by it)
+    if (storageFindings.some((f) => f.kind === "rootless-netns-incomplete" || f.kind === "aardvark-outside-netns" || f.kind === "aardvark-count")) hints.push(netnsRepair(snapshot?.runtimeDir));
     hints.push(advice.lastResort);
+  }
+  if (spaces.some((space) => space.limits_enforced === false)) {
+    hints.push("Some spaces were created with cgroups disabled; cpu/memory limits are not enforced for them. Delete and recreate after fixing systemd, or start them with --allow-no-limits.");
+  }
+  if (spaces.some((space) => space.limits_enforced === null)) {
+    hints.push("Some spaces predate limit tracking; recreate them to record and enforce limits.");
+  }
+  if (spaces.some((space) => !space.token_in_file)) {
+    hints.push("Some spaces keep their token in the container config (legacy); recreate them to mount it as a read-only file instead.");
   }
   if (ctx.json) {
     printJson({
