@@ -119,7 +119,9 @@ ${bold("connect")}
   Stores <device-id> (and any credentials given) in the config file, then probes
   the device. Unspecified fields fall back to environment variables, the device's
   existing entry, then the defaults section - so after one full connect, later
-  devices need only 'prime devices connect <device-id>'.
+  devices need only 'prime devices connect <device-id>'. When the probe is refused
+  (unauthorized) and no device token is stored, it exits with the authentication
+  failure's code (the entry is still saved); an offline device is not a failure.
 
   Options:
     --token <token>          Device token (sent as X-Device-Token)

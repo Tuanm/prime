@@ -12,7 +12,7 @@ import { DeviceReplyError, GatewayClient, RateLimitedError, parseRateLimit } fro
 import { makeCtx } from "../src/context.ts";
 import { checkDeviceKey, expectDeviceKey, expectedDeviceKey, forgetDeviceKey, pinnedDeviceKey, PinsFileError } from "../src/device-pins.ts";
 import { devicesConnect } from "../src/devices.ts";
-import { CliError, UsageError } from "../src/errors.ts";
+import { AuthError, CliError, UsageError } from "../src/errors.ts";
 import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
@@ -321,5 +321,73 @@ describe("a 429 the caller asked to be told of", () => {
     expect(parseRateLimit(null, "slow down")).toEqual({ retryAfterMs: 60_000 });
     expect(parseRateLimit("99999", "")).toEqual({ retryAfterMs: 15 * 60_000 });
     expect(parseRateLimit("soon", "")).toEqual({ retryAfterMs: 60_000 });
+  });
+});
+
+describe("prime devices connect: a token that is not stored", () => {
+  function ctxOf(flags: Record<string, FlagValue>) {
+    const parsed = parseArgs([], []);
+    parsed.positionals = ["devices", "connect", "anon-1"];
+    for (const [k, v] of Object.entries({ config: join(scratch(), "config.yaml"), gateway: GW, ...flags })) parsed.flags.set(k, v);
+    const out: string[] = [];
+    const ctx = makeCtx(parsed);
+    ctx.out = (t) => out.push(t);
+    ctx.note = () => undefined;
+    return { ctx, out };
+  }
+  const gatewayAnswers = (status: number): void => {
+    globalThis.fetch = (async () => new Response(JSON.stringify({ error: status === 401 ? "unauthorized" : "device offline" }), { status })) as unknown as typeof fetch;
+  };
+  const savedEnv = process.env.PRIME_DEVICE_TOKEN;
+  beforeEach(() => {
+    delete process.env.PRIME_DEVICE_TOKEN;
+  });
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env.PRIME_DEVICE_TOKEN;
+    else process.env.PRIME_DEVICE_TOKEN = savedEnv;
+    process.exitCode = 0;
+  });
+
+  test("no token and the gateway says unauthorized: connect fails with what to do (the entry is still saved)", async () => {
+    gatewayAnswers(401);
+    const { ctx, out } = ctxOf({});
+    const err = await devicesConnect(ctx).then(() => undefined, (e: unknown) => e as AuthError);
+    expect(err).toBeInstanceOf(AuthError);
+    expect(err!.exitCode).not.toBe(0);
+    expect(err!.message).toContain("no device token is stored for anon-1");
+    expect(err!.hint).toContain("prime devices connect anon-1 --token <code>");
+    expect(out.join("\n")).toContain("not set");
+    expect(JSON.stringify(readFileSync(ctx.configPath, "utf8"))).toContain("anon-1");
+  });
+
+  test("an empty --token is no token", async () => {
+    gatewayAnswers(401);
+    const { ctx } = ctxOf({ token: "" });
+    await expect(devicesConnect(ctx)).rejects.toBeInstanceOf(AuthError);
+  });
+
+  test("--json: the exit code is the failure's, and the output says the token is missing", async () => {
+    gatewayAnswers(401);
+    const { ctx } = ctxOf({});
+    ctx.json = true;
+    const lines: string[] = [];
+    const write = process.stdout.write;
+    process.stdout.write = ((chunk: string | Uint8Array) => (lines.push(String(chunk)), true)) as typeof process.stdout.write;
+    try {
+      await devicesConnect(ctx);
+    } finally {
+      process.stdout.write = write;
+    }
+    expect(process.exitCode).not.toBe(0);
+    expect(lines.join("\n")).toContain('"token_missing": true');
+  });
+
+  test("a stored token that the gateway refuses, a device that is offline, and --no-verify are as they were: exit 0", async () => {
+    gatewayAnswers(401);
+    await devicesConnect(ctxOf({ token: "wrong" }).ctx);
+    gatewayAnswers(503);
+    await devicesConnect(ctxOf({}).ctx);
+    gatewayAnswers(401);
+    await devicesConnect(ctxOf({ "no-verify": true }).ctx);
   });
 });

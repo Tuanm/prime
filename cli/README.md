@@ -85,7 +85,7 @@ prime devices status my-laptop                  # one ping, with a round trip
 prime devices disconnect my-laptop              # forget it here, not on the machine
 ```
 
-Anything you leave out falls back to the environment, then the buddy's entry, then the defaults, so a full connect once makes every later one a single line. Running connect again merges: a token already stored is kept, not cleared.
+Anything you leave out falls back to the environment, then the buddy's entry, then the defaults, so a full connect once makes every later one a single line. Running connect again merges: a token already stored is kept, not cleared. When the gateway refuses the check and no token is stored, `devices connect` saves the entry but exits with an authentication error; an offline device is saved and exits 0.
 
 To keep a buddy at login:
 

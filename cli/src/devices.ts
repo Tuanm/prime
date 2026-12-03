@@ -15,7 +15,7 @@ import {
 import { GatewayClient } from "./client.ts";
 import { type Ctx, overridesFrom, targetFor } from "./context.ts";
 import { saveConfig, updateConfig } from "./config.ts";
-import { CliError, UsageError, exitCodeOf } from "./errors.ts";
+import { AuthError, CliError, UsageError, exitCodeOf } from "./errors.ts";
 import { bold, dim, green, printJson, red, table, yellow } from "./output.ts";
 import { RotateRefusedError, formatDuration, newDeviceCode, rotateAnonymousCode, type RotatedCode } from "./connect.ts";
 import { DEFAULT_GATEWAY, ENV, assertDeviceId, entryFromOverrides, normalizeGateway, resolveGateway } from "./target.ts";
@@ -38,7 +38,7 @@ async function probe(
   ctx: Ctx,
   deviceId: string,
   timeoutMs?: number,
-): Promise<{ online: boolean; latencyMs: number; error?: string }> {
+): Promise<{ online: boolean; latencyMs: number; error?: string; unauthorized?: boolean }> {
   const overrides = overridesFrom(ctx.parsed);
   if (timeoutMs !== undefined) overrides.timeoutMs = timeoutMs;
   const target = targetFor(ctx, deviceId, overrides);
@@ -49,7 +49,7 @@ async function probe(
   } catch (err) {
     const latencyMs = Math.round(performance.now() - started);
     if (isDeviceAnswer(err)) return { online: true, latencyMs };
-    return { online: false, latencyMs, error: err instanceof Error ? err.message : String(err) };
+    return { online: false, latencyMs, error: err instanceof Error ? err.message : String(err), ...(err instanceof AuthError ? { unauthorized: true } : {}) };
   }
 }
 
@@ -102,6 +102,15 @@ export async function devicesConnect(ctx: Ctx): Promise<void> {
   const gateway = stored.gateway ?? ctx.config.defaults.gateway;
   const token = stored.token ?? ctx.config.defaults.token;
   const result = verify ? await probe(ctx, deviceId) : undefined;
+  // The gateway refused the probe and no device token is stored (or in the environment): the connect did not do what it was asked, so it fails
+  // (the entry is saved all the same, as for an offline device), whatever the reason the token is missing (an empty value, a file not there yet).
+  const tokenMissing = result?.unauthorized === true && !token && !process.env[ENV.deviceToken];
+  const missingToken = tokenMissing
+    ? new AuthError(
+        `no device token is stored for ${deviceId}, and the gateway refused the request (${result?.error ?? "unauthorized"})`,
+        `Connect again with the device's code: prime devices connect ${deviceId} --token <code>. The entry was saved without it.`,
+      )
+    : undefined;
 
   if (ctx.json) {
     printJson({
@@ -113,7 +122,9 @@ export async function devicesConnect(ctx: Ctx): Promise<void> {
       set_default: setDefault,
       ...(expected ? { expect_key: expected.status } : {}),
       ...(result ? { online: result.online, latency_ms: result.latencyMs, ...(result.error ? { error: result.error } : {}) } : {}),
+      ...(missingToken ? { token_missing: true } : {}),
     });
+    if (missingToken) process.exitCode = exitCodeOf(missingToken);
     return;
   }
 
@@ -129,6 +140,7 @@ export async function devicesConnect(ctx: Ctx): Promise<void> {
   }
   ctx.out(`  status    ${red("offline")}`);
   if (result.error) ctx.note(dim(`  ${result.error}`));
+  if (missingToken) throw missingToken;
   ctx.note(dim(`  Saved anyway - start the device, then: prime devices status ${deviceId}`));
 }
 
