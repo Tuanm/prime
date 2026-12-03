@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { SpaceEntry } from "../src/config.ts";
-import { ENTRYPOINT_VERSION, SPACE_DROPPED_CAPS, appleCapDrop, appleTakesCapDrop, containerArgs, entrypointScript, spaceNeedsRefresh } from "../src/spaces.ts";
+import { ENTRYPOINT_VERSION, SPACE_DROPPED_CAPS, appleCapDrop, appleTakesCapDrop, appleVersionOf, containerArgs, entrypointScript, spaceNeedsRefresh } from "../src/spaces.ts";
 import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
@@ -184,6 +184,17 @@ describe("what a space's container is made with", () => {
     expect(appleTakesCapDrop("version 12")).toBe(false);
   });
 
+  test("the number after the word \"version\" is the one read; the first x.y.z is only for a text that has no such word", () => {
+    // a build or commit id that looks like a version comes first: reading the first x.y.z would say 0.1.0 (no)
+    expect(appleTakesCapDrop("container 0.1.0-abc build; CLI version 1.0.0")).toBe(true);
+    expect(appleTakesCapDrop("container 9.9.9 build; CLI version 0.11.0")).toBe(false);
+    expect(appleVersionOf("container 0.1.0 build; CLI version v1.2.3")).toEqual([1, 2, 3]);
+    // no word "version": the first one
+    expect(appleVersionOf("container 0.12.1 (build 3.4.5)")).toEqual([0, 12, 1]);
+    expect(appleTakesCapDrop("container 0.12.1")).toBe(true);
+    expect(appleTakesCapDrop("container 0.11.1")).toBe(false);
+  });
+
   test.skipIf(process.platform === "win32")("the runtime is asked once per binary, and what it says is the answer; one that cannot answer is no", () => {
     const fake = (name: string, body: string): string => {
       const path = join(dir, name);
@@ -196,6 +207,8 @@ describe("what a space's container is made with", () => {
     const fresh = fake("container-new", `echo x >> '${counter}'; echo "container CLI version 1.0.0"`);
     const broken = fake("container-broken", "exit 3");
     const garbled = fake("container-garbled", 'echo "something else"');
+    // a failing `--version` that still printed a release is not an answer: no drops
+    const failing = fake("container-failing", 'echo "container CLI version 1.0.0"; exit 2');
     expect(appleCapDrop(old)).toBe(false);
     expect(appleCapDrop(fresh)).toBe(true);
     expect(appleCapDrop(fresh)).toBe(true);
@@ -203,6 +216,7 @@ describe("what a space's container is made with", () => {
     expect(readFileSync(counter, "utf8").trim().split("\n").length).toBe(2);
     expect(appleCapDrop(broken)).toBe(false);
     expect(appleCapDrop(garbled)).toBe(false);
+    expect(appleCapDrop(failing)).toBe(false);
   });
 
   test("both ways of finding the Apple runtime go through the one that asks", () => {
