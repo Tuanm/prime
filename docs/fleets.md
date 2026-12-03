@@ -474,10 +474,10 @@ What the gateway can still do, whatever a member checks:
   and a device that has a key in its callers file refuses a call that none of them signed, a replay of a
   signed call, a signed call that was meant for another device, and a call whose body the gateway changed
   (error -32001). A space made with `prime spaces create` starts with the creating machine's key allowed. What
-  stays open: a device with no key in its callers file runs every call (and logs the unsigned ones), as does
-  one started with `--caller-auth warn` or `off` (a host device started with `--push-root` is the exception: it
-  enforces from the start, see [devices-push.md](devices-push.md#who-may-call-a-device-that-has-a-push-root));
-  a client that cannot sign (a raw gateway URL as its MCP
+  stays open: a device with no key in its callers file runs every call (and logs the unsigned ones; a host
+  device started with `--push-root` is the exception, it enforces from the start: see
+  [devices-push.md](devices-push.md#who-may-call-a-device-that-has-a-push-root)), as does one started with
+  `--caller-auth warn` or `off`; a client that cannot sign (a raw gateway URL as its MCP
   address) is refused by a device that checks; an older prime on the device does not check; and what a
   call asks and what it returns still pass through the gateway in the clear, so what a space is asked to read
   or run is visible to it. A gateway you do not trust with the machines on it is a gateway those machines
@@ -739,8 +739,9 @@ checked by the space that runs it against what the signed roster says, not again
    (or the other way round) reads it as unreadable, and refuses every call until both are the same build: update every member.
 
 A space that is not in a fleet gets this machine's key when it is made (`prime spaces create`) and enforces from the start; another machine is let in with `prime devices allow-caller <key> --space <name>`.
-A space outside a fleet is started with `--push-root /root/work` but is marked as a space (`PRIME_SPACE=1`), so the rule that makes a host device with `--push-root` enforce
-from the start does not apply to it: it keeps the rules above, and falls back to warning if its last key is revoked.
+A space outside a fleet is started with `--push-root /root/work` but is marked as a space (`PRIME_SPACE=1`,
+set by its image and its entrypoint). So the rule that makes a host device with `--push-root` enforce from
+the start does not apply to it: it keeps the rules above, and falls back to warning if its last key is revoked.
 
 ### Migrating an existing fleet: `prime fleets secure`
 

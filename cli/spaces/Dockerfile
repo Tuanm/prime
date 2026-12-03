@@ -21,6 +21,8 @@ RUN chmod 0755 /usr/local/bin/prime && mkdir -p /root/work
 
 WORKDIR /root/work
 ENV HOME=/root
+# Marks the tool server as a space's: --push-root /root/work does not make it enforce caller-auth from the start (as a host device's does).
+ENV PRIME_SPACE=1
 
 # tini is PID 1: the tools of a space leave orphans (a browser, a build service, background jobs), and the tool
 # server does not reap them, so without an init they pile up as zombies until the process limit stops every tool.

@@ -153,6 +153,8 @@ export interface CallerAuthOptions {
    * fall back to warn when the last key is revoked, and an explicit `mode` overrides it.
    */
   enforceFromStart?: boolean;
+  /** The device is a space's tool server that was given `--push-root` (see `enforcesFromStart`): it keeps the default rules, and says so in `describeMode`. */
+  spaceWithPushRoot?: boolean;
   /** The id the device is registered as: the target a signature must name. */
   deviceId: string;
   callersFile: string;
@@ -296,6 +298,9 @@ export class CallerAuth {
   describeMode(): string {
     const mode = this.mode;
     if (this.opts.mode) return `caller-auth: ${mode} (--caller-auth)`;
+    if (this.opts.spaceWithPushRoot) {
+      return `${this.describeDefault(mode)}; this is a space (${SPACE_ENV}=1), so --push-root does not make it enforce from the start`;
+    }
     if (this.opts.enforceFromStart && !this.hasCallers()) {
       return "caller-auth: enforce (--push-root is given, so this device enforces even though no caller is allowed yet: every call that is not signed by an allowed key is refused). "
         + "To allow a caller, run 'prime devices callers' on the caller's machine for its public key, then 'prime devices allow-caller <public-key>' here (--callers <file> if this device reads another callers file; "
@@ -304,6 +309,10 @@ export class CallerAuth {
     if (this.opts.enforceFromStart) {
       return "caller-auth: enforce (--push-root is given: a call that is not signed by an allowed key is refused, and this stays so if the last key is revoked; --caller-auth warn runs such calls and logs them)";
     }
+    return this.describeDefault(mode);
+  }
+
+  private describeDefault(mode: CallerAuthMode): string {
     return mode === "enforce"
       ? "caller-auth: enforce (the callers file, or the fleet's signed roster, lists keys: a call that none of them signed is refused; --caller-auth warn runs such calls and logs them)"
       : "caller-auth: warn (no key is allowed yet, so every call runs and the unsigned ones are logged; once 'prime devices allow-caller' has allowed a key, unsigned calls are refused)";

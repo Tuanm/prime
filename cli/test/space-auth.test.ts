@@ -83,6 +83,10 @@ describe("the tool server of a space", () => {
     }
   });
 
+  test("the space image carries the marker too", () => {
+    expect(readFileSync(join(import.meta.dir, "..", "spaces", "Dockerfile"), "utf8")).toMatch(/^ENV PRIME_SPACE=1$/m);
+  });
+
   test.skipIf(process.platform === "win32")("an image whose prime does not know an option is not given it: a space on an old image starts as it did", () => {
     const script = entrypointScript(space());
     // before signed calls

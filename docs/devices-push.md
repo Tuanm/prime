@@ -346,17 +346,17 @@ prime devices allow-caller --self     # on the device's machine, for that machin
 - Only a host device does this. A space outside a fleet is started with `--push-root /root/work` too, but it is marked as a space (`PRIME_SPACE=1`) and keeps the default rules: it starts with the creating machine's key allowed, and warns if the last key is revoked.
 - `--push-root` here is code-mcp's (`prime connect -- --push-root <dir>`), not `prime serve --push-root`, which only limits what is read.
 
-### Upgrading
-
-A host device that already runs with `--push-root` and has no caller allowed refuses every call that is not signed after the update: the machine's own `prime serve`, clients that use the raw gateway URL as their MCP address (they cannot sign), and every other machine. Before you restart the device on the new build, allow the keys that call it: `prime devices allow-caller --self` on the device's machine, and `prime devices allow-caller <public-key>` for each other machine (its key is printed by `prime devices callers` there). Or start the device with `--caller-auth warn` to keep the old behaviour.
-
 At start the device logs one line. With no key allowed it is:
 
 ```text
 caller-auth: enforce (--push-root is given, so this device enforces even though no caller is allowed yet: every call that is not signed by an allowed key is refused). To allow a caller, run 'prime devices callers' on the caller's machine for its public key, then 'prime devices allow-caller <public-key>' here (...)
 ```
 
-With a key already allowed it is `caller-auth: enforce (--push-root is given: a call that is not signed by an allowed key is refused, and this stays so if the last key is revoked; ...)`. With `--caller-auth` it is `caller-auth: <mode> (--caller-auth)`.
+With a key already allowed it is `caller-auth: enforce (--push-root is given: a call that is not signed by an allowed key is refused, and this stays so if the last key is revoked; ...)`. With `--caller-auth` it is `caller-auth: <mode> (--caller-auth)`. A space (`PRIME_SPACE=1`) says so: the usual line, then `; this is a space (PRIME_SPACE=1), so --push-root does not make it enforce from the start`.
+
+### Upgrading
+
+A host device that already runs with `--push-root` and has no caller allowed refuses every call that is not signed after the update: the machine's own `prime serve`, clients that use the raw gateway URL as their MCP address (they cannot sign), and every other machine. Before you restart the device on the new build, allow the keys that call it: `prime devices allow-caller --self` on the device's machine, and `prime devices allow-caller <public-key>` for each other machine (its key is printed by `prime devices callers` there). Or start the device with `--caller-auth warn` to keep the old behaviour.
 
 ### Roots that are refused
 

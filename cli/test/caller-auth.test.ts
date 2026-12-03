@@ -29,7 +29,7 @@ const NONCE = "bm9uY2Vub25jZW5vbmNlMQ"; // 22 characters, as a real one is
 const BASH = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bash", arguments: { command: "id" } } });
 const LIST = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" });
 
-function setup(mode: CallerAuthMode | undefined, options: { now?: () => number; enforceFromStart?: boolean } = {}) {
+function setup(mode: CallerAuthMode | undefined, options: { now?: () => number; enforceFromStart?: boolean; spaceWithPushRoot?: boolean } = {}) {
   const dir = scratch();
   const callers = join(dir, "callers.json");
   const key = loadOrCreateCallerKey(join(dir, "me.pem"));
@@ -151,6 +151,15 @@ describe("CallerAuth: the policy", () => {
     expect(enforcesFromStart("/root/work", { PRIME_SPACE: "1" })).toBe(false);
     expect(enforcesFromStart("/srv/acme", { PRIME_SPACE: "0" })).toBe(true);
     expect(enforcesFromStart(undefined, { PRIME_SPACE: "1" })).toBe(false);
+    // the start-up line says that a space does not enforce from the start, and why
+    const said = setup(undefined, { enforceFromStart: false, spaceWithPushRoot: true });
+    expect(said.auth.describeMode()).toContain("caller-auth: warn (no key is allowed yet");
+    expect(said.auth.describeMode()).toContain("this is a space (PRIME_SPACE=1), so --push-root does not make it enforce from the start");
+    addCaller(said.callers, { pub: said.key.publicKey });
+    expect(said.auth.describeMode()).toContain("caller-auth: enforce (the callers file");
+    expect(said.auth.describeMode()).toContain("this is a space (PRIME_SPACE=1)");
+    // an explicit mode is described as such, with no word about it
+    expect(setup("warn", { spaceWithPushRoot: true }).auth.describeMode()).toBe("caller-auth: warn (--caller-auth)");
     // and then the policy of a space with no key allowed is B5's: warn, and enforce once a key is allowed
     const t = setup(undefined, { enforceFromStart: enforcesFromStart("/root/work", { PRIME_SPACE: "1" }) });
     expect(t.auth.mode).toBe("warn");
@@ -955,6 +964,8 @@ describe("code-mcp behind a gateway that sends frames", () => {
     registered?: Record<string, any>;
     /** The gateway's address: a POST to it is turned into a frame the way the gateway does it (raw body, the signature header). */
     url: string;
+    /** What the device has written to its log (stderr) so far. */
+    log(): string;
     stop(): void;
   }
 
@@ -1001,11 +1012,22 @@ describe("code-mcp behind a gateway that sends frames", () => {
       { cwd: scratch(), env: { ...process.env, HOME: scratch(), ...env }, stdout: "ignore", stderr: "pipe" },
     );
     procs.push(proc);
+    let logText = "";
+    void (async () => {
+      const reader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
+      const decoder = new TextDecoder();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        logText += decoder.decode(value, { stream: true });
+      }
+    })().catch(() => undefined);
     // A code-mcp that cannot start says why, instead of leaving the test waiting for a connection.
     await Promise.race([
       connected,
       proc.exited.then(async (code) => {
-        throw new Error(`code-mcp exited ${code}: ${await new Response(proc.stderr as ReadableStream).text()}`);
+        await new Promise((r) => setTimeout(r, 100));
+        throw new Error(`code-mcp exited ${code}: ${logText}`);
       }),
     ]);
     let n = 0;
@@ -1025,6 +1047,7 @@ describe("code-mcp behind a gateway that sends frames", () => {
         return registeredFrame;
       },
       url: `http://127.0.0.1:${gw.port}`,
+      log: () => logText,
       send: sendFrame,
       stop() {
         proc.kill();
@@ -1276,6 +1299,8 @@ describe("code-mcp behind a gateway that sends frames", () => {
     const call = (n: number) => ({ jsonrpc: "2.0", id: n, method: "tools/call", params: { name: "write", arguments: { cwd: dir, path: join(dir, `p${n}.txt`), content: "x" } } });
     const r = await run("default", callers, ["--push-root", scratch()]);
     try {
+      expect(r.log()).toContain("--push-root is given, so this device enforces even though no caller is allowed yet");
+      expect(r.log()).not.toContain("PRIME_SPACE");
       const first = await r.send({ request: call(1) });
       expect(first.response.error.code).toBe(-32001);
       expect(existsSync(join(dir, "p1.txt"))).toBe(false);
@@ -1302,6 +1327,8 @@ describe("code-mcp behind a gateway that sends frames", () => {
       const out = await r.send({ request: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "write", arguments: { cwd: dir, path: join(dir, "s1.txt"), content: "x" } } } });
       expect(out.response.error).toBeUndefined();
       expect(existsSync(join(dir, "s1.txt"))).toBe(true);
+      // the start-up line says why this device does not enforce from the start
+      expect(r.log()).toContain("this is a space (PRIME_SPACE=1), so --push-root does not make it enforce from the start");
     } finally {
       r.stop();
     }
