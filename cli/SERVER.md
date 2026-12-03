@@ -95,6 +95,16 @@ the vault file); any other variable the buddy was started with, such as
 same user (or root) can still read the memory of the buddy; this keeps the
 credential off the places that need no privilege to look at.
 
+A token and its file form are one setting, and the order of the layers does not
+change: the config's `code-mcp:` section, then the service's saved options, then
+the command line, the later one winning. A layer that sets either `token` or
+`token-file` replaces both of any earlier layer, so a config `token:` and a
+`--token-file` on the command line start with the file, and a config `token-file:`
+and a `--token` start with the value. Given both in the same layer, the file is
+used. `gateway-token` and `gateway-token-file` work the same way. `prime connect`
+puts the device code on the standard input only when its own arguments give no
+`--gateway-token` or `--gateway-token-file`.
+
 ## When the network drops
 
 The buddy keeps the tunnel alive with its own small messages, not by

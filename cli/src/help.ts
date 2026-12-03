@@ -800,9 +800,13 @@ SECURITY
   DAC_OVERRIDE FOWNER FSETID KILL NET_BIND_SERVICE SETFCAP SETGID SETUID
   SYS_CHROOT (10). Apple's VM has no no-new-privileges; there prime drops SETPCAP,
   MKNOD and AUDIT_WRITE and keeps the same ten plus NET_RAW (11), which ping needs.
+  That needs Apple container 0.12.0 or newer: an older one refuses --cap-drop, so
+  prime starts the space without the drops (and says so once); update container.
   What that allows: dpkg/apt/chown/npm -g, su and useradd, ports below 1024,
   chroot, setcap and 'unshare -r' (nested podman, bubblewrap). What it does not:
-  changing the bounding set (capsh --drop) and, on Apple, mknod.
+  changing the bounding set (capsh --drop) and, on Apple, mknod. On podman, a
+  'ping' that relies on the file capability NET_RAW does not run (as before: the
+  space never had NET_RAW); use ping through ICMP sockets, or its setuid form.
   If the runtime cannot enforce cgroups (rootless podman without systemd, WSL2),
   create refuses unless --allow-no-limits is passed.
   The MCP server needs a random per-space token (and an exposed space the gateway

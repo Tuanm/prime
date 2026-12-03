@@ -2,12 +2,12 @@
 // the PATH of each token file (an image that reads them) and not the value; the container drops three capabilities; the version is 7.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { SpaceEntry } from "../src/config.ts";
-import { ENTRYPOINT_VERSION, SPACE_DROPPED_CAPS, containerArgs, entrypointScript, spaceNeedsRefresh } from "../src/spaces.ts";
+import { ENTRYPOINT_VERSION, SPACE_DROPPED_CAPS, appleCapDrop, appleTakesCapDrop, containerArgs, entrypointScript, spaceNeedsRefresh } from "../src/spaces.ts";
 import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
@@ -151,13 +151,65 @@ describe("what a space's container is made with", () => {
   });
 
   test("Apple's runtime drops SETPCAP, MKNOD and AUDIT_WRITE, by bare upper-case names, and keeps NET_RAW for ping", () => {
-    const args = containerArgs(apple, exposed, "img", secret, true, "acme");
+    const args = containerArgs({ ...apple, capDrop: true }, exposed, "img", secret, true, "acme");
     expect(pairs(args, "--cap-drop")).toEqual(["SETPCAP", "MKNOD", "AUDIT_WRITE"]);
     expect(args).not.toContain("--cap-add");
     expect(args).not.toContain("--security-opt");
     expect(pairs(args, "--cap-drop")).not.toContain("NET_RAW");
     // before the image: after it they would be arguments of the container's command
     expect(args.lastIndexOf("--cap-drop")).toBeLessThan(args.indexOf("img"));
+  });
+
+  test("an Apple runtime that is not known to take --cap-drop (unset, or older than 0.12.0) is started without any drop", () => {
+    for (const runtime of [apple, { ...apple, capDrop: false }]) {
+      const args = containerArgs(runtime, exposed, "img", secret, true, "acme");
+      expect(args).not.toContain("--cap-drop");
+      expect(args).toContain("prime.entrypoint=7");
+    }
+    // the drops of podman do not depend on it
+    expect(pairs(containerArgs({ ...podman, capDrop: false }, exposed, "img", secret, true, "acme"), "--cap-drop")).toEqual(["SETPCAP"]);
+  });
+
+  test("--cap-drop is taken from container 0.12.0: 0.11 no, 0.12 yes, 1.0.0 yes, a version that cannot be read no", () => {
+    expect(appleTakesCapDrop("container CLI version 0.11.0 (build: release, commit: 1a2b3c4)")).toBe(false);
+    expect(appleTakesCapDrop("container CLI version 0.11.9")).toBe(false);
+    expect(appleTakesCapDrop("container CLI version 0.5.0")).toBe(false);
+    expect(appleTakesCapDrop("container CLI version 0.12.0 (build: release, commit: 0f9e8d7)")).toBe(true);
+    expect(appleTakesCapDrop("container CLI version 0.12.3")).toBe(true);
+    expect(appleTakesCapDrop("container CLI version 0.100.0")).toBe(true);
+    expect(appleTakesCapDrop("container CLI version 1.0.0 (build: release)")).toBe(true);
+    expect(appleTakesCapDrop("container CLI version 10.0.0")).toBe(true);
+    expect(appleTakesCapDrop("")).toBe(false);
+    expect(appleTakesCapDrop("container version unknown")).toBe(false);
+    expect(appleTakesCapDrop("version 12")).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32")("the runtime is asked once per binary, and what it says is the answer; one that cannot answer is no", () => {
+    const fake = (name: string, body: string): string => {
+      const path = join(dir, name);
+      writeFileSync(path, "#!/bin/sh\n" + body + "\n");
+      chmodSync(path, 0o755);
+      return path;
+    };
+    const counter = join(dir, "count");
+    const old = fake("container-old", `echo x >> '${counter}'; echo "container CLI version 0.11.0"`);
+    const fresh = fake("container-new", `echo x >> '${counter}'; echo "container CLI version 1.0.0"`);
+    const broken = fake("container-broken", "exit 3");
+    const garbled = fake("container-garbled", 'echo "something else"');
+    expect(appleCapDrop(old)).toBe(false);
+    expect(appleCapDrop(fresh)).toBe(true);
+    expect(appleCapDrop(fresh)).toBe(true);
+    expect(appleCapDrop(old)).toBe(false);
+    expect(readFileSync(counter, "utf8").trim().split("\n").length).toBe(2);
+    expect(appleCapDrop(broken)).toBe(false);
+    expect(appleCapDrop(garbled)).toBe(false);
+  });
+
+  test("both ways of finding the Apple runtime go through the one that asks", () => {
+    const text = readFileSync(join(import.meta.dir, "..", "src", "spaces.ts"), "utf8");
+    expect(text.match(/appleRuntime\(\)/g)?.length).toBeGreaterThanOrEqual(3);
+    expect(text).not.toMatch(/return \{ kind, bin: "container"/);
+    expect(text).toContain('capDrop: appleCapDrop("container")');
   });
 
   test("what is left of each runtime's default set is what apt, dpkg, chown, su and npm -g need", () => {

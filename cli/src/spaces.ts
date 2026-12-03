@@ -47,6 +47,8 @@ export type RuntimeKind = "apple" | "podman" | "docker";
 export interface RuntimeInfo {
   kind: RuntimeKind;
   bin: string;
+  /** Apple's `container` takes --cap-drop from this release (0.12.0); anything else (unset, an older or unreadable version) is started without the drops. */
+  capDrop?: boolean;
 }
 
 interface ContainerInfo {
@@ -235,6 +237,51 @@ async function appleEnsureService(where: string): Promise<void> {
   if (code !== 0 || !appleReady()) fail("cannot start the Apple container service", where);
 }
 
+/** The first release of Apple's `container` whose `run` takes --cap-drop (0.5 to 0.11 refuse it, and the container is not made). */
+export const APPLE_CAP_DROP_MIN = [0, 12, 0] as const;
+
+/** The version in the text of `container --version`: the one that follows the word "version", else the first x.y.z. */
+export function appleVersionOf(text: string): [number, number, number] | undefined {
+  const m = /version\s+v?(\d+)\.(\d+)\.(\d+)/i.exec(text) ?? /(\d+)\.(\d+)\.(\d+)/.exec(text);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;
+}
+
+/** Does that `container --version` text name a release that takes --cap-drop? An unreadable one does not: the space then starts as it did. */
+export function appleTakesCapDrop(versionText: string): boolean {
+  const v = appleVersionOf(versionText);
+  if (!v) return false;
+  for (let i = 0; i < 3; i++) {
+    if (v[i]! !== APPLE_CAP_DROP_MIN[i]!) return v[i]! > APPLE_CAP_DROP_MIN[i]!;
+  }
+  return true;
+}
+
+const appleCapDropCache = new Map<string, boolean>();
+let appleCapDropNoted = false;
+
+/**
+ * What Apple's `container` accepts, asked once per process (`container --version`, a few milliseconds) and kept with the runtime
+ * detection. A release that is known to be older says so once, and the space is started without the capability drops.
+ */
+export function appleCapDrop(bin: string): boolean {
+  const known = appleCapDropCache.get(bin);
+  if (known !== undefined) return known;
+  const r = exec(bin, ["--version"], 10_000);
+  const text = r.out + "\n" + r.err;
+  const ok = r.code === 0 && appleTakesCapDrop(text);
+  appleCapDropCache.set(bin, ok);
+  if (!ok && r.code === 0 && appleVersionOf(text) && !appleCapDropNoted) {
+    appleCapDropNoted = true;
+    process.stderr.write(dim("  note: this Apple container is older than " + APPLE_CAP_DROP_MIN.join(".") + ", which cannot drop capabilities: spaces start with the VM's full default set. Update container to get the drops.") + "\n");
+  }
+  return ok;
+}
+
+/** The Apple runtime as detected: what it accepts is asked once (see appleCapDrop). */
+function appleRuntime(): RuntimeInfo {
+  return { kind: "apple", bin: "container", capDrop: appleCapDrop("container") };
+}
+
 function podmanRootless(): boolean {
   const r = podmanExec(["info", "--format", "json"], 20_000);
   if (r.code !== 0) return false;
@@ -344,7 +391,7 @@ export async function detectRuntime(forced?: string, allowRootful = false): Prom
         continue;
       }
       await appleEnsureService("Apple container is not available");
-      return { kind, bin: "container" };
+      return appleRuntime();
     }
     if (kind === "podman") {
       if (!podmanRootless()) {
@@ -379,7 +426,7 @@ async function runtimeFor(kind: string, allowRootful = false): Promise<RuntimeIn
   } else if (kind === "docker" && (!dockerReachable() || (!allowRootful && process.platform !== "darwin" && !dockerRootless()))) {
     fail("docker is not available rootless", "Start rootless docker, or pass --allow-rootful.");
   }
-  return { kind, bin: kind === "apple" ? "container" : kind };
+  return kind === "apple" ? appleRuntime() : { kind, bin: kind };
 }
 
 // ---- container operations ---------------------------------------------------
@@ -1067,8 +1114,9 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
     args.push("-c", String(space.cpus ?? 2), "-m", space.memory ?? "4g");
     if (space.network) args.push("--network", space.network);
     if (space.volume) args.push("-v", space.volume + ":/root/work");
-    // Apple's `container` is a VM per space and has no no-new-privileges; it takes --cap-drop (container 1.0.0).
-    for (const cap of SPACE_DROPPED_CAPS.apple) args.push("--cap-drop", cap);
+    // Apple's `container` is a VM per space and has no no-new-privileges. It takes --cap-drop from 0.12.0 (RuntimeInfo.capDrop); an older one
+    // refuses the flag and the container is not made, so without that knowledge no drop is passed.
+    if (runtime.capDrop === true) for (const cap of SPACE_DROPPED_CAPS.apple) args.push("--cap-drop", cap);
     return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name, tokenFiles)]);
   }
   const podmanNetwork = space.network && space.network !== "none" ? space.network : "none";

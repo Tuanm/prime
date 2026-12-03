@@ -2,7 +2,7 @@
 // and a shell run by a tool sees neither them nor any credential variable, nor the tool server's own environment or command line with one.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -261,6 +261,36 @@ describe("the help of the tool server is what the entrypoint reads to know the i
     expect(bare.exitCode).toBe(2);
     expect(bare.stderr.toString()).toContain("read by 'prime code-mcp'");
   });
+});
+
+describe.skipIf(process.platform === "win32")("the probes the tool server makes when it starts", () => {
+  test("are started without prime's credentials: a `sh` on the path that records its environment sees none of the planted ones", async () => {
+    const dir = scratch();
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const log = join(dir, "probe-env.log");
+    // The probe for the shell is `sh -c "command -v bash"`, found by the PATH it is started with.
+    writeFileSync(join(bin, "sh"), `#!/bin/sh\n{ echo "--- sh $*"; env; } >> '${log}'\nexec /bin/sh "$@"\n`);
+    chmodSync(join(bin, "sh"), 0o755);
+    const port = await freePort();
+    const proc = Bun.spawn(["bun", ENTRY, "code-mcp", "--port", String(port), "--bind", "127.0.0.1", "--token", LOCAL], {
+      cwd: dir,
+      env: { ...process.env, HOME: dir, PATH: bin + ":" + process.env.PATH, ...PLANTED, VISIBLE_SETTING: "kept" },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    procs.push(proc);
+    await waitReady(port, LOCAL);
+    expect(existsSync(log)).toBe(true);
+    const seen = readFileSync(log, "utf8");
+    expect(seen).toContain("command -v bash");
+    // the probes are not tool calls: ordinary variables are still there, the credentials are not
+    expect(seen).toContain("VISIBLE_SETTING=kept");
+    for (const [name, value] of Object.entries(PLANTED)) {
+      expect(seen).not.toContain(name);
+      expect(seen).not.toContain(value);
+    }
+  }, 60_000);
 });
 
 describe("the metadata copy of an overwrite", () => {
