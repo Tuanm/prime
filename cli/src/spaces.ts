@@ -654,13 +654,32 @@ function initFix(space: Pick<SpaceEntry, "fleet" | "mode" | "runtime">, name?: s
   return "Run: prime spaces upgrade " + (name ?? "<name>");
 }
 
+/** The entrypoint version that added the init, and the one that gave the tool server its tokens in files. */
+export const SPACE_INIT_ENTRYPOINT = 6;
+export const SPACE_TOKEN_FILES_ENTRYPOINT = 7;
+
 /**
- * What to tell the person about a space outside a fleet whose container was made before the init (a container is started again with the command
- * it was made with, so only a new container has the init). A fleet's spaces are moved by `prime update`: no note for them.
+ * What to tell the person about a space outside a fleet whose container was made by an older prime (a container is started again with the
+ * command it was made with, so only a new container has what a later entrypoint added): before the init (a version under 6), and before
+ * the tokens were given in files (under 7, and only for a persistent space, whose container is kept: the script of the container hands them
+ * over as it did, the local token in the tool server's argument and the gateway token in its environment, whatever the image is). A fleet's spaces are moved by `prime update`: no note for them.
  */
 export function spaceInitNote(name: string, space: SpaceEntry): string | undefined {
-  if (space.fleet || space.entrypoint === ENTRYPOINT_VERSION) return undefined;
-  return 'space "' + name + '" runs without an init, so the processes its tools leave behind pile up. ' + initFix(space, name);
+  if (space.fleet) return undefined;
+  const made = space.entrypoint ?? 0;
+  const noInit = made < SPACE_INIT_ENTRYPOINT;
+  // An ephemeral space is made again by its next start, which gives it the current script: only a container that is kept needs the note.
+  const oldTokens = made < SPACE_TOKEN_FILES_ENTRYPOINT && space.mode === "persistent";
+  if (!noInit && !oldTokens) return undefined;
+  const parts: string[] = [];
+  if (noInit) parts.push('space "' + name + '" runs without an init, so the processes its tools leave behind pile up.');
+  if (oldTokens) {
+    parts.push(
+      (noInit ? "Its" : 'space "' + name + '"') +
+        " container hands its tokens to the tool server in its argument and environment, where any process in the space can read them.",
+    );
+  }
+  return parts.join(" ") + " " + initFix(space, name);
 }
 
 function shellArg(value: string): string {
@@ -1018,16 +1037,22 @@ async function activateBroker(ctx: Ctx, pending: PendingBroker | undefined): Pro
 }
 
 /**
- * What a podman space gives up on top of the runtime's default capabilities (CHOWN DAC_OVERRIDE FOWNER FSETID KILL NET_BIND_SERVICE
- * SETFCAP SETGID SETPCAP SETUID SYS_CHROOT). Left are the eight that package tools and a root shell need: dpkg (CHOWN, DAC_OVERRIDE,
- * FOWNER, FSETID), apt's `_apt` sandbox user (SETUID, SETGID), kill, and binding a port below 1024.
- *  - SETPCAP: changing the bounding set (capsh, a daemon that drops caps for its children). A process can always lower its own sets.
- *  - SYS_CHROOT: chroot(2) (a sshd's privilege separation, debootstrap). No package script of the image needs it.
- *  - SETFCAP: writing a file capability (a package whose postinst runs setcap, e.g. iputils-ping, then keeps no capability: it
- *    falls back to its setuid or plain mode, with a warning).
- * A tool that needs one of them is the exception these three cost.
+ * What a space gives up on top of its runtime's default capabilities. Podman's default set is CHOWN DAC_OVERRIDE FOWNER FSETID KILL
+ * NET_BIND_SERVICE SETFCAP SETGID SETPCAP SETUID SYS_CHROOT; Apple's VM has those and MKNOD, AUDIT_WRITE and NET_RAW.
+ *  - SETPCAP (both): changing the bounding set (capsh --drop, a daemon that drops capabilities for its children). A process can
+ *    always lower its own sets without it.
+ *  - MKNOD, AUDIT_WRITE (Apple only): creating device nodes (debootstrap and the like; a space has /dev) and writing to the kernel's
+ *    audit log (sshd and PAM report a failure to, and carry on).
+ * What is kept, and what that allows: CHOWN DAC_OVERRIDE FOWNER FSETID (dpkg, chown, npm -g), SETUID SETGID (apt's `_apt` sandbox user,
+ * su, useradd), KILL, NET_BIND_SERVICE (a port below 1024), and SETFCAP (writing a file capability, and mapping root into a new user
+ * namespace: `unshare -r`, nested rootless podman or buildah, bubblewrap and browser sandboxes need it) and SYS_CHROOT (chroot(2): sshd's
+ * privilege separation). Apple also keeps NET_RAW, which `ping` needs. The three kept for tools that sandbox themselves are not dropped
+ * because the gain inside a rootless user namespace is marginal and each breaks something people do.
  */
-export const SPACE_DROPPED_CAPS: readonly string[] = ["SETPCAP", "SYS_CHROOT", "SETFCAP"];
+export const SPACE_DROPPED_CAPS: Readonly<Record<"podman" | "apple", readonly string[]>> = {
+  podman: ["SETPCAP"],
+  apple: ["SETPCAP", "MKNOD", "AUDIT_WRITE"],
+};
 
 /**
  * The arguments of `run` for a space's container. `tokenFiles` is passed to `entrypointScript`: whether the image's prime reads its
@@ -1042,8 +1067,8 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
     args.push("-c", String(space.cpus ?? 2), "-m", space.memory ?? "4g");
     if (space.network) args.push("--network", space.network);
     if (space.volume) args.push("-v", space.volume + ":/root/work");
-    // Apple's `container` is a VM per space (its boundary is the hypervisor, not the capabilities of a process) and has no
-    // no-new-privileges; no capability is dropped here (the flags are not known to be there, and a flag it rejects stops the space).
+    // Apple's `container` is a VM per space and has no no-new-privileges; it takes --cap-drop (container 1.0.0).
+    for (const cap of SPACE_DROPPED_CAPS.apple) args.push("--cap-drop", cap);
     return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name, tokenFiles)]);
   }
   const podmanNetwork = space.network && space.network !== "none" ? space.network : "none";
@@ -1051,7 +1076,7 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
   if (podmanNetwork !== "none") args.push("--publish", "127.0.0.1:" + space.port + ":" + CONTAINER_PORT);
   if (limits) args.push("--cpus", String(space.cpus ?? 2), "--memory", space.memory ?? "4g");
   args.push(...(limits ? ["--pids-limit", "512"] : []), "--security-opt", "no-new-privileges");
-  for (const cap of SPACE_DROPPED_CAPS) args.push("--cap-drop", cap);
+  for (const cap of SPACE_DROPPED_CAPS.podman) args.push("--cap-drop", cap);
   if (space.volume) args.push("-v", space.volume + ":/root/work");
   return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name, tokenFiles)]);
 }

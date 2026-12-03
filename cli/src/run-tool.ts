@@ -8,6 +8,7 @@
 import { createHmac } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { selfCommand } from "./code-mcp-host.ts";
 import { withoutSecretEnv } from "./secret-env.ts";
 
 export interface RunCode {
@@ -191,11 +192,12 @@ export async function runCodeInChild(
     secrets: childSecrets,
     codes: childCodes,
   };
-  // The code of a run call is the tool's: it gets this process's environment without any credential (the vault file
-  // and the device, space, vault and caller keys), not only without the vault file.
+  // The code of a run call is the tool's: it gets this process's environment without prime's own credentials (the vault file and
+  // the device, space, vault and caller keys), not only without the vault file. Other variables (a host's own GITHUB_TOKEN or AWS_*)
+  // are the user's and still reach it.
   const env = withoutSecretEnv(process.env);
   const proc = Bun.spawn({
-    cmd: [process.execPath, "__run-sandbox"],
+    cmd: [...selfCommand(), "__run-sandbox"],
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",

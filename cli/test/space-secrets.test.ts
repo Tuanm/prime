@@ -139,30 +139,37 @@ describe("what a space's container is made with", () => {
   const secret = join(tmpdir(), "prime-secret-dir");
   const pairs = (args: string[], flag: string): string[] => args.flatMap((a, i) => (a === flag ? [args[i + 1]!] : []));
 
-  test("podman drops SETPCAP, SYS_CHROOT and SETFCAP and nothing else, with or without limits", () => {
+  test("podman drops SETPCAP and nothing else, with or without limits", () => {
     for (const limits of [true, false]) {
       const args = containerArgs(podman, exposed, "img", secret, limits, "acme");
-      expect(pairs(args, "--cap-drop")).toEqual(["SETPCAP", "SYS_CHROOT", "SETFCAP"]);
+      expect(pairs(args, "--cap-drop")).toEqual(["SETPCAP"]);
       expect(args).not.toContain("--cap-add");
       expect(args).not.toContain("--privileged");
       expect(pairs(args, "--security-opt")).toEqual(["no-new-privileges"]);
     }
-    expect([...SPACE_DROPPED_CAPS]).toEqual(["SETPCAP", "SYS_CHROOT", "SETFCAP"]);
+    expect([...SPACE_DROPPED_CAPS.podman]).toEqual(["SETPCAP"]);
   });
 
-  test("what is left of podman's default set is what apt, dpkg, chown and npm -g need", () => {
-    const defaults = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"];
-    const left = defaults.filter((c) => !SPACE_DROPPED_CAPS.includes(c));
-    expect(left).toEqual(["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID"]);
-    // dpkg: CHOWN DAC_OVERRIDE FOWNER FSETID; apt's _apt sandbox user: SETUID SETGID
-    for (const needed of ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID"]) expect(SPACE_DROPPED_CAPS).not.toContain(needed);
-  });
-
-  test("Apple's runtime is given no capability flag (a flag it rejects would stop every space)", () => {
+  test("Apple's runtime drops SETPCAP, MKNOD and AUDIT_WRITE, by bare upper-case names, and keeps NET_RAW for ping", () => {
     const args = containerArgs(apple, exposed, "img", secret, true, "acme");
-    expect(args).not.toContain("--cap-drop");
+    expect(pairs(args, "--cap-drop")).toEqual(["SETPCAP", "MKNOD", "AUDIT_WRITE"]);
     expect(args).not.toContain("--cap-add");
     expect(args).not.toContain("--security-opt");
+    expect(pairs(args, "--cap-drop")).not.toContain("NET_RAW");
+    // before the image: after it they would be arguments of the container's command
+    expect(args.lastIndexOf("--cap-drop")).toBeLessThan(args.indexOf("img"));
+  });
+
+  test("what is left of each runtime's default set is what apt, dpkg, chown, su and npm -g need", () => {
+    const podmanDefaults = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"];
+    const appleDefaults = [...podmanDefaults, "MKNOD", "AUDIT_WRITE", "NET_RAW"];
+    const left = (defaults: string[], dropped: readonly string[]) => defaults.filter((c) => !dropped.includes(c));
+    expect(left(podmanDefaults, SPACE_DROPPED_CAPS.podman)).toEqual(["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETUID", "SYS_CHROOT"]);
+    expect(left(appleDefaults, SPACE_DROPPED_CAPS.apple)).toEqual([...left(podmanDefaults, ["SETPCAP"]), "NET_RAW"]);
+    for (const dropped of [SPACE_DROPPED_CAPS.podman, SPACE_DROPPED_CAPS.apple]) {
+      // dpkg: CHOWN DAC_OVERRIDE FOWNER FSETID; apt's _apt sandbox user: SETUID SETGID; `unshare -r` and nested sandboxes: SETFCAP; sshd privsep: SYS_CHROOT
+      for (const needed of ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "SETFCAP", "SYS_CHROOT", "KILL", "NET_BIND_SERVICE"]) expect(dropped).not.toContain(needed);
+    }
   });
 
   test("no token is in the arguments of either runtime, and the container is labelled 7", () => {

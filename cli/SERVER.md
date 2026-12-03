@@ -87,11 +87,13 @@ variable stays readable in `/proc/<pid>/environ` by every process of the same
 user for as long as the process lives, including the shell of a tool call.
 `--token-file` and `--gateway-token-file` keep a credential out of both: the
 value is read once and held in memory. `prime connect` hands its device code to
-its buddy this way (on the standard input). Every process a tool starts (a
-shell, a job, an MCP server) gets a short list of variables and none that holds
-a credential. A process that runs as the same user (or root) can still read
-the memory of the buddy; this keeps the credential off the places that need no
-privilege to look at.
+its buddy this way (on the standard input). A tool's shell, a job and an MCP
+server are started with a short list of variables. The `run` tool's code gets the
+buddy's environment without prime's own credentials (`PRIME_*` tokens, keys and
+the vault file); any other variable the buddy was started with, such as
+`GITHUB_TOKEN` or `AWS_*` on a host, still reaches it. A process that runs as the
+same user (or root) can still read the memory of the buddy; this keeps the
+credential off the places that need no privilege to look at.
 
 ## When the network drops
 

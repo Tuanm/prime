@@ -154,6 +154,23 @@ describe("the version marker", () => {
     expect(spaceInitNote("acme", { ...persistent, entrypoint: ENTRYPOINT_VERSION })).toBeUndefined();
   });
 
+  test("a persistent space made with 6 has the init and is told only about its tokens; an ephemeral one is made again by its next start", () => {
+    const note = spaceInitNote("acme", { ...persistent, entrypoint: 6 });
+    expect(note).toBeDefined();
+    expect(note).not.toContain("without an init");
+    expect(note).toContain("tokens");
+    expect(note).toContain("argument and environment");
+    expect(note).toContain("Run: prime spaces upgrade acme");
+    expect(spaceInitNote("acme", { ...persistent, runtime: "apple", entrypoint: 6 })).toContain("Back up /root/work");
+    expect(spaceInitNote("acme", { ...persistent, mode: "ephemeral", entrypoint: 6 })).toBeUndefined();
+    expect(spaceInitNote("acme", { ...fleet, entrypoint: 6 })).toBeUndefined();
+    // made before the init: both are said
+    const both = spaceInitNote("acme", { ...persistent, entrypoint: 5 })!;
+    expect(both).toContain("runs without an init");
+    expect(both).toContain("tokens");
+    expect(spaceInitNote("acme", { ...persistent, mode: "ephemeral", entrypoint: 5 })).not.toContain("tokens");
+  });
+
   test("a fleet space made with 5 keeps offering push: the minimum is not raised", () => {
     expect(FLEET_PUSH_MIN_ENTRYPOINT).toBe(4);
     expect(FLEET_PUSH_MIN_ENTRYPOINT).toBeLessThan(ENTRYPOINT_VERSION);

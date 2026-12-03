@@ -90,7 +90,7 @@ function pwshCmd(command: string): string[] {
 // A probe for a program on the path answers at once; one that has not answered in this long (a shell that waits on
 // something, a slow disk) is taken to have found nothing, rather than holding the start of code-mcp for ever.
 const PROBE_MS = process.platform === "win32" ? 15_000 : 5_000;
-const probeSpawn: ProbeSpawn = (cmd, timeout) => spawnSync({ cmd, stdout: "ignore", stderr: "ignore", timeout });
+const probeSpawn: ProbeSpawn = (cmd, timeout) => spawnSync({ cmd, stdout: "ignore", stderr: "ignore", timeout, env: withoutSecretEnv(process.env) });
 type ShellType = "bash" | "sh" | "cmd" | "powershell";
 const IS_WINDOWS = process.platform === "win32";
 
@@ -573,7 +573,7 @@ async function killProcessTree(pid: number, stillRunning: () => boolean = () => 
   // Walk descendants depth-first so children die before parents (cleaner).
   let children: number[] = [];
   try {
-    const listed = spawnSync({ cmd: ["pgrep", "-P", String(pid)], stdout: "pipe", stderr: "ignore", timeout: PROBE_MS });
+    const listed = spawnSync({ cmd: ["pgrep", "-P", String(pid)], stdout: "pipe", stderr: "ignore", timeout: PROBE_MS, env: withoutSecretEnv(process.env) });
     if (listed.exitedDueToTimeout) console.error(`[code-mcp] listing the children of ${pid} took longer than ${PROBE_MS / 1000} s and was given up: they are not ended with it`);
     const out = listed.stdout.toString().trim();
     if (out) children = out.split("\n").map((s) => parseInt(s, 10)).filter((n) => Number.isFinite(n));
@@ -2160,7 +2160,7 @@ async function copyWriteMetadata(source: string, target: string): Promise<void> 
     throw new Error("atomic overwrite metadata preservation is unsupported on this platform");
   }
   const child = spawn(argv, { stdin: "ignore", stdout: "ignore", stderr: "pipe",
-    env: { ...withoutSecretEnv(process.env), ...metadataPaths } });
+    env: buildChildEnv({ ...metadataPaths }) });
   const timeout = setTimeout(() => child.kill("SIGKILL"), 30_000);
   try {
     const [status, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);

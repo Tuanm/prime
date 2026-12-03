@@ -127,9 +127,29 @@ export function parseCodeMcpArgs(args: string[]): { options: OptionMap; help: bo
   return { options, help };
 }
 
-/** Later layers win: config, then overrides (service install), then the command line. */
+/** An option that is a credential and the option that gives it as a file: one setting, however it is spelled. */
+const PAIRED_OPTIONS: ReadonlyArray<readonly [string, string]> = [
+  ["token", "token-file"],
+  ["gateway-token", "gateway-token-file"],
+];
+
+/**
+ * Later layers win: config, then overrides (service install), then the command line. A credential and its file form are one setting, so a
+ * layer that sets either replaces both of the layers before it (a token in the config does not stop a --token-file on the command line, and
+ * the other way round). Within one layer that has both, the file is the one used (see resolveSecretFlags).
+ */
 export function mergeOptions(...layers: OptionMap[]): OptionMap {
-  return Object.assign({}, ...layers) as OptionMap;
+  const out: OptionMap = {};
+  for (const layer of layers) {
+    for (const [plain, file] of PAIRED_OPTIONS) {
+      if (layer[plain] !== undefined || layer[file] !== undefined) {
+        delete out[plain];
+        delete out[file];
+      }
+    }
+    Object.assign(out, layer);
+  }
+  return out;
 }
 
 /** The argv code-mcp should see, in a stable order. false booleans are omitted. */

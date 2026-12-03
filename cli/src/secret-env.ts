@@ -26,12 +26,14 @@ export const SECRET_ENV_NAMES: readonly string[] = [
   "PRIME_FLEET_OWNER_KEY",
 ];
 
-/** Any other PRIME_ variable that is named like a credential is one. */
+/** Any other PRIME_ variable that is named like a credential is one, unless it is listed here: a path of public pins, a mode switch. */
 const SECRET_ENV_PATTERN = /^PRIME_.*(TOKEN|SECRET|PASSWORD|_KEY)/i;
+const NOT_SECRET_ENV_NAMES: readonly string[] = ["PRIME_DEVICE_KEYS", "PRIME_FLEET_SECRET_GATE"];
 
 export function isSecretEnvName(name: string): boolean {
   // Windows variable names are case-insensitive.
   const upper = name.toUpperCase();
+  if (NOT_SECRET_ENV_NAMES.includes(upper)) return false;
   return SECRET_ENV_NAMES.includes(upper) || SECRET_ENV_PATTERN.test(name);
 }
 

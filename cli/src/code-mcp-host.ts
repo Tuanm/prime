@@ -49,33 +49,37 @@ export const GATEWAY_TOKEN_STDIN_ENV = "MCP_CODE_MCP_TOKEN_STDIN";
 
 /**
  * The args with each "--x-file <path>" replaced by "--x <value>" (in this process's memory: what ps shows is the
- * launch command line). A file flag next to the flag it stands for, an empty or unreadable file, a flag with no
- * path, and two reads of the standard input are refused: a token that silently did not load would start the
+ * launch command line). Given both in one command line, the file is the one used. An empty or unreadable file, a flag
+ * with no path, and two reads of the standard input are refused: a token that silently did not load would start the
  * server without authentication.
  */
 export async function resolveSecretFlags(args: string[], readStdin: () => Promise<string> = () => Bun.stdin.text()): Promise<string[]> {
+  const nameOf = (arg: string): string => (arg.indexOf("=") === -1 ? arg : arg.slice(0, arg.indexOf("=")));
+  const filed = new Set(args.map(nameOf).filter((flag) => SECRET_FILE_FLAGS[flag] !== undefined).map((flag) => SECRET_FILE_FLAGS[flag]!));
   const out: string[] = [];
   let stdinUsed = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    const eq = arg.indexOf("=");
-    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    const flag = nameOf(arg);
+    const inline = arg.indexOf("=") !== -1;
+    if (filed.has(flag)) {
+      // the plain flag of a setting that is also given as a file: the file is the one used
+      if (!inline && args[i + 1] !== undefined && !args[i + 1]!.startsWith("--")) i++;
+      continue;
+    }
     const target = SECRET_FILE_FLAGS[flag];
     if (!target) {
       out.push(arg);
       continue;
     }
     let path: string | undefined;
-    if (eq !== -1) path = arg.slice(eq + 1);
+    if (inline) path = arg.slice(arg.indexOf("=") + 1);
     else {
       path = args[i + 1];
       if (path !== undefined && path.startsWith("--")) path = undefined;
       i++;
     }
     if (!path) throw new UsageError(`${flag} needs a path`);
-    if (args.some((a) => a === target || a.startsWith(target + "="))) {
-      throw new UsageError(`${flag} and ${target} are the same setting`, `Give one of them.`);
-    }
     let value: string;
     try {
       if (path === STDIN_SECRET) {
@@ -304,9 +308,12 @@ export async function runCodeMcp(args: string[]): Promise<void> {
 }
 
 async function runRaw(args: string[]): Promise<void> {
+  // The marker is consumed here, so that nothing started from this process (the run sandbox, a prime code-mcp of a tool) waits on its stdin.
+  // The standard input is the lowest layer: a credential that the command line gives, as a value or as a file, is the one used.
   const fromStdin = process.env[GATEWAY_TOKEN_STDIN_ENV] === "1";
   delete process.env[GATEWAY_TOKEN_STDIN_ENV];
-  const effective = codeMcpArgv(await resolveSecretFlags(fromStdin ? [...args, "--gateway-token-file", STDIN_SECRET] : args));
+  const given = args.some((a) => /^--gateway-token(-file)?(=|$)/.test(a));
+  const effective = codeMcpArgv(await resolveSecretFlags(fromStdin && !given ? [...args, "--gateway-token-file", STDIN_SECRET] : args));
   // Consumed. This is this process's view only: a launcher that put the credential in the environment left it in
   // /proc/<pid>/environ, which is why nothing here does. Children of the tool server are given an environment
   // without any credential in any case (secret-env.ts).

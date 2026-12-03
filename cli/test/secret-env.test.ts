@@ -5,9 +5,10 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { resolveSecretFlags } from "../src/code-mcp-host.ts";
+import { effectiveCodeMcpArgv, resolveSecretFlags } from "../src/code-mcp-host.ts";
+import { emptyConfig, saveConfig } from "../src/config.ts";
 import { runForeground } from "../src/connect.ts";
-import { CODE_MCP_OPTIONS, parseCodeMcpArgs, toCodeMcpArgv } from "../src/code-mcp-options.ts";
+import { CODE_MCP_OPTIONS, mergeOptions, parseCodeMcpArgs, toCodeMcpArgv } from "../src/code-mcp-options.ts";
 import { SECRET_ENV_NAMES, isSecretEnvName, readSecretFile, secretFromText, withoutSecretEnv } from "../src/secret-env.ts";
 import { applyTestTimeout } from "./setup";
 
@@ -40,7 +41,7 @@ describe("which variables hold a credential", () => {
   });
 
   test("ordinary variables are not", () => {
-    for (const name of ["PATH", "HOME", "PRIME_SPACE", "PRIME_CONFIG", "PRIME_TIMEOUT_MS", "PRIME_GATEWAY_URL", "NODE_USE_SYSTEM_CA", "TOKENIZER_HOME"]) {
+    for (const name of ["PATH", "HOME", "PRIME_DEVICE_KEYS", "PRIME_FLEET_SECRET_GATE", "PRIME_SPACE", "PRIME_CONFIG", "PRIME_TIMEOUT_MS", "PRIME_GATEWAY_URL", "NODE_USE_SYSTEM_CA", "TOKENIZER_HOME"]) {
       expect(isSecretEnvName(name)).toBe(false);
     }
   });
@@ -101,26 +102,64 @@ describe("--token-file and --gateway-token-file", () => {
     await expect(resolveSecretFlags(["--token-file", "-"], async () => "")).rejects.toThrow(/empty/);
   });
 
-  test("a file flag with its plain flag, with no path, or with a file that cannot be read is refused: the server never starts with no token", async () => {
-    const a = join(dir, "a");
-    writeFileSync(a, "x\n");
-    await expect(resolveSecretFlags(["--token", "t", "--token-file", a], noStdin)).rejects.toThrow(/same setting/);
-    await expect(resolveSecretFlags(["--token-file", a, "--token=t"], noStdin)).rejects.toThrow(/same setting/);
+  test("a file flag with no path, or with a file that cannot be read, is refused: the server never starts with no token", async () => {
     await expect(resolveSecretFlags(["--token-file"], noStdin)).rejects.toThrow(/needs a path/);
     await expect(resolveSecretFlags(["--token-file", "--port", "1"], noStdin)).rejects.toThrow(/needs a path/);
     await expect(resolveSecretFlags(["--token-file", join(dir, "none")], noStdin)).rejects.toThrow(/cannot read/);
   });
+
+  test("given with its plain flag in one command line, the file is the one used (no error), in either order and spelling", async () => {
+    const a = join(dir, "a");
+    writeFileSync(a, "from-file\n");
+    expect(await resolveSecretFlags(["--token", "plain", "--token-file", a, "--port", "1"], noStdin)).toEqual(["--token", "from-file", "--port", "1"]);
+    expect(await resolveSecretFlags(["--token-file", a, "--token=plain"], noStdin)).toEqual(["--token", "from-file"]);
+    expect(await resolveSecretFlags(["--gateway-token", "plain", `--gateway-token-file=${a}`, "--token", "other"], noStdin)).toEqual(["--gateway-token", "from-file", "--token", "other"]);
+  });
 });
 
-describe.skipIf(process.platform === "win32")("prime connect's child", () => {
+describe("a credential and its file form across the config, the service overrides and the command line", () => {
+  test("a later layer replaces the other spelling of an earlier one: the command line wins over the config, whichever form each uses", () => {
+    expect(toCodeMcpArgv(mergeOptions({ token: "config-secret", port: "1" }, {}, { "token-file": "/f" }))).toEqual(["--port", "1", "--token-file", "/f"]);
+    expect(toCodeMcpArgv(mergeOptions({ "token-file": "/config-f" }, {}, { token: "cli-secret" }))).toEqual(["--token", "cli-secret"]);
+    expect(toCodeMcpArgv(mergeOptions({ "gateway-token": "g" }, { "gateway-token-file": "/o" }, {}))).toEqual(["--gateway-token-file", "/o"]);
+    expect(toCodeMcpArgv(mergeOptions({ "gateway-token-file": "/o" }, {}, { "gateway-token": "x" }))).toEqual(["--gateway-token", "x"]);
+  });
+
+  test("a config with a token and a --token-file on the command line (or the other way round) starts: the command line wins, not an error", async () => {
+    const file = join(dir, "t");
+    writeFileSync(file, "file-secret\n");
+    const config = join(dir, "config.yaml");
+    const c = emptyConfig();
+    c.codeMcp = { token: "config-secret", "gateway-token": "config-gw" };
+    saveConfig(config, c);
+    const viaFile = effectiveCodeMcpArgv(["--token-file", file, "--gateway-token-file", file], { service: false }, config).argv;
+    expect(viaFile).not.toContain("--token");
+    expect(await resolveSecretFlags(viaFile, noStdin)).toEqual(["--token", "file-secret", "--gateway-token", "file-secret"]);
+    const c2 = emptyConfig();
+    c2.codeMcp = { "token-file": file };
+    saveConfig(config, c2);
+    const viaValue = effectiveCodeMcpArgv(["--token", "cli-secret"], { service: false }, config).argv;
+    expect(await resolveSecretFlags(viaValue, noStdin)).toEqual(["--token", "cli-secret"]);
+  });
+
+  test("a layer that does not mention either leaves the earlier one alone, and the two settings are separate", () => {
+    expect(toCodeMcpArgv(mergeOptions({ token: "t", "gateway-token": "g" }, { port: "2" }))).toEqual(toCodeMcpArgv({ port: "2", token: "t", "gateway-token": "g" }));
+    expect(toCodeMcpArgv(mergeOptions({ token: "t", "gateway-token": "g" }, { "token-file": "/f" }))).toEqual(toCodeMcpArgv({ "token-file": "/f", "gateway-token": "g" }));
+  });
+});
+
+describe("prime connect's child", () => {
+  const BUN = process.execPath;
+
   test("is given the credential on a pipe that is closed after it, and exits with its own code", async () => {
     const out = join(dir, "got");
-    const code = await runForeground(["sh", "-c", 'cat > "$OUT"; exit 3'], { PATH: process.env.PATH, OUT: out }, "pipe-secret\n");
+    // the child reads its standard input to the end (which only comes when the pipe is closed) and writes what it read
+    const code = await runForeground([BUN, "-e", 'await Bun.write(process.env.OUT, await Bun.stdin.text()); process.exit(3)'], { ...process.env, OUT: out }, "pipe-secret\n");
     expect(code).toBe(3);
     expect(readFileSync(out, "utf8")).toBe("pipe-secret\n");
   });
 
   test("a child that ends before it reads is not a crash of connect", async () => {
-    expect(await runForeground(["sh", "-c", "exit 4"], { PATH: process.env.PATH }, "x".repeat(200_000))).toBe(4);
+    expect(await runForeground([BUN, "-e", "process.exit(4)"], { ...process.env }, "x".repeat(200_000))).toBe(4);
   });
 });
