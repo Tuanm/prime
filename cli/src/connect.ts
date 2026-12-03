@@ -12,7 +12,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import { bool, num, str } from "./args.ts";
-import { GATEWAY_TOKEN_ENV, PARENT_PID_ENV, RAW_ENV, selfCommand } from "./code-mcp-host.ts";
+import { GATEWAY_TOKEN_ENV, GATEWAY_TOKEN_STDIN_ENV, PARENT_PID_ENV, RAW_ENV, selfCommand } from "./code-mcp-host.ts";
 import { type Config, type DeviceEntry, saveConfig } from "./config.ts";
 import { type Ctx } from "./context.ts";
 import { AuthError, CliError, TimeoutError, UsageError } from "./errors.ts";
@@ -495,22 +495,26 @@ export async function connectCommand(ctx: Ctx, passthrough: string[]): Promise<v
   if (!start) return;
 
   const port = num(ctx.parsed, "port") ?? (await freePort());
-  const { command, env } = codeMcpLaunch(gateway, device, port, passthrough);
+  const { command, env, input } = codeMcpLaunch(gateway, device, port, passthrough);
   if (!ctx.json) ctx.out(dim(`\nStarting code-mcp as ${device.deviceId} (local port ${port}). Press Ctrl-C to stop.\n`));
-  process.exitCode = await runForeground(command, env);
+  process.exitCode = await runForeground(command, env, input);
 }
 
 /**
- * The child that runs code-mcp as the device. The device code travels in the
- * environment (GATEWAY_TOKEN_ENV), never on the command line where ps would
- * show it; "prime code-mcp" turns it back into --gateway-token in-process.
+ * The child that runs code-mcp as the device. The device code travels on the child's standard input
+ * (GATEWAY_TOKEN_STDIN_ENV tells the child to read it there): not on the command line, where ps shows it to everyone, and not in the
+ * environment, where /proc/<pid>/environ shows it to every process of this user - including the shell
+ * of a tool call that the child runs, which can read the environment of its own parent. The child reads it
+ * once and keeps it in memory; `input` is what the caller writes to the pipe.
  */
 export function codeMcpLaunch(
   gateway: string,
   device: { deviceId: string; token: string },
   port: number,
   passthrough: string[],
-): { command: string[]; env: Record<string, string | undefined> } {
+): { command: string[]; env: Record<string, string | undefined>; input: string } {
+  // Whatever this process was started with that is the device credential's own name is not handed on either.
+  const { [GATEWAY_TOKEN_ENV]: _inherited, ...inherited } = process.env;
   return {
     command: [
       ...selfCommand(),
@@ -527,15 +531,25 @@ export function codeMcpLaunch(
     // code-mcp section, and not refused when the code-mcp service is running.
     // NODE_USE_SYSTEM_CA: trust the OS certificate store as well (where an
     // organisation installs its root certificate), unless the user set it.
-    env: { NODE_USE_SYSTEM_CA: "1", ...process.env, [GATEWAY_TOKEN_ENV]: device.token, [PARENT_PID_ENV]: String(process.pid), [RAW_ENV]: "1" },
+    env: { NODE_USE_SYSTEM_CA: "1", ...inherited, [PARENT_PID_ENV]: String(process.pid), [RAW_ENV]: "1", [GATEWAY_TOKEN_STDIN_ENV]: "1" },
+    input: device.token + "\n",
   };
 }
 
 const SIGNAL_NUMBERS: Record<string, number> = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 };
 
 /** Run a child with inherited stdio; forward signals; resolve to its exit code. */
-export async function runForeground(command: string[], env: Record<string, string | undefined> = process.env): Promise<number> {
-  const child = Bun.spawn(command, { stdin: "inherit", stdout: "inherit", stderr: "inherit", env });
+export async function runForeground(command: string[], env: Record<string, string | undefined> = process.env, input?: string): Promise<number> {
+  // With `input` the child's standard input is a pipe that gets it and is closed (a credential that is in no argument and no variable).
+  const child = Bun.spawn(command, { stdin: input === undefined ? "inherit" : "pipe", stdout: "inherit", stderr: "inherit", env });
+  if (input !== undefined) {
+    try {
+      child.stdin!.write(input);
+      await child.stdin!.end();
+    } catch {
+      // The child ended before it read it: its exit code says why.
+    }
+  }
   // A terminal Ctrl-C reaches the whole foreground process group, child
   // included; forwarding covers signals sent to this process alone (kill, a
   // supervisor). code-mcp ignores a repeated signal while it shuts down.

@@ -19,6 +19,7 @@
 
 import { loadRunVault, runCodeInChild } from "./run-tool.ts";
 import { ActivityJournal } from "./activity-journal.ts";
+import { withoutSecretEnv } from "./secret-env.ts";
 import { isPushCall, runPushCall, type PushChannelDirs } from "./push-inbox-writer.ts";
 import { DevicePush, isDevicePushCall } from "./device-push-serve.ts";
 import { CALL_RAW_ONLY, CallerAuth, type ReplyBinding, SPACE_ENV, enforcesFromStart, parseCallerAuthMode } from "./caller-auth.ts";
@@ -141,6 +142,9 @@ Options:
   --port <n>             Listen port (default: 7777, or $PORT)
   --bind <addr>          Bind address (default: 127.0.0.1)
   --token <s>            Require ?token=<s> or Bearer auth on every request
+                         (ps shows an argument: prefer --token-file)
+  --token-file <path>    Read that token from a file (or from the standard input
+                         with -), so that it is in no argument or variable
   --enable-memory        Enable remember/forget/recall tools
   --disallowed-tools     Comma-separated list of tools to disable (highest priority)
   --public               Expose via Cloudflare quick tunnel (requires cloudflared)
@@ -152,6 +156,8 @@ Options:
   --gateway-token <s>    Device credential sent to the gateway on connect
                          (defaults to --token; must match the token registered
                          for --id in the gateway device registry)
+  --gateway-token-file <path>
+                         Read that credential from a file (or - for the standard input)
   --caller-auth <mode>   Tool calls that come through the gateway: off (not
                          checked), warn (a call not signed by a trusted key runs
                          and is logged) or enforce (refused). Default: enforce
@@ -193,6 +199,7 @@ try {
       port: { type: "string" },
       bind: { type: "string" },
       token: { type: "string" },
+      "token-file": { type: "string" },
       "enable-memory": { type: "boolean" },
       "disallowed-tools": { type: "string" },
       public: { type: "boolean" },
@@ -201,6 +208,7 @@ try {
       gateway: { type: "string" },
       id: { type: "string" },
       "gateway-token": { type: "string" },
+      "gateway-token-file": { type: "string" },
       "caller-auth": { type: "string" },
       callers: { type: "string" },
       "caller-state": { type: "string" },
@@ -221,6 +229,12 @@ try {
 if (args.help) {
   console.log(USAGE);
   process.exit(0);
+}
+// 'prime code-mcp' turns a --token-file into a --token before this script runs. A file flag that is still here was
+// not read: starting anyway would serve with no token, so stop.
+if (args["token-file"] !== undefined || args["gateway-token-file"] !== undefined) {
+  console.error("error: --token-file and --gateway-token-file are read by 'prime code-mcp', which started this script without them\n");
+  process.exit(2);
 }
 const portRaw = args.port ?? process.env.PORT ?? 7777;
 const port = Number(portRaw);
@@ -765,6 +779,9 @@ const SPAWN_ENV_ALLOWLIST = new Set([
   "ALLUSERSPROFILE", "PUBLIC", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "USERNAME", "COMPUTERNAME", "HOMEDRIVE", "HOMEPATH",
 ]);
 
+// Every child of the tool server (a tool's shell, a background job, an MCP server, a helper) is started with this: the
+// names above only, and none that holds a credential (secret-env.ts) even if the list above ever names one. `extra` is
+// what the caller chose to give the child (an MCP server's own env from its config) and is passed as it is.
 function buildChildEnv(extra: Record<string, string>): Record<string, string> {
   const base: Record<string, string> = {};
   if (process.platform === "win32") {
@@ -778,14 +795,15 @@ function buildChildEnv(extra: Record<string, string>): Record<string, string> {
       if (typeof value === "string") base[key] = value;
     }
   }
+  const clean = withoutSecretEnv(base);
   if (process.platform === "win32") {
     for (const [key, value] of Object.entries(extra)) {
-      for (const inherited of Object.keys(base)) if (inherited.toLowerCase() === key.toLowerCase()) delete base[inherited];
-      base[key] = value;
+      for (const inherited of Object.keys(clean)) if (inherited.toLowerCase() === key.toLowerCase()) delete clean[inherited];
+      clean[key] = value;
     }
-    return base;
+    return clean;
   }
-  return { ...base, ...extra };
+  return { ...clean, ...extra };
 }
 
 // Pump a readable stream into `sink.text`, capping in-place. Used by both the
@@ -2142,7 +2160,7 @@ async function copyWriteMetadata(source: string, target: string): Promise<void> 
     throw new Error("atomic overwrite metadata preservation is unsupported on this platform");
   }
   const child = spawn(argv, { stdin: "ignore", stdout: "ignore", stderr: "pipe",
-    env: metadataPaths ? { ...process.env, ...metadataPaths } : process.env });
+    env: { ...withoutSecretEnv(process.env), ...metadataPaths } });
   const timeout = setTimeout(() => child.kill("SIGKILL"), 30_000);
   try {
     const [status, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);

@@ -18,14 +18,80 @@ import { type OptionMap, mergeOptions, optionsFromConfig, parseCodeMcpArgs, toCo
 import { defaultConfigPath, loadConfig } from "./config.ts";
 import { UsageError } from "./errors.ts";
 import { DEFAULT_GATEWAY } from "./target.ts";
+import { readSecretFile, secretFromText } from "./secret-env.ts";
 import { type ServiceStatus, loadOverrides, loadServiceEnv, overridesPath, pidFilePath, serviceStatus } from "./service.ts";
 
 /**
- * Environment variable carrying the device credential from "prime connect" to the
- * code-mcp child. A command-line flag would be visible to every local user via
- * ps; the environment of a process is not (only to its owner and root).
+ * Environment variable that carried the device credential from "prime connect" to the code-mcp child. Still
+ * read, so that a launcher that sets it keeps working, but nothing of this package sets it any more: the
+ * environment of a process is readable by every process of the same user (and root) through /proc/<pid>/environ
+ * for as long as it lives, and deleting the variable afterwards only changes this process's own view. See
+ * GATEWAY_TOKEN_FILE_FLAG.
  */
 export const GATEWAY_TOKEN_ENV = "PRIME_CHILD_DEVICE_TOKEN";
+
+/**
+ * The credentials code-mcp reads from a file (or, with "-", from its standard input) instead of the command line:
+ * --token-file for --token and --gateway-token-file for --gateway-token. "prime connect" gives its child the
+ * device credential on a pipe ("--gateway-token-file -"): no argument, no environment variable, no file.
+ */
+export const SECRET_FILE_FLAGS: Readonly<Record<string, string>> = {
+  "--token-file": "--token",
+  "--gateway-token-file": "--gateway-token",
+};
+export const STDIN_SECRET = "-";
+
+/**
+ * Set to "1" by 'prime connect' on its child (a marker, not a secret): the device credential is on the child's standard
+ * input, as if it had been given "--gateway-token-file -".
+ */
+export const GATEWAY_TOKEN_STDIN_ENV = "MCP_CODE_MCP_TOKEN_STDIN";
+
+/**
+ * The args with each "--x-file <path>" replaced by "--x <value>" (in this process's memory: what ps shows is the
+ * launch command line). A file flag next to the flag it stands for, an empty or unreadable file, a flag with no
+ * path, and two reads of the standard input are refused: a token that silently did not load would start the
+ * server without authentication.
+ */
+export async function resolveSecretFlags(args: string[], readStdin: () => Promise<string> = () => Bun.stdin.text()): Promise<string[]> {
+  const out: string[] = [];
+  let stdinUsed = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    const eq = arg.indexOf("=");
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    const target = SECRET_FILE_FLAGS[flag];
+    if (!target) {
+      out.push(arg);
+      continue;
+    }
+    let path: string | undefined;
+    if (eq !== -1) path = arg.slice(eq + 1);
+    else {
+      path = args[i + 1];
+      if (path !== undefined && path.startsWith("--")) path = undefined;
+      i++;
+    }
+    if (!path) throw new UsageError(`${flag} needs a path`);
+    if (args.some((a) => a === target || a.startsWith(target + "="))) {
+      throw new UsageError(`${flag} and ${target} are the same setting`, `Give one of them.`);
+    }
+    let value: string;
+    try {
+      if (path === STDIN_SECRET) {
+        if (stdinUsed) throw new Error("the standard input can hold only one credential");
+        stdinUsed = true;
+        value = secretFromText(await readStdin(), "the credential on the standard input");
+      } else {
+        value = readSecretFile(path);
+      }
+    } catch (err) {
+      throw new UsageError(`${flag}: ${(err as Error).message}`);
+    }
+    out.push(target, value);
+  }
+  return out;
+}
 
 /**
  * The argv code-mcp should see: the given args, plus "--gateway-token <value>"
@@ -238,9 +304,12 @@ export async function runCodeMcp(args: string[]): Promise<void> {
 }
 
 async function runRaw(args: string[]): Promise<void> {
-  const effective = codeMcpArgv(args);
-  // Consumed: code-mcp's own child processes (bash, jobs, MCP servers) inherit
-  // process.env, and must never receive the device credential.
+  const fromStdin = process.env[GATEWAY_TOKEN_STDIN_ENV] === "1";
+  delete process.env[GATEWAY_TOKEN_STDIN_ENV];
+  const effective = codeMcpArgv(await resolveSecretFlags(fromStdin ? [...args, "--gateway-token-file", STDIN_SECRET] : args));
+  // Consumed. This is this process's view only: a launcher that put the credential in the environment left it in
+  // /proc/<pid>/environ, which is why nothing here does. Children of the tool server are given an environment
+  // without any credential in any case (secret-env.ts).
   delete process.env[GATEWAY_TOKEN_ENV];
   const parent = Number(process.env[PARENT_PID_ENV]);
   delete process.env[PARENT_PID_ENV];

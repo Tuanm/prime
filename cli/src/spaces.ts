@@ -626,7 +626,7 @@ function networkDelete(runtime: RuntimeInfo, name: string | undefined): void {
  * is started with (the flags of its tool server, its mounts), so that a fleet space made by an older build is recreated by
  * `prime update` even when the image has not changed. It is recorded in the space's entry and on the container as a label.
  */
-export const ENTRYPOINT_VERSION = 6;
+export const ENTRYPOINT_VERSION = 7;
 
 /** The init of a space's image (Debian's `tini`): PID 1 of the container, it reaps the orphans of tool calls and passes signals on to the tool server. */
 export const SPACE_INIT = "/usr/bin/tini";
@@ -667,39 +667,65 @@ function shellArg(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
-/** The container entrypoint. The local MCP token (and, when exposed, the
- *  gateway device token) come from read-only mounted files; only the public
- *  gateway origin and device id are command-line arguments. */
-export function entrypointScript(space: SpaceEntry, name?: string): string {
+/**
+ * The container entrypoint. The local MCP token and (when exposed) the gateway device token are read-only mounted files, and
+ * the tool server is given the PATH of each, not the value: it reads the file itself and keeps the value in memory. Nothing
+ * of a token is then in the command line (`ps`, `podman top`, the container config), in the environment of any process
+ * (/proc/<pid>/environ, which deleting a variable from the process's own env does not change), or in the script text.
+ * Only the public gateway origin and device id are command-line arguments.
+ *
+ * `tokenFiles` says whether the image's `prime` reads `--token-file` and `--gateway-token-file`: true (the image says it
+ * is a release that does), false (it says it is not), or undefined (the image does not say: decided when the container
+ * starts, from the help text of the `prime` inside, as the other options are). An image that does not read them is
+ * started as it always was, with the token in the argument and the gateway token in the environment, so that a CLI that
+ * drives an old image still works; that is the one case in which a token is visible inside the space.
+ */
+export function entrypointScript(space: SpaceEntry, name?: string, tokenFiles?: boolean): string {
   // The token files are on the host only while prime starts the space (they are removed once it is ready, so that nothing
   // inside can read them): a container that the runtime restarts by itself (podman restart, a reboot) finds none, and says
   // what to run instead of a bare "cat: No such file".
   const start = "prime spaces start " + (name ?? "<name>");
   const missing = (file: string): string =>
     '[ -s /run/prime/' + file + ' ] || { echo ' + shellArg("prime: /run/prime/" + file + " is missing: the space's secrets are written by prime only while it starts the space, so a restart by the container runtime cannot find them. Run: " + start) + ' >&2; exit 78; }; ';
+  // `case` on the help text of the image's prime: one marker per option, as spaceAuthProbe does (a name that is only the
+  // end of another, as --token-file of --gateway-token-file, is not matched: the character before "--" differs).
+  const choose = (marker: string, known: boolean | undefined, yes: string, no: string): string =>
+    known === true ? yes : known === false ? no : `case "$help" in *'${marker}'*) ${yes.replace(/;\s*$/, "")};; *) ${no.replace(/;\s*$/, "")};; esac; `;
+  const localToken = choose(
+    "--token-file <path>",
+    tokenFiles,
+    "set -- \"$@\" --token-file /run/prime/token; ",
+    'token=$(cat /run/prime/token); [ -n "$token" ] || { echo "prime: token file missing" >&2; exit 1; }; set -- "$@" --token "$token"; ',
+  );
   const base =
     "set -e; " + missing("token") +
-    'token=$(cat /run/prime/token); [ -n "$token" ] || { echo "prime: token file missing" >&2; exit 1; }; ' +
     'export PRIME_VAULT_FILE=/run/prime/vault.json; ' +
     // Marks the process as a space's tool server: it is given --push-root /root/work, and that must not make it enforce from the start (caller-auth.ts).
     'export PRIME_SPACE=1; ' +
-    spaceAuthProbe(space.fleet === undefined);
+    spaceAuthProbe(space.fleet === undefined) +
+    localToken;
   // A space that is exposed, and a space that is in a fleet, both talk to
   // the gateway: a fleet's primary has to be reachable, or a client that
   // addresses the fleet has nothing to call.
   if ((space.expose || space.fleet) && space.gateway && space.gateway_device) {
+    const gatewayToken = choose(
+      "--gateway-token-file <path>",
+      tokenFiles,
+      "set -- \"$@\" --gateway-token-file /run/prime/gateway-token; ",
+      "export PRIME_CHILD_DEVICE_TOKEN=$(cat /run/prime/gateway-token); ",
+    );
     return (
       base +
       missing("gateway-token") +
-      'export PRIME_CHILD_DEVICE_TOKEN=$(cat /run/prime/gateway-token); ' +
-      'exec /usr/local/bin/prime code-mcp --bind 0.0.0.0 --port 7777 --token "$token" --gateway ' +
+      gatewayToken +
+      'exec /usr/local/bin/prime code-mcp --bind 0.0.0.0 --port 7777 --gateway ' +
       shellArg(space.gateway) +
       " --id " +
       shellArg(space.gateway_device) +
       ' "$@"'
     );
   }
-  return base + 'exec /usr/local/bin/prime code-mcp --bind 0.0.0.0 --port 7777 --token "$token" "$@"';
+  return base + 'exec /usr/local/bin/prime code-mcp --bind 0.0.0.0 --port 7777 "$@"';
 }
 
 /** Where the host's two directories for a space are inside it. */
@@ -991,7 +1017,23 @@ async function activateBroker(ctx: Ctx, pending: PendingBroker | undefined): Pro
 
 }
 
-export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: string, secretDir: string, limits = true, name?: string): string[] {
+/**
+ * What a podman space gives up on top of the runtime's default capabilities (CHOWN DAC_OVERRIDE FOWNER FSETID KILL NET_BIND_SERVICE
+ * SETFCAP SETGID SETPCAP SETUID SYS_CHROOT). Left are the eight that package tools and a root shell need: dpkg (CHOWN, DAC_OVERRIDE,
+ * FOWNER, FSETID), apt's `_apt` sandbox user (SETUID, SETGID), kill, and binding a port below 1024.
+ *  - SETPCAP: changing the bounding set (capsh, a daemon that drops caps for its children). A process can always lower its own sets.
+ *  - SYS_CHROOT: chroot(2) (a sshd's privilege separation, debootstrap). No package script of the image needs it.
+ *  - SETFCAP: writing a file capability (a package whose postinst runs setcap, e.g. iputils-ping, then keeps no capability: it
+ *    falls back to its setuid or plain mode, with a warning).
+ * A tool that needs one of them is the exception these three cost.
+ */
+export const SPACE_DROPPED_CAPS: readonly string[] = ["SETPCAP", "SYS_CHROOT", "SETFCAP"];
+
+/**
+ * The arguments of `run` for a space's container. `tokenFiles` is passed to `entrypointScript`: whether the image's prime reads its
+ * tokens from files (known from the image's labels), or undefined to find out when the container starts.
+ */
+export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: string, secretDir: string, limits = true, name?: string, tokenFiles?: boolean): string[] {
   const args: string[] = ["run", "-d", "--name", space.container, "--label", "prime.space=" + space.id, "--label", "prime.entrypoint=" + ENTRYPOINT_VERSION];
   args.push("--entrypoint", "/bin/sh");
   args.push("-v", secretDir + ":/run/prime:ro");
@@ -1000,15 +1042,18 @@ export function containerArgs(runtime: RuntimeInfo, space: SpaceEntry, image: st
     args.push("-c", String(space.cpus ?? 2), "-m", space.memory ?? "4g");
     if (space.network) args.push("--network", space.network);
     if (space.volume) args.push("-v", space.volume + ":/root/work");
-    return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name)]);
+    // Apple's `container` is a VM per space (its boundary is the hypervisor, not the capabilities of a process) and has no
+    // no-new-privileges; no capability is dropped here (the flags are not known to be there, and a flag it rejects stops the space).
+    return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name, tokenFiles)]);
   }
   const podmanNetwork = space.network && space.network !== "none" ? space.network : "none";
   args.push("--network", podmanNetwork);
   if (podmanNetwork !== "none") args.push("--publish", "127.0.0.1:" + space.port + ":" + CONTAINER_PORT);
   if (limits) args.push("--cpus", String(space.cpus ?? 2), "--memory", space.memory ?? "4g");
   args.push(...(limits ? ["--pids-limit", "512"] : []), "--security-opt", "no-new-privileges");
+  for (const cap of SPACE_DROPPED_CAPS) args.push("--cap-drop", cap);
   if (space.volume) args.push("-v", space.volume + ":/root/work");
-  return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name)]);
+  return args.concat([image, "-c", initBootstrap(space, name), entrypointScript(space, name, tokenFiles)]);
 }
 
 export async function waitReady(url: string, token: string, quiet: boolean, pollMs = READY_POLL_MS, timeoutMs = READY_TIMEOUT_MS): Promise<void> {

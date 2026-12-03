@@ -69,6 +69,8 @@ storage.
 | `--id <uuid>` | The device ID the buddy connects as. | a random UUID |
 | `--gateway-token <s>` | Device credential sent to the gateway. Overrides `--token` for the tunnel. | `--token` |
 | `--token <s>` | Require a token on every request. Also the device credential unless set separately. | no auth |
+| `--token-file <path>` | Read the `--token` value from a file, or from the standard input with `-`. | none |
+| `--gateway-token-file <path>` | Read the `--gateway-token` value from a file, or from the standard input with `-`. | none |
 | `--port <n>` | Local port for the endpoint. | `7777`, or `$PORT` |
 | `--bind <addr>` | Address the local endpoint listens on. | `127.0.0.1` |
 | `--enable-memory` | Add the `remember`, `forget` and `recall` tools. | off |
@@ -79,6 +81,17 @@ storage.
 
 `--token` guards the local endpoint. `--gateway-token` proves the device to
 the gateway. Set both when they differ.
+
+An argument is shown by `ps` to every user of the machine, and an environment
+variable stays readable in `/proc/<pid>/environ` by every process of the same
+user for as long as the process lives, including the shell of a tool call.
+`--token-file` and `--gateway-token-file` keep a credential out of both: the
+value is read once and held in memory. `prime connect` hands its device code to
+its buddy this way (on the standard input). Every process a tool starts (a
+shell, a job, an MCP server) gets a short list of variables and none that holds
+a credential. A process that runs as the same user (or root) can still read
+the memory of the buddy; this keeps the credential off the places that need no
+privilege to look at.
 
 ## When the network drops
 

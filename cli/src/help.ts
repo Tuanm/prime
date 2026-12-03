@@ -416,6 +416,13 @@ device:
 
   prime code-mcp --gateway gw.example.dev --id my-laptop --gateway-token <token>
 
+A token given as an argument is shown to every user of the machine by ps. To keep
+one out of it, give --token-file <path> or --gateway-token-file <path> (a file
+with the value, or - for the standard input): the value is read once, kept in
+memory, and is in no argument or environment variable. 'prime connect' does this
+for its own device. Whatever the tools run (a shell, a job, an MCP server) is
+started with a short list of variables and none that holds a credential.
+
 OPTIONS FROM THE CONFIG
   The config's matching section holds its options (names without the dashes);
   options given here override them:
@@ -788,11 +795,28 @@ STATE
 SECURITY
   Rootless runtime + no host mounts + no docker socket + per-space network.
   Resource limits are REQUIRED by default: --cpus (default 2), --memory
-  (default 4g); podman also pins --pids-limit 512 and no-new-privileges. If the
-  runtime cannot enforce cgroups (rootless podman without systemd, WSL2), create
-  refuses unless --allow-no-limits is passed. The MCP server needs a random
-  per-space token; it lives in a 0600 file mounted read-only at /run/prime/token,
-  so it never shows up in the container config, env or inspect output.
+  (default 4g); podman also pins --pids-limit 512 and no-new-privileges, and
+  drops the capabilities SETPCAP, SYS_CHROOT and SETFCAP (the other eight of
+  podman's default set stay: CHOWN DAC_OVERRIDE FOWNER FSETID KILL SETGID SETUID
+  NET_BIND_SERVICE, which apt, dpkg and chown need). A tool that must change the
+  bounding set, chroot, or write file capabilities (setcap) cannot, in a space.
+  Apple's container runs a VM per space: it has neither no-new-privileges nor a
+  way here to drop capabilities, so the VM is the boundary there.
+  If the runtime cannot enforce cgroups (rootless podman without systemd, WSL2),
+  create refuses unless --allow-no-limits is passed.
+  The MCP server needs a random per-space token (and an exposed space the gateway
+  device token). Each is a 0600 file on the host, mounted read-only at
+  /run/prime, which prime deletes once the space is ready. The tool server is
+  given the path (--token-file, --gateway-token-file), reads it once and keeps
+  the value in memory. So neither is in the container config, 'inspect' output,
+  the command line ('ps', 'podman top'), the environment of any process
+  (/proc/<pid>/environ), or the environment of a tool's shell, job or helper.
+  NOT protected: what runs in the space runs as root and shares its processes
+  with the tool server, so code you run there may read its memory; the token
+  also travels in the connect URL of an exposed space (treat it as a password);
+  and a space on an older image (one that does not read token files) still has the
+  token in the tool server's argument and the gateway token in its environment,
+  until 'prime spaces upgrade' (or 'prime update' for a fleet) moves it to a new one.
   Online spaces have NAT: they reach the internet and host services on 0.0.0.0.
   --offline puts a space on an internal network (Apple internal vmnet or podman
   internal): no internet, but the host can still reach it.

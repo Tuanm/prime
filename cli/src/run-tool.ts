@@ -8,6 +8,7 @@
 import { createHmac } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { withoutSecretEnv } from "./secret-env.ts";
 
 export interface RunCode {
   secret: string;
@@ -190,10 +191,9 @@ export async function runCodeInChild(
     secrets: childSecrets,
     codes: childCodes,
   };
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && key !== "PRIME_VAULT_FILE") env[key] = value;
-  }
+  // The code of a run call is the tool's: it gets this process's environment without any credential (the vault file
+  // and the device, space, vault and caller keys), not only without the vault file.
+  const env = withoutSecretEnv(process.env);
   const proc = Bun.spawn({
     cmd: [process.execPath, "__run-sandbox"],
     stdin: "pipe",

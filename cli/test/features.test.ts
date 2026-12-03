@@ -20,7 +20,7 @@ import {
   retryAfterMs,
 } from "../src/connect.ts";
 import { AggregateServer, TOOL_NAME_RE, isLoopback, namespaceTools, sanitizeName, type DeviceTool } from "../src/serve.ts";
-import { GATEWAY_TOKEN_ENV, PARENT_PID_ENV, RAW_ENV, codeMcpArgv, processAlive, selfCommand, watchParent } from "../src/code-mcp-host.ts";
+import { GATEWAY_TOKEN_ENV, GATEWAY_TOKEN_STDIN_ENV, PARENT_PID_ENV, RAW_ENV, codeMcpArgv, processAlive, selfCommand, watchParent } from "../src/code-mcp-host.ts";
 import { codeMcpLaunch } from "../src/connect.ts";
 import { GatewayClient } from "../src/client.ts";
 import { fileURLToPath } from "node:url";
@@ -70,7 +70,28 @@ describe("bundled code-mcp", () => {
     expect(command.some((a) => a.includes("SECR3T"))).toBe(false);
     expect(command).not.toContain("--gateway-token");
     expect(command.slice(-10)).toEqual(["code-mcp", "--gateway", "https://gw.test", "--id", "anon-0123456789abcdef", "--port", "4321", "--bind", "127.0.0.1", "--enable-memory"]);
-    expect(env[GATEWAY_TOKEN_ENV]).toBe("SECR3T");
+    // not in the environment either: /proc/<pid>/environ shows it to everything the tool server runs
+    expect(env[GATEWAY_TOKEN_ENV]).toBeUndefined();
+  });
+
+  test("connect gives the device code to the child on its standard input, and nowhere else", () => {
+    const { command, env, input } = codeMcpLaunch("https://gw.test", { deviceId: "acme-dev", token: "SECR3T" }, 4321, []);
+    expect(input).toBe("SECR3T\n");
+    expect(env[GATEWAY_TOKEN_STDIN_ENV]).toBe("1");
+    expect(JSON.stringify(env)).not.toContain("SECR3T");
+    expect(command.join(" ")).not.toContain("SECR3T");
+  });
+
+  test("connect does not hand on a credential variable it was started with", () => {
+    const before = process.env[GATEWAY_TOKEN_ENV];
+    process.env[GATEWAY_TOKEN_ENV] = "INHERITED";
+    try {
+      const { env } = codeMcpLaunch("https://gw.test", { deviceId: "acme-dev", token: "SECR3T" }, 4321, []);
+      expect(env[GATEWAY_TOKEN_ENV]).toBeUndefined();
+    } finally {
+      if (before === undefined) delete process.env[GATEWAY_TOKEN_ENV];
+      else process.env[GATEWAY_TOKEN_ENV] = before;
+    }
   });
 
   test("the code-mcp host injects the token from the environment", () => {

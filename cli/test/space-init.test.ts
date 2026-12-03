@@ -136,12 +136,12 @@ describe.skipIf(process.platform !== "linux" || !realInit)("tini", () => {
 });
 
 describe("the version marker", () => {
-  test("is 6, so an update recreates a fleet container made without the init (a space outside a fleet gets one by `spaces upgrade`)", () => {
-    expect(ENTRYPOINT_VERSION).toBe(6);
+  test("is 7, so an update recreates a fleet container made without the init (a space outside a fleet gets one by `spaces upgrade`)", () => {
+    expect(ENTRYPOINT_VERSION).toBe(7);
     // `prime update` recreates a fleet space whose container was made with 5 even when the image is the same; the container carries the new label
     expect(spaceNeedsRefresh({ ...fleet, image: "img", entrypoint: 5 }, "img")).toBe(true);
     expect(spaceNeedsRefresh({ ...fleet, image: "img", entrypoint: ENTRYPOINT_VERSION }, "img")).toBe(false);
-    expect(containerArgs({ kind: "podman", bin: "podman" }, fleet, "img", join(dir, "secret"))).toContain("prime.entrypoint=6");
+    expect(containerArgs({ kind: "podman", bin: "podman" }, fleet, "img", join(dir, "secret"))).toContain("prime.entrypoint=7");
   });
 
   test("a space outside a fleet made without the init is told what to run; a fleet space and a current one are not", () => {

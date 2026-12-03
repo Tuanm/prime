@@ -1,0 +1,207 @@
+// The real tool server (bun src/index.ts code-mcp), started the way a space and `prime connect` start it: the tokens come in a file or on a pipe,
+// and a shell run by a tool sees neither them nor any credential variable, nor the tool server's own environment or command line with one.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { codeMcpLaunch } from "../src/connect.ts";
+import { selfCommand } from "../src/code-mcp-host.ts";
+import { applyTestTimeout } from "./setup";
+
+applyTestTimeout();
+
+const ENTRY = join(import.meta.dir, "..", "src", "index.ts");
+const LOCAL = "localtok-VALUE-31415";
+const GATEWAY = "gatewaytok-VALUE-27182";
+/** Values that an environment of the tool server carries (an old launcher, a shell of the user): none may reach a tool's shell. */
+const PLANTED: Record<string, string> = {
+  PRIME_CHILD_DEVICE_TOKEN: "planted-child-VALUE-1",
+  PRIME_SPACE_TOKEN: "planted-space-VALUE-2",
+  PRIME_DEVICE_TOKEN: "planted-device-VALUE-3",
+  PRIME_GATEWAY_TOKEN: "planted-gateway-VALUE-4",
+  PRIME_FLEET_OPERATOR_TOKEN: "planted-operator-VALUE-5",
+  PRIME_CALLER_KEY: "/planted/caller-VALUE-6.pem",
+  PRIME_VAULT_KEY: "planted-vault-VALUE-7",
+  PRIME_FLEET_OWNER_KEY: "planted-owner-VALUE-8",
+};
+
+const dirs: string[] = [];
+const procs: Array<{ kill(): void; exited: Promise<number> }> = [];
+afterEach(async () => {
+  for (const p of procs.splice(0)) {
+    p.kill();
+    await p.exited;
+  }
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+const scratch = (): string => {
+  const d = mkdtempSync(join(tmpdir(), "prime-env-scrub-"));
+  dirs.push(d);
+  return d;
+};
+
+async function freePort(): Promise<number> {
+  const s = Bun.serve({ port: 0, fetch: () => new Response("") });
+  const port = s.port!;
+  await s.stop(true);
+  return port;
+}
+
+async function rpc(port: number, token: string, body: unknown): Promise<Response> {
+  return fetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + token }, body: JSON.stringify(body) });
+}
+
+async function waitReady(port: number, token: string): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    try {
+      const r = await rpc(port, token, { jsonrpc: "2.0", id: 1, method: "ping" });
+      if (r.status === 200) return;
+    } catch {}
+    await Bun.sleep(100);
+  }
+  throw new Error("code-mcp did not answer");
+}
+
+async function bash(port: number, token: string, cwd: string, command: string): Promise<string> {
+  const r = await rpc(port, token, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "bash", arguments: { cwd, command } } });
+  const reply = (await r.json()) as { result?: { content?: Array<{ text: string }> } };
+  return reply.result?.content?.map((c) => c.text).join("\n") ?? "";
+}
+
+/** What the tool server's own process exposes to another process of the same user: its command line and its environment block. */
+const SELF_VIEW =
+  'if [ -r /proc/$PPID/environ ]; then tr "\\0" "\\n" < /proc/$PPID/environ; tr "\\0" "\\n" < /proc/$PPID/cmdline; else ps eww -o command= -p $PPID; fi';
+
+/**
+ * Whether a tool's shell can look at the tool server's command line and environment here (/proc on Linux, `ps eww` on macOS; a sandbox may refuse
+ * it). Found out with a server that is given its token as an argument and a credential in its environment: if the view cannot show those, it
+ * cannot show their absence either, and a test that expects nothing would pass for nothing.
+ */
+let viewWorks: Promise<boolean> | undefined;
+function canSeeServer(): Promise<boolean> {
+  viewWorks ??= (async () => {
+    const dir = scratch();
+    const port = await freePort();
+    const proc = Bun.spawn(["bun", ENTRY, "code-mcp", "--port", String(port), "--bind", "127.0.0.1", "--token", LOCAL], {
+      cwd: dir,
+      env: { ...process.env, HOME: dir },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    procs.push(proc);
+    await waitReady(port, LOCAL);
+    const seen = (await bash(port, LOCAL, dir, SELF_VIEW)).includes(LOCAL);
+    if (!seen) console.warn("tool-env-scrub: this environment does not let a tool's shell read its parent's command line; the checks of it are skipped");
+    return seen;
+  })();
+  return viewWorks;
+}
+
+describe.skipIf(process.platform === "win32")("the tool server started by a space's entrypoint", () => {
+  test("a tool's shell has no credential in its environment, even when the tool server was started with them in its own", async () => {
+    const dir = scratch();
+    const port = await freePort();
+    const proc = Bun.spawn(["bun", ENTRY, "code-mcp", "--port", String(port), "--bind", "127.0.0.1", "--token-file", "-"], {
+      cwd: dir,
+      env: { ...process.env, HOME: dir, ...PLANTED, VISIBLE_SETTING: "kept" },
+      stdin: "pipe",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    procs.push(proc);
+    proc.stdin.write(LOCAL + "\n");
+    await proc.stdin.end();
+    await waitReady(port, LOCAL);
+    const env = await bash(port, LOCAL, dir, "env");
+    expect(env).toContain("PATH=");
+    for (const [name, value] of Object.entries(PLANTED)) {
+      expect(env).not.toContain(name);
+      expect(env).not.toContain(value);
+    }
+    expect(env).not.toContain(LOCAL);
+    // a job that the tool starts is a child too
+    const job = await bash(port, LOCAL, dir, "sh -c 'env' | cat");
+    for (const value of Object.values(PLANTED)) expect(job).not.toContain(value);
+  }, 60_000);
+
+  test("a token given as a file or on a pipe is in no argument and no environment block of the tool server, and the gateway still gets it", async () => {
+    const visible = await canSeeServer();
+    const dir = scratch();
+    const port = await freePort();
+    const seen: Array<string | null> = [];
+    let connected!: () => void;
+    const registered = new Promise<void>((r) => (connected = r));
+    const gw = Bun.serve({
+      port: 0,
+      fetch: (req, server) => {
+        seen.push(req.headers.get("x-device-token"));
+        connected();
+        return server.upgrade(req) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: { message() {}, open() {} },
+    });
+    try {
+      const tokenFile = join(dir, "token");
+      writeFileSync(tokenFile, LOCAL + "\n", { mode: 0o400 });
+      // as `prime connect` launches it: the credential on the pipe; the local token from a file
+      const launch = codeMcpLaunch(`ws://127.0.0.1:${gw.port}`, { deviceId: "acme-dev", token: GATEWAY }, port, ["--token-file", tokenFile]);
+      const command = ["bun", ENTRY, ...launch.command.slice(selfCommand().length)];
+      expect(launch.command.join(" ")).not.toContain(GATEWAY);
+      expect(launch.command.join(" ")).not.toContain(LOCAL);
+      expect(JSON.stringify(launch.env)).not.toContain(GATEWAY);
+      const proc = Bun.spawn(command, { cwd: dir, env: { ...launch.env, HOME: dir }, stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+      procs.push(proc);
+      proc.stdin.write(launch.input);
+      await proc.stdin.end();
+      await waitReady(port, LOCAL);
+      await Promise.race([registered, Bun.sleep(20_000)]);
+      expect(seen).toEqual([GATEWAY]);
+      if (visible) {
+        const view = await bash(port, LOCAL, dir, SELF_VIEW);
+        expect(view).toContain("code-mcp");
+        expect(view).not.toContain(GATEWAY);
+        expect(view).not.toContain(LOCAL);
+      }
+      expect(await bash(port, LOCAL, dir, "env")).not.toContain(GATEWAY);
+    } finally {
+      await gw.stop(true);
+    }
+  }, 60_000);
+});
+
+describe("the help of the tool server is what the entrypoint reads to know the image has token files", () => {
+  test("it lists both options in the form the entrypoint looks for", () => {
+    const r = Bun.spawnSync(["bun", ENTRY, "code-mcp", "--help"], { stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: tmpdir() }, timeout: 30_000 });
+    const help = r.stdout.toString();
+    expect(help).toContain("--token-file <path>");
+    expect(help).toContain("--gateway-token-file <path>");
+    // the entrypoint's test for the first must not be satisfied by the second alone
+    expect(help.replace("--gateway-token-file <path>", "")).toContain("--token-file <path>");
+  });
+
+  test("a token file that cannot be read stops the server, and the script run bare refuses a file flag it did not read", () => {
+    const dir = scratch();
+    const missing = Bun.spawnSync(["bun", ENTRY, "code-mcp", "--port", "0", "--token-file", join(dir, "none")], { stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: dir }, timeout: 30_000 });
+    expect(missing.exitCode).not.toBe(0);
+    expect(missing.stderr.toString()).toContain("cannot read");
+    const bare = Bun.spawnSync(["bun", join(import.meta.dir, "..", "src", "code-mcp.ts"), "--port", "0", "--token-file", join(dir, "none")], { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+    expect(bare.exitCode).toBe(2);
+    expect(bare.stderr.toString()).toContain("read by 'prime code-mcp'");
+  });
+});
+
+describe("the tool server's children are never started from the whole environment", () => {
+  test("no spawn in the tool server or the run tool passes process.env as it is", () => {
+    for (const file of ["code-mcp.ts", "run-tool.ts"]) {
+      const text = readFileSync(join(import.meta.dir, "..", "src", file), "utf8");
+      expect(text).not.toMatch(/env:\s*process\.env\b/);
+      expect(text).not.toMatch(/\.\.\.process\.env/);
+      expect(text).not.toMatch(/Object\.entries\(process\.env\)\s*\)\s*\{\s*\n\s*if \(value !== undefined && key !== "PRIME_VAULT_FILE"\)/);
+    }
+    expect(readFileSync(join(import.meta.dir, "..", "src", "run-tool.ts"), "utf8")).toContain("withoutSecretEnv(process.env)");
+    expect(readFileSync(join(import.meta.dir, "..", "src", "code-mcp.ts"), "utf8")).toContain("withoutSecretEnv(process.env)");
+    expect(readFileSync(join(import.meta.dir, "..", "src", "code-mcp.ts"), "utf8")).toContain("withoutSecretEnv(base)");
+  });
+});
