@@ -177,6 +177,19 @@ CPUs and memory are bounded, and the limits are required. Where the machine cann
 
 `--expose` puts a space behind the gateway, so a client anywhere can call its tools. The create returns once the device is registered; the tunnel comes up a few seconds after (`--json` says `tunnel` is `starting` or `online`, and `--wait-online` waits for it). The connect URL is a root password for that space: keep it to yourself. `--offline` gives the space no internet, and cannot be exposed.
 
+The image is `ghcr.io/tuanm/prime-space`, for amd64 and arm64, and a release names it by digest. It comes in two variants: the full one, `:<version>`, with git, ssh, python3 and bun, and a slim one, `:<version>-slim`, that leaves those out (about 90 MiB to pull against about 130 MiB). Both carry labels that say what they are: `dev.tuanm.prime.version`, `dev.tuanm.prime.space.variant` (`full` or `slim`) and `dev.tuanm.prime.space.tools` (the commands the image provides). The package list a build got is in `/usr/share/prime-space/packages`.
+
+`bun` and `bunx` in the full image are the Bun runtime inside `prime` itself, set to act as bun (`BUN_BE_BUN=1`): the same version the tool server runs on, and no second copy to carry. `bun upgrade` is refused there, because it would replace `prime`. A script that bun runs inherits `BUN_BE_BUN`, so a `prime` command inside it acts as bun too; use `env -u BUN_BE_BUN prime ...` there.
+
+Both images are signed with cosign, keyless, by the release workflow. The signature ties an image to this repository's release at a tag; check it before you trust an image you did not get from `prime`:
+
+```bash
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/Tuanm/prime/\.github/workflows/release-cli\.yml@refs/tags/prime-v' \
+  ghcr.io/tuanm/prime-space:<version>        # or :<version>-slim, or an image@sha256:...
+```
+
 ## Keep secrets
 
 A vault groups entries into companies: plain values, secrets, and one-time codes. It is encrypted on this machine. The key is a private file by default; `--keychain` keeps it in the operating system's keychain instead.
