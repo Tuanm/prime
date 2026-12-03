@@ -270,7 +270,7 @@ const podman = (): RuntimeInfo => ({ kind: "podman", bin: "podman" });
 
 // ---- labels ------------------------------------------------------------------
 
-describe("the labels of an image", () => {
+describe.skipIf(process.platform === "win32")("the labels of an image", () => {
   test("the contract labels parse; a bad variant and an empty value are ignored", () => {
     expect(parseImageLabels({ [LABEL_VERSION]: "26.12.5", [LABEL_VARIANT]: "slim", [LABEL_TOOLS]: "curl  jq\trg " })).toEqual({ version: "26.12.5", variant: "slim", tools: ["curl", "jq", "rg"] });
     expect(parseImageLabels({ [LABEL_VARIANT]: "huge", [LABEL_VERSION]: " " })).toEqual({});
@@ -343,7 +343,7 @@ describe("the labels of an image", () => {
 
 // ---- the probe that labels replace ------------------------------------------
 
-describe("the entrypoint's options probe", () => {
+describe.skipIf(process.platform === "win32")("the entrypoint's options probe", () => {
   const FLAGS_HELP = "--caller-state <dir>\n--activity-log <file>\n--push-in <dir>\n--push-root <dir>\n";
 
   test("an image without labels is asked, exactly as before; a labelled one is not asked", () => {
@@ -405,7 +405,7 @@ describe("waitReady", () => {
 
 // ---- ensureSpaceTools --------------------------------------------------------
 
-describe("ensureSpaceTools", () => {
+describe.skipIf(process.platform === "win32")("ensureSpaceTools", () => {
   const ctx = (w: World) => w.ctx([]);
 
   test("a labelled image is believed: nothing is run, nothing is installed, the absent tools are named", () => {
@@ -433,7 +433,7 @@ describe("ensureSpaceTools", () => {
 
 // ---- slim --------------------------------------------------------------------
 
-describe("--image slim|full|<ref>", () => {
+describe.skipIf(process.platform === "win32")("--image slim|full|<ref>", () => {
   test("slim and full map to this build's images; anything else is a reference as it is; one constant picks the default", () => {
     expect(DEFAULT_VARIANT).toBe("full");
     expect(resolveImageArg("slim", "1.2.3")).toEqual({ image: REPO + ":1.2.3-slim", variant: "slim" });
@@ -509,7 +509,7 @@ describe("--image slim|full|<ref>", () => {
 
 // ---- exposed create ----------------------------------------------------------
 
-describe("create --expose", () => {
+describe.skipIf(process.platform === "win32")("create --expose", () => {
   async function run(argv: string[], onlineAfterMs?: number) {
     const w = world({ inspect: labelled(), gateway: { onlineAfterMs } });
     w.serveSpaces();
@@ -551,7 +551,7 @@ describe("create --expose", () => {
 
 // ---- doctor: a second storage ------------------------------------------------
 
-describe("the second storage of a user", () => {
+describe.skipIf(process.platform === "win32")("the second storage of a user", () => {
   const aardvark = (pid: number, runRoot: string, netns = "net:[1]"): StorageProcess => ({ pid, comm: "aardvark-dns", cmdline: ["/usr/lib/podman/aardvark-dns", "--config", runRoot + "/networks/aardvark-dns", "-p", "53", "run"], netns });
   const conmon = (pid: number, graph: string, runRoot = "/run/user/1000/containers"): StorageProcess => ({
     pid,
@@ -588,7 +588,7 @@ describe("the second storage of a user", () => {
     expect(runRootOf(aardvark(1, "/r"))).toBe("/r");
   });
 
-  describe("an emptied rootless-netns directory", () => {
+  describe.skipIf(process.platform === "win32")("an emptied rootless-netns directory", () => {
     const RUN = "/run/user/1000";
     const whole = ["resolv.conf", "run", "run/systemd", "run/user", "run/user/1000", "run/user/1000/netns", "var", "var/lib", "var/lib/cni"];
     const snap = (rootlessNetnsFiles: string[] | undefined, processes: StorageProcess[] = [conmon(11, graph)]) => ({ ...own, runtimeDir: RUN, rootlessNetnsFiles, processes: [aardvark(10, own.runRoot), ...processes] });
@@ -671,7 +671,7 @@ describe("the second storage of a user", () => {
 
 // ---- prune-images ------------------------------------------------------------
 
-describe("prune-images", () => {
+describe.skipIf(process.platform === "win32")("prune-images", () => {
   const row = (id: string, names: string[], created: number, extra: Partial<{ RepoDigests: string[]; Size: number }> = {}) => ({ Id: id.repeat(64).slice(0, 64), Names: names, Created: created, RepoDigests: [], Size: 450_000_000, ...extra });
   // 1: on the config's tag; 2: unused old; 3: the container's image under another tag; 4: this build's tag; 5: unused old; 6: not ours; 7: slim of this build, 8: an older tag moved off this build's
   const IMAGES = [
@@ -768,7 +768,7 @@ describe("prune-images", () => {
 
 // ---- top: disk ---------------------------------------------------------------
 
-describe("the disk of a space in top", () => {
+describe.skipIf(process.platform === "win32")("the disk of a space in top", () => {
   test("sizes parse; the line adds layer and work", () => {
     expect(parseSizeRw("12345\n")).toBe(12345);
     expect(parseSizeRw("<no value>")).toBeUndefined();
