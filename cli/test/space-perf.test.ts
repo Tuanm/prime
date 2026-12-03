@@ -836,9 +836,10 @@ describe.skipIf(process.platform === "win32")("prune-images", () => {
   test("an image the runtime refuses to remove is reported, and the others still go", async () => {
     const w = setup();
     writeFileSync(join(w.fake, "rmifail"), "");
-    const code = process.exitCode;
+    // Bun ignores an exitCode set to undefined, so what was not set is put back as 0.
+    const was = process.exitCode ?? 0;
     await prune(w, ["--yes", "--json"]);
-    process.exitCode = code;
+    process.exitCode = was;
     expect(w.json().runtimes[0].removed).toEqual([]);
     expect(w.json().runtimes[0].failed).toHaveLength(3);
     expect(rmis(w)).toHaveLength(3);
