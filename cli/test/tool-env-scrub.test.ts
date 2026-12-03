@@ -99,13 +99,21 @@ function canSeeServer(): Promise<boolean> {
   return viewWorks;
 }
 
-/** The `run` tool: JavaScript in a child of the tool server. It returns what that child's environment holds. */
+/**
+ * The `run` tool: JavaScript in a child of the tool server. It returns the part of that child's environment that matters here (a whole
+ * environment is large, on Windows too large to come back as one reply): every variable named like prime's, a marker or a planted one,
+ * or whose value is one of the planted values.
+ */
 async function runEnv(port: number, token: string): Promise<Record<string, string>> {
-  const r = await rpc(port, token, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "run", arguments: { code: "return { ...process.env };" } } });
+  const r = await rpc(port, token, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "run", arguments: { code: "return Object.fromEntries(Object.entries(process.env).filter(([k, v]) => /PRIME|VALUE|MCP_CODE|VISIBLE/i.test(k + '=' + v)));" } } });
   const reply = (await r.json()) as { result?: { content?: Array<{ text: string }>; isError?: boolean } };
   const text = reply.result?.content?.map((c) => c.text).join("\n") ?? "";
   if (reply.result?.isError) throw new Error("the run tool failed: " + text.slice(0, 300));
-  return JSON.parse(text) as Record<string, string>;
+  try {
+    return JSON.parse(text) as Record<string, string>;
+  } catch {
+    throw new Error("the run tool did not answer with its environment: " + text.slice(0, 300));
+  }
 }
 
 /** A gateway that records the device token each tunnel presents. */
