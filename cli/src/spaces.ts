@@ -409,9 +409,13 @@ export function defaultImage(version: string, built: string | undefined = proces
  */
 export const DEFAULT_VARIANT: SpaceVariant = "full";
 
-/** The image of a variant for a build: `full` is the image published with the release (`defaultImage`), `slim` is its `-slim` tag. */
-export function variantImage(version: string, variant: SpaceVariant, built: string | undefined = process.env.PRIME_SPACE_IMAGE): string {
+/**
+ * The image of a variant for a build: `full` is the image published with the release (`defaultImage`); `slim` is the slim image published with it,
+ * by digest, and the `-slim` tag of the version when the build names none (built in, like the full one, never read from the environment).
+ */
+export function variantImage(version: string, variant: SpaceVariant, built: string | undefined = process.env.PRIME_SPACE_IMAGE, builtSlim: string | undefined = process.env.PRIME_SPACE_IMAGE_SLIM): string {
   if (variant === "full") return defaultImage(version, built);
+  if (builtSlim && SPACE_IMAGE_RE.test(builtSlim) && !/-dev$/.test(version)) return builtSlim;
   return "ghcr.io/tuanm/prime-space:" + version.replace(/-dev$/, "") + "-slim";
 }
 
@@ -2626,7 +2630,7 @@ export async function spacesPruneImages(ctx: Ctx, version: string): Promise<void
     const plan = planPrune(rows, {
       spaceImages: mine.map((space) => space.image),
       containerImageIds: containerImageIds(runtime, mine),
-      current: { full: [variantImage(version, "full"), SPACE_IMAGE_REPO + ":" + tag], slim: [variantImage(version, "slim")] },
+      current: { full: [variantImage(version, "full"), SPACE_IMAGE_REPO + ":" + tag], slim: [variantImage(version, "slim"), SPACE_IMAGE_REPO + ":" + tag + "-slim"] },
     });
     const report: PruneReport = {
       runtime: runtime.kind,

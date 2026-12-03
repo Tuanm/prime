@@ -83,6 +83,17 @@ describe("the RELEASE file", () => {
     expect(parseReleaseFile(`prime-release-v1\r\nversion 1.2.3\r\nsha256sums ${sums}\r\n`)).toEqual({ version: "1.2.3", sha256sums: sums });
   });
 
+  test("reads the slim image when there is one, and refuses one that is not by digest", () => {
+    const slim = "ghcr.io/tuanm/prime-space@sha256:" + "d".repeat(64);
+    expect(parseReleaseFile(`prime-release-v1\nversion 26.12.10\nsha256sums ${sums}\nspace-image ${image}\nspace-image-slim ${slim}\n`)).toEqual({
+      version: "26.12.10",
+      sha256sums: sums,
+      spaceImage: image,
+      spaceImageSlim: slim,
+    });
+    expect(parseReleaseFile(`prime-release-v1\nversion 1.2.3\nsha256sums ${sums}\nspace-image-slim ghcr.io/tuanm/prime-space:1.2.3-slim\n`)).toBeUndefined();
+  });
+
   test.each([
     ["no header", `version 1.2.3\nsha256sums ${sums}\n`],
     ["another header", `prime-release-v2\nversion 1.2.3\nsha256sums ${sums}\n`],
@@ -318,6 +329,19 @@ describe("the space image by digest", () => {
     });
     expect(run.exitCode).toBe(1);
     expect(run.stderr.toString()).toContain("--space-image needs");
+  });
+
+  test("the build refuses a slim image that is not <name>@sha256:<64 hex>, and builds a good one in", () => {
+    const bad = Bun.spawnSync(["bun", join(ROOT, "scripts", "build.ts"), "--bundle-only", "--version", "26.12.10", "--space-image-slim", "ghcr.io/x/y:slim"], { stdout: "pipe", stderr: "pipe", timeout: SYNC_CHILD_MS });
+    expect(bad.exitCode).toBe(1);
+    expect(bad.stderr.toString()).toContain("--space-image-slim needs");
+    const out = mkdtempSync(join(tmpdir(), "prime-build-"));
+    const slim = "ghcr.io/tuanm/prime-space@sha256:" + "e".repeat(64);
+    const build = Bun.spawnSync(["bun", join(ROOT, "scripts", "build.ts"), "--bundle-only", "--version", "26.12.10", "--space-image-slim", slim, "--out-dir", out], { stdout: "pipe", stderr: "pipe", timeout: SYNC_CHILD_MS });
+    expect(build.exitCode).toBe(0);
+    const bundle = readFileSync(join(out, "prime.js"), "utf8");
+    expect(bundle).toContain(slim);
+    expect(bundle).not.toContain("process.env.PRIME_SPACE_IMAGE_SLIM");
   });
 
   test("a release build has the image and the version built in: the environment changes neither", () => {

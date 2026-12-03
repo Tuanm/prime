@@ -443,6 +443,12 @@ describe.skipIf(process.platform === "win32")("--image slim|full|<ref>", () => {
     expect(resolveImageArg("registry.acme.test/box:7", "1.2.3")).toEqual({ image: "registry.acme.test/box:7" });
     expect(variantImage("1.2.3", "full", REPO + "@" + DIGEST)).toBe(REPO + "@" + DIGEST);
     expect(variantImage("1.2.3", "slim", REPO + "@" + DIGEST)).toBe(REPO + ":1.2.3-slim");
+    // a release names its slim image by digest, as it does the full one; a dev build, a missing or a malformed one falls back to the tag
+    expect(variantImage("1.2.3", "slim", undefined, REPO + "@" + DIGEST2)).toBe(REPO + "@" + DIGEST2);
+    expect(variantImage("1.2.3-dev", "slim", undefined, REPO + "@" + DIGEST2)).toBe(REPO + ":1.2.3-slim");
+    expect(variantImage("1.2.3", "slim", undefined, "")).toBe(REPO + ":1.2.3-slim");
+    expect(variantImage("1.2.3", "slim", undefined, REPO + ":latest")).toBe(REPO + ":1.2.3-slim");
+    expect(variantImage("1.2.3", "full", undefined, REPO + "@" + DIGEST2)).toBe(REPO + ":1.2.3");
   });
 
   test("a space with no variant recorded is a full one, whatever the default is; an upgrade keeps the variant", () => {

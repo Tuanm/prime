@@ -84,14 +84,24 @@ if (imageFlagIndex !== -1 && !/^[a-z0-9][a-z0-9.\/_-]*@sha256:[0-9a-f]{64}$/.tes
   process.exit(1);
 }
 
+// --space-image-slim <ghcr.io/owner/prime-space@sha256:hex> is the same for the slim variant (`prime spaces create --image slim`); a build
+// without it names the `<version>-slim` tag.
+const slimFlagIndex = process.argv.indexOf("--space-image-slim");
+const SPACE_IMAGE_SLIM = slimFlagIndex === -1 ? "" : (process.argv[slimFlagIndex + 1] ?? "");
+if (slimFlagIndex !== -1 && !/^[a-z0-9][a-z0-9.\/_-]*@sha256:[0-9a-f]{64}$/.test(SPACE_IMAGE_SLIM)) {
+  console.error("--space-image-slim needs <registry/name>@sha256:<64 hex digits>, the digest of the pushed slim image");
+  process.exit(1);
+}
+
 // `process.env.MCP_CLI_VERSION` is substituted with the literal at build time,
 // so the artifact reports the version it was built from - not the environment.
 const DEFINES: Record<string, string> = {
   "process.env.MCP_CLI_VERSION": JSON.stringify(VERSION),
   "process.env.PRIME_SPACE_IMAGE": JSON.stringify(SPACE_IMAGE),
+  "process.env.PRIME_SPACE_IMAGE_SLIM": JSON.stringify(SPACE_IMAGE_SLIM),
 };
 const DEFINE = Object.entries(DEFINES).map(([k, v]) => `--define=${k}=${v}`);
-console.log(`version ${VERSION}${SPACE_IMAGE ? `  space image ${SPACE_IMAGE}` : ""}`);
+console.log(`version ${VERSION}${SPACE_IMAGE ? `  space image ${SPACE_IMAGE}` : ""}${SPACE_IMAGE_SLIM ? `  slim ${SPACE_IMAGE_SLIM}` : ""}`);
 
 /** The bundled code-mcp must be reachable in the artifact, not just in src/. */
 function codeMcpSmoke(command: string[]): string | undefined {

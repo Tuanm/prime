@@ -167,11 +167,11 @@ prime spaces top dev                            # live cpu, memory, disk, proces
 prime spaces logs work
 prime spaces stop dev
 prime spaces delete work
-prime spaces create --name lean --image slim    # the smaller image, without git, python3 and bun
+prime spaces create --name lean --image slim    # the smaller image, without git, python3 and ssh
 prime spaces prune-images                       # the space images no space uses (--yes deletes)
 ```
 
-A throwaway space is wiped on stop. A persistent one keeps its workspace and comes back where it was. Every new space has git, ssh, unzip, curl, wget, jq, ripgrep, python3 and bun, and `--setup` runs a script inside once it is up. `--image slim` is a smaller image without git, python3, bun and ssh: create installs nothing on it and names the tools it lacks (`--image full` is the default; a reference to any other image works). An upgrade keeps a space's variant, and `prime spaces show` and `list --json` report it. `prime spaces top` also shows the disk a space takes (its container layer and its volume). Old space images can pile up after upgrades: `prime spaces prune-images` lists those no space uses and keeps every image a space (running or stopped) refers to and the one of this build; `--yes` deletes them.
+A throwaway space is wiped on stop. A persistent one keeps its workspace and comes back where it was. Every new space on the default (`full`) image has git, ssh, unzip, curl, wget, jq, ripgrep, python3 and bun, and `--setup` runs a script inside once it is up. `--image slim` is a smaller image without git, python3 and ssh (it keeps bun, curl, wget, jq and ripgrep): create installs nothing on it and names the tools it lacks, so a `--setup` script that uses git or python3 fails there (install them in the script, or use `--image full`, the default; a reference to any other image works). An upgrade keeps a space's variant, and `prime spaces show` and `list --json` report it. `prime spaces top` also shows the disk a space takes (its container layer and its volume). Old space images can pile up after upgrades: `prime spaces prune-images` lists those no space uses and keeps every image a space (running or stopped) refers to and the one of this build; `--yes` deletes them.
 
 CPUs and memory are bounded, and the limits are required. Where the machine cannot enforce them, create refuses instead of running unbounded. Each space has its own network and cannot reach its sibling.
 

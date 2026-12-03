@@ -8,6 +8,7 @@
 //   version 26.12.10
 //   sha256sums <sha256 of SHA256SUMS, hex>
 //   space-image ghcr.io/tuanm/prime-space@sha256:<hex>
+//   space-image-slim ghcr.io/tuanm/prime-space@sha256:<hex>      (optional: the slim variant)
 //
 // `prime update` checks the signature, then that the version is the release's own (an older signed
 // release cannot pass for the newest), then that SHA256SUMS is the one that was signed, and only then
@@ -89,6 +90,8 @@ export interface ReleaseInfo {
   sha256sums: string;
   /** The space image the release uses, by digest. */
   spaceImage?: string;
+  /** The slim variant of the space image, by digest. */
+  spaceImageSlim?: string;
 }
 
 const HEADER = "prime-release-v1";
@@ -109,9 +112,11 @@ export function parseReleaseFile(text: string): ReleaseInfo | undefined {
   const version = fields.get("version");
   const sums = fields.get("sha256sums");
   const image = fields.get("space-image");
+  const slim = fields.get("space-image-slim");
   if (!version || !sums || !/^[0-9a-f]{64}$/.test(sums)) return undefined;
   if (image !== undefined && !/^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$/.test(image)) return undefined;
-  return { version, sha256sums: sums, ...(image ? { spaceImage: image } : {}) };
+  if (slim !== undefined && !/^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$/.test(slim)) return undefined;
+  return { version, sha256sums: sums, ...(image ? { spaceImage: image } : {}), ...(slim ? { spaceImageSlim: slim } : {}) };
 }
 
 export function sha256OfBytes(bytes: Uint8Array): string {
