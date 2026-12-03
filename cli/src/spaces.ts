@@ -636,6 +636,8 @@ export function entrypointScript(space: SpaceEntry, name?: string): string {
     "set -e; " + missing("token") +
     'token=$(cat /run/prime/token); [ -n "$token" ] || { echo "prime: token file missing" >&2; exit 1; }; ' +
     'export PRIME_VAULT_FILE=/run/prime/vault.json; ' +
+    // Marks the process as a space's tool server: it is given --push-root /root/work, and that must not make it enforce from the start (caller-auth.ts).
+    'export PRIME_SPACE=1; ' +
     spaceAuthProbe(space.fleet === undefined);
   // A space that is exposed, and a space that is in a fleet, both talk to
   // the gateway: a fleet's primary has to be reachable, or a client that

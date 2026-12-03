@@ -21,7 +21,7 @@ import { loadRunVault, runCodeInChild } from "./run-tool.ts";
 import { ActivityJournal } from "./activity-journal.ts";
 import { isPushCall, runPushCall, type PushChannelDirs } from "./push-inbox-writer.ts";
 import { DevicePush, isDevicePushCall } from "./device-push-serve.ts";
-import { CALL_RAW_ONLY, CallerAuth, type ReplyBinding, parseCallerAuthMode } from "./caller-auth.ts";
+import { CALL_RAW_ONLY, CallerAuth, type ReplyBinding, enforcesFromStart, parseCallerAuthMode } from "./caller-auth.ts";
 import { callersPath } from "./caller-key.ts";
 import { spawn, spawnSync, file, write } from "bun";
 import { pickPowerShell, probeExits, type ProbeSpawn } from "./probe.ts";
@@ -6226,8 +6226,9 @@ if (gatewayDomain) {
   const callersFile = typeof args.callers === "string" ? resolve(args.callers) : callersPath();
   const callerAuth = new CallerAuth({
     ...(callerAuthMode ? { mode: callerAuthMode } : {}),
-    // --push-root (given, whether or not it is later refused: the operator meant to take pushes) enforces from the start; --caller-auth overrides it.
-    ...(args["push-root"] !== undefined ? { enforceFromStart: true } : {}),
+    // --push-root on a host device (given, whether or not it is later refused: the operator meant to take pushes) enforces from the start;
+    // --caller-auth overrides it, and a space (PRIME_SPACE=1) keeps the default rules.
+    ...(enforcesFromStart(args["push-root"]) ? { enforceFromStart: true } : {}),
     deviceId,
     callersFile,
     ...(typeof args["caller-state"] === "string" && args["caller-state"] ? { stateDir: resolve(args["caller-state"]) } : {}),

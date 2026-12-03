@@ -85,6 +85,10 @@ export async function devicesConnect(ctx: Ctx): Promise<void> {
   if (positionals.length > 1) throw new UsageError(`unexpected argument "${positionals[1]}"`);
   const deviceId = assertDeviceId(positionals[0]!);
 
+  // An empty value (a variable that was not set, a file that was not read) is not a token: it would replace the one that is stored.
+  for (const name of ["token", "gateway-token"]) {
+    if (str(ctx.parsed, name) === "") throw new UsageError(`--${name} needs a value`, `Give the credential itself, e.g. --${name} <value>; nothing was changed.`);
+  }
   const overrides = overridesFrom(ctx.parsed);
   const setDefault = bool(ctx.parsed, "set-default");
   const verify = !bool(ctx.parsed, "no-verify");
@@ -102,17 +106,21 @@ export async function devicesConnect(ctx: Ctx): Promise<void> {
   const gateway = stored.gateway ?? ctx.config.defaults.gateway;
   const token = stored.token ?? ctx.config.defaults.token;
   const result = verify ? await probe(ctx, deviceId) : undefined;
-  // The gateway refused the probe and no device token is stored (or in the environment): the connect did not do what it was asked, so it fails
-  // (the entry is saved all the same, as for an offline device), whatever the reason the token is missing (an empty value, a file not there yet).
-  const tokenMissing = result?.unauthorized === true && !token && !process.env[ENV.deviceToken];
-  const missingToken = tokenMissing
-    ? new AuthError(
-        `no device token is stored for ${deviceId}, and the gateway refused the request (${result?.error ?? "unauthorized"})`,
-        `Connect again with the device's code: prime devices connect ${deviceId} --token <code>. The entry was saved without it.`,
+  // The gateway refused the probe and there is no device token to send: the connect did not do what it was asked, so it fails
+  // (the entry is saved all the same, as for an offline device).
+  // The token the probe used is picked as the client picks it (the flag, the environment, the entry, the defaults; an empty value is none).
+  const missingToken = result?.unauthorized === true && !targetFor(ctx, deviceId, overridesFrom(ctx.parsed)).deviceToken
+    ? Object.assign(
+        new AuthError(
+          `no device token is stored for ${deviceId}, and the gateway refused the request (${result?.error ?? "unauthorized"})`,
+          `Connect again with the device's code: prime devices connect ${deviceId} --token <code>. The entry was saved without it.`,
+        ),
+        { jsonFields: { code: "token-missing" } },
       )
     : undefined;
 
   if (ctx.json) {
+    if (missingToken) throw missingToken; // the standard error output and exit code; the entry is saved
     printJson({
       device: deviceId,
       gateway: gateway ?? null,
@@ -122,9 +130,7 @@ export async function devicesConnect(ctx: Ctx): Promise<void> {
       set_default: setDefault,
       ...(expected ? { expect_key: expected.status } : {}),
       ...(result ? { online: result.online, latency_ms: result.latencyMs, ...(result.error ? { error: result.error } : {}) } : {}),
-      ...(missingToken ? { token_missing: true } : {}),
     });
-    if (missingToken) process.exitCode = exitCodeOf(missingToken);
     return;
   }
 
@@ -544,7 +550,7 @@ export async function devicesCallers(ctx: Ctx): Promise<void> {
   }
   if (callers.length === 0) {
     ctx.out(dim(`No callers allowed in ${path}`));
-    ctx.out(dim("A device with no callers runs every call (one started with --push-root refuses unsigned calls from the start); allow one with: prime devices allow-caller <public-key>"));
+    ctx.out(dim("A device with no callers runs every call (a host device started with code-mcp's --push-root refuses unsigned calls from the start); allow one with: prime devices allow-caller <public-key>"));
   } else {
     ctx.out(table(["KEY", "LABEL", "ADDED", "TOOLS"], callers.map((c) => [bold(c.keyId), c.label || dim("-"), dim(c.addedAt || "-"), c.tools ? c.tools.join(", ") : dim("all")])));
   }
@@ -573,7 +579,7 @@ export async function devicesRevokeCaller(ctx: Ctx): Promise<void> {
   if (left === 0) {
     ctx.note(
       yellow("  no key is allowed now: a device that reads this file runs every call again, and logs the ones that are not signed") +
-        dim("\n  (the default for a device with no keys, except one started with --push-root, which keeps refusing them). To keep refusing them on any other device, start it with --caller-auth enforce."),
+        dim("\n  (the default for a device with no keys, except a host device started with code-mcp's --push-root, which keeps refusing them). To keep refusing them on any other device, start it with --caller-auth enforce."),
     );
   }
 }

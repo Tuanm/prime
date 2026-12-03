@@ -120,8 +120,9 @@ ${bold("connect")}
   the device. Unspecified fields fall back to environment variables, the device's
   existing entry, then the defaults section - so after one full connect, later
   devices need only 'prime devices connect <device-id>'. When the probe is refused
-  (unauthorized) and no device token is stored, it exits with the authentication
-  failure's code (the entry is still saved); an offline device is not a failure.
+  (unauthorized) and there is no device token to send, it fails with the
+  authentication failure's code (the entry is still saved); an offline device is not
+  a failure. An empty --token or --gateway-token is refused and replaces nothing.
 
   Options:
     --token <token>          Device token (sent as X-Device-Token)
@@ -228,8 +229,9 @@ ${bold("allow-caller, callers, revoke-caller")}
   What a device does with a call that is not signed by one of those keys depends on
   the file: with no key in it the device runs every call and logs the unsigned ones;
   once a key is allowed it refuses them (error -32001), and so it does when the file
-  cannot be read. (A device started with --push-root refuses them from the start, and
-  keeps doing so if the last key is revoked.) --caller-auth warn|enforce|off on the device decides it instead. A
+  cannot be read. (A host device started with code-mcp's --push-root ('prime connect
+  -- --push-root <dir>') refuses them from the start, and keeps doing so if the last
+  key is revoked.) --caller-auth warn|enforce|off on the device decides it instead. A
   space made with 'prime spaces create' starts with this machine's key allowed.
   A client that cannot sign (a raw gateway URL as its MCP address) is refused by a
   device that checks: make 'prime serve' its MCP command.
@@ -440,9 +442,10 @@ OPTIONS FROM THE CONFIG
   to caller-auth/caller-auth.log beside the file (--caller-state for another place);
   enforce refuses it (JSON-RPC error -32001); off checks nothing. Without the
   option a device enforces once its callers file lists a key and warns until then,
-  except that a device started with --push-root enforces from the start, even while
-  no key is allowed (the push root may be refused: it still enforces). --caller-auth
-  warn or off on the command line or in the config wins over that.
+  except that a host device started with --push-root (this option, not 'prime serve
+  --push-root') enforces from the start, even while no key is allowed (the push root
+  may be refused: it still enforces; a space is not such a device). --caller-auth warn
+  or off on the command line or in the config wins over that.
   A callers file that cannot be read refuses every signed call under enforce (under
   warn they run and are logged).
   Listing tools, ping and initialize never need a signature.

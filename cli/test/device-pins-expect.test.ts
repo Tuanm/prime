@@ -326,14 +326,15 @@ describe("a 429 the caller asked to be told of", () => {
 
 describe("prime devices connect: a token that is not stored", () => {
   function ctxOf(flags: Record<string, FlagValue>) {
+    const cfg = join(scratch(), "config.yaml");
     const parsed = parseArgs([], []);
     parsed.positionals = ["devices", "connect", "anon-1"];
-    for (const [k, v] of Object.entries({ config: join(scratch(), "config.yaml"), gateway: GW, ...flags })) parsed.flags.set(k, v);
+    for (const [k, v] of Object.entries({ config: cfg, gateway: GW, ...flags })) parsed.flags.set(k, v);
     const out: string[] = [];
     const ctx = makeCtx(parsed);
     ctx.out = (t) => out.push(t);
     ctx.note = () => undefined;
-    return { ctx, out };
+    return { ctx, out, cfg: (flags.config as string | undefined) ?? cfg };
   }
   const gatewayAnswers = (status: number): void => {
     globalThis.fetch = (async () => new Response(JSON.stringify({ error: status === 401 ? "unauthorized" : "device offline" }), { status })) as unknown as typeof fetch;
@@ -360,26 +361,55 @@ describe("prime devices connect: a token that is not stored", () => {
     expect(JSON.stringify(readFileSync(ctx.configPath, "utf8"))).toContain("anon-1");
   });
 
-  test("an empty --token is no token", async () => {
-    gatewayAnswers(401);
-    const { ctx } = ctxOf({ token: "" });
-    await expect(devicesConnect(ctx)).rejects.toBeInstanceOf(AuthError);
+  test("an empty --token or --gateway-token is a usage error, and nothing is changed (a stored token is not replaced)", async () => {
+    gatewayAnswers(200);
+    const { ctx, cfg } = ctxOf({ token: "good" });
+    await devicesConnect(ctx);
+    for (const name of ["token", "gateway-token"]) {
+      const again = ctxOf({ [name]: "", config: cfg });
+      const err = await devicesConnect(again.ctx).then(() => undefined, (e: unknown) => e as UsageError);
+      expect(err).toBeInstanceOf(UsageError);
+      expect(err!.message).toBe(`--${name} needs a value`);
+    }
+    expect(readFileSync(cfg, "utf8")).toContain("good");
+    // without the flag the stored token is kept
+    await devicesConnect(ctxOf({ config: cfg }).ctx);
+    expect(readFileSync(cfg, "utf8")).toContain("good");
   });
 
-  test("--json: the exit code is the failure's, and the output says the token is missing", async () => {
+  test("--json: the failure is the standard error (code token-missing) and the entry is saved; nothing is printed as a success", async () => {
     gatewayAnswers(401);
-    const { ctx } = ctxOf({});
+    const { ctx, cfg } = ctxOf({});
     ctx.json = true;
     const lines: string[] = [];
     const write = process.stdout.write;
     process.stdout.write = ((chunk: string | Uint8Array) => (lines.push(String(chunk)), true)) as typeof process.stdout.write;
+    let err: (AuthError & { jsonFields?: { code: string } }) | undefined;
     try {
       await devicesConnect(ctx);
+    } catch (e) {
+      err = e as typeof err;
     } finally {
       process.stdout.write = write;
     }
-    expect(process.exitCode).not.toBe(0);
-    expect(lines.join("\n")).toContain('"token_missing": true');
+    expect(err).toBeInstanceOf(AuthError);
+    expect(err!.exitCode).not.toBe(0);
+    expect(err!.jsonFields).toEqual({ code: "token-missing" });
+    expect(lines.join("")).toBe("");
+    expect(readFileSync(cfg, "utf8")).toContain("anon-1");
+  });
+
+  test("a token that the probe sent is not missing: one from the environment, or from the defaults, with a 401 is as before (exit 0)", async () => {
+    gatewayAnswers(401);
+    process.env.PRIME_DEVICE_TOKEN = "from-env";
+    await devicesConnect(ctxOf({}).ctx);
+    delete process.env.PRIME_DEVICE_TOKEN;
+    const { ctx, cfg } = ctxOf({ token: "dflt", "set-default": true });
+    await devicesConnect(ctx);
+    // a second device, with no token of its own: the default one is sent
+    const other = ctxOf({ config: cfg });
+    other.ctx.parsed.positionals = ["devices", "connect", "anon-2"];
+    await devicesConnect(other.ctx);
   });
 
   test("a stored token that the gateway refuses, a device that is offline, and --no-verify are as they were: exit 0", async () => {

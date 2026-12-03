@@ -85,7 +85,7 @@ prime devices status my-laptop                  # one ping, with a round trip
 prime devices disconnect my-laptop              # forget it here, not on the machine
 ```
 
-Anything you leave out falls back to the environment, then the buddy's entry, then the defaults, so a full connect once makes every later one a single line. Running connect again merges: a token already stored is kept, not cleared. When the gateway refuses the check and no token is stored, `devices connect` saves the entry but exits with an authentication error; an offline device is saved and exits 0.
+Anything you leave out falls back to the environment, then the buddy's entry, then the defaults, so a full connect once makes every later one a single line. Running connect again merges: a token already stored is kept, not cleared, and an empty `--token` is refused rather than stored. When the gateway refuses the check and there is no token to send, `devices connect` saves the entry but fails with an authentication error (code `token-missing` with `--json`); an offline device is saved and exits 0.
 
 To keep a buddy at login:
 
@@ -266,7 +266,7 @@ prime devices push <device-id> ./site site               # copy it
 prime spaces upgrade dev --yes                   # a space from before push: move it to this build
 ```
 
-A host device takes pushes only when it is started with `prime connect -- --push-root <dir>`, and then it refuses every call that is not signed by an allowed key from the start: allow yours first, with `prime devices callers` on your machine for its key and `prime devices allow-caller <key>` on the device's. `--caller-auth warn` opts out. A grant on the space's host allows the key to push: `prime devices allow-caller <key> --space dev --tools prime.push`. `--delete` removes files under the destination that are not in the source, and that cannot be undone. Anonymous spaces run at about 17 MiB a minute. The full guide, with every flag, the error codes and the rules for host devices, is in [docs/devices-push.md](../docs/devices-push.md).
+A host device takes pushes only when it is started with `prime connect -- --push-root <dir>` (not `prime serve --push-root`, which limits what is read), and then it refuses every call that is not signed by an allowed key from the start: allow yours first, with `prime devices callers` on your machine for its key and `prime devices allow-caller <key>` on the device's. `--caller-auth warn` opts out. A grant on the space's host allows the key to push: `prime devices allow-caller <key> --space dev --tools prime.push`. `--delete` removes files under the destination that are not in the source, and that cannot be undone. Anonymous spaces run at about 17 MiB a minute. The full guide, with every flag, the error codes and the rules for host devices, is in [docs/devices-push.md](../docs/devices-push.md).
 
 ## Things people do with it
 
@@ -337,6 +337,8 @@ When an update installs something, the fleet agent of this configuration is rest
 A service installed before this release keeps its manager's own limits for stopping the agent (systemd signals every process of the unit, git and container commands included, and gives it 90 seconds; launchd gives it 20) until `prime fleets agent install` is run again, which gives it 5 minutes and, on systemd, signals the agent alone.
 
 A directory you cannot write says so, and suggests the privileges that own it or `--to`. On Windows the running file is renamed aside and removed on the next run. A version carries the year and the month, so `prime --version` says how old the download is.
+
+A host device that already runs with `--push-root` and has no caller allowed refuses unsigned calls after an update, including those of the machine's own `prime serve` and of clients that use the raw gateway URL. Allow the keys first (`prime devices allow-caller --self`, `prime devices allow-caller <key>`), or start the device with `--caller-auth warn`. See [docs/devices-push.md](../docs/devices-push.md#upgrading).
 
 ## Where to read more
 

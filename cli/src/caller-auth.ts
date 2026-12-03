@@ -36,6 +36,18 @@ import {
   verifyCallSignature,
 } from "./caller-key.ts";
 
+/** The environment variable a space's entrypoint sets: the process is a space's tool server, which keeps the default rules even though it is given `--push-root`. */
+export const SPACE_ENV = "PRIME_SPACE";
+
+/**
+ * Does a code-mcp that was given (or not given) `--push-root` enforce from the start? Only a host device does: a space outside a fleet
+ * is started with `--push-root /root/work` too, but it is made with the creating machine's key allowed and keeps the default rules.
+ * `pushRoot` is whatever `--push-root` was (undefined when it was not given; an empty or refused root counts, the operator meant push).
+ */
+export function enforcesFromStart(pushRoot: unknown, env: Record<string, string | undefined> = process.env): boolean {
+  return pushRoot !== undefined && env[SPACE_ENV] !== "1";
+}
+
 export type CallerAuthMode = "off" | "warn" | "enforce";
 export const CALLER_AUTH_MODES: readonly CallerAuthMode[] = ["off", "warn", "enforce"];
 

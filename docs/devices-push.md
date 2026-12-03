@@ -342,7 +342,13 @@ prime devices allow-caller --self     # on the device's machine, for that machin
 - The rule follows the flag, not the result: a root that is refused (see below) leaves push off but the device still enforces. You gave `--push-root`, so the device is meant to take pushes.
 - Revoking the last key (`prime devices revoke-caller`) does **not** put such a device back to `warn`. It refuses every call until a key is allowed again.
 - Without `--push-root` nothing changes: a device enforces once its callers file lists a key and warns until then.
-- Calls that do not come through the gateway (the local MCP address of `prime connect` or `code-mcp` on `127.0.0.1`) are not checked by caller-auth, with or without `--push-root`.
+- Calls that do not come through the gateway are not checked by caller-auth, with or without `--push-root`: the local MCP address of `prime connect` or `code-mcp` on `127.0.0.1`, and the addresses that `--bind 0.0.0.0`, `--public` and `--domain` open (all of which need `--token`). Only the tunnel through the gateway is signed and checked.
+- Only a host device does this. A space outside a fleet is started with `--push-root /root/work` too, but it is marked as a space (`PRIME_SPACE=1`) and keeps the default rules: it starts with the creating machine's key allowed, and warns if the last key is revoked.
+- `--push-root` here is code-mcp's (`prime connect -- --push-root <dir>`), not `prime serve --push-root`, which only limits what is read.
+
+### Upgrading
+
+A host device that already runs with `--push-root` and has no caller allowed refuses every call that is not signed after the update: the machine's own `prime serve`, clients that use the raw gateway URL as their MCP address (they cannot sign), and every other machine. Before you restart the device on the new build, allow the keys that call it: `prime devices allow-caller --self` on the device's machine, and `prime devices allow-caller <public-key>` for each other machine (its key is printed by `prime devices callers` there). Or start the device with `--caller-auth warn` to keep the old behaviour.
 
 At start the device logs one line. With no key allowed it is:
 

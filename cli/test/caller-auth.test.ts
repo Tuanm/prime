@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CallerAuth, type CallerAuthMode, REPLY_SIG_HEADER, parseCallerAuthMode, replyCertOf, verifyReplySig } from "../src/caller-auth.ts";
+import { CallerAuth, type CallerAuthMode, REPLY_SIG_HEADER, enforcesFromStart, parseCallerAuthMode, replyCertOf, verifyReplySig } from "../src/caller-auth.ts";
 import { CALL_SIG_HEADER, addCaller, removeCaller, loadOrCreateCallerKey, parseCallSig, signCall } from "../src/caller-key.ts";
 import { GatewayClient } from "../src/client.ts";
 import { CallSigner } from "../src/caller-key.ts";
@@ -142,6 +142,21 @@ describe("CallerAuth: the policy", () => {
     expect(t.auth.mode).toBe("enforce");
     expect(refusedWith(t.auth.admit(t.frame(BASH)))).toBe("unsigned");
     expect(t.logs.some((l) => l.includes("now warn"))).toBe(false);
+  });
+
+  test("only a host device enforces from the start: a space (PRIME_SPACE=1) that is given --push-root keeps the default rules", () => {
+    expect(enforcesFromStart(undefined, {})).toBe(false);
+    expect(enforcesFromStart("/srv/acme", {})).toBe(true);
+    expect(enforcesFromStart("", {})).toBe(true); // an empty or refused root: the operator meant push
+    expect(enforcesFromStart("/root/work", { PRIME_SPACE: "1" })).toBe(false);
+    expect(enforcesFromStart("/srv/acme", { PRIME_SPACE: "0" })).toBe(true);
+    expect(enforcesFromStart(undefined, { PRIME_SPACE: "1" })).toBe(false);
+    // and then the policy of a space with no key allowed is B5's: warn, and enforce once a key is allowed
+    const t = setup(undefined, { enforceFromStart: enforcesFromStart("/root/work", { PRIME_SPACE: "1" }) });
+    expect(t.auth.mode).toBe("warn");
+    expect(t.auth.admit(t.frame(BASH)).action).toBe("run");
+    addCaller(t.callers, { pub: t.key.publicKey });
+    expect(t.auth.mode).toBe("enforce");
   });
 
   test("--push-root with an explicit --caller-auth: warn and off opt out, enforce is the same", () => {
@@ -943,7 +958,7 @@ describe("code-mcp behind a gateway that sends frames", () => {
     stop(): void;
   }
 
-  async function run(mode: string, callers: string, extra: string[] = []): Promise<Run> {
+  async function run(mode: string, callers: string, extra: string[] = [], env: Record<string, string> = {}): Promise<Run> {
     let socket: { send(text: string): void } | undefined;
     const pending = new Map<string, (m: Record<string, any>) => void>();
     let ready!: () => void;
@@ -983,7 +998,7 @@ describe("code-mcp behind a gateway that sends frames", () => {
     free.stop(true);
     const proc = Bun.spawn(
       ["bun", join(ROOT, "src", "code-mcp.ts"), "--gateway", `ws://127.0.0.1:${gw.port}`, "--id", "laptop", "--port", String(port), "--bind", "127.0.0.1", ...(mode === "default" ? [] : ["--caller-auth", mode]), "--callers", callers, "--token", "t", ...extra],
-      { cwd: scratch(), env: { ...process.env, HOME: scratch() }, stdout: "ignore", stderr: "pipe" },
+      { cwd: scratch(), env: { ...process.env, HOME: scratch(), ...env }, stdout: "ignore", stderr: "pipe" },
     );
     procs.push(proc);
     // A code-mcp that cannot start says why, instead of leaving the test waiting for a connection.
@@ -1275,6 +1290,18 @@ describe("code-mcp behind a gateway that sends frames", () => {
       const third = await r.send({ request: call(3) });
       expect(third.response.error.code).toBe(-32001);
       expect(existsSync(join(dir, "p3.txt"))).toBe(false);
+    } finally {
+      r.stop();
+    }
+  });
+
+  test("a space (PRIME_SPACE=1) given --push-root with no key allowed still warns, as a space outside a fleet always did", async () => {
+    const dir = scratch();
+    const r = await run("default", join(dir, "callers.json"), ["--push-root", scratch()], { PRIME_SPACE: "1" });
+    try {
+      const out = await r.send({ request: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "write", arguments: { cwd: dir, path: join(dir, "s1.txt"), content: "x" } } } });
+      expect(out.response.error).toBeUndefined();
+      expect(existsSync(join(dir, "s1.txt"))).toBe(true);
     } finally {
       r.stop();
     }

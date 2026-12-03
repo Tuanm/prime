@@ -74,6 +74,15 @@ describe("the tool server of a space", () => {
     }
   });
 
+  test("a space marks its tool server as a space, so that --push-root /root/work does not make it enforce from the start", () => {
+    for (const extra of [{}, { expose: true, gateway: "https://gw.example.dev", gateway_device: "anon-1" }]) {
+      const script = entrypointScript(space(extra));
+      expect(script).toContain("export PRIME_SPACE=1; ");
+      // exported before the tool server is started
+      expect(script.indexOf("export PRIME_SPACE=1")).toBeLessThan(script.indexOf("exec /usr/local/bin/prime code-mcp"));
+    }
+  });
+
   test.skipIf(process.platform === "win32")("an image whose prime does not know an option is not given it: a space on an old image starts as it did", () => {
     const script = entrypointScript(space());
     // before signed calls
