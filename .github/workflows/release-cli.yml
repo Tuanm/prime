@@ -248,11 +248,16 @@ jobs:
           VERSION: ${{ needs.test.outputs.version }}
           # Empty for a dispatch run, which builds no image.
           SPACE_IMAGE: ${{ steps.image.outputs.ref }}
+          SPACE_IMAGE_SLIM: ${{ steps.image.outputs.slim-ref }}
         run: |
           set -euo pipefail
           ARGS=(--version "$VERSION")
           if [ -n "${SPACE_IMAGE:-}" ]; then
             ARGS+=(--space-image "$SPACE_IMAGE")
+          fi
+          # The slim image by digest too, so that the binaries do not name it by a tag that can be moved.
+          if [ -n "${SPACE_IMAGE_SLIM:-}" ]; then
+            ARGS+=(--space-image-slim "$SPACE_IMAGE_SLIM")
           fi
           bun run build "${ARGS[@]}"
 
@@ -384,7 +389,7 @@ jobs:
   # workflow at this tag; the signatures go next to the images in the registry.
   #
   #   cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  #     --certificate-identity-regexp '^https://github.com/<owner>/<repo>/\.github/workflows/release-cli\.yml@refs/tags/prime-v' \
+  #     --certificate-identity-regexp '^https://github\.com/<owner>/<repo>/\.github/workflows/release-cli\.yml@refs/tags/prime-v' \
   #     ghcr.io/<owner>/prime-space:<version>        (or :<version>-slim)
   sign:
     name: Sign the space images
@@ -415,11 +420,20 @@ jobs:
           WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           set -euo pipefail
-          for digest in $DIGESTS; do
+          # Exactly two, the full image's and the slim one's, and not the same: a job that signs nothing, or the
+          # same image twice, must fail rather than pass.
+          set -- $DIGESTS
+          if [ "$#" -ne 2 ] || [ "$1" = "$2" ]; then
+            echo "expected the digests of two different images (full and slim), got: $DIGESTS" >&2
+            exit 1
+          fi
+          for digest in "$@"; do
             if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
               echo "unexpected image digest: $digest" >&2
               exit 1
             fi
+          done
+          for digest in "$@"; do
             cosign sign --yes "$IMAGE@$digest"
             cosign verify \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \

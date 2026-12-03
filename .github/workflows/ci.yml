@@ -50,8 +50,12 @@ jobs:
               - 'cli/**'
               - 'api/**'
             # The codespace images: what builds them, or the job here that checks them.
+            # (what builds the binary it holds, and the flags its start command passes)
             space-image:
               - 'cli/spaces/**'
+              - 'cli/scripts/build.ts'
+              - 'cli/package.json'
+              - 'cli/src/code-mcp*.ts'
               - '.github/workflows/release-cli.yml'
               - '.github/workflows/ci.yml'
 

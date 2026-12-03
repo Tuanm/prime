@@ -181,7 +181,7 @@ The image is `ghcr.io/tuanm/prime-space`, for amd64 and arm64, and a release nam
 
 The full image's `bun` is a real Bun, the exact version the `prime` inside the image is built with (the build stops if they differ), from the official release and checked against its published sha256. It lives in `/root/.bun/bin`, which is on the PATH of every shell, so what `bun add -g` installs is found too. The slim image has no bun; in a slim space, unpack the release you want from <https://github.com/oven-sh/bun/releases> (check it against the `SHASUMS256.txt` beside it), and `apt-get install git python3 openssh-client` adds the rest.
 
-Both images are signed with cosign, keyless, by the release workflow. The signature ties an image to this repository's release at a tag; check it before you trust an image you did not get from `prime`:
+Both images are signed with cosign, keyless, by the release workflow, from the first release that publishes the slim variant; earlier images are unsigned. The signature ties an image to this repository's release at a tag; check it before you trust an image you did not get from `prime`. It needs cosign 3 or newer, which writes and reads the new signature bundle:
 
 ```bash
 cosign verify \

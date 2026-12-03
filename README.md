@@ -83,7 +83,8 @@ into it and no docker socket is shared with it.
 The space image is `ghcr.io/tuanm/prime-space`, in a full variant (git, ssh, python3
 and bun, the same bun version as the `prime` inside) and a slim one (`:<version>-slim`,
 without those four, about 90 MiB to pull). Both are signed with
-cosign (keyless, by the release workflow):
+cosign (keyless, by the release workflow, cosign 3 or newer; images from before
+the slim variant are unsigned):
 
 ```bash
 cosign verify \

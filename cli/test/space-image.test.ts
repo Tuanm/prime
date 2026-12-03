@@ -62,6 +62,12 @@ describe("the targets", () => {
     expect(stage("full-tools")).toContain("COPY --from=bun-download");
   });
 
+  test("each image lists the packages it got, and full writes its own list over slim's", () => {
+    expect(stage("slim-tools")).toContain("dpkg-query -W -f '${Package} ${Version}\\n' > /usr/share/prime-space/packages");
+    expect(stage("full-tools")).toContain("dpkg-query -W -f '${Package} ${Version}\\n' > /usr/share/prime-space/packages");
+    expect(stage("full-tools")).not.toContain(">> /usr/share/prime-space/packages");
+  });
+
   test("slim keeps what the issue lists, and full has all of it as well", () => {
     const kept = ["bash", "ca-certificates", "curl", "coreutils", "findutils", "grep", "sed", "gawk", "procps", "jq", "ripgrep", "wget", "unzip", "tini"];
     expect(packagesOf(stage("slim-tools"))).toEqual(expect.arrayContaining(kept));
@@ -229,15 +235,69 @@ describe("the release workflow", () => {
 
   test("both digests are signed, then verified against this workflow's identity", () => {
     const sign = workflow.jobs.sign!;
-    expect(workflow.jobs.release!.outputs).toMatchObject({ digest: expect.any(String), "slim-digest": expect.any(String), image: expect.any(String) });
+    // each output is its own step output: slim-digest mapped to the full digest would sign the full image twice
+    expect(workflow.jobs.release!.outputs).toEqual({
+      image: "${{ steps.image.outputs.image }}",
+      digest: "${{ steps.image.outputs.digest }}",
+      "slim-digest": "${{ steps.image.outputs.slim-digest }}",
+    });
     const step = sign.steps.find((s) => s.name === "Sign and verify both images")!;
     expect(step.run).toContain('cosign sign --yes "$IMAGE@$digest"');
     expect(step.run).toContain("cosign verify");
     expect(step.run).toContain('--certificate-identity "https://github.com/$WORKFLOW_REF"');
     expect(step.run).toContain("--certificate-oidc-issuer https://token.actions.githubusercontent.com");
     expect(text).toMatch(/DIGESTS: \$\{\{ needs\.release\.outputs\.digest \}\} \$\{\{ needs\.release\.outputs\.slim-digest \}\}/);
+    // exactly two different digests, each of the form of one: a job with nothing to sign fails
+    expect(step.run).toContain("set -- $DIGESTS");
+    expect(step.run).toContain('[ "$#" -ne 2 ] || [ "$1" = "$2" ]');
+    expect(step.run).toContain("grep -Eq '^sha256:[0-9a-f]{64}$'");
+    expect(step.run).toMatch(/for digest in "\$@"; do/);
     // signed by digest, never by a tag that can move
     expect(step.run).not.toMatch(/cosign sign[^\n]*\$VERSION/);
+  });
+
+  test("the signing step fails with no digest, one, the same twice or a malformed one, and passes with two", () => {
+    if (!posix) return;
+    const step = workflow.jobs.sign!.steps.find((s) => s.name === "Sign and verify both images")!;
+    const dir = mkdtempSync(join(tmpdir(), "prime-sign-"));
+    try {
+      // cosign stands in as a program that records what it was asked to sign
+      writeFileSync(join(dir, "cosign"), '#!/bin/sh\necho "$@" >> "$LOG"\n', { mode: 0o755 });
+      const a = "sha256:" + "a".repeat(64);
+      const b = "sha256:" + "b".repeat(64);
+      const run = (digests: string) => {
+        const log = join(dir, "log");
+        rmSync(log, { force: true });
+        const r = spawnSync("bash", ["-c", step.run!], {
+          encoding: "utf8",
+          timeout: SYNC_CHILD_MS,
+          env: { PATH: dir + ":" + (process.env.PATH ?? ""), IMAGE: "ghcr.io/acme/prime-space", DIGESTS: digests, WORKFLOW_REF: "acme/prime/.github/workflows/release-cli.yml@refs/tags/prime-v1.2.3", GITHUB_STEP_SUMMARY: join(dir, "summary"), LOG: log },
+        });
+        let signed: string[] = [];
+        try {
+          signed = readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("sign "));
+        } catch {}
+        return { status: r.status, signed };
+      };
+      for (const bad of ["", " ", a, `${a} ${a}`, `${a} nope`, `${a} ${b} ${b}`]) {
+        const r = run(bad);
+        expect(r.status).not.toBe(0);
+        expect(r.signed).toEqual([]);
+      }
+      const ok = run(`${a} ${b}`);
+      expect(ok.status).toBe(0);
+      expect(ok.signed).toEqual([`sign --yes ghcr.io/acme/prime-space@${a}`, `sign --yes ghcr.io/acme/prime-space@${b}`]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the binaries are built knowing both images by digest", () => {
+    const step = workflow.jobs.release!.steps.find((s) => s.name === "Build every target")! as { run: string; env: Record<string, string> };
+    expect(step.env.SPACE_IMAGE).toBe("${{ steps.image.outputs.ref }}");
+    expect(step.env.SPACE_IMAGE_SLIM).toBe("${{ steps.image.outputs.slim-ref }}");
+    expect(step.run).toContain('ARGS+=(--space-image "$SPACE_IMAGE")');
+    expect(step.run).toContain('ARGS+=(--space-image-slim "$SPACE_IMAGE_SLIM")');
   });
 
   test("the package is still made public, and RELEASE names the slim image beside the full one", () => {
@@ -264,13 +324,32 @@ describe("the pull request check", () => {
   test("it runs only for a change to the images or the workflows that build them, beside the other jobs", () => {
     expect(job.needs).toBe("changes");
     expect(job.if).toBe("needs.changes.outputs.space-image == 'true'");
-    expect(text).toMatch(/space-image:\n\s+- 'cli\/spaces\/\*\*'\n\s+- '\.github\/workflows\/release-cli\.yml'/);
     // nothing else waits for it, except the one result that reads every job
     for (const [name, other] of Object.entries(workflow.jobs)) {
       if (name === "ci-result") continue;
       expect([other.needs ?? []].flat()).not.toContain("space-image");
     }
     expect([workflow.jobs["ci-result"]!.needs ?? []].flat()).toContain("space-image");
+  });
+
+  test("the filter covers what builds the images, and `changes` exports it", () => {
+    const changes = workflow.jobs.changes as unknown as { outputs: Record<string, string>; steps: { with?: { filters?: string } }[] };
+    expect(changes.outputs["space-image"]).toBe("${{ steps.filter.outputs.space-image }}");
+    const filters = Bun.YAML.parse(changes.steps.find((s) => s.with?.filters)!.with!.filters!) as Record<string, unknown>;
+    expect(filters["space-image"]).toEqual([
+      "cli/spaces/**",
+      "cli/scripts/build.ts",
+      "cli/package.json",
+      "cli/src/code-mcp*.ts",
+      ".github/workflows/release-cli.yml",
+      ".github/workflows/ci.yml",
+    ]);
+  });
+
+  test("the cached layers are keyed by the Dockerfile, so that a changed Dockerfile builds fresh", () => {
+    const cache = job.steps.find((s) => s.name === "Cache the image layers") as { with: { key: string; path: string } };
+    expect(cache.with.key).toBe("space-image-${{ hashFiles('cli/spaces/Dockerfile') }}");
+    expect(cache.with.path).toBe("/tmp/space-image-cache");
   });
 
   test("it builds and checks both variants without pushing, with the layers cached, and reports the sizes", () => {
