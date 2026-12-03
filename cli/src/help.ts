@@ -834,7 +834,7 @@ IMAGES
   A space image carries labels that say its version, its variant (full or slim)
   and the tools it has; they are read once per image and kept, and an image
   without them (an older one) is probed at each start as it always was.
-  --image slim is the smaller image (no git, python3, ssh, perl): a create on
+  --image slim is the smaller image (no bun, git, python3, ssh, perl): a create on
   it installs nothing and says which tools are missing, so a --setup script
   that uses git or python3 fails there. --image full is the default. 'prime spaces upgrade' keeps the variant a space was made
   with; show and list --json report it (variant).
@@ -904,7 +904,7 @@ EXAMPLES
   prime spaces start work                           # resumes the persistent space
   prime spaces delete work                          # container, volume, device entry
   prime spaces doctor                               # rootless? systemd? crun? limits?
-  prime spaces create --name lean --image slim      # the smaller image: no git, python3, ssh
+  prime spaces create --name lean --image slim      # the smaller image: no bun, git, python3, ssh
   prime spaces prune-images                         # which images no space uses (add --yes to delete)
   prime spaces upgrade dev                          # new image; /root/work kept, the rest of the container is lost
   prime spaces enter dev                            # interactive shell inside the space
