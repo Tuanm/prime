@@ -29,17 +29,18 @@ check "prime is there and runs" inimage "/usr/local/bin/prime --version | grep -
 check "PRIME_SPACE and the work directory" inimage '[ "$PRIME_SPACE" = 1 ] && [ "$(pwd)" = /root/work ]'
 check "the package list is kept" inimage 'test -s /usr/share/prime-space/packages'
 
+# prime acts as bun: the same version, no second runtime, nothing downloaded.
+check "bun and bunx are prime's own bun" inimage 'v=$(bun --version) && [ -n "$v" ] && [ "$(bunx --version)" = "$v" ] && ! [ -e /root/.bun ]'
+check "bun run" inimage 'cd /tmp && echo "console.log(1 + 1)" > a.ts && [ "$(bun run a.ts)" = 2 ]'
+check "bun test" inimage 'cd /tmp && echo "import {test,expect} from \"bun:test\"; test(\"x\",()=>{expect(1).toBe(1)})" > a.test.ts && bun test'
+check "bun upgrade is refused and leaves prime alone" inimage 's=$(cksum < /usr/local/bin/prime); ! bun upgrade && [ "$(cksum < /usr/local/bin/prime)" = "$s" ]'
+
 case "$variant" in
   slim)
-    check "no git, ssh, python3, bun or bunx" inimage '! command -v git && ! command -v ssh && ! command -v python3 && ! command -v bun && ! command -v bunx'
+    check "no git, ssh or python3" inimage '! command -v git && ! command -v ssh && ! command -v python3'
     ;;
   full)
     check "git, ssh and python3" inimage 'git --version && command -v ssh && python3 --version'
-    # prime acts as bun: the same version, no second runtime, nothing downloaded.
-    check "bun and bunx are prime's own bun" inimage 'v=$(bun --version) && [ -n "$v" ] && [ "$(bunx --version)" = "$v" ] && ! [ -e /root/.bun ]'
-    check "bun run" inimage 'cd /tmp && echo "console.log(1 + 1)" > a.ts && [ "$(bun run a.ts)" = 2 ]'
-    check "bun test" inimage 'cd /tmp && echo "import {test,expect} from \"bun:test\"; test(\"x\",()=>{expect(1).toBe(1)})" > a.test.ts && bun test'
-    check "bun upgrade is refused and leaves prime alone" inimage 's=$(cksum < /usr/local/bin/prime); ! bun upgrade && [ "$(cksum < /usr/local/bin/prime)" = "$s" ]'
     ;;
   *) echo "unknown variant: $variant" >&2; exit 2 ;;
 esac

@@ -51,16 +51,18 @@ describe("the targets", () => {
     expect(dockerfile).toMatch(/^FROM slim-tools AS full-tools$/m);
   });
 
-  test("slim leaves out git (and so perl), ssh, python3 and bun; full has them", () => {
+  test("slim leaves out git (and so perl), ssh and python3; full has them; both have bun", () => {
     const slim = packagesOf(stage("slim-tools"));
     const fullOnly = packagesOf(stage("full-tools"));
     for (const dropped of ["git", "openssh-client", "python3", "perl"]) {
       expect(slim).not.toContain(dropped);
     }
-    for (const dropped of ["git", "ssh", "python3", "bun", "bunx", "perl"]) expect(toolsOf("slim")).not.toContain(dropped);
+    for (const dropped of ["git", "ssh", "python3", "perl"]) expect(toolsOf("slim")).not.toContain(dropped);
+    expect(toolsOf("slim")).toEqual(expect.arrayContaining(["bun", "bunx"]));
     expect(fullOnly).toEqual(expect.arrayContaining(["git", "openssh-client", "python3"]));
-    expect(stage("slim-tools")).not.toContain("BUN_BE_BUN");
-    expect(stage("full-tools")).toContain("BUN_BE_BUN");
+    // bun is in the layers both share, not in what only full adds
+    expect(stage("slim-tools")).toContain("BUN_BE_BUN");
+    expect(stage("full-tools")).not.toContain("BUN_BE_BUN");
   });
 
   test("slim keeps what the issue lists, and full has all of it as well", () => {
@@ -78,9 +80,8 @@ describe("the targets", () => {
         expect(packages).toContain(PACKAGE_OF[tool] ?? tool);
       }
     }
-    // bun is the full image's, from prime itself
-    expect(toolsOf("full")).toEqual(expect.arrayContaining(providedByBun));
-    for (const tool of providedByBun) expect(toolsOf("slim")).not.toContain(tool);
+    // bun is both images', from prime itself
+    for (const name of ["slim", "full"]) expect(toolsOf(name)).toEqual(expect.arrayContaining(providedByBun));
     // and nothing is promised twice, or in a different order than it is listed
     for (const name of ["slim", "full"]) expect(toolsOf(name)).toEqual([...new Set(toolsOf(name))].sort());
   });
@@ -108,7 +109,7 @@ describe("the targets", () => {
   });
 
   test("bun and bunx are prime acting as bun, and bun upgrade cannot replace prime", () => {
-    const full = stage("full-tools");
+    const full = stage("slim-tools");
     expect(full).toContain("export BUN_BE_BUN=1");
     expect(full).toContain('exec /usr/local/bin/prime "$@"');
     expect(full).toContain('exec /usr/local/bin/prime x "$@"');
@@ -121,7 +122,7 @@ describe("the targets", () => {
     const dir = mkdtempSync(join(tmpdir(), "prime-bun-wrapper-"));
     try {
       // The wrappers as the Dockerfile writes them: the printf of each RUN, run for real.
-      const run = stage("full-tools").match(/RUN (printf '%s\\n'[\s\S]*?)\n\n/)![1]!.replace(/\/usr\/local\/bin\//g, dir + "/").replace(/\\\n/g, " ");
+      const run = stage("slim-tools").match(/RUN (printf '%s\\n'[\s\S]*?)\n\n/)![1]!.replace(/\/usr\/local\/bin\//g, dir + "/").replace(/\\\n/g, " ");
       mkdirSync(join(dir, "bin"));
       const made = spawnSync("sh", ["-c", run.replace(/chmod 0755[^\n]*$/, "chmod 0755 " + dir + "/bun " + dir + "/bunx")], { encoding: "utf8", timeout: SYNC_CHILD_MS });
       expect(made.status).toBe(0);

@@ -2,7 +2,7 @@
 # local (no gateway) MCP server on 7777. Two targets from one file:
 #
 #   full  the tool set a space has always had (git, ssh, python3, bun ...)       ghcr.io/tuanm/prime-space:<version>
-#   slim  no git/perl, ssh, python3 or bun: about half the size to pull          ghcr.io/tuanm/prime-space:<version>-slim
+#   slim  no git/perl, ssh or python3: about half the size to pull               ghcr.io/tuanm/prime-space:<version>-slim
 #
 #   docker buildx build --target full|slim --build-arg BIN=<prime binary in the context> --build-arg VERSION=<version> ...
 #
@@ -11,7 +11,7 @@
 # in the image for what a given build got); the reason is in the release workflow.
 ARG BASE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-# ---- the tools both variants have, as packages (their layers are shared by `full`, which builds on them) ----------
+# ---- what both variants have: the packages, bun, and how the tool server starts (`full` builds on them, so its layers are shared) ----
 FROM ${BASE} AS slim-tools
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -34,17 +34,11 @@ ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 # a tool server on 0.0.0.0 never starts without a token. Nothing secret is baked in.
 CMD ["/bin/sh", "-c", "[ -n \"$PRIME_SPACE_TOKEN\" ] || { echo 'prime-space: set PRIME_SPACE_TOKEN (the MCP token of the tool server) to start it' >&2; exit 64; }; exec /usr/local/bin/prime code-mcp --bind 0.0.0.0 --port 7777 --token \"$PRIME_SPACE_TOKEN\""]
 
-# ---- what only `full` has --------------------------------------------------------------------------------------
-FROM slim-tools AS full-tools
-RUN apt-get update \
- && apt-get install -y --no-install-recommends git openssh-client python3 \
- && rm -rf /var/lib/apt/lists/* \
- && dpkg-query -W -f '${Package} ${Version}\n' > /usr/share/prime-space/packages
-
 # bun is not installed a second time: the prime binary is a bun executable, and acts as the bun command line when
 # BUN_BE_BUN is set (run, install, test, x, build ... checked with the release binary). So `bun` is the same version
 # the tool server runs on, and costs a few bytes, not a 100 MiB copy. 'bun upgrade' would overwrite prime with a
-# different bun, so it is refused.
+# different bun, so it is refused. Only the variable does it: a symlink named bun (argv0) runs prime as prime. Both
+# variants have it, since it costs nothing.
 RUN printf '%s\n' \
       '#!/bin/sh' \
       '# bun is the runtime built into /usr/local/bin/prime: prime acts as the bun command line when BUN_BE_BUN is set.' \
@@ -58,18 +52,25 @@ RUN printf '%s\n' \
       'exec /usr/local/bin/prime x "$@"' > /usr/local/bin/bunx \
  && chmod 0755 /usr/local/bin/bun /usr/local/bin/bunx
 
+# ---- what only `full` has --------------------------------------------------------------------------------------
+FROM slim-tools AS full-tools
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git openssh-client python3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && dpkg-query -W -f '${Package} ${Version}\n' > /usr/share/prime-space/packages
+
 # ---- the targets -----------------------------------------------------------------------------------------------
 # The binary and the labels come last, so the package layers above are cached from one release to the next.
 FROM slim-tools AS slim
 ARG BIN=prime-linux-arm64
 ARG VERSION=0.0.0-dev
 # What this image provides, as the commands on the PATH: the CLI reads it to know a space needs no probe or install.
-ARG TOOLS="awk bash curl find grep jq ps rg sed tini unzip wget"
+ARG TOOLS="awk bash bun bunx curl find grep jq ps rg sed tini unzip wget"
 COPY --chmod=0755 ${BIN} /usr/local/bin/prime
 RUN for tool in $TOOLS; do command -v "$tool" >/dev/null || { echo "slim: $tool is not in the image" >&2; exit 1; }; done \
- && /usr/local/bin/prime --version
+ && /usr/local/bin/prime --version && bun --version && bunx --version
 LABEL org.opencontainers.image.source="https://github.com/Tuanm/prime" \
-      org.opencontainers.image.description="prime codespace (slim): the tool server and a minimal toolbox" \
+      org.opencontainers.image.description="prime codespace (slim): the tool server, bun and a minimal toolbox" \
       org.opencontainers.image.version="${VERSION}" \
       dev.tuanm.prime.version="${VERSION}" \
       dev.tuanm.prime.space.variant="slim" \

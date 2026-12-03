@@ -81,8 +81,8 @@ inside a space is not root on the machine. Nothing of your filesystem is mounted
 into it and no docker socket is shared with it.
 
 The space image is `ghcr.io/tuanm/prime-space`, in a full variant (git, ssh, python3
-and bun) and a slim one (`:<version>-slim`, without them, about 90 MiB to pull). Its
-`bun` is the Bun runtime inside `prime`, not a second install. Both are signed with
+and bun) and a slim one (`:<version>-slim`, without git, ssh and python3, about 90 MiB
+to pull). The `bun` in both is the Bun runtime inside `prime`, not a second install. Both are signed with
 cosign (keyless, by the release workflow):
 
 ```bash
