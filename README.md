@@ -80,11 +80,11 @@ macOS it runs in Apple's container micro-VM, on Linux in rootless podman, so roo
 inside a space is not root on the machine. Nothing of your filesystem is mounted
 into it and no docker socket is shared with it.
 
-The space image is `ghcr.io/tuanm/prime-space`, in a full variant (git, ssh, python3
-and bun, the same bun version as the `prime` inside) and a slim one (`:<version>-slim`,
-without those four, about 90 MiB to pull). Both are signed with
-cosign (keyless, by the release workflow, cosign 3 or newer; images from before
-the slim variant are unsigned):
+The space image is `ghcr.io/tuanm/prime-space`, in a full variant (git, ssh,
+python3 and bun, the same bun version as the `prime` inside) and a slim one
+(`:<version>-slim`, without those four, about 90 MiB to pull). Both are signed
+with cosign (keyless, by the release workflow, cosign 3 or newer; images from
+before the slim variant are unsigned):
 
 ```bash
 cosign verify \

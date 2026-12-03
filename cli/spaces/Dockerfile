@@ -63,13 +63,17 @@ RUN apt-get update \
  && dpkg-query -W -f '${Package} ${Version}\n' > /usr/share/prime-space/packages
 
 # bun in its usual place (/root/.bun, where `bun add -g` puts what it installs), on the PATH of every shell, with bun and bunx
-# also linked into /usr/local/bin.
+# also linked into /usr/local/bin. A login shell starts from Debian's own PATH (/etc/profile resets it), so /etc/profile.d puts
+# bun's directory back.
 ENV BUN_INSTALL=/root/.bun
 ENV PATH=/root/.bun/bin:$PATH
 COPY --from=bun-download /out/bun /root/.bun/bin/bun
 RUN ln -s bun /root/.bun/bin/bunx \
  && ln -s /root/.bun/bin/bun /usr/local/bin/bun \
- && ln -s /root/.bun/bin/bunx /usr/local/bin/bunx
+ && ln -s /root/.bun/bin/bunx /usr/local/bin/bunx \
+ && printf '%s\n' \
+      'export BUN_INSTALL=/root/.bun' \
+      'case ":$PATH:" in *:/root/.bun/bin:*) ;; *) export PATH="/root/.bun/bin:$PATH" ;; esac' > /etc/profile.d/bun.sh
 
 # ---- the targets -----------------------------------------------------------------------------------------------
 # The binary and the labels come last, so the package layers above are cached from one release to the next.

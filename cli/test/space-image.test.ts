@@ -106,7 +106,7 @@ describe("the targets", () => {
   });
 
   test("bun is a real bun, from the official release zip checked against its sha256: no installer, no wrapper", () => {
-    expect(dockerfile).not.toMatch(/bun\.sh/);
+    expect(dockerfile).not.toMatch(/bun\.sh\/install/);
     expect(dockerfile).not.toMatch(/curl[^\n]*\|\s*(ba)?sh/);
     expect(dockerfile).not.toContain("export BUN_BE_BUN");
     expect(dockerfile).not.toMatch(/upgrade\)/);
@@ -140,6 +140,37 @@ describe("the targets", () => {
     expect(full).toContain("ln -s bun /root/.bun/bin/bunx");
     expect(full).toContain("ln -s /root/.bun/bin/bun /usr/local/bin/bun");
     expect(full).toContain("ln -s /root/.bun/bin/bunx /usr/local/bin/bunx");
+  });
+
+  test("a login shell gets bun's directory back: /etc/profile.d/bun.sh, in full only", () => {
+    expect(stage("full-tools")).toContain("> /etc/profile.d/bun.sh");
+    expect(stage("slim-tools")).not.toContain("/etc/profile.d");
+    if (!posix) return;
+    // The script as the Dockerfile writes it, run the way a login shell runs it: after a PATH that lacks bun.
+    const lines = [...stage("full-tools").match(/printf '%s\\n' ((?:\\\n\s*)?(?:'[^']*'\s*\\?\s*)+)> \/etc\/profile\.d\/bun\.sh/)![1]!.matchAll(/'([^']*)'/g)].map((m) => m[1]!);
+    const dir = mkdtempSync(join(tmpdir(), "prime-profile-"));
+    try {
+      writeFileSync(join(dir, "bun.sh"), lines.join("\n") + "\n");
+      const path = (start: string) =>
+        spawnSync("sh", ["-c", `PATH=${start}; . ${join(dir, "bun.sh")}; echo "$BUN_INSTALL $PATH"`], { encoding: "utf8", timeout: SYNC_CHILD_MS, env: {} }).stdout.trim();
+      expect(path("/usr/bin:/bin")).toBe("/root/.bun /root/.bun/bin:/usr/bin:/bin");
+      // not added twice when it is there already (a shell inside a shell)
+      expect(path("/usr/bin:/root/.bun/bin:/bin")).toBe("/root/.bun /usr/bin:/root/.bun/bin:/bin");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("BUN_BE_BUN is nowhere in the image or what builds it, except the build's comparison of bun with prime's runtime", () => {
+    const allowed = '"$(BUN_BE_BUN=1 /usr/local/bin/prime --version)"';
+    expect(dockerfile.split("BUN_BE_BUN").length - 1).toBe(1);
+    expect(dockerfile).toContain(allowed);
+    for (const file of ["ci.yml", "release-cli.yml"]) expect(readFileSync(join(REPO, ".github", "workflows", file), "utf8")).not.toContain("BUN_BE_BUN");
+    for (const file of ["smoke.sh", "image-report.sh"]) {
+      // the smoke check may compare, as the build does
+      const text = readFileSync(join(SPACES, file), "utf8");
+      expect(text.split("BUN_BE_BUN").length - 1).toBe(file === "smoke.sh" ? 1 : 0);
+    }
   });
 
   test("the binary and the labels come after the packages, so a release reuses the package layers", () => {
