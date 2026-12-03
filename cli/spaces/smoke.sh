@@ -29,18 +29,19 @@ check "prime is there and runs" inimage "/usr/local/bin/prime --version | grep -
 check "PRIME_SPACE and the work directory" inimage '[ "$PRIME_SPACE" = 1 ] && [ "$(pwd)" = /root/work ]'
 check "the package list is kept" inimage 'test -s /usr/share/prime-space/packages'
 
-# prime acts as bun: the same version, no second runtime, nothing downloaded.
-check "bun and bunx are prime's own bun" inimage 'v=$(bun --version) && [ -n "$v" ] && [ "$(bunx --version)" = "$v" ] && ! [ -e /root/.bun ]'
-check "bun run" inimage 'cd /tmp && echo "console.log(1 + 1)" > a.ts && [ "$(bun run a.ts)" = 2 ]'
-check "bun test" inimage 'cd /tmp && echo "import {test,expect} from \"bun:test\"; test(\"x\",()=>{expect(1).toBe(1)})" > a.test.ts && bun test'
-check "bun upgrade is refused and leaves prime alone" inimage 's=$(cksum < /usr/local/bin/prime); ! bun upgrade && [ "$(cksum < /usr/local/bin/prime)" = "$s" ]'
-
 case "$variant" in
   slim)
-    check "no git, ssh or python3" inimage '! command -v git && ! command -v ssh && ! command -v python3'
+    check "no git, ssh, python3 or bun" inimage '! command -v git && ! command -v ssh && ! command -v python3 && ! command -v bun && ! command -v bunx'
     ;;
   full)
     check "git, ssh and python3" inimage 'git --version && command -v ssh && python3 --version'
+    # A real bun, the version inside prime, in the usual place and on the PATH of a shell that reads no profile.
+    check "bun is the runtime inside prime, and bunx is bun" inimage 'v=$(bun --version) && [ -n "$v" ] && [ "$v" = "$(BUN_BE_BUN=1 /usr/local/bin/prime --version)" ] && [ "$(bunx --version)" = "$v" ] && [ "$(readlink -f "$(command -v bun)")" = /root/.bun/bin/bun ]'
+    check "bun add -g lands on the PATH" inimage '[ "$BUN_INSTALL" = /root/.bun ] && printf "#!/bin/sh\necho global-ok\n" > /root/.bun/bin/acme-tool && chmod +x /root/.bun/bin/acme-tool && [ "$(sh -c acme-tool)" = global-ok ]'
+    check "bun run" inimage 'cd /tmp && echo "console.log(1 + 1)" > a.ts && [ "$(bun run a.ts)" = 2 ]'
+    check "bun test" inimage 'cd /tmp && echo "import {test,expect} from \"bun:test\"; test(\"x\",()=>{expect(1).toBe(1)})" > a.test.ts && bun test'
+    # What leaked before: a bun-compiled program that bun starts runs as itself, not as bun.
+    check "a compiled program run by bun is itself" inimage 'cd /tmp && echo "console.log(\"itself\")" > c.ts && bun build --compile c.ts --outfile c.out >/dev/null && [ "$(bun -e "console.log(Bun.spawnSync([\"/tmp/c.out\"]).stdout.toString().trim())")" = itself ]'
     ;;
   *) echo "unknown variant: $variant" >&2; exit 2 ;;
 esac

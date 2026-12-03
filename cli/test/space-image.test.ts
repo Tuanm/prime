@@ -51,18 +51,15 @@ describe("the targets", () => {
     expect(dockerfile).toMatch(/^FROM slim-tools AS full-tools$/m);
   });
 
-  test("slim leaves out git (and so perl), ssh and python3; full has them; both have bun", () => {
+  test("slim leaves out git (and so perl), ssh, python3 and bun; full has them", () => {
     const slim = packagesOf(stage("slim-tools"));
     const fullOnly = packagesOf(stage("full-tools"));
-    for (const dropped of ["git", "openssh-client", "python3", "perl"]) {
-      expect(slim).not.toContain(dropped);
-    }
-    for (const dropped of ["git", "ssh", "python3", "perl"]) expect(toolsOf("slim")).not.toContain(dropped);
-    expect(toolsOf("slim")).toEqual(expect.arrayContaining(["bun", "bunx"]));
+    for (const dropped of ["git", "openssh-client", "python3", "perl"]) expect(slim).not.toContain(dropped);
+    for (const dropped of ["git", "ssh", "python3", "perl", "bun", "bunx"]) expect(toolsOf("slim")).not.toContain(dropped);
     expect(fullOnly).toEqual(expect.arrayContaining(["git", "openssh-client", "python3"]));
-    // bun is in the layers both share, not in what only full adds
-    expect(stage("slim-tools")).toContain("BUN_BE_BUN");
-    expect(stage("full-tools")).not.toContain("BUN_BE_BUN");
+    // bun is only in what full adds, and in no stage that slim is built from
+    for (const name of ["slim-tools", "slim"]) expect(stage(name)).not.toMatch(/\/root\/\.bun|BUN_INSTALL|bun-download/);
+    expect(stage("full-tools")).toContain("COPY --from=bun-download");
   });
 
   test("slim keeps what the issue lists, and full has all of it as well", () => {
@@ -80,8 +77,8 @@ describe("the targets", () => {
         expect(packages).toContain(PACKAGE_OF[tool] ?? tool);
       }
     }
-    // bun is both images', from prime itself
-    for (const name of ["slim", "full"]) expect(toolsOf(name)).toEqual(expect.arrayContaining(providedByBun));
+    // bun is the full image's only
+    expect(toolsOf("full")).toEqual(expect.arrayContaining(providedByBun));
     // and nothing is promised twice, or in a different order than it is listed
     for (const name of ["slim", "full"]) expect(toolsOf(name)).toEqual([...new Set(toolsOf(name))].sort());
   });
@@ -102,45 +99,41 @@ describe("the targets", () => {
     }
   });
 
-  test("bun is not installed a second time: no installer, no download in the image", () => {
+  test("bun is a real bun, from the official release zip checked against its sha256: no installer, no wrapper", () => {
     expect(dockerfile).not.toMatch(/bun\.sh/);
     expect(dockerfile).not.toMatch(/curl[^\n]*\|\s*(ba)?sh/);
-    expect(dockerfile).not.toContain("/root/.bun");
+    expect(dockerfile).not.toContain("export BUN_BE_BUN");
+    expect(dockerfile).not.toMatch(/upgrade\)/);
+    const download = stage("bun-download");
+    expect(download).toContain("https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${asset}.zip");
+    expect(download).toContain('echo "$sum  /tmp/bun.zip" | sha256sum -c -');
+    expect(download).toMatch(/^ARG BUN_SHA256_AMD64=[0-9a-f]{64}$/m);
+    expect(download).toMatch(/^ARG BUN_SHA256_ARM64=[0-9a-f]{64}$/m);
+    expect(download).toMatch(/amd64\) asset=bun-linux-x64;/);
+    expect(download).toMatch(/arm64\) asset=bun-linux-aarch64;/);
+    expect(download).toMatch(/\*\) echo "bun: no release for \$TARGETARCH" >&2; exit 1/);
   });
 
-  test("bun and bunx are prime acting as bun, and bun upgrade cannot replace prime", () => {
-    const full = stage("slim-tools");
-    expect(full).toContain("export BUN_BE_BUN=1");
-    expect(full).toContain('exec /usr/local/bin/prime "$@"');
-    expect(full).toContain('exec /usr/local/bin/prime x "$@"');
-    expect(full).toContain('case "${1-}" in upgrade)');
-    expect(full).toContain("chmod 0755 /usr/local/bin/bun /usr/local/bin/bunx");
-  });
-
-  test("the wrappers do what the image says: run under sh with a stand-in for prime", () => {
-    if (!posix) return;
-    const dir = mkdtempSync(join(tmpdir(), "prime-bun-wrapper-"));
-    try {
-      // The wrappers as the Dockerfile writes them: the printf of each RUN, run for real.
-      const run = stage("slim-tools").match(/RUN (printf '%s\\n'[\s\S]*?)\n\n/)![1]!.replace(/\/usr\/local\/bin\//g, dir + "/").replace(/\\\n/g, " ");
-      mkdirSync(join(dir, "bin"));
-      const made = spawnSync("sh", ["-c", run.replace(/chmod 0755[^\n]*$/, "chmod 0755 " + dir + "/bun " + dir + "/bunx")], { encoding: "utf8", timeout: SYNC_CHILD_MS });
-      expect(made.status).toBe(0);
-      // A prime that only says how it was called.
-      const wrapperText = readFileSync(join(dir, "bun"), "utf8").replace("/usr/local/bin/prime", dir + "/prime");
-      writeFileSync(join(dir, "bun"), wrapperText);
-      writeFileSync(join(dir, "bunx"), readFileSync(join(dir, "bunx"), "utf8").replace("/usr/local/bin/prime", dir + "/prime"));
-      writeFileSync(join(dir, "prime"), '#!/bin/sh\necho "BUN_BE_BUN=$BUN_BE_BUN args=$*"\n', { mode: 0o755 });
-      const call = (tool: string, ...args: string[]) => spawnSync("sh", [join(dir, tool), ...args], { encoding: "utf8", timeout: SYNC_CHILD_MS, env: { PATH: process.env.PATH ?? "" } });
-      expect(call("bun", "run", "a.ts").stdout.trim()).toBe("BUN_BE_BUN=1 args=run a.ts");
-      expect(call("bunx", "cowsay", "hi").stdout.trim()).toBe("BUN_BE_BUN=1 args=x cowsay hi");
-      const upgrade = call("bun", "upgrade");
-      expect(upgrade.status).toBe(1);
-      expect(upgrade.stdout).toBe("");
-      expect(upgrade.stderr).toContain("bun upgrade is not available");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+  test("the bun is the one prime is built with: the version is the workflows' bun-version, and the build compares it with prime's own", () => {
+    const pinned = stage("bun-download").match(/^ARG BUN_VERSION=(\S+)$/m)![1]!;
+    for (const file of ["ci.yml", "release-cli.yml"]) {
+      const workflow = readFileSync(join(REPO, ".github", "workflows", file), "utf8");
+      const versions = [...workflow.matchAll(/^\s+bun-version: (\S+)$/gm)].map((m) => m[1]);
+      expect(versions.length).toBeGreaterThan(0);
+      for (const version of versions) expect(version).toBe(pinned);
     }
+    expect(stage("full")).toContain('[ "$(bun --version)" = "$(BUN_BE_BUN=1 /usr/local/bin/prime --version)" ]');
+    expect(stage("full")).toMatch(/\|\| \{ echo "full: bun [^\n]* exit 1; \}/);
+  });
+
+  test("bun is where its installer puts it, on the PATH of every shell, with bun and bunx also in /usr/local/bin", () => {
+    const full = stage("full-tools");
+    expect(full).toContain("ENV BUN_INSTALL=/root/.bun");
+    expect(full).toContain("ENV PATH=/root/.bun/bin:$PATH");
+    expect(full).toContain("COPY --from=bun-download /out/bun /root/.bun/bin/bun");
+    expect(full).toContain("ln -s bun /root/.bun/bin/bunx");
+    expect(full).toContain("ln -s /root/.bun/bin/bun /usr/local/bin/bun");
+    expect(full).toContain("ln -s /root/.bun/bin/bunx /usr/local/bin/bunx");
   });
 
   test("the binary and the labels come after the packages, so a release reuses the package layers", () => {
@@ -160,7 +153,9 @@ describe("how the image starts", () => {
     expect(base).toMatch(/^ENV PRIME_SPACE=1$/m);
     expect(base).toMatch(/^ENV HOME=\/root$/m);
     // full and slim build on it and set none of those again
-    for (const name of ["slim", "full", "full-tools"]) expect(stage(name)).not.toMatch(/^(ENTRYPOINT|WORKDIR|ENV) /m);
+    for (const name of ["slim", "full"]) expect(stage(name)).not.toMatch(/^(ENTRYPOINT|WORKDIR|ENV) /m);
+    // what full adds is bun's place and PATH, nothing of how the tool server starts
+    expect(stage("full-tools")).not.toMatch(/^(ENTRYPOINT|WORKDIR|CMD|ENV (HOME|PRIME_SPACE))/m);
   });
 
   // The command the image runs by itself, as `sh` runs it (the CLI never uses it: it starts the image with its own entrypoint).
