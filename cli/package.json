@@ -1,6 +1,6 @@
 {
   "name": "prime",
-  "version": "26.12.4",
+  "version": "26.12.5",
   "private": true,
   "description": "mcp - command line client for the Prime gateway: devices and MCP tools",
   "type": "module",
