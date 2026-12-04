@@ -135,6 +135,13 @@ export async function handleMail(ctx: MailRouteContext): Promise<Response | null
 
   if (!limiter.allow(clientIp(request))) return jsonError(429, "rate limited");
 
+  // A browser says when a request was started by a page of another site; nothing here is for such a page, and a change (a send, a delete)
+  // must never be made on a credential the browser attached by itself.
+  if (request.method !== "GET" && request.method !== "HEAD" && request.headers.get("sec-fetch-site") === "cross-site") {
+    request.body?.cancel().catch(() => {});
+    return jsonError(403, "cross-site");
+  }
+
   const auth = await authorizeDevice(env, request);
   if (auth instanceof Response) return auth;
 

@@ -126,6 +126,13 @@ export interface SendContext {
 export async function handleSend(ctx: SendContext): Promise<Response> {
   const { request, env, alias, domain, limits } = ctx;
   if (request.method !== "POST") return jsonError(405, "method not allowed", { allow: "POST" });
+  // A cross-site form can post a text/plain body that happens to read as JSON, with the credential a browser keeps for this origin. It cannot
+  // set a content type of application/json without a preflight, which the gateway never answers.
+  const contentType = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+  if (contentType !== "application/json") {
+    request.body?.cancel().catch(() => {});
+    return jsonError(415, "unsupported-media-type", { hint: "send JSON with content-type: application/json" });
+  }
   if (!limits.sendEnabled) return jsonError(503, "mail-send-off");
   if (!env.MAIL_OUT) return jsonError(503, "mail-send-not-ready", { hint: "the send_email binding MAIL_OUT is not configured" });
 

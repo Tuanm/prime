@@ -241,6 +241,26 @@ describe("inbound", () => {
   });
 });
 
+describe("cross-site requests", () => {
+  test("a request that changes anything and comes from a page of another site is 403, before the credential is looked at", async () => {
+    const { w, a } = await twoDevices();
+    for (const [method, path] of [["POST", "/api/mail/send"], ["DELETE", "/api/mail/messages?all=1"], ["DELETE", "/api/mail/messages/1"]] as const) {
+      const res = await w.api(method, path, { as: a, headers: { "sec-fetch-site": "cross-site" }, body: method === "POST" ? { to: ["x@example.org"], subject: "s", text: "t" } : undefined });
+      expect(res.status).toBe(403);
+      expect(res.json.error).toBe("cross-site");
+    }
+    expect(w.sent).toEqual([]);
+  });
+  test("same-origin, same-site and none (a script) are let through", async () => {
+    const { w, a } = await twoDevices();
+    for (const site of ["same-origin", "same-site", "none"]) {
+      expect((await w.api("DELETE", "/api/mail/messages?all=1", { as: a, headers: { "sec-fetch-site": site } })).status).toBe(200);
+    }
+    // reading is not refused: a page cannot read the answer without CORS, which the gateway never sends
+    expect((await w.api("GET", "/api/mail", { as: a, headers: { "sec-fetch-site": "cross-site" } })).status).toBe(200);
+  });
+});
+
 describe("isolation", () => {
   test("a device sees only its own mail, and an id of another's box is 404", async () => {
     const { w, a, b, addrA, addrB } = await twoDevices();

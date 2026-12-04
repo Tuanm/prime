@@ -188,6 +188,10 @@ async function main(B: string): Promise<void> {
   check("a from in the request is ignored", forged.status === 200 && forged.body.from === `${demo.body.alias}+loop@${DOMAIN}`);
   const third = await json("/api/mail/send", { method: "POST", headers: { ...basic("demo"), "content-type": "application/json" }, body: JSON.stringify(sendBody) });
   check("the third send in the hour is 429 with a retry time", third.status === 429 && Number(third.headers.get("retry-after")) > 0, JSON.stringify(third.body));
+  const plain = await json("/api/mail/send", { method: "POST", headers: { ...basic("other"), "content-type": "text/plain" }, body: JSON.stringify(sendBody) });
+  check("a send that is not declared as JSON is 415", plain.status === 415 && plain.body.error === "unsupported-media-type", JSON.stringify(plain.body));
+  const crossSite = await json("/api/mail/send", { method: "POST", headers: { ...basic("other"), "content-type": "application/json", "sec-fetch-site": "cross-site" }, body: JSON.stringify(sendBody) });
+  check("a send started by a page of another site is 403", crossSite.status === 403 && crossSite.body.error === "cross-site", JSON.stringify(crossSite.body));
   const injected = await json("/api/mail/send", { method: "POST", headers: { ...basic("other"), "content-type": "application/json" }, body: JSON.stringify({ ...sendBody, subject: "a\r\nBcc: z@example.net" }) });
   check("a line break in the subject is refused", injected.status === 400);
   const sentList = await json("/api/mail/messages?dir=out", as("demo"));

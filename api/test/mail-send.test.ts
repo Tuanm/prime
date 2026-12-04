@@ -139,6 +139,21 @@ describe("refusals before anything is counted", () => {
     expect(res.status).toBe(413);
     expect(w.sent).toEqual([]);
   });
+  test("a body that is not declared as JSON is 415 and counts for nothing: a cross-site form cannot post application/json", async () => {
+    const { w, a } = await world();
+    for (const type of ["text/plain;charset=UTF-8", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "application/jsonx"]) {
+      expect((await w.api("POST", "/api/mail/send", { as: a, rawBody: JSON.stringify(ok), contentType: type })).status).toBe(415);
+    }
+    const plain = await w.api("POST", "/api/mail/send", { as: a, rawBody: JSON.stringify({ ...ok, p: "=" }), contentType: "text/plain" });
+    expect(plain.status).toBe(415);
+    expect(plain.json.error).toBe("unsupported-media-type");
+    const none = await w.api("POST", "/api/mail/send", { as: a, rawBody: JSON.stringify(ok), contentType: "" });
+    expect(none.status).toBe(415);
+    expect(w.sent).toEqual([]);
+    expect((await w.api("GET", "/api/mail", { as: a })).json.send.left_hour).toBe(10);
+    // with the right type, and a charset, it goes
+    expect((await w.api("POST", "/api/mail/send", { as: a, rawBody: JSON.stringify(ok), contentType: "Application/JSON; charset=utf-8" })).status).toBe(200);
+  });
   test("only POST", async () => {
     const { w, a } = await world();
     expect((await w.api("GET", "/api/mail/send", { as: a })).status).toBe(405);

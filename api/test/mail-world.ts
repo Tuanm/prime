@@ -125,11 +125,16 @@ export async function makeWorld(vars: Record<string, string | undefined> = {}) {
   const api = async (
     method: string,
     path: string,
-    opts: { as?: { deviceId: string; token: string } | null; body?: unknown; rawBody?: string; headers?: Record<string, string> } = {},
+    opts: { as?: { deviceId: string; token: string } | null; body?: unknown; rawBody?: string; headers?: Record<string, string>; contentType?: string } = {},
   ) => {
     const headers: Record<string, string> = { ...opts.headers };
     if (opts.as) headers.authorization = "Basic " + btoa(opts.as.deviceId + ":" + opts.as.token);
     if (opts.body !== undefined || opts.rawBody !== undefined) headers["content-type"] = "application/json";
+    // A content type given outright replaces it ("" leaves the request without one).
+    if (opts.contentType !== undefined) {
+      if (opts.contentType === "") delete headers["content-type"];
+      else headers["content-type"] = opts.contentType;
+    }
     const request = new Request("https://gw.example.test" + path, {
       method,
       headers,
