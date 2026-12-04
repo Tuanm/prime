@@ -120,6 +120,25 @@ describe("provision", () => {
   });
 });
 
+describe("provision, run twice at once", () => {
+  test("two first requests for one device get one alias, and the box has one address", async () => {
+    const r = await registry();
+    await r.register("acme-box");
+    const answers = await Promise.all([provision(r, "acme-box"), provision(r, "acme-box"), provision(r, "acme-box")]);
+    expect(new Set(answers.map((a) => a.json.alias)).size).toBe(1);
+    expect((await r.call("GET", "/mail/aliases")).json.aliases).toEqual([answers[0]!.json.alias]);
+  });
+  test("a removal that runs while the alias is being derived leaves no alias behind", async () => {
+    const r = await registry();
+    await r.register("acme-box");
+    const [a, removed] = await Promise.all([provision(r, "acme-box"), r.call("POST", "/remove", { deviceId: "acme-box" })]);
+    expect(removed.status).toBe(200);
+    // either the alias was made first (and is then retired) or the device was gone before it was: nothing is held either way
+    expect([200, 404]).toContain(a.status);
+    expect((await r.call("GET", "/mail/aliases")).json.aliases).toEqual([]);
+  });
+});
+
 describe("resolve", () => {
   test("ok, unknown, disabled and retired", async () => {
     const r = await registry();
@@ -172,14 +191,38 @@ describe("removal", () => {
     const third = (await provision(r, "acme-box")).json.alias as string;
     expect(new Set([before, after, third]).size).toBe(3);
   });
-  test("a failing purge does not fail the removal", async () => {
+  test("a failing purge does not fail the removal, and is logged by alias alone", async () => {
     const r = await registry();
     await r.register("acme-box");
-    await provision(r, "acme-box");
-    (r.reg as unknown as { env: { MAILBOX: { get(): unknown } } }).env.MAILBOX.get = () => ({ fetch: async () => Promise.reject(new Error("down")) });
-    const res = await r.call("POST", "/remove", { deviceId: "acme-box" });
-    expect(res.status).toBe(200);
-    await r.settle();
+    const alias = (await provision(r, "acme-box")).json.alias as string;
+    (r.reg as unknown as { env: { MAILBOX: { get(): unknown } } }).env.MAILBOX.get = () => ({ fetch: async () => Promise.reject(new Error("down at secret-host")) });
+    const logged: string[] = [];
+    const orig = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args.join(" "));
+    try {
+      const res = await r.call("POST", "/remove", { deviceId: "acme-box" });
+      expect(res.status).toBe(200);
+      await r.settle();
+    } finally {
+      console.error = orig;
+    }
+    expect(logged).toEqual(["mail purge failed " + JSON.stringify({ alias })]);
+  });
+  test("a purge the mailbox answers with an error is logged too", async () => {
+    const r = await registry();
+    await r.register("acme-box");
+    const alias = (await provision(r, "acme-box")).json.alias as string;
+    (r.reg as unknown as { env: { MAILBOX: { get(): unknown } } }).env.MAILBOX.get = () => ({ fetch: async () => new Response("{}", { status: 500 }) });
+    const logged: string[] = [];
+    const orig = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args.join(" "));
+    try {
+      await r.call("POST", "/remove", { deviceId: "acme-box" });
+      await r.settle();
+    } finally {
+      console.error = orig;
+    }
+    expect(logged).toEqual(["mail purge failed " + JSON.stringify({ alias, status: 500 })]);
   });
 });
 

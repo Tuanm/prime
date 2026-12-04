@@ -588,6 +588,10 @@ export class RegistryDO extends DurableObject<Env> {
       const key = await aliasKey(this.env);
       if (key === null) return pepperMissingResponse();
       const alias = await pickAlias(key, id, (a) => this.mailAliases.has(a) || this.mailRetired.has(a));
+      // The derivation awaits: look again, as another request for this device (or its removal) may have run meanwhile.
+      const meanwhile = this.mailAliasOf.get(id);
+      if (meanwhile) return Response.json({ alias: meanwhile });
+      if (!this.tokens.has(id)) return Response.json({ error: "unknown device" }, { status: 404 });
       this.mailAliases.set(alias, id);
       this.mailAliasOf.set(id, alias);
       await this.persistMailAliases();
@@ -1126,8 +1130,11 @@ export class RegistryDO extends DurableObject<Env> {
         ns
           .get(ns.idFromName(alias))
           .fetch("https://mailbox/purge", { method: "POST", headers: { "x-mail-alias": alias } })
-          .then((r) => r.body?.cancel())
-          .catch(() => {}),
+          .then((r) => {
+            if (!r.ok) console.error("mail purge failed " + JSON.stringify({ alias, status: r.status }));
+            return r.body?.cancel();
+          })
+          .catch(() => console.error("mail purge failed " + JSON.stringify({ alias }))),
       );
     }
   }
