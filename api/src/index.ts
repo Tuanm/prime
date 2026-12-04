@@ -36,6 +36,7 @@ import { JOIN_HTML } from "./join-page";
 import { SECURITY_HTML } from "./security-page";
 import { handleCloudMcp } from "./cloud-device";
 import { handleFiles } from "./files-routes";
+import { handleEmail, handleMail, sweepMail } from "./mail-routes";
 import { handleFleetRoutes, markSeen, operatorCredential } from "./fleets-routes";
 import { keyFingerprintLong, LAST_GOOD_MAX_MS, LEASE_LINK_GRACE_MS, MAP_FAIL_CACHE_MS, onlineNow, validFleetId } from "./fleets";
 import { sweepFleets } from "./fleet-sweep";
@@ -52,6 +53,7 @@ export { RegistryDO } from "./registry-do";
 export { CodingSandbox } from "./coding-sandbox";
 export { FilesDO } from "./files-do";
 export { FleetDO } from "./fleet-do";
+export { MailboxDO } from "./mail-do";
 
 const unauthorized = () => Response.json({ error: "unauthorized" }, { status: 401 });
 
@@ -1333,6 +1335,10 @@ const worker = {
     });
     if (filesResponse) return filesResponse;
 
+    // ---- Mail: the device's own inbox and outbox (REST; see src/mail-routes.ts) ----
+    const mailResponse = await handleMail({ request, env, url, limiter: getLimiter(cfg) });
+    if (mailResponse) return mailResponse;
+
     // ---- Admin: only for someone Cloudflare Access let through ----
     // The Access application at the edge is the first gate; this is the second.
     // ADMIN_ACCESS=enforce (default) refuses everything without a valid Access
@@ -2068,6 +2074,12 @@ const worker = {
         } catch (error) {
           console.error("fleet sweep failed: " + (error instanceof Error ? error.message : String(error)));
         }
+        try {
+          const mail = await sweepMail(env);
+          if (mail.boxes > 0) console.log("mail sweep " + JSON.stringify(mail));
+        } catch (error) {
+          console.error("mail sweep failed: " + (error instanceof Error ? error.message : String(error)));
+        }
         const r2 = takeFleetR2();
         if (r2.writes > 0 || r2.reads > 0) {
           await sendUsage(env.REGISTRY.get(env.REGISTRY.idFromName("global")), { gatewayRequests: 0, r2Writes: r2.writes, r2Reads: r2.reads }).catch(() => undefined);
@@ -2090,4 +2102,8 @@ export default {
     }
   },
   scheduled: worker.scheduled,
+  // Mail from Email Routing (a catch-all rule that sends to this Worker). See src/mail-routes.ts.
+  async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
+    await handleEmail(message, env);
+  },
 };

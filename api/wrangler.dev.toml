@@ -13,6 +13,7 @@ bindings = [
   { name = "CODING_SANDBOX", class_name = "CodingSandbox" },
   { name = "FILES", class_name = "FilesDO" },
   { name = "FLEET", class_name = "FleetDO" },
+  { name = "MAILBOX", class_name = "MailboxDO" },
 ]
 
 # Local R2: miniflare simulates the bucket on disk, so the whole file pipeline
@@ -25,6 +26,15 @@ bucket_name = "code-mcp-files"
 [[r2_buckets]]
 binding = "PUSH_BUCKET"
 bucket_name = "prime-push"
+
+# mail (src/mail-routes.ts): simulated on disk like the buckets above. `wrangler dev` logs what MAIL_OUT would send and sends nothing, and
+# takes inbound mail at POST /cdn-cgi/local/email?from=&to= (see test/mail.ts).
+[[r2_buckets]]
+binding = "MAIL_BUCKET"
+bucket_name = "prime-mail"
+
+[[send_email]]
+name = "MAIL_OUT"
 
 [[migrations]]
 tag = "v1"
@@ -41,6 +51,10 @@ new_sqlite_classes = ["FilesDO"]
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["FleetDO"]
+
+[[migrations]]
+tag = "v5"
+new_sqlite_classes = ["MailboxDO"]
 
 # Per-address limits on what a caller with no standing may ask of the fleet routes (src/fleet-limits.ts).
 # Counted across the isolates of a location, with no Durable Object or storage behind them, so they add
@@ -73,3 +87,5 @@ ENVIRONMENT = "dev"
 VIRTUAL_DEVICE_IDS = "cloud"
 # A fixed pepper for local runs only; a deployment sets its own secret.
 TOKEN_PEPPER = "dev-pepper-not-secret-0123456789abcdef"
+# A placeholder domain, for local runs only; a deployment sets MAIL_DOMAIN as a secret.
+MAIL_DOMAIN = "mail.example.com"
