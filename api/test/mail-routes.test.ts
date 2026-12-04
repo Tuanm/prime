@@ -191,10 +191,13 @@ describe("inbound", () => {
   test("a retired alias and a disabled device are refused", async () => {
     const { w, addrA, a } = await twoDevices();
     await w.registry("/setstate", { deviceId: "acme-a", disabled: true });
+    tick(); // the admin routes drop the gateway's short memory of devices when they change one
     expect((await w.deliver(addrA, mail("x"))).rejects).toEqual(["550 5.1.1 no such mailbox"]);
     await w.registry("/setstate", { deviceId: "acme-a", disabled: false });
+    tick();
     expect((await w.deliver(addrA, mail("x"))).rejects).toEqual([]);
     await w.registry("/remove", { deviceId: "acme-a" });
+    tick();
     expect((await w.deliver(addrA, mail("y"))).rejects).toEqual(["550 5.1.1 no such mailbox"]);
     expect(a.deviceId).toBe("acme-a");
   });
@@ -230,7 +233,14 @@ describe("inbound", () => {
   test("a store that fails throws, so the sender is told to retry and not that the address is bad", async () => {
     const { w, addrA } = await twoDevices();
     w.bucket.failPut = true;
-    const res = await w.deliver(addrA, mail("x"));
+    const orig = console.error;
+    console.error = () => {};
+    let res;
+    try {
+      res = await w.deliver(addrA, mail("x"));
+    } finally {
+      console.error = orig;
+    }
     expect(res.rejects).toEqual([]);
     expect(res.thrown).toBeInstanceOf(Error);
   });
@@ -238,6 +248,65 @@ describe("inbound", () => {
     const { w, addrA } = await twoDevices();
     await w.deliver(addrA, mail("x"));
     expect(w.sent).toEqual([]);
+  });
+});
+
+describe("inbound: what the registry is asked", () => {
+  test("a run of mail to addresses nobody holds costs the registry one request, not one each", async () => {
+    const w = await makeWorld();
+    await w.register("acme-a");
+    const before = w.registries.calls.filter((c) => c === "/mail/resolve").length;
+    for (let i = 0; i < 5; i++) expect((await w.deliver(`abcdefghij@${DOMAIN}`, mail("spam " + i))).rejects).toEqual(["550 5.1.1 no such mailbox"]);
+    expect(w.registries.calls.filter((c) => c === "/mail/resolve").length - before).toBe(1);
+  });
+  test("an address that is held is looked up once too, and mail goes on arriving", async () => {
+    const { w, a, addrA } = await twoDevices();
+    const before = w.registries.calls.filter((c) => c === "/mail/resolve").length;
+    for (let i = 0; i < 3; i++) await w.deliver(addrA, mail("m" + i));
+    expect(w.registries.calls.filter((c) => c === "/mail/resolve").length - before).toBe(1);
+    expect((await w.api("GET", "/api/mail/messages", { as: a })).json.messages).toHaveLength(3);
+  });
+  test("the answer is dropped when the admin routes change a device, and a short time later in any case", async () => {
+    const { w, addrA } = await twoDevices();
+    expect((await w.deliver(addrA, mail("1"))).rejects).toEqual([]);
+    await w.registry("/setstate", { deviceId: "acme-a", disabled: true });
+    tick(); // what the admin route does
+    expect((await w.deliver(addrA, mail("2"))).rejects).toEqual(["550 5.1.1 no such mailbox"]);
+    await w.registry("/setstate", { deviceId: "acme-a", disabled: false });
+    tick();
+    expect((await w.deliver(addrA, mail("3"))).rejects).toEqual([]);
+  });
+  test("a removed device's address stays refused even while the old answer is cached: the box itself is closed", async () => {
+    const { w, addrA } = await twoDevices();
+    expect((await w.deliver(addrA, mail("1"))).rejects).toEqual([]);
+    await w.registry("/remove", { deviceId: "acme-a" });
+    await (w.registries.peek("global") as unknown as { ctx: { settle(): Promise<void> } }).ctx.settle();
+    // no tick: this isolate still believes the address is held
+    expect((await w.deliver(addrA, mail("2"))).rejects).toEqual(["550 5.1.1 no such mailbox"]);
+    expect(w.bucket.objects.size).toBe(0);
+  });
+  test("a registry that cannot answer is a thrown error, and is not remembered", async () => {
+    const { w, addrA } = await twoDevices();
+    const real = w.registries.get;
+    w.registries.get = (() => ({ fetch: async () => new Response("{}", { status: 500 }) })) as never;
+    expect((await w.deliver(addrA, mail("1"))).thrown).toBeInstanceOf(Error);
+    w.registries.get = real;
+    expect((await w.deliver(addrA, mail("2"))).rejects).toEqual([]);
+  });
+  test("a store that fails is logged by status and code, with no address", async () => {
+    const { w, addrA } = await twoDevices();
+    const logged: string[] = [];
+    const orig = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args.join(" "));
+    try {
+      w.bucket.failPut = true;
+      await w.deliver(addrA, mail("x"));
+    } finally {
+      console.error = orig;
+    }
+    expect(logged.join("\n")).toContain("mail ingest failed");
+    expect(logged.join("\n")).toContain('"status":502');
+    expect(logged.join("\n")).not.toContain("@");
   });
 });
 

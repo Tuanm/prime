@@ -12,6 +12,7 @@ import { formatAddress, parseRecipient } from "./mail-address";
 import { handleSend } from "./mail-send";
 import { parseBody, type ParseBudget } from "./mail-mime";
 import { authorizeDevice } from "./files-routes";
+import { onDevicesChanged } from "./device-state";
 import { clientIp } from "./rate-limit";
 import type { MailMeta } from "./mail-do";
 
@@ -61,9 +62,30 @@ const aliasCache = new Map<string, { alias: string; at: number }>();
 const ALIAS_TTL_MS = 5_000;
 const ALIAS_CACHE_MAX = 200;
 
-/** Test seam: forget the aliases this isolate has seen. */
+/** Forget the aliases and the inbound answers this isolate has seen. Done when the admin routes change a device, and by tests. */
 export function resetMailAliasCache(): void {
   aliasCache.clear();
+  resolveCache.clear();
+}
+onDevicesChanged(resetMailAliasCache);
+
+// What the registry said of an alias an inbound message was addressed to, for a few seconds: a run of mail to addresses nobody holds (a
+// dictionary of words that happen to be ten base32 letters) must not each cost a request of the registry, which every device's sign-in
+// also uses. An answer of "no" is kept too, and the cache is small, so a flood of made-up names cannot grow it.
+const resolveCache = new Map<string, { at: number; ok: boolean }>();
+const RESOLVE_TTL_MS = 10_000;
+const RESOLVE_CACHE_MAX = 500;
+
+/** Whether the alias is held by a device that may receive mail. Throws when the registry cannot say. */
+async function aliasReceives(env: Env, alias: string): Promise<boolean> {
+  const hit = resolveCache.get(alias);
+  if (hit && Date.now() - hit.at < RESOLVE_TTL_MS) return hit.ok;
+  const resolved = await callJson(registryStub(env), "https://registry/mail/resolve?alias=" + alias);
+  if (resolved.status !== 404 && resolved.status !== 200) throw new Error("registry unavailable: " + resolved.status);
+  const ok = resolved.status === 200 && resolved.body.state === "ok";
+  if (resolveCache.size >= RESOLVE_CACHE_MAX) resolveCache.clear();
+  resolveCache.set(alias, { at: Date.now(), ok });
+  return ok;
 }
 
 async function aliasFor(env: Env, deviceId: string): Promise<string | Response> {
@@ -294,13 +316,11 @@ export async function handleEmail(message: ForwardableEmailMessage, env: Env): P
     return;
   }
 
-  // One look in the registry: an alias nobody holds is refused here, before any mailbox object exists for it.
-  const resolved = await callJson(registryStub(env), "https://registry/mail/resolve?alias=" + to.alias);
-  if (resolved.status === 404 || (resolved.status === 200 && resolved.body.state !== "ok")) {
+  // An alias nobody holds (or has retired, or whose device is off) is refused here, before any mailbox object exists for it.
+  if (!(await aliasReceives(env, to.alias))) {
     message.setReject("550 5.1.1 no such mailbox");
     return;
   }
-  if (resolved.status !== 200) throw new Error("registry unavailable: " + resolved.status);
 
   const query = new URLSearchParams({ size: String(message.rawSize), from: message.from, rcpt: message.to, tag: to.tag });
   const response = await mailboxStub(env, to.alias).fetch("https://mailbox/ingest?" + query.toString(), {
@@ -312,10 +332,14 @@ export async function handleEmail(message: ForwardableEmailMessage, env: Env): P
     await response.body?.cancel();
     return;
   }
-  await response.body?.cancel();
+  const failure = (await response.json().catch(() => ({}))) as { error?: unknown };
   if (response.status === 507) return message.setReject("552 5.2.2 mailbox full");
   if (response.status === 429) return message.setReject("550 5.7.1 too many messages, try later");
   if (response.status === 413) return message.setReject("552 5.3.4 message too large");
+  // The address was retired after the registry's answer was cached.
+  if (response.status === 410) return message.setReject("550 5.1.1 no such mailbox");
+  // Not a refusal of the message: the sender is let to try again (a thrown handler is a failure of ours, not a bad address).
+  console.error("mail ingest failed " + JSON.stringify({ alias: to.alias, status: response.status, error: typeof failure.error === "string" ? failure.error : undefined }));
   throw new Error("mailbox answered " + response.status);
 }
 

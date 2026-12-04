@@ -181,6 +181,10 @@ export class MailboxDO extends DurableObject<Env> {
 
   // ---- small helpers --------------------------------------------------------
 
+  private isRetired(): boolean {
+    return this.getMeta("retired") === "1";
+  }
+
   private rows(query: string, ...bindings: Value[]): MsgRow[] {
     return this.sql.exec<MsgRow>(query, ...bindings).toArray();
   }
@@ -237,6 +241,8 @@ export class MailboxDO extends DurableObject<Env> {
     if (!Number.isSafeInteger(size) || size < 0) return this.refuseBody(request, 400, "invalid size");
     if (size > limits.maxMessageBytes) return this.refuseBody(request, 413, "message-too-large");
     if (size > 0 && !request.body) return this.refuseBody(request, 400, "missing body");
+    // The device is gone: this alias is never held again.
+    if (this.isRetired()) return this.refuseBody(request, 410, "retired");
 
     const now = Date.now();
     // Reserve before the first byte moves. Nothing here awaits, so no other request sees the box between the check and the claim.
@@ -254,11 +260,17 @@ export class MailboxDO extends DurableObject<Env> {
 
     const key = alias + "/" + randomKey();
     let head: Uint8Array = new Uint8Array(0);
+    const capture = captureHead(HEAD_BYTES);
+    /** The message did not arrive: the claim on the box and the slot in the hour are given back. */
+    const giveBack = (): void => {
+      this.pendingCount -= 1;
+      this.pendingBytes -= size;
+      if (limits.inPerHour > 0) this.window("in_hour", Math.floor(Date.now() / HOUR_MS), -1);
+    };
     try {
       if (size === 0) {
         await bucket.put(key, new Uint8Array(0), { httpMetadata: { contentType: "message/rfc822" } });
       } else {
-        const capture = captureHead(HEAD_BYTES);
         const fixed = new FixedLengthStream(size);
         const piped = request.body!.pipeThrough(capture.stream).pipeTo(fixed.writable);
         // If the put fails first, the pipe's own failure must not surface as an unhandled rejection.
@@ -269,12 +281,25 @@ export class MailboxDO extends DurableObject<Env> {
       }
       this.meter.r2("write");
     } catch {
-      this.pendingCount -= 1;
-      this.pendingBytes -= size;
+      giveBack();
       try {
         await bucket.delete(key);
       } catch {}
-      return json({ error: "store-failed" }, 502);
+      // The put is told the length up front, so a message whose bytes are not that many fails here. If that were to happen to every
+      // message (the declared size not being the size of the stream), nothing would be stored, so it gets a line of its own.
+      const seen = capture.total();
+      const mismatch = size > 0 && (seen > size || (capture.ended() && seen !== size));
+      if (mismatch) console.error("mail ingest length mismatch " + JSON.stringify({ alias, declared: size, seen }));
+      return json({ error: mismatch ? "length-mismatch" : "store-failed" }, 502);
+    }
+
+    // Purged while the bytes were on their way: nothing may be left behind for an address nobody holds.
+    if (this.isRetired()) {
+      giveBack();
+      try {
+        await bucket.delete(key);
+      } catch {}
+      return json({ error: "retired" }, 410);
     }
 
     let id: number;
@@ -291,14 +316,14 @@ export class MailboxDO extends DurableObject<Env> {
         .one();
       id = row.id;
     } catch {
+      giveBack();
       try {
         await bucket.delete(key);
       } catch {}
       return json({ error: "store-failed" }, 502);
-    } finally {
-      this.pendingCount -= 1;
-      this.pendingBytes -= size;
     }
+    this.pendingCount -= 1;
+    this.pendingBytes -= size;
     await this.arm();
     return json({ ok: true, id });
   }
@@ -370,8 +395,7 @@ export class MailboxDO extends DurableObject<Env> {
     if (!bucket || keys.length === 0) return;
     for (let i = 0; i < keys.length; i += 1000) {
       try {
-        await bucket.delete(keys.slice(i, i + 1000));
-        this.meter.r2("write");
+        await bucket.delete(keys.slice(i, i + 1000)); // deleting is free: not counted
       } catch {
         // The rows go regardless: the bucket's lifecycle removes what a failed delete leaves.
       }
@@ -450,6 +474,8 @@ export class MailboxDO extends DurableObject<Env> {
 
   /** Remove everything this box holds: the device is gone. Safe to repeat. */
   private async purge(alias: string): Promise<{ deleted: number }> {
+    // First, so that an upload still on its way finds the box closed and removes its own object.
+    this.setMeta("retired", "1");
     const deleted = await this.deleteWhere("1 = 1", []);
     const bucket = this.env.MAIL_BUCKET;
     // Objects no row names (an upload that died between the object and its row).
@@ -467,6 +493,7 @@ export class MailboxDO extends DurableObject<Env> {
     } catch {}
     await this.ctx.storage.deleteAll();
     this.init();
+    this.setMeta("retired", "1");
     return { deleted };
   }
 
@@ -536,12 +563,22 @@ export class MailboxDO extends DurableObject<Env> {
 
 // ---- streaming helpers --------------------------------------------------------
 
-/** A pass-through stream that keeps a copy of the first `max` bytes that go through it. */
-export function captureHead(max: number): { stream: TransformStream<Uint8Array, Uint8Array>; head: () => Uint8Array } {
+/** A pass-through stream that keeps a copy of the first `max` bytes that go through it, and counts all of them. */
+export function captureHead(max: number): {
+  stream: TransformStream<Uint8Array, Uint8Array>;
+  head: () => Uint8Array;
+  /** Bytes that have gone through. */
+  total: () => number;
+  /** The source finished: every byte it had went through. */
+  ended: () => boolean;
+} {
   const kept = new Uint8Array(max);
   let filled = 0;
+  let total = 0;
+  let ended = false;
   const stream = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
+      total += chunk.byteLength;
       if (filled < max) {
         const take = Math.min(max - filled, chunk.byteLength);
         kept.set(chunk.subarray(0, take), filled);
@@ -549,8 +586,11 @@ export function captureHead(max: number): { stream: TransformStream<Uint8Array, 
       }
       controller.enqueue(chunk);
     },
+    flush() {
+      ended = true;
+    },
   });
-  return { stream, head: () => kept.slice(0, filled) };
+  return { stream, head: () => kept.slice(0, filled), total: () => total, ended: () => ended };
 }
 
 function randomKey(): string {

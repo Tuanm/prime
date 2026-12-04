@@ -27,6 +27,14 @@ export async function effectiveDisabledSet(env: Env): Promise<Set<string>> {
   return set;
 }
 
+const onChange: Array<() => void> = [];
+
+/** Run `fn` whenever the admin routes change which devices exist or are switched off (the caches that follow them are dropped with it). */
+export function onDevicesChanged(fn: () => void): void {
+  onChange.push(fn);
+}
+
 export function invalidateDisabledCache(): void {
   disabledCache = null;
+  for (const fn of onChange) fn();
 }

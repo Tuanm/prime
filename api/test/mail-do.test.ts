@@ -122,13 +122,62 @@ describe("ingest", () => {
   test("a body that is not the declared length is refused and leaves nothing", async () => {
     const b = await box();
     const bytes = msg("short");
-    const res = await b.ingest(bytes, { size: bytes.byteLength + 10 });
+    const orig = console.error;
+    console.error = () => {};
+    let res;
+    try {
+      res = await b.ingest(bytes, { size: bytes.byteLength + 10 });
+    } finally {
+      console.error = orig;
+    }
     expect(res.status).toBe(502);
     expect((await b.call("GET", "/list")).json.messages).toEqual([]);
     expect(b.bucket.objects.size).toBe(0);
     expect((await b.call("GET", "/info")).json.count).toBe(0);
     // and the box still takes the next message: the reservation was given back
     expect((await b.ingest(bytes)).status).toBe(200);
+  });
+
+  test("a message whose bytes are not the declared number is named as such in the log, with no address, and gives its slot in the hour back", async () => {
+    const b = await box({ MAIL_IN_PER_HOUR: "2" });
+    const logged: string[] = [];
+    const orig = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args.join(" "));
+    try {
+      const bytes = msg("short", "a@example.com");
+      for (const declared of [bytes.byteLength + 10, bytes.byteLength - 10, bytes.byteLength + 1]) {
+        const res = await b.ingest(bytes, { size: declared });
+        expect(res.status).toBe(502);
+        expect(res.json.error).toBe("length-mismatch");
+      }
+    } finally {
+      console.error = orig;
+    }
+    expect(logged).toHaveLength(3);
+    expect(logged[0]).toContain("mail ingest length mismatch");
+    expect(logged[0]).toContain('"declared"');
+    expect(logged.join("")).not.toMatch(/@|sender|short/);
+    // three refusals did not use up the two slots of the hour
+    expect((await b.ingest(msg("a"))).status).toBe(200);
+    expect((await b.ingest(msg("b"))).status).toBe(200);
+    expect((await b.ingest(msg("c"))).status).toBe(429);
+  });
+
+  test("an R2 failure is not called a length mismatch, and gives its slot back", async () => {
+    const b = await box({ MAIL_IN_PER_HOUR: "1" });
+    const logged: string[] = [];
+    const orig = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args.join(" "));
+    try {
+      b.bucket.failPut = true;
+      const res = await b.ingest(msg("x"));
+      expect(res.json.error).toBe("store-failed");
+    } finally {
+      console.error = orig;
+    }
+    expect(logged).toEqual([]);
+    b.bucket.failPut = false;
+    expect((await b.ingest(msg("y"))).status).toBe(200);
   });
 
   test("an R2 failure is a 502, leaves no row, and gives the reservation back", async () => {
@@ -480,6 +529,51 @@ describe("purge", () => {
   });
 });
 
+describe("a box that has been purged", () => {
+  test("takes no more mail: 410, nothing stored", async () => {
+    const b = await box();
+    await b.ingest(msg("a"));
+    await b.call("POST", "/purge");
+    const res = await b.ingest(msg("b"));
+    expect(res.status).toBe(410);
+    expect(res.json.error).toBe("retired");
+    expect(b.bucket.objects.size).toBe(0);
+    expect((await b.call("GET", "/list")).json.messages).toEqual([]);
+    // and it stays closed after the object is made again (the flag is kept)
+    expect((await b.ingest(msg("c"))).status).toBe(410);
+  });
+  test("an upload that is on its way when the purge runs removes its own object and leaves no row", async () => {
+    const b = await box();
+    const bytes = msg("late", "a@example.com", {}, "x".repeat(200));
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let at = 0;
+    const slow = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (at === 0) {
+          controller.enqueue(bytes.slice(0, 50));
+          at = 50;
+          return;
+        }
+        await gate; // the purge runs while this waits
+        if (at >= bytes.byteLength) return controller.close();
+        controller.enqueue(bytes.slice(at));
+        at = bytes.byteLength;
+      },
+    });
+    const q = new URLSearchParams({ size: String(bytes.byteLength), from: "a@example.com", rcpt: ALIAS + "@mail.example.com", tag: "" });
+    const upload = b.dobj.fetch(new Request("https://mailbox/ingest?" + q, { method: "POST", headers: { "x-mail-alias": ALIAS }, body: slow, duplex: "half" } as RequestInit));
+    await new Promise((r) => setTimeout(r, 20));
+    expect((await b.call("POST", "/purge")).status).toBe(200);
+    release();
+    const res = await upload;
+    expect(res.status).toBe(410);
+    expect(b.bucket.objects.size).toBe(0);
+    expect((await b.call("GET", "/list")).json.messages).toEqual([]);
+    expect((await b.call("GET", "/info")).json.count).toBe(0);
+  });
+});
+
 describe("sending allowances", () => {
   test("counts recipients per hour and per day, and says when to retry", async () => {
     const b = await box({ MAIL_SEND_PER_HOUR: "4", MAIL_SEND_PER_DAY: "6" });
@@ -552,6 +646,14 @@ describe("record-out", () => {
 });
 
 describe("captureHead", () => {
+  test("counts every byte, and says when the source is done", async () => {
+    const cap = captureHead(4);
+    const piped = streamOf(new TextEncoder().encode("0123456789"), 3).pipeThrough(cap.stream);
+    expect(cap.ended()).toBe(false);
+    await new Response(piped).text();
+    expect(cap.total()).toBe(10);
+    expect(cap.ended()).toBe(true);
+  });
   test("keeps the first bytes and passes everything on", async () => {
     const cap = captureHead(10);
     const out = new Response(streamOf(new TextEncoder().encode("0123456789abcdefghij"), 4).pipeThrough(cap.stream));

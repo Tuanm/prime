@@ -174,6 +174,7 @@ export function fakeBucket(): FakeBucket {
 /** A DO namespace over a constructor: one instance per name, made on first use. */
 export function fakeNamespace<T extends { fetch(request: Request): Promise<Response> }>(make: (name: string) => T) {
   const instances = new Map<string, T>();
+  const calls: string[] = [];
   const get = (name: string): T => {
     let instance = instances.get(name);
     if (!instance) {
@@ -184,12 +185,18 @@ export function fakeNamespace<T extends { fetch(request: Request): Promise<Respo
   };
   return {
     instances,
+    /** The paths asked of the objects of this namespace, in order. */
+    calls,
     idFromName: (name: string) => name,
     get: (id: string) => {
       const target = get(id);
       return {
         // The DO stubs of the runtime take a URL or a Request.
-        fetch: (input: string | Request, init?: RequestInit) => target.fetch(input instanceof Request ? input : new Request(input, init)),
+        fetch: (input: string | Request, init?: RequestInit) => {
+          const request = input instanceof Request ? input : new Request(input, init);
+          calls.push(new URL(request.url).pathname);
+          return target.fetch(request);
+        },
       };
     },
     peek: get,
