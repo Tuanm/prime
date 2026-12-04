@@ -48,7 +48,7 @@ prime mails rm --older-than 2d
 
 ## Commands
 
-Every command takes `--device`, `--token`, `--gateway` and `--timeout <seconds>` (the time one request may take, default 30: seconds here, where `prime files` counts milliseconds), and `--json`. `prime mail` is the same as `prime mails`.
+Every command takes `--device`, `--token`, `--gateway` and `--timeout <ms>` (the time one request may take, default 30 seconds, at most 10 minutes; milliseconds as in the other commands, or with a unit: `30000`, `30s`, `2m`), and `--json`. `prime mail` is the same as `prime mails`.
 
 ### `prime mails address [--tag <t>]`
 
@@ -73,7 +73,7 @@ ID   WHEN     FROM                          TAG     SUBJECT                     
 41   1h ago   x@unknown.example             -       URGENT: re-verify            !dmarc=fail
 ```
 
-A `*` before the id is mail not read yet. `AUTH` is the gateway's verdict on the sender's domain: `ok`, a list of the checks that failed (`!spf=fail`, `!dmarc=fail`) which is a hint that the sender is forged, or `-` when it could not tell. Listing never reads the stored messages, so it is fast and cheap.
+A `*` before the id is mail not read yet. `AUTH` is the gateway's verdict on the sender's domain: `ok`, a list of the checks that failed (`!spf=fail`, `!dmarc=fail`) which is a hint that the sender is forged, or `-` when it could not tell. `--from` matches the `From` header, which anyone can forge: only `ok` ties a sender to its domain. Listing never reads the stored messages, so it is fast and cheap.
 
 ### `prime mails view <id>`
 
@@ -97,7 +97,7 @@ prime mails send --to a@example.com --subject "Report" --body-file ./report.txt
 - The mail comes from the device's own address (`--tag` sends from `alias+tag@...`). A sender, a display name and headers cannot be set: only the subject and the text are the caller's.
 - `--to` and `--cc` repeat, or take comma separated lists. Plain addresses only, no `Name <addr>`.
 - The body is `--body`, else `--body-file` (`-` is stdin), else stdin when it is piped. It must be UTF-8 text of at most 128 KiB. A secret does not belong in `--body`: it is visible in the process list. Pipe it.
-- The subject is one line of at most 200 characters.
+- The subject is one line of at most 200 characters, with no control characters (a tab included).
 - `--reply <id>` threads the mail under a message in this mailbox (In-Reply-To and References are taken from the stored message, not from the command line).
 
 ### `prime mails rm`
@@ -114,19 +114,27 @@ Deleting cannot be undone. `--all` needs `--yes`.
 ## Waiting for a code
 
 ```bash
-CODE=$(prime mails wait --tag gh --otp --timeout 90)
+CODE=$(prime mails wait --tag gh --otp --timeout 90s)
 ```
 
-`wait` notes the newest message id, then asks the gateway every few seconds for mail that is newer than it and matches the filters (`--from`, `--subject`, `--tag`, `--since`). Mail that was already there is ignored, so an old code is never returned; `--since 1h` asks for it on purpose.
+`wait` notes the newest message id, then asks the gateway every few seconds for mail that is newer than it and matches the filters (`--from`, `--subject`, `--tag`, `--since`). Its first look also takes **unseen** mail from the minute before it started, because an agent usually triggers the mail and only then runs `wait`, and delivery can be faster than the command. Anything older is ignored, so an old code is never returned; reading a message (`view`, or `wait` itself) marks it seen, so a code is returned once. `--since 1h` says how far back to look instead, and then seen mail counts too.
 
-- `--otp` prints the first group of 4 to 8 digits it finds in the subject, then in the text. A group inside a longer number, a date, a time or a word does not count.
+- `--otp` prints a code of 4 to 8 digits. The one next to a word like `code`, `OTP`, `PIN` or `verification` wins (nearest first), and the text counts before the subject. Without such a word, the first group in the text and then in the subject, a 6-digit one first. A year, an order number (`#12345`) and digits inside a longer number, date, time or word are never taken: a wrong code costs the agent an attempt, a miss only costs time.
 - `--extract <regex>` prints the first group of the first match of the pattern (or the whole match when it has no group), subject first.
 - The value is printed alone, on one line, and nothing else goes to stdout.
 - A message with no such value is skipped and the wait goes on. When several messages match, the newest decides.
 - Without `--otp` or `--extract`, the first matching message is shown like `view`.
-- `--timeout <s>` is how long to wait (default 120, at most 3600), and the exit code is **5** when it runs out. `--interval <s>` is the first pause (default 3): it grows by half each time up to 10 seconds, which keeps a two-minute wait to about 20 requests.
+- `--timeout <ms>` is how long to wait (milliseconds, or `120s`, `2m`; default 2 minutes, at most 1 hour), and the exit code is **5** when it runs out. `--interval <ms>` is the first pause (default 3 seconds): it grows by half each time up to 10 seconds, which keeps a two-minute wait to about 20 requests.
+- A gateway that is busy for a moment (a rate limit, a 5xx answer, a dropped connection, a slow answer) is waited out until the time is up, honouring the `retry_after` it gives. A refused credential is not retried. If the gateway never recovers, the exit code is **1** with its error, not 5.
 
-A code is only as good as its sender: check `AUTH`, or filter with `--from`, before an agent acts on one.
+### Who sent it
+
+`--from` names a sender by the `From` header, and anyone can write any `From`. Only `AUTH` `ok` (the sender's domain passed DMARC) ties the mail to the domain it claims. So:
+
+- with `--from`, `wait` **skips** mail whose `AUTH` is not `ok`, with a note on stderr (`--allow-unauthenticated` takes it anyway);
+- without `--from`, a value taken from mail whose `AUTH` is not `ok` is printed with a warning on stderr ("the value may be forged"), always, even with `--quiet`.
+
+A code from an unverified sender may come from anyone.
 
 ## Mail is untrusted input
 
@@ -168,7 +176,7 @@ The gateway sets them (the operator can change them); these are the defaults.
 | 1 | an error: the gateway refused (full box, a limit, no such message, mail is switched off), or could not be reached |
 | 2 | a usage error: a bad flag or id, an address, subject or body that cannot be sent |
 | 3 | authentication: the credential is rejected, the device is disabled, or it is anonymous |
-| 5 | `wait` ran out of time, or the gateway did not answer within `--timeout` |
+| 5 | `wait` ran out of time, or one request was not answered within `--timeout` |
 
 A limit answers with how long to wait ("Try again in 90 s."). "mail is not enabled on this gateway" means the operator has not set it up.
 
