@@ -297,8 +297,9 @@ export async function handleMail(ctx: MailRouteContext): Promise<Response | null
 
 /**
  * Handle one message from Email Routing. A message is stored or refused (a permanent SMTP error, with a reason that tells the
- * sender nothing about who has an address); it is never forwarded, answered or bounced by this code. Anything unexpected is thrown,
- * so that the sender is told to try again rather than that the address is bad.
+ * sender nothing about who has an address); it is never forwarded, answered or bounced by this code. Anything unexpected is thrown.
+ * Measured on the live system: Cloudflare turns a thrown handler into a PERMANENT refusal (5xx, "likely unsolicited"), not a retry, so
+ * the sender gets a bounce and the message is lost. Only a failure of ours can cause it.
  */
 export async function handleEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
   const domain = (env.MAIL_DOMAIN ?? "").trim().toLowerCase();
@@ -339,7 +340,7 @@ export async function handleEmail(message: ForwardableEmailMessage, env: Env): P
   if (response.status === 413) return message.setReject("552 5.3.4 message too large");
   // The address was retired after the registry's answer was cached.
   if (response.status === 410) return message.setReject("550 5.1.1 no such mailbox");
-  // Not a refusal of the message: the sender is let to try again (a thrown handler is a failure of ours, not a bad address).
+  // Not a refusal of the message but a failure of ours: thrown, so it shows in the logs (the sender is bounced all the same, see above).
   console.error("mail ingest failed " + JSON.stringify({ alias: to.alias, status: response.status, error: typeof failure.error === "string" ? failure.error : undefined }));
   throw new Error("mailbox answered " + response.status);
 }
