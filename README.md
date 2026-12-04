@@ -65,6 +65,18 @@ cannot leak through an access log. Two hundred mebibytes per file, seven days,
 five files and five hundred mebibytes per buddy. Expired files are deleted, not
 listed.
 
+### Get mail
+
+```bash
+prime mails address                  # this buddy's address
+CODE=$(prime mails wait --tag gh --otp)   # a sign-in code sent to the +gh address
+prime mails send --to you@example.com --subject "Done" --body "All green."
+```
+
+A registered buddy has a mailbox that keeps its mail for seven days. What it
+reads is treated as untrusted: stripped of terminal tricks and fenced, for the
+agent that reads it. See [docs/mail.md](docs/mail.md).
+
 ### Run a space
 
 ```bash
@@ -157,6 +169,7 @@ month has cost.
 - [Join](https://prime.tuanm.workers.dev/join) - what a fleet is, with a picture
 - [Security](https://prime.tuanm.workers.dev/security) - what it does, and what it cannot
 - [docs/fleets.md](docs/fleets.md) - fleets in detail: the lease, joining, failure
+- [docs/mail.md](docs/mail.md) - the mailbox: commands, limits, safety, and the operator's setup
 - [cli/README.md](cli/README.md) - the `prime` CLI: install, commands, configuration
 - [cli/SERVER.md](cli/SERVER.md) - the buddy on the machine: flags and behaviour
 - [api/README.md](api/README.md) - the gateway: endpoints, security, configuration

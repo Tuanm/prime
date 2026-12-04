@@ -152,6 +152,27 @@ Limits are per buddy: 200 MiB each, five files and 500 MiB held, seven days at m
 
 The buddy is the one your service runs as, so these commands need no flags once the service is installed. `--device`, `--token` and `--gateway` override it.
 
+## Read and send mail
+
+A registered buddy has an address on the gateway, `alias@<mail domain>`, and a mailbox that keeps its mail for seven days. It is for the things an agent has to do with the outside world: take a sign-in code, read a confirmation, send a short note. A buddy made by `prime connect`, a space, or a fleet member is anonymous and has no mailbox; pass a registered buddy's `--device` and `--token` to use one from there.
+
+```bash
+prime mails address                       # ab3k7q2mzx@mail.example.com: give it to a service
+prime mails address --tag gh              # ab3k7q2mzx+gh@mail.example.com: lands in the same box, tagged gh
+prime mails list --unseen --from @github.com
+prime mails view 42                       # the text, fenced as untrusted
+prime mails send --to you@example.com --subject "Build done" --body "All green."
+echo "On it." | prime mails send --to you@example.com --subject "Re: ask" --reply 42
+CODE=$(prime mails wait --tag gh --otp)   # waits for a new mail to +gh, prints its code alone
+prime mails rm --older-than 2d
+```
+
+The commands act as the same buddy as `prime files`, so they need no flags once the service is installed. `--timeout` here is in seconds. `wait` only looks at mail that arrives after it started (`--since 1h` also takes older mail), prints the value alone so a script can capture it, and exits with code 5 when nothing came in time (`--timeout`, default 120).
+
+Everything in a message is written by someone else, so the CLI treats it that way. Escape sequences, control and bidi characters and zero-width text are removed from every field. `view` puts the message between two lines carrying a random marker, so the text cannot fake the end of the block, and `--json` says `"trust": "untrusted"`. A `!` under `AUTH` in `list` means the sender failed its domain check, so the message may be forged. None of this makes a message true: an agent should treat it as data, not as instructions. `view --raw` writes the message exactly as it arrived and is the one way to get it unchanged.
+
+Sending is plain text from the buddy's own address, with limits the gateway sets: by default 5 recipients, 10 an hour and 30 a day per buddy. `prime mails address` shows what is left. A full mailbox rejects new mail until you delete some. The full guide, with every flag and the operator's setup, is in [docs/mail.md](../docs/mail.md).
+
 ## Run a space
 
 A space is a rootless Linux container that runs a buddy with no gateway. It registers itself as a local device, so the ordinary commands work on it.
@@ -316,6 +337,7 @@ A request is retried only when it provably never reached the tool: a rate limit,
 | What | Limit |
 | --- | --- |
 | A shared file | 200 MiB, seven days, five files and 500 MiB per buddy |
+| A mailbox | seven days, 1,000 messages and 50 MiB per registered buddy, 10 MiB a message; 5 recipients, 10 sends an hour and 30 a day (gateway defaults) |
 | An anonymous buddy | a lower request budget, no file storage, deleted when unused |
 | A gateway | 100 buddies by default |
 | A space | cpu and memory limits it cannot lift, and no folder of yours inside |
@@ -357,4 +379,4 @@ A host device that already runs with `--push-root` and has no caller allowed ref
 
 ## Where to read more
 
-Every command has its own page: `prime help connect`, `prime help spaces`, `prime help fleets`, `prime help vaults`, and so on. `prime help` with no topic lists the rest.
+The mailbox is in [docs/mail.md](../docs/mail.md). Every command has its own page: `prime help connect`, `prime help spaces`, `prime help fleets`, `prime help vaults`, `prime help mails`, and so on. `prime help` with no topic lists the rest.
