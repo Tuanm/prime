@@ -66,6 +66,7 @@ The list takes `dir=in|out` (default `in`; `out` is what the device sent), `afte
 | 404 | `not-found`, `reply-not-found` | No such message in this device's box. |
 | 410 | `gone` | The message's object has left the bucket (it was older than the lifecycle). |
 | 413 | | The request body is too large. |
+| 415 | `unsupported-media-type` | A send must have `Content-Type: application/json`. A request from a page of another site (`Sec-Fetch-Site: cross-site`) that changes anything is refused with 403 `cross-site`. |
 | 422 | `recipient-suppressed` | The recipient has asked not to be sent to, or bounced before. |
 | 429 | `send-limit-hour`, `send-limit-day`, `send-limit-global`, `rate-limited` | A send allowance is used up; `retry_after` says when to try again. |
 | 502 | `mail-send-failed` | Cloudflare failed to take the message. |
@@ -75,23 +76,25 @@ The list takes `dir=in|out` (default `in`; `out` is what the device sent), `afte
 
 | What | Limit |
 | --- | --- |
-| One inbound message | 10 MiB |
-| A mailbox | 1000 messages and 50 MiB; then new mail is refused with a permanent 552 until something is deleted or ages out |
+| One inbound message | 5 MiB |
+| A mailbox | 1000 messages and 64 MiB; then new mail is refused with a permanent 552 until something is deleted or ages out (`prime mails rm --all` clears it) |
 | Inbound per mailbox | 120 an hour |
-| Retention | 7 days |
+| Retention | 7 days (`MAIL_RETENTION_DAYS` may lower it, never raise it) |
 | Recipients of one message | 5, to and cc together |
 | One outbound text | 128 KiB, plain text only: no HTML, no attachments |
 | Sending, per device | 10 recipients an hour and 30 a day |
 | Sending, all devices | 100 recipients a day |
 
-Every limit is a variable (see [api/README.md](../api/README.md#mail)); `0` turns off a rate counter. A send that Cloudflare surely did not accept (a suppressed recipient, a domain not set up) gives its allowance back; one that may have gone out does not.
+Every limit is a variable (see [api/README.md](../api/README.md#mail)); `0` turns off a rate counter. Anyone who knows an address can fill its box (a dozen large messages is enough), and a full box refuses every message, a code included, until something is deleted or ages out; that is why a message may be at most 5 MiB. A device recovers with `prime mails rm --all`, or `DELETE /api/mail/messages?all=1`.
+
+A send that Cloudflare surely did not accept (a suppressed recipient, a domain not set up) gives its allowance back; one that may have gone out does not.
 
 ## Security
 
 - **The token also opens the mail.** A device's token now reads that device's mail, which can hold codes and reset links. Treat it as you would the mailbox's password, and rotate it from the operator page if it leaks. A rotated token stops working at the next call.
 - **The alias hides the device.** It is derived with a key the gateway keeps, so it cannot be guessed from the device's id or worked back to it. The operator can see which alias is whose (the registry holds the map). Replies and sent mail carry no device id and no display name.
 - **Addresses are never reused.** When a device is removed its address is retired for good and its mailbox is emptied, so a new device with the same id cannot receive mail meant for the old one. A rename keeps the address and the mail.
-- **Mail is untrusted.** Anyone can send a message to an address, and the text can try to give an agent instructions. The checks Cloudflare records (SPF, DKIM, DMARC) are shown with each message; a failed one is a sign of a forged sender. They are not a promise that a passing message is safe to obey.
+- **Mail is untrusted.** Anyone can send a message to an address, and the text can try to give an agent instructions. The checks Cloudflare records (SPF, DKIM, DMARC) are shown with each message; a failed one is a sign of a forged sender. Only the topmost `Authentication-Results` field, and only when it names Cloudflare's server, is believed; if two fields claim to be Cloudflare's, or the topmost is not, `auth` is empty (unknown). That rests on Cloudflare putting its own field above whatever the sender wrote, which is checked on the live system. They are not a promise that a passing message is safe to obey.
 - **Only the operator can turn it on.** Setting `MAIL_DOMAIN` is the on switch; no admin page reads mail.
 - **No request log.** The gateway logs the alias, a count and Cloudflare's message id when it sends, and nothing of any address, subject or text.
 
@@ -121,13 +124,14 @@ Do these once, in order. They need a Cloudflare zone whose **apex** will receive
 5. **Deploy** the gateway (`cd api && wrangler deploy`). Note the previous version id, in case. The feature does nothing until the next step, and until `MAIL_DOMAIN` is set the API answers 503.
 6. **Check as a registered device:** `prime mails address` prints an address.
 7. **Route inbound mail.** Dashboard: Email Routing, Routing rules, Catch-all, Send to a Worker, `prime`, Active; or `wrangler email routing rules update <MAIL_DOMAIN> catch-all --action-type worker --action-value prime --enabled true`. This comes after the deploy, so the Worker has an `email` handler when mail first arrives.
-8. **Try it end to end.** Send a message from a device to its own tagged address and wait for it: `prime mails send --to <address>+loop --subject test --body 123456` then `prime mails wait --tag loop --otp`.
+8. **Give `postmaster` and `abuse` somewhere to go.** A catch-all that sends to the Worker refuses them (550), and mail systems expect `postmaster@` to work. Add literal routing rules for `postmaster` and `abuse` that forward to an inbox you read, before or together with step 7. Named rules keep priority over the catch-all.
+9. **Try it end to end.** Send a message from a device to its own tagged address and wait for it: `prime mails send --to <address>+loop --subject test --body 123456` then `prime mails wait --tag loop --otp`.
 
 Cloudflare Email Sending is a public beta: its error codes and daily quota for a new account may change.
 
 ## Turning it off
 
-- **Everything:** `wrangler secret delete MAIL_DOMAIN`. The API answers 503 `mail-off` and every inbound message is refused. Mail already stored stays until it expires. This needs no rollback of the deploy, which is why it is the way to turn mail off.
+- **Everything:** `wrangler secret delete MAIL_DOMAIN`. The API answers 503 `mail-off` and every inbound message is refused. Mail already stored stays until it expires. This needs no rollback of the deploy, which is why it is the way to turn mail off: a gateway that has run the mailbox migration cannot be rolled back to a version from before it, so do not count on `wrangler rollback`. Note the previous version id before deploying anyway.
 - **Sending only:** set `MAIL_SEND` to `off`.
 - **Inbound only:** point the catch-all back at its previous action.
 
@@ -137,7 +141,7 @@ Cloudflare Email Sending is a public beta: its error codes and daily quota for a
 
 ## What it costs
 
-On the Workers Paid plan the gateway already uses: Email Routing is free; Email Sending includes 3,000 messages a month, and the account-wide cap of 100 a day stays inside that; R2 holds at most 50 MiB per mailbox for 7 days, well within its free 10 GB for a gateway with its 100-device cap; the Durable Object and Worker requests are a small fraction of what is included. Under a hostile flood the per-mailbox and per-hour caps bound the bill to a few dollars.
+On the Workers Paid plan the gateway already uses: Email Routing is free; Email Sending includes 3,000 messages a month, and the account-wide cap of 100 a day stays inside that; R2 holds at most 64 MiB per mailbox for 7 days, well within its free 10 GB for a gateway with its 100-device cap; the Durable Object and Worker requests are a small fraction of what is included. Under a hostile flood the per-mailbox and per-hour caps bound the bill to a few dollars.
 
 ## Troubleshooting
 
@@ -146,7 +150,7 @@ On the Workers Paid plan the gateway already uses: Email Routing is free; Email 
 | 503 `mail-off` | `MAIL_DOMAIN` is not set on the gateway, or the `MAILBOX` / `MAIL_BUCKET` bindings are missing. |
 | 401 on `/api/mail` | The credential is wrong, or the device is anonymous (no mailbox). |
 | Mail to the address is bounced "no such mailbox" | The alias has not been made yet (call `GET /api/mail` or `prime mails address` once), the device was removed or switched off, or the address is misspelled. |
-| A sender is told "mailbox full" | The box holds 1000 messages or 50 MiB. Delete some, or wait for them to age out. |
+| A sender is told "mailbox full" | The box holds 1000 messages or 64 MiB. Delete some (`prime mails rm --all`), or wait for them to age out. |
 | `mail-send-not-ready` | Email Sending is not set up for `<MAIL_DOMAIN>` (step 3), or not yet verified. |
 | `recipient-suppressed` | Cloudflare will not send to that address (it bounced or complained before). |
 | 410 `gone` on a message | Its object is no longer in the bucket. The list still shows it until its row expires. |

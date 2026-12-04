@@ -97,7 +97,7 @@ Every registered buddy has a mailbox of its own, `<alias>[+tag]@<MAIL_DOMAIN>`. 
 | `GET /api/mail/messages/{id}/raw` | the buddy's own credentials | The message as received, `message/rfc822` (marks it read). |
 | `DELETE /api/mail/messages/{id}` | the buddy's own credentials | Delete one message. |
 | `DELETE /api/mail/messages` | the buddy's own credentials | Delete many: `all=1`, `before=<id>` or `older_than=<ms of age>`, optionally `dir=in\|out`. |
-| `POST /api/mail/send` | the buddy's own credentials | Send plain text from the buddy's own address. JSON `{to, cc, subject, text, tag, reply_to_id}`. |
+| `POST /api/mail/send` | the buddy's own credentials | Send plain text from the buddy's own address. JSON `{to, cc, subject, text, tag, reply_to_id}`, with `Content-Type: application/json` (anything else is 415). |
 
 ### Fleets
 
@@ -192,8 +192,8 @@ These need Cloudflare Access, unless the row says otherwise. The gateway verifie
 | One file's life | 7 days |
 | Files per buddy | 5, and 500 MiB together |
 | A ticket download | 100 MiB, 10 minutes, 4 at a time |
-| One message in | 10 MiB |
-| A mailbox | 1000 messages and 50 MiB, then new mail is refused (552) |
+| One message in | 5 MiB |
+| A mailbox | 1000 messages and 64 MiB, then new mail is refused (552) |
 | Mail in per mailbox | 120 an hour |
 | Mail kept | 7 days, sent mail as metadata only |
 | One message out | plain text, 128 KiB, 5 recipients |
@@ -309,10 +309,10 @@ npx wrangler deploy                        # publish the gateway
 | `MAIL_SEND_PER_HOUR`, `MAIL_SEND_PER_DAY` | `10`, `30` | Recipients one buddy may send to. |
 | `MAIL_SEND_GLOBAL_PER_DAY` | `100` | Recipients all buddies together may send to in a UTC day. |
 | `MAIL_SEND_MAX_RECIPIENTS`, `MAIL_SEND_MAX_BODY_BYTES` | `5`, 131072 | Recipients (to and cc) and text bytes in one message. |
-| `MAIL_MAX_MESSAGE_BYTES` | 10 MiB | The largest inbound message (Cloudflare's own cap is 25 MiB). |
-| `MAIL_MAX_BOX_BYTES`, `MAIL_MAX_BOX_MESSAGES` | 50 MiB, `1000` | What one mailbox holds of received mail; beyond it new mail is refused with a permanent 552. |
+| `MAIL_MAX_MESSAGE_BYTES` | 5 MiB | The largest inbound message (Cloudflare's own cap is 25 MiB). |
+| `MAIL_MAX_BOX_BYTES`, `MAIL_MAX_BOX_MESSAGES` | 64 MiB, `1000` | What one mailbox holds of received mail; beyond it new mail is refused with a permanent 552. |
 | `MAIL_IN_PER_HOUR` | `120` | Messages one mailbox takes in an hour. |
-| `MAIL_RETENTION_DAYS` | `7` | How long mail is kept. May be fractional (a test shrinks it). |
+| `MAIL_RETENTION_DAYS` | `7` | How long mail is kept: at most 7 (a larger value is read as 7, since the bucket's lifecycle expires objects after 8 days). May be fractional (a test shrinks it). |
 | `MAIL_VIEW_MAX_TEXT` | 262144 | The most text a view returns; beyond it `truncated` is true. |
 
 ### Files and fleets
