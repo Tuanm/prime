@@ -104,6 +104,63 @@ export function r2Round(usd: number): number {
   return Math.round(usd * 10000) / 10000;
 }
 
+/**
+ * What the mailbox allows (src/mail-do.ts, src/mail-routes.ts). Every value is a var with a default.
+ * For the four rate counters 0 turns the limit off; a size, count or retention of 0 is read as unset
+ * (the default), so that no mistake can make a mailbox unbounded.
+ */
+export interface MailLimits {
+  sendEnabled: boolean;
+  sendPerHour: number;
+  sendPerDay: number;
+  sendGlobalPerDay: number;
+  sendMaxRecipients: number;
+  sendMaxBodyBytes: number;
+  maxMessageBytes: number;
+  maxBoxBytes: number;
+  maxBoxMessages: number;
+  inPerHour: number;
+  retentionMs: number;
+  viewMaxText: number;
+}
+
+export const MAIL_LIMIT_DEFAULTS = {
+  sendPerHour: 10,
+  sendPerDay: 30,
+  sendGlobalPerDay: 100,
+  sendMaxRecipients: 5,
+  sendMaxBodyBytes: 131_072,
+  maxMessageBytes: 10 * 1024 * 1024,
+  maxBoxBytes: 50 * 1024 * 1024,
+  maxBoxMessages: 1000,
+  inPerHour: 120,
+  retentionDays: 7,
+  viewMaxText: 256 * 1024,
+};
+
+export function mailLimits(env: Env): MailLimits {
+  const positive = (key: string, def: number): number => {
+    const n = num(env, key, def);
+    return n > 0 ? n : def;
+  };
+  const days = decimal(env, "MAIL_RETENTION_DAYS", MAIL_LIMIT_DEFAULTS.retentionDays);
+  return {
+    // Fail closed: only an unset var or "on" leaves sending on.
+    sendEnabled: (env.MAIL_SEND ?? "").trim() === "" || (env.MAIL_SEND ?? "").trim().toLowerCase() === "on",
+    sendPerHour: num(env, "MAIL_SEND_PER_HOUR", MAIL_LIMIT_DEFAULTS.sendPerHour),
+    sendPerDay: num(env, "MAIL_SEND_PER_DAY", MAIL_LIMIT_DEFAULTS.sendPerDay),
+    sendGlobalPerDay: num(env, "MAIL_SEND_GLOBAL_PER_DAY", MAIL_LIMIT_DEFAULTS.sendGlobalPerDay),
+    sendMaxRecipients: positive("MAIL_SEND_MAX_RECIPIENTS", MAIL_LIMIT_DEFAULTS.sendMaxRecipients),
+    sendMaxBodyBytes: positive("MAIL_SEND_MAX_BODY_BYTES", MAIL_LIMIT_DEFAULTS.sendMaxBodyBytes),
+    maxMessageBytes: positive("MAIL_MAX_MESSAGE_BYTES", MAIL_LIMIT_DEFAULTS.maxMessageBytes),
+    maxBoxBytes: positive("MAIL_MAX_BOX_BYTES", MAIL_LIMIT_DEFAULTS.maxBoxBytes),
+    maxBoxMessages: positive("MAIL_MAX_BOX_MESSAGES", MAIL_LIMIT_DEFAULTS.maxBoxMessages),
+    inPerHour: num(env, "MAIL_IN_PER_HOUR", MAIL_LIMIT_DEFAULTS.inPerHour),
+    retentionMs: Math.max(1, Math.round((days > 0 ? days : MAIL_LIMIT_DEFAULTS.retentionDays) * 86_400_000)),
+    viewMaxText: positive("MAIL_VIEW_MAX_TEXT", MAIL_LIMIT_DEFAULTS.viewMaxText),
+  };
+}
+
 /** A file id: 32 lowercase hex chars - the same shape as a download ticket. */
 export const FILE_ID_RE = /^[a-f0-9]{32}$/;
 
@@ -237,6 +294,27 @@ export interface Env {
   PUSH_URL_TTL_S?: string; // how long a minted URL works (default 900)
   PUSH_REUSE_MAX_AGE_S?: string; // an object older than this is rewritten, not reused (default 432000, under the bucket's 7 days)
   PUSH_RATE_MAX?: string; // push requests per key per minute (default 120; 0 turns it off)
+  // Mailbox (see src/mail-*.ts). MAIL_DOMAIN is a wrangler SECRET, never a var: a var is reset by a deploy that
+  // does not name it, and a secret is also the kill switch (delete it and the feature is off).
+  MAILBOX?: DurableObjectNamespace;
+  /** Raw RFC 822 messages, in a bucket of its own with a lifecycle that expires them. */
+  MAIL_BUCKET?: R2Bucket;
+  /** Cloudflare Email Sending. Unrestricted on purpose: the gateway forces `from` to the caller's own alias. */
+  MAIL_OUT?: SendEmail;
+  MAIL_DOMAIN?: string;
+  MAIL_ALIAS_KEY?: string; // optional secret keying alias derivation; default: derived from TOKEN_PEPPER
+  MAIL_SEND?: string; // "on" (default) or anything else = outbound off
+  MAIL_SEND_PER_HOUR?: string;
+  MAIL_SEND_PER_DAY?: string;
+  MAIL_SEND_GLOBAL_PER_DAY?: string;
+  MAIL_SEND_MAX_RECIPIENTS?: string;
+  MAIL_SEND_MAX_BODY_BYTES?: string;
+  MAIL_MAX_MESSAGE_BYTES?: string;
+  MAIL_MAX_BOX_BYTES?: string;
+  MAIL_MAX_BOX_MESSAGES?: string;
+  MAIL_IN_PER_HOUR?: string;
+  MAIL_RETENTION_DAYS?: string; // fractional values are allowed (a test shrinks it)
+  MAIL_VIEW_MAX_TEXT?: string;
   // Cloudflare Access in front of /admin. ACCESS_TEAM_DOMAIN is the team
   // domain (e.g. "tuanm.cloudflareaccess.com") and ACCESS_AUD the admin
   // application's AUD tag; ADMIN_ACCESS is enforce (default), warn or off.
