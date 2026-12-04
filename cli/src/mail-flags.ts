@@ -9,12 +9,12 @@ const MAIL_TARGET: FlagSpec[] = [
   flag("token", "string", "Device token", { placeholder: "<token>" }),
 ];
 
-/** Per-request timeout in SECONDS (mails take seconds, not the milliseconds of the other REST commands). */
-const MAIL_TIMEOUT = flag("timeout", "number", "Per-request timeout in seconds (default 30)", { placeholder: "<s>" });
+/** Per-request timeout: milliseconds like the other commands, or a duration with a unit (30s, 2m). */
+const MAIL_TIMEOUT = flag("timeout", "string", "Per-request timeout in milliseconds, or with a unit: 30000, 30s (default 30s, at most 10m)", { placeholder: "<ms|30s>" });
 
 /** The filters that list and wait share. */
 const MAIL_FILTERS: FlagSpec[] = [
-  flag("from", "string", "Sender: an address, a prefix of one, or @domain", { placeholder: "<addr|@domain>" }),
+  flag("from", "string", "Sender: an address, the start of one, or @domain (the From header, which anyone can forge: see AUTH)", { placeholder: "<addr|@domain>" }),
   flag("subject", "string", "Subject contains this text", { placeholder: "<text>" }),
   flag("tag", "string", "Only mail sent to the +tag address", { placeholder: "<tag>" }),
   flag("since", "string", "Only mail newer than this: 30m, 2h, 1d or an ISO date and time", { placeholder: "<30m|2h|1d|ISO>" }),
@@ -64,9 +64,10 @@ export const MAIL_RM_FLAGS: FlagSpec[] = [
 export const MAIL_WAIT_FLAGS: FlagSpec[] = [
   ...MAIL_TARGET,
   // Not the per-request timeout of the other commands: how long to wait for the message.
-  flag("timeout", "number", "Give up after this many seconds (default 120; exit code 5)", { placeholder: "<s>" }),
+  flag("timeout", "string", "Give up after this long, in milliseconds or with a unit: 120000, 2m (default 2m, at most 1h; exit code 5)", { placeholder: "<ms|2m>" }),
   ...MAIL_FILTERS,
-  flag("interval", "number", "Seconds between polls (default 3, slowing to 10)", { placeholder: "<s>" }),
+  flag("interval", "string", "Pause between polls, in milliseconds or with a unit: 3000, 3s (default 3s, slowing to 10s)", { placeholder: "<ms|3s>" }),
+  flag("allow-unauthenticated", "boolean", "With --from: also take mail that failed the sender checks (AUTH is not ok)"),
   flag("otp", "boolean", "Print the first 4-8 digit code of the subject or text, alone"),
   flag("extract", "string", "Print the first match (its first group) of this pattern, alone", { placeholder: "<regex>" }),
 ];

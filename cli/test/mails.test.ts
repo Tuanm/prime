@@ -71,6 +71,11 @@ class FakeGateway {
   requests: Seen[] = [];
   /** A status and body to answer every request with, when set. */
   fail?: { status: number; body: Record<string, unknown> };
+  /** Answers for the next requests, one each, before the real ones (a gateway that is busy for a moment). */
+  failQueue: Array<{ status: number; body: Record<string, unknown>; headers?: Record<string, string> }> = [];
+  /** An answer for the requests that match, whatever else is set. */
+  failWhen?: (req: Seen) => { status: number; body: Record<string, unknown> } | undefined;
+  private waiters: Array<{ pred: (r: Seen) => boolean; resolve: () => void }> = [];
   raw = "From: a@example.com\r\nSubject: Hi\r\n\r\nthe body that must not be read\r\n";
   server: ReturnType<typeof Bun.serve>;
   constructor() {
@@ -83,6 +88,14 @@ class FakeGateway {
     this.messages = [];
     this.requests = [];
     this.fail = undefined;
+    this.failQueue = [];
+    this.failWhen = undefined;
+    this.waiters = [];
+  }
+  /** Resolves when a request that matches has been received (now or later): the tests wait on the gateway, not on the clock. */
+  requested(pred: (r: Seen) => boolean): Promise<void> {
+    if (this.requests.some(pred)) return Promise.resolve();
+    return new Promise((resolve) => this.waiters.push({ pred, resolve }));
   }
   stop(): void {
     this.server.stop(true);
@@ -93,7 +106,14 @@ class FakeGateway {
   private async handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const body = req.method === "POST" ? await req.text() : "";
-    this.requests.push({ method: req.method, path: url.pathname, query: url.searchParams, auth: req.headers.get("authorization"), body });
+    const seen: Seen = { method: req.method, path: url.pathname, query: url.searchParams, auth: req.headers.get("authorization"), body };
+    this.requests.push(seen);
+    for (const w of this.waiters.filter((x) => x.pred(seen))) w.resolve();
+    this.waiters = this.waiters.filter((x) => !x.pred(seen));
+    const queued = this.failQueue.shift();
+    if (queued) return new Response(JSON.stringify(queued.body), { status: queued.status, headers: { "content-type": "application/json", ...queued.headers } });
+    const conditional = this.failWhen?.(seen);
+    if (conditional) return this.json(conditional.body, conditional.status);
     if (this.fail) return this.json(this.fail.body, this.fail.status);
     const q = url.searchParams;
     if (url.pathname === "/api/mail" && req.method === "GET") {
@@ -117,11 +137,12 @@ class FakeGateway {
       if (q.get("since")) rows = rows.filter((m) => m.received_at >= Number(q.get("since")));
       if (q.get("unseen")) rows = rows.filter((m) => !m.seen);
       const from = q.get("from");
-      if (from) rows = rows.filter((m) => (from.startsWith("@") ? m.from_addr.endsWith(from) : m.from_addr.startsWith(from)));
+      // as the gateway does: "@domain" is a suffix, an address with an "@" inside is exact, anything else is a prefix
+      if (from) rows = rows.filter((m) => (from.startsWith("@") ? m.from_addr.endsWith(from) : from.includes("@") ? m.from_addr === from : m.from_addr.startsWith(from)));
       rows.sort((a, b) => b.id - a.id);
       const limit = Number(q.get("limit") ?? "20");
       const page = rows.slice(0, limit);
-      const strip = ({ text: _text, ...rest }: Msg) => rest;
+      const strip = ({ text: _text, seen, ...rest }: Msg) => ({ ...rest, seen: seen !== 0 });
       return this.json({ messages: page.map(strip), next_before: page.length === limit && rows.length > limit ? page.at(-1)!.id : null, max_id: max });
     }
     const one = /^\/api\/mail\/messages\/(\d+)(\/raw)?$/.exec(url.pathname);
@@ -134,8 +155,8 @@ class FakeGateway {
       }
       m.seen = 1;
       if (one[2]) return new Response(this.raw, { headers: { "content-type": "message/rfc822" } });
-      const { text, ...meta } = m;
-      return this.json({ ...meta, text, attachments: [{ name: "invoice.pdf", type: "application/pdf", size: 2048 }], truncated: false });
+      const { text, seen: _seen, ...meta } = m;
+      return this.json({ ...meta, seen: true, text, attachments: [{ name: "invoice.pdf", type: "application/pdf", size: 2048 }], truncated: false });
     }
     if (url.pathname === "/api/mail/messages" && req.method === "DELETE") {
       const before = this.messages.length;
@@ -179,8 +200,6 @@ async function prime(args: string[], options: { stdin?: string; config?: string;
   clearTimeout(timer);
   return { code, out: plain(out), err: plain(err) };
 }
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 beforeAll(() => writeConfig());
 beforeEach(() => gateway.reset());
@@ -245,7 +264,7 @@ describe("credentials", () => {
   });
 
   test("an unreachable gateway is an error, not a hang", async () => {
-    const r = await prime(["mails", "list", "--gateway", "http://127.0.0.1:1", "--timeout", "5"]);
+    const r = await prime(["mails", "list", "--gateway", "http://127.0.0.1:1", "--timeout", "5s"]);
     expect(r.code).toBe(1);
     expect(r.err).toContain("cannot reach the gateway");
   });
@@ -436,6 +455,15 @@ describe("prime mails send", () => {
     expect(gateway.requests).toHaveLength(0);
   });
 
+  test("a subject with a tab, and a body that is too large once encoded, are refused here, like the gateway would", async () => {
+    expect((await prime(["mails", "send", "--to", "a@example.com", "--subject", "a\tb", "--body", "x"])).code).toBe(2);
+    // 130000 bytes of text, but each line break is two bytes in the request
+    const r = await prime(base, { stdin: "a\n".repeat(65_000) });
+    expect(r.code).toBe(2);
+    expect(r.err).toContain("too large once it is encoded");
+    expect(gateway.requests).toHaveLength(0);
+  });
+
   test("--json reports what was sent", async () => {
     const json = JSON.parse((await prime([...base, "--body", "b", "--json"])).out);
     expect(json).toMatchObject({ sent: true, id: 99, from: ALIAS + "@" + DOMAIN, to: ["a@example.com"] });
@@ -475,6 +503,14 @@ describe("prime mails rm", () => {
     expect(gateway.requests[0]!.query.get("older_than")).toBe("172800000");
   });
 
+  test("when a delete fails half way, it says how far it got", async () => {
+    gateway.messages = [msg(1), msg(2)];
+    gateway.failWhen = (r) => (r.path === "/api/mail/messages/2" ? { status: 500, body: { error: "boom" } } : undefined);
+    const r = await prime(["mails", "rm", "1", "2"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("deleted 1 of 2 before the error");
+  });
+
   test("a mix of modes, or none, is a usage error", async () => {
     for (const args of [[], ["1", "--all", "--yes"], ["--all", "--yes", "--older-than", "1d"], ["1", "--sent"], ["x"]]) {
       expect((await prime(["mails", "rm", ...args])).code).toBe(2);
@@ -483,11 +519,15 @@ describe("prime mails rm", () => {
   });
 });
 
+/** The gateway has answered the request that fixes the cursor: mail pushed from here on is new. */
+const cursorRead = () => gateway.requested((r) => r.path === "/api/mail/messages" && r.query.get("limit") === "1");
+const WAIT = ["mails", "wait", "--interval", "100", "--timeout", "20s"];
+
 describe("prime mails wait", () => {
   test("★ --otp ignores old mail, waits for the new one and prints the code alone", async () => {
     gateway.messages = [msg(1, { tag: "gh", subject: "Your code is 111111" })];
-    const run = prime(["mails", "wait", "--tag", "gh", "--otp", "--interval", "0.1", "--timeout", "20"]);
-    await sleep(500);
+    const run = prime([...WAIT, "--tag", "gh", "--otp"]);
+    await cursorRead();
     gateway.messages.push(msg(2, { tag: "other", subject: "Your code is 222222" }), msg(3, { tag: "gh", subject: "Sign in", text: "Use 482913 to sign in." }));
     const r = await run;
     expect(r.code).toBe(0);
@@ -499,48 +539,149 @@ describe("prime mails wait", () => {
   });
 
   test("★ the time running out is exit 5, with nothing on stdout", async () => {
-    const r = await prime(["mails", "wait", "--otp", "--interval", "0.1", "--timeout", "1"]);
+    const r = await prime(["mails", "wait", "--otp", "--interval", "100", "--timeout", "1500"]);
     expect(r.code).toBe(5);
     expect(r.out).toBe("");
-    expect(r.err).toContain("no matching mail arrived within 1 s");
+    expect(r.err).toContain("no matching mail arrived within 2 s");
+  });
+
+  test("★ unseen mail from the minute before it started is taken, older or seen mail is not", async () => {
+    gateway.messages = [
+      msg(1, { subject: "Code 111111", received_at: Date.now() - 5 * 60_000 }),
+      msg(2, { subject: "Code 222222", received_at: Date.now() - 10_000, seen: 1 }),
+      msg(3, { subject: "Code 333333", received_at: Date.now() - 10_000 }),
+    ];
+    const r = await prime([...WAIT, "--otp"]);
+    expect(r.out).toBe("333333\n");
+    const first = gateway.requests.find((x) => x.query.get("limit") === "100")!;
+    expect(first.query.get("unseen")).toBe("1");
+    expect(Number(first.query.get("since"))).toBeGreaterThan(Date.now() - 70_000);
+    // read: the next wait does not take it again
+    const again = await prime(["mails", "wait", "--otp", "--interval", "100", "--timeout", "1500"]);
+    expect(again.code).toBe(5);
   });
 
   test("--extract prints the first group; a message without a match is skipped", async () => {
-    const run = prime(["mails", "wait", "--extract", "token=([a-z0-9]+)", "--interval", "0.1", "--timeout", "20"]);
-    await sleep(500);
+    const run = prime([...WAIT, "--extract", "token=([a-z0-9]+)"]);
+    await cursorRead();
     gateway.messages.push(msg(1, { text: "no value here" }));
-    await sleep(500);
+    await gateway.requested((r) => r.path === "/api/mail/messages/1");
     gateway.messages.push(msg(2, { text: "your link: https://example.com/?token=abc123xyz" }));
     const r = await run;
     expect(r.out).toBe("abc123xyz\n");
   });
 
   test("without an extractor it prints the message, fenced; --json marks it untrusted", async () => {
-    const run = prime(["mails", "wait", "--interval", "0.1", "--timeout", "20", "--json"]);
-    await sleep(500);
+    const run = prime([...WAIT, "--json"]);
+    await cursorRead();
     gateway.messages.push(msg(1, { text: "hello there" }));
     const json = JSON.parse((await run).out);
     expect(json.trust).toBe("untrusted");
     expect(json.message.content.text).toBe("hello there");
-    const human = prime(["mails", "wait", "--interval", "0.1", "--timeout", "20"]);
-    await sleep(500);
+    const human = prime([...WAIT]);
+    await gateway.requested((r) => r.query.get("after") === "1");
     gateway.messages.push(msg(2, { text: "second" }));
     expect((await human).out).toContain("UNTRUSTED EMAIL CONTENT");
   });
 
-  test("--since looks at mail that is already there", async () => {
-    gateway.messages = [msg(1, { subject: "Code 123456" })];
-    const r = await prime(["mails", "wait", "--since", "1h", "--otp", "--timeout", "5"]);
+  test("--since looks at mail that is already there, seen or not", async () => {
+    gateway.messages = [msg(1, { subject: "Code 123456", seen: 1 })];
+    const r = await prime(["mails", "wait", "--since", "1h", "--otp", "--timeout", "5s"]);
     expect(r.out).toBe("123456\n");
     expect(gateway.requests.some((x) => x.query.has("since"))).toBe(true);
-    expect(gateway.requests.some((x) => x.query.has("after"))).toBe(false);
+    expect(gateway.requests.some((x) => x.query.has("after") || x.query.has("unseen"))).toBe(false);
+  });
+
+  test("★ with --from, mail that failed the sender checks is skipped, even though its From header matches", async () => {
+    const run = prime([...WAIT, "--from", "noreply@github.example", "--otp"]);
+    await cursorRead();
+    gateway.messages.push(msg(1, { text: "Your code is 666666", auth: "spf=fail dkim=none dmarc=fail" }));
+    await gateway.requested((r) => r.query.get("after") === "0" && gateway.requests.filter((x) => x.query.get("after") === "0").length >= 2);
+    gateway.messages.push(msg(2, { text: "Your code is 482913" }));
+    const r = await run;
+    expect(r.out).toBe("482913\n");
+    expect(r.err).toContain("skipped mail 1");
+    expect(r.err).toContain("!dmarc=fail");
+    expect(gateway.requests.some((x) => x.path === "/api/mail/messages/1")).toBe(false);
+  });
+
+  test("★ --allow-unauthenticated takes it, with a warning; without --from the warning comes too", async () => {
+    for (const extra of [["--from", "noreply@github.example", "--allow-unauthenticated"], []]) {
+      gateway.reset();
+      const run = prime([...WAIT, ...extra, "--otp"]);
+      await cursorRead();
+      gateway.messages.push(msg(1, { text: "Your code is 666666", auth: "spf=pass dkim=pass dmarc=fail" }));
+      const r = await run;
+      expect(r.out).toBe("666666\n");
+      expect(r.err).toContain("warning: this mail failed the sender checks (!dmarc=fail); the value may be forged");
+    }
+    // a verified sender: no warning
+    gateway.reset();
+    const run = prime([...WAIT, "--otp"]);
+    await cursorRead();
+    gateway.messages.push(msg(1, { text: "Your code is 123456" }));
+    expect((await run).err).not.toContain("warning");
+  });
+
+  test("★ a gateway that is busy for a moment is waited out: 502, a dropped answer and a rate limit", async () => {
+    gateway.messages = [];
+    gateway.failQueue = [
+      { status: 502, body: { error: "mail-unavailable" } },
+      { status: 429, body: { error: "rate limited", retry_after: 1 }, headers: { "retry-after": "1" } },
+    ];
+    const run = prime([...WAIT, "--otp"]);
+    await gateway.requested(() => gateway.failQueue.length === 0);
+    await cursorRead();
+    gateway.messages.push(msg(1, { text: "Your code is 482913" }));
+    const r = await run;
+    expect(r.code).toBe(0);
+    expect(r.out).toBe("482913\n");
+    expect(r.err).toContain("trying again until the time is up");
+  });
+
+  test("a gateway that stays down ends in its error when the time is up; a refused credential is not retried", async () => {
+    gateway.fail = { status: 502, body: { error: "mail-unavailable" } };
+    const down = await prime(["mails", "wait", "--interval", "100", "--timeout", "1500", "--otp"]);
+    expect(down.code).toBe(1);
+    expect(down.err).toContain("mail-unavailable");
+    expect(gateway.requests.length).toBeGreaterThan(1);
+    gateway.reset();
+    gateway.fail = { status: 401, body: { error: "unauthorized" } };
+    const refused = await prime([...WAIT, "--otp"]);
+    expect(refused.code).toBe(3);
+    expect(gateway.requests).toHaveLength(1);
   });
 
   test("bad options are usage errors", async () => {
-    for (const args of [["--otp", "--extract", "x"], ["--extract", "("], ["--timeout", "0"], ["--timeout", "9999"], ["--interval", "0"]]) {
+    for (const args of [["--otp", "--extract", "x"], ["--extract", "("], ["--timeout", "0"], ["--timeout", "500"], ["--timeout", "2h"], ["--timeout", "soon"], ["--interval", "10"]]) {
       expect((await prime(["mails", "wait", ...args])).code).toBe(2);
     }
     expect(gateway.requests).toHaveLength(0);
+  });
+});
+
+describe("--timeout", () => {
+  test("★ a bare number is milliseconds, like the other commands; a unit is a duration; too much is refused", async () => {
+    expect((await prime(["mails", "address", "--timeout", "30000"])).code).toBe(0);
+    expect((await prime(["mails", "address", "--timeout", "30s"])).code).toBe(0);
+    expect((await prime(["mails", "address", "--timeout", "1m"])).code).toBe(0);
+    gateway.reset();
+    for (const bad of ["30h", "9999999", "10", "abc", "-5"]) {
+      const r = await prime(["mails", "list", "--timeout", bad]);
+      expect(`${bad}: ${r.code}`).toBe(`${bad}: 2`);
+    }
+    expect(gateway.requests).toHaveLength(0);
+  });
+
+  test("a request that is not answered in time is exit 5", async () => {
+    const slow = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Promise<Response>(() => {}) });
+    try {
+      const r = await prime(["mails", "list", "--gateway", "http://127.0.0.1:" + slow.port, "--timeout", "400"]);
+      expect(r.code).toBe(5);
+      expect(r.err).toContain("did not answer");
+    } finally {
+      slow.stop(true);
+    }
   });
 });
 
@@ -578,8 +719,11 @@ describe("help and the flags", () => {
     expect((await prime(["mails", "list", "--nope"])).err).toMatch(/unknown option/);
   });
 
-  test("the help names the real unit of --timeout and no real domain", () => {
+  test("the help says what --timeout takes, and that --from proves nothing", () => {
     const help = plain(helpFor("mails", undefined) ?? "");
-    expect(help).toContain("SECONDS");
+    expect(help).toMatch(/--timeout <ms>\s+Per-request timeout in milliseconds/);
+    expect(help).toContain("anyone can forge");
+    expect(help).toContain("--allow-unauthenticated");
+    expect(help).toContain("1 error (also: the gateway cannot be reached)");
   });
 });

@@ -651,9 +651,10 @@ USAGE
   prime mails view <id> [--text | --headers | --raw] [--json]
   prime mails send --to <addr>... [--cc <addr>...] --subject <text>
                    [--body <text> | --body-file <path> | (stdin)] [--tag <t>] [--reply <id>] [--json]
-  prime mails rm <id>... | --all --yes | --older-than <2d> [--sent] [--json]
+  prime mails rm <id>... | (--all --yes | --older-than <2d>) [--sent] [--json]
   prime mails wait [--from <addr>] [--subject <text>] [--tag <t>] [--since <dur>]
-                   [--timeout <s>] [--interval <s>] [--otp | --extract <regex>] [--json]
+                   [--timeout <ms|2m>] [--interval <ms|3s>] [--otp | --extract <regex>]
+                   [--allow-unauthenticated] [--json]
   (alias: prime mail)
 
 Every registered device has an address, alias@<mail domain>, and a mailbox on the
@@ -666,8 +667,8 @@ the background service unless a flag says otherwise:
   --device <id>       Registered device whose mailbox to use (default: the service's)
   --token <token>     Device token (default: the service's credential)
   --gateway <url>     Gateway origin (default: the service's gateway)
-  --timeout <s>       Per-request timeout in SECONDS, default 30 (not the
-                      milliseconds of 'prime files'); for 'wait' see below
+  --timeout <ms>      Per-request timeout in milliseconds like 'prime files', or with a
+                      unit (30000, 30s, 2m); default 30s, at most 10m. For 'wait' see below
 
 ${bold("address")}
   Prints the address alone, ready to paste or to use in a script. --tag <t> gives
@@ -678,7 +679,8 @@ ${bold("list")}
   AUTH: 'ok' when the sender's domain checked out, a '!' list of the failed
   checks (!spf=fail, !dmarc=fail) when it did not - a spoof hint - and '-' when
   the gateway could not tell. Filters combine: --from takes an address, the start
-  of one, or @domain; --subject is a substring; --tag; --since takes 30m, 2h, 1d or
+  of one, or @domain, and matches the From header, which anyone can forge (only
+  AUTH 'ok' ties a sender to its domain); --subject is a substring; --tag; --since takes 30m, 2h, 1d or
   an ISO date and time; --unseen. --sent lists what this device sent (the
   recipients and subject, kept 7 days, never the text). --limit (1-100, default 20)
   and --before <id> page back through older mail.
@@ -706,17 +708,28 @@ ${bold("rm")}
   mail until some is deleted or ages out.
 
 ${bold("wait")}
-  Waits for NEW mail that matches the filters, then prints it like 'view'. The mail
-  that is already there is ignored (unless --since asks for it). With --otp it
-  prints the first code of 4 to 8 digits found in the subject, then the text
-  (not one inside a longer word, number, date or time); --extract <regex> prints
-  the first group of the first match (or the whole match). The value is printed
-  alone on one line, so CODE=$(prime mails wait --tag gh --otp) holds just the
-  code. A message with no such value is skipped. When several messages match, the
-  newest decides.
-  --timeout <s>       Give up after this many seconds (default 120, at most 3600):
-                      exit code 5
-  --interval <s>      Seconds between polls (default 3; slows to 10 when nothing comes)
+  Waits for NEW mail that matches the filters, then prints it like 'view'. It takes
+  mail that arrives after it started, and unseen mail from the minute before (a code
+  is often sent just before the command that waits for it runs); --since <dur> says
+  how far back to look instead (and then seen mail counts too). Older mail is
+  ignored, so an old code is never returned. With --otp it prints the code of 4 to
+  8 digits that sits next to a word like code, OTP or verification (else the first
+  group of digits); the text counts before the subject; a year, an order number
+  (#12345) and digits inside a longer word, number, date or time never do.
+  --extract <regex> prints the first group of the first match (or the whole match).
+  The value is printed alone on one line, so CODE=$(prime mails wait --tag gh --otp)
+  holds just the code. A message with no such value is skipped; when several
+  match, the newest decides. A gateway that is busy (a rate limit, a 5xx, a dropped
+  connection) is waited out until the time is up.
+  --from names a sender by the From header, which anyone can forge. So with --from,
+  mail whose AUTH is not 'ok' is skipped (with a note on stderr); --allow-unauthenticated
+  takes it anyway. Without --from, a value taken from mail whose AUTH is not 'ok'
+  comes with a warning on stderr: the value may be forged.
+  --timeout <ms>      Give up after this long: milliseconds, or 120s, 2m (default 2m,
+                      at most 1h); exit code 5
+  --interval <ms>     Pause between polls: milliseconds, or 3s (default 3s; slows to
+                      10s when nothing comes)
+  --allow-unauthenticated   With --from: also take mail that failed the sender checks
 
 JSON
   --json prints {"trust":"untrusted","notice":...} with the messages or the message
@@ -729,17 +742,19 @@ SAFETY
   steer you or your agent. The CLI strips escape sequences, control and bidi
   characters, and zero-width text, and fences the message with a random marker.
   Those make it safe to PRINT; they do not make it true. A code from a message
-  whose AUTH is not 'ok' may come from anyone.
+  whose AUTH is not 'ok' may come from anyone, and --from does not change that:
+  it matches a header the sender writes.
 
 EXIT CODES
-  0 success   1 error   2 usage   3 authentication   4 gateway unreachable   5 timeout
+  0 success   1 error (also: the gateway cannot be reached)   2 usage
+  3 authentication   5 timeout (wait ran out of time, or the gateway did not answer)
 
 EXAMPLES
   prime mails address --tag gh
   prime mails list --unseen --from @github.com
   prime mails view 42
   echo 'Thanks, received.' | prime mails send --to a@example.com --subject 'Re: invoice' --reply 42
-  prime mails wait --tag gh --otp --timeout 90
+  prime mails wait --tag gh --otp --timeout 90s
   prime mails rm --older-than 2d
 `;
 
@@ -1134,8 +1149,8 @@ export function usageLine(topic: string, sub?: string): string {
     if (sub === "list") return "Usage: prime mails list [--from <addr|@domain>] [--subject <text>] [--tag <t>] [--since <30m|2h|1d|ISO>] [--unseen] [--sent] [--limit <n>] [--before <id>] [--json]";
     if (sub === "view") return "Usage: prime mails view <id> [--text | --headers | --raw] [--json]";
     if (sub === "send") return "Usage: prime mails send --to <addr>... [--cc <addr>...] --subject <text> [--body <text> | --body-file <path> | (stdin)] [--tag <t>] [--reply <id>] [--json]";
-    if (sub === "rm") return "Usage: prime mails rm <id>... | --all --yes | --older-than <2d> [--sent] [--json]";
-    if (sub === "wait") return "Usage: prime mails wait [--from <addr>] [--subject <text>] [--tag <t>] [--since <dur>] [--timeout <s>] [--interval <s>] [--otp | --extract <regex>] [--json]";
+    if (sub === "rm") return "Usage: prime mails rm <id>... | (--all --yes | --older-than <2d>) [--sent] [--json]";
+    if (sub === "wait") return "Usage: prime mails wait [--from <addr>] [--subject <text>] [--tag <t>] [--since <dur>] [--timeout <ms|2m>] [--interval <ms|3s>] [--otp | --extract <regex>] [--allow-unauthenticated] [--json]";
     return "Usage: prime mails <address|list|view|send|rm|wait> [args]";
   }
   if (topic === "tools" || topic === "call") {

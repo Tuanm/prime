@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 
 import { emptyConfig } from "../src/config";
 import { cleanMeta, fenceClose, fenceOpen } from "../src/mail-render";
-import { decodeBody, listRows, mailAddressOf, nextDelay, parseMessageId, parseRecipients, parseSubject, renderView, viewJson, type MailView } from "../src/mails";
+import { decodeBody, listRows, mailAddressOf, nextDelay, parseMessageId, parseRecipients, parseSubject, readStreamLimited, renderView, viewJson, type MailView } from "../src/mails";
 import { resolveDeviceTarget } from "../src/target";
 import { applyTestTimeout } from "./setup";
 
@@ -109,6 +109,48 @@ describe("arguments", () => {
     expect(() => parseSubject("  ")).toThrow(/missing --subject/);
   });
 
+  test("★ a subject is refused for what the gateway would refuse: any control character, over 200 UTF-16 units", () => {
+    for (const bad of ["a\tb", "a\u0007b", "a\u007fb", "a\u2028b", "x".repeat(201)]) expect(() => parseSubject(bad)).toThrow();
+    expect(parseSubject("x".repeat(200))).toHaveLength(200);
+    expect(parseSubject("Réunion \u{1F600}")).toBe("Réunion \u{1F600}");
+  });
+
+  test("an address with a control character is refused here", () => {
+    expect(() => parseRecipients(["a\u001b[31m@example.com"], "--to")).toThrow(/invalid --to address/);
+    expect(() => parseRecipients(["a@exam\u0007ple.com"], "--to")).toThrow(/invalid --to address/);
+  });
+
+  test("★ a stdin that never sends is an error after the idle time, one that sends is read, one that is too big is refused", async () => {
+    const never = new ReadableStream<Uint8Array>({ pull: () => new Promise(() => {}) });
+    await expect(readStreamLimited(never, 100, 150)).rejects.toThrow(/no body arrived on stdin/);
+    const data = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("hel"));
+        c.enqueue(new TextEncoder().encode("lo"));
+        c.close();
+      },
+    });
+    expect(new TextDecoder().decode(await readStreamLimited(data, 100, 150))).toBe("hello");
+    const big = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(200));
+        c.close();
+      },
+    });
+    await expect(readStreamLimited(big, 100)).rejects.toThrow(/larger than/);
+    // the idle time is for the first byte only: a slow second chunk is fine
+    let n = 0;
+    const slow = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        if (n++ === 0) return void c.enqueue(new TextEncoder().encode("a"));
+        await new Promise((r) => setTimeout(r, 300));
+        c.enqueue(new TextEncoder().encode("b"));
+        c.close();
+      },
+    });
+    expect(new TextDecoder().decode(await readStreamLimited(slow, 100, 100))).toBe("ab");
+  });
+
   test("decodeBody wants non-empty UTF-8 text", () => {
     expect(decodeBody(new TextEncoder().encode("héllo"))).toBe("héllo");
     expect(() => decodeBody(new Uint8Array([0xff, 0xfe, 0x41]))).toThrow(/UTF-8/);
@@ -143,6 +185,14 @@ describe("the device a mailbox command acts as", () => {
   test("★ an anonymous device is refused before any request", () => {
     expect(() => resolve({ device: "anon-0123456789abcdef" })).toThrow(/anonymous/);
     expect(() => resolve({ device: "anon-ffffffffffffffff", token: "x" })).toThrow(/anonymous/);
+  });
+
+  test("★ only the ids the gateway gives anonymous devices are anonymous: a registered device may be named anon-ci", () => {
+    const c = config();
+    c.devices["anon-ci"] = { token: "t3" };
+    expect(resolve({ device: "anon-ci" }, c)).toMatchObject({ device: "anon-ci", token: "t3" });
+    expect(() => resolve({ device: "anon-0123456789abcdef" }, c)).toThrow(/anonymous/);
+    expect(() => resolve({ device: "anon-0123456789abcdeg", token: "x" }, c)).not.toThrow();
   });
 
   test("no device or token is a usage error that says it is for mail", () => {

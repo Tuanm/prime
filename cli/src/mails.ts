@@ -31,6 +31,7 @@ import {
   newNonce,
   parseDuration,
   parseSince,
+  parseSpan,
   untrustedText,
   type MailAttachment,
   type MailMeta,
@@ -45,22 +46,32 @@ const TAG_RE = /^[a-z0-9._-]{1,53}$/;
 const ALIAS_RE = /^[a-z2-7]{10}$/;
 const DOMAIN_RE = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/i;
 /** One address: no spaces, quotes, brackets or separators; a dot in the domain. */
-const ADDRESS_RE = /^[^\s@<>(),;:"\\[\]]{1,64}@[^\s@<>(),;:"\\[\]]+\.[^\s@<>(),;:"\\[\]]+$/;
-const WAIT_DEFAULT_S = 120;
-const WAIT_MAX_S = 3600;
-const POLL_DEFAULT_S = 3;
+const ADDRESS_RE = /^[^\s\u0000-\u001f\u007f@<>(),;:"\\[\]]{1,64}@[^\s\u0000-\u001f\u007f@<>(),;:"\\[\]]+\.[^\s\u0000-\u001f\u007f@<>(),;:"\\[\]]+$/;
+const WAIT_DEFAULT_MS = 120_000;
+const WAIT_MAX_MS = 3_600_000;
+const POLL_DEFAULT_MS = 3000;
 const POLL_CEILING_MS = 10_000;
+/** wait also takes unseen mail that came in this long before it started: the code was sent a moment before the command ran. */
+const LOOKBACK_MS = 60_000;
+/** A request that sends no byte of the body on stdin for this long is not coming. */
+const STDIN_IDLE_MS = 10_000;
+/** What the gateway takes of a send request: the body limit and room for the envelope (mail-send.ts). */
+const SEND_REQUEST_MAX_BYTES = SEND_BODY_MAX_BYTES + 32_768;
 /** A poll looks at this many new messages for one that carries a value. */
 const CANDIDATES_PER_POLL = 5;
 
 // ---- target and HTTP --------------------------------------------------------------------------------------------------
 
-function targetFromCtx(ctx: Ctx, perRequestMs: number = REQUEST_TIMEOUT_MS): DeviceTarget {
-  const seconds = num(ctx.parsed, "timeout");
-  if (seconds !== undefined && (!Number.isFinite(seconds) || seconds <= 0)) throw new UsageError("--timeout must be a positive number of seconds");
+/** The per-request time: --timeout (milliseconds, or 30s, 2m), at most ten minutes. */
+function requestTimeoutMs(parsed: ParsedArgs): number {
+  const given = str(parsed, "timeout");
+  return given === undefined ? REQUEST_TIMEOUT_MS : parseSpan(given, "--timeout", { min: 100, max: 600_000 });
+}
+
+function targetFromCtx(ctx: Ctx): DeviceTarget {
   return resolveDeviceTarget(
     ctx.config,
-    { device: str(ctx.parsed, "device"), gateway: str(ctx.parsed, "gateway"), token: str(ctx.parsed, "token"), timeout: seconds === undefined ? perRequestMs : seconds * 1000 },
+    { device: str(ctx.parsed, "device"), gateway: str(ctx.parsed, "gateway"), token: str(ctx.parsed, "token"), timeout: requestTimeoutMs(ctx.parsed) },
     ctx.configPath,
     process.env,
     { purpose: "mail", rejectAnonymous: true },
@@ -74,6 +85,18 @@ function basicAuth(device: string, token: string): string {
   return "Basic " + btoa(text);
 }
 
+/** An HTTP error of the mail API; wait retries the ones that may pass (429, 5xx), and honours how long the gateway says to wait. */
+export class MailHttpError extends HttpError {
+  constructor(
+    status: number,
+    message: string,
+    hint?: string,
+    readonly retryAfterMs?: number,
+  ) {
+    super(status, message, hint);
+  }
+}
+
 /** Turn a mail API error response into a CLI error with its hint. */
 async function apiError(response: Response): Promise<Error> {
   let body: Record<string, unknown> = {};
@@ -82,7 +105,14 @@ async function apiError(response: Response): Promise<Error> {
   } catch {}
   const code = untrustedText(body.error, { max: 120 });
   const hint = untrustedText(body.hint, { max: 300 }) || undefined;
-  const retry = typeof body.retry_after === "number" && Number.isFinite(body.retry_after) ? Math.ceil(body.retry_after) : undefined;
+  const headerRetry = Number(response.headers.get("retry-after"));
+  const retry =
+    typeof body.retry_after === "number" && Number.isFinite(body.retry_after) && body.retry_after >= 0
+      ? Math.ceil(body.retry_after)
+      : Number.isFinite(headerRetry) && headerRetry > 0
+        ? Math.ceil(headerRetry)
+        : undefined;
+  const retryAfterMs = retry === undefined ? undefined : Math.min(retry, 300) * 1000;
   const status = response.status;
   if (status === 401 || status === 403) {
     return new AuthError(
@@ -97,25 +127,32 @@ async function apiError(response: Response): Promise<Error> {
     return new CliError("mail is not enabled on this gateway", hint ?? "The operator has not set a mail domain (see docs/mail.md).");
   }
   if (status === 429) {
-    return new CliError("mail API: " + (code || "rate limited"), hint ?? (retry !== undefined ? "Try again in " + retry + " s." : "Try again later."));
+    return new MailHttpError(429, "mail API: " + (code || "rate limited"), hint ?? (retry !== undefined ? "Try again in " + retry + " s." : "Try again later."), retryAfterMs);
   }
-  if (status === 404) return new HttpError(404, "mail API: " + (code || "not found"), hint);
-  return new HttpError(status, "mail API: " + (code || "HTTP " + status), hint);
+  return new MailHttpError(status, "mail API: " + (code || (status === 404 ? "not found" : "HTTP " + status)), hint, retryAfterMs);
 }
 
-async function mailFetch(target: DeviceTarget, path: string, init: RequestInit = {}): Promise<Response> {
+/**
+ * One request. The time limit covers the whole answer, unless `headersOnly`: for a message that streams (--raw) it covers
+ * only the wait for the answer to begin, so that a large message on a slow link is not cut off half way.
+ */
+async function mailFetch(target: DeviceTarget, path: string, init: RequestInit = {}, options: { headersOnly?: boolean } = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set("authorization", basicAuth(target.device, target.token));
   headers.set("user-agent", "prime-cli");
   let response: Response;
+  const controller = options.headersOnly ? new AbortController() : undefined;
+  const timer = controller ? setTimeout(() => controller.abort(new DOMException("timed out", "TimeoutError")), target.timeoutMs) : undefined;
   try {
-    response = await fetch(target.gateway + path, { ...init, headers, signal: AbortSignal.timeout(target.timeoutMs) });
+    response = await fetch(target.gateway + path, { ...init, headers, signal: controller ? controller.signal : AbortSignal.timeout(target.timeoutMs) });
   } catch (err) {
     const name = err && typeof err === "object" && "name" in err ? String((err as { name: unknown }).name) : "";
     if (name === "TimeoutError" || name === "AbortError") {
-      throw new TimeoutError("the gateway did not answer within " + Math.round(target.timeoutMs / 1000) + " s", "Raise --timeout <seconds>, or check the gateway with 'prime devices status'.");
+      throw new TimeoutError("the gateway did not answer within " + Math.round(target.timeoutMs / 1000) + " s", "Raise --timeout (milliseconds, or 60s), or check the gateway with 'prime devices status'.");
     }
     throw new NetworkError("cannot reach the gateway " + target.gateway + ": " + untrustedText(err instanceof Error ? err.message : String(err), { max: 200 }));
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
   if (!response.ok) {
     const error = await apiError(response);
@@ -332,7 +369,7 @@ export function viewJson(view: MailView, extra: Record<string, unknown> = {}): R
 }
 
 /** The lines of a message a person or an agent reads: ours outside the fence, the sender's inside it. */
-export function renderView(view: MailView, nonce: string = newNonce(view.text), now: number = Date.now()): string {
+export function renderView(view: MailView, nonce?: string, now: number = Date.now()): string {
   const m = view.meta;
   const inner: string[] = [];
   const field = (name: string, value: string): void => {
@@ -353,7 +390,9 @@ export function renderView(view: MailView, nonce: string = newNonce(view.text), 
   const head =
     bold("Message " + m.id) + dim("  " + (m.dir === "out" ? "sent" : "received") + " " + formatWhen(m.received_at) + " (" + formatAgo(m.received_at, now) + ", " + formatBytes(m.size) + ")") +
     (m.dir === "in" ? "  auth " + authBadge(m.auth) : "");
-  return [head, fenceOpen(nonce), ...inner, fenceClose(nonce)].join("\n");
+  // The marker is one that nothing inside the fence contains: the header lines are the sender's words too.
+  const marker = nonce ?? newNonce(inner.join("\n"));
+  return [head, fenceOpen(marker), ...inner, fenceClose(marker)].join("\n");
 }
 
 /** Read the start of the message (its header block) and stop. */
@@ -396,7 +435,7 @@ export async function mailsView(ctx: Ctx): Promise<void> {
   const target = targetFromCtx(ctx);
 
   if (raw) {
-    const response = await mailFetch(target, "/api/mail/messages/" + id + "/raw");
+    const response = await mailFetch(target, "/api/mail/messages/" + id + "/raw", {}, { headersOnly: true });
     if (process.stdout.isTTY) process.stderr.write(yellow("prime: raw message below: it is NOT made safe, and may carry escape sequences or instructions aimed at you or your agent") + "\n");
     const reader = response.body?.getReader();
     if (!reader) return;
@@ -450,18 +489,37 @@ export function parseRecipients(values: string[], flagName: string): string[] {
 
 export function parseSubject(subject: string | undefined): string {
   if (subject === undefined || subject.trim() === "") throw new UsageError("missing --subject");
-  if (/[\r\n\u2028\u2029\u0000]/.test(subject)) throw new UsageError("the subject must be one line");
-  if ([...subject].length > SUBJECT_MAX) throw new UsageError("the subject is longer than " + SUBJECT_MAX + " characters");
+  // The same rules as the gateway's: no control character at all, and the length in UTF-16 units.
+  if (/[\u0000-\u001f\u007f\u2028\u2029]/.test(subject)) throw new UsageError("the subject must be one line of text, with no control characters or tabs");
+  if (subject.length > SUBJECT_MAX) throw new UsageError("the subject is longer than " + SUBJECT_MAX + " characters");
   return subject;
 }
 
-async function readStdinLimited(limit: number): Promise<Uint8Array> {
+/**
+ * The bytes of a stream, at most `limit` of them. With `idleMs`, a stream that has sent nothing by then is an error: a parent that
+ * leaves stdin open and idle (an agent harness) must not hang the command for ever.
+ */
+export async function readStreamLimited(stream: ReadableStream<Uint8Array>, limit: number, idleMs?: number): Promise<Uint8Array> {
+  const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for await (const chunk of Bun.stdin.stream()) {
-    size += chunk.byteLength;
-    if (size > limit) throw new UsageError("the body is larger than " + formatBytes(limit), "A mail is plain text of at most " + formatBytes(limit) + ".");
-    chunks.push(chunk);
+  try {
+    for (;;) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const wait = chunks.length === 0 && idleMs !== undefined ? new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new UsageError("no body arrived on stdin within " + Math.round(idleMs / 1000) + " s", "Pass --body <text> or --body-file <path>, or pipe the text in and close the pipe.")), idleMs))) : undefined;
+      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        chunk = await (wait ? Promise.race([reader.read(), wait]) : reader.read());
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      if (chunk.done) break;
+      size += chunk.value.byteLength;
+      if (size > limit) throw new UsageError("the body is larger than " + formatBytes(limit), "A mail is plain text of at most " + formatBytes(limit) + ".");
+      chunks.push(chunk.value);
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
   }
   const out = new Uint8Array(size);
   let at = 0;
@@ -507,7 +565,9 @@ async function bodyFromCtx(ctx: Ctx): Promise<string> {
     if (size > SEND_BODY_MAX_BYTES) throw new UsageError("the body file is larger than " + formatBytes(SEND_BODY_MAX_BYTES));
     return decodeBody(new Uint8Array(readFileSync(file)));
   }
-  if (file === "-" || !process.stdin.isTTY) return decodeBody(await readStdinLimited(SEND_BODY_MAX_BYTES));
+  // "--body-file -" asked for stdin and may wait for it; an implicit stdin that never sends a byte is not a body.
+  if (file === "-") return decodeBody(await readStreamLimited(Bun.stdin.stream(), SEND_BODY_MAX_BYTES));
+  if (!process.stdin.isTTY) return decodeBody(await readStreamLimited(Bun.stdin.stream(), SEND_BODY_MAX_BYTES, STDIN_IDLE_MS));
   throw new UsageError("no body", "Pass --body <text> or --body-file <path>, or pipe the text in: echo 'hello' | prime mails send --to <addr> --subject <s>");
 }
 
@@ -524,10 +584,14 @@ export async function mailsSend(ctx: Ctx): Promise<void> {
   const target = targetFromCtx(ctx);
 
   const payload = { to, ...(cc.length > 0 ? { cc } : {}), subject, text, ...(tag ? { tag } : {}), ...(reply !== undefined ? { reply_to_id: reply } : {}) };
+  const encoded = JSON.stringify(payload);
+  if (new TextEncoder().encode(encoded).byteLength > SEND_REQUEST_MAX_BYTES) {
+    throw new UsageError("the mail is too large once it is encoded (" + formatBytes(SEND_REQUEST_MAX_BYTES) + " at most)", "Line breaks and quotes take two bytes each in the request: shorten the body.");
+  }
   const data = await mailJson(target, "/api/mail/send", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
+    body: encoded,
   });
   const id = typeof data.id === "number" ? data.id : undefined;
   const from = untrustedText(data.from, { max: MAX_ADDRESS });
@@ -542,7 +606,7 @@ export async function mailsSend(ctx: Ctx): Promise<void> {
 // ---- rm ---------------------------------------------------------------------------------------------------------------
 
 export async function mailsRm(ctx: Ctx): Promise<void> {
-  const usage = "Usage: prime mails rm <id>... | --all --yes | --older-than <2d>   [--sent] [--json]";
+  const usage = "Usage: prime mails rm <id>... | (--all --yes | --older-than <2d>) [--sent] [--json]";
   const ids = ctx.parsed.positionals.slice(2).map((text) => parseMessageId(text));
   const all = bool(ctx.parsed, "all");
   const olderThan = str(ctx.parsed, "older-than");
@@ -566,7 +630,10 @@ export async function mailsRm(ctx: Ctx): Promise<void> {
         deleted++;
       } catch (err) {
         if (err instanceof HttpError && err.status === 404) missing.push(id);
-        else throw err;
+        else {
+          if (deleted > 0) ctx.note("deleted " + deleted + " of " + unique.length + " before the error");
+          throw err;
+        }
       }
     }
     if (ctx.json) printJson({ deleted, missing });
@@ -610,38 +677,96 @@ export interface WaitOptions {
   intervalMs: number;
   /** What to pull out of the message; with none, the first message that matches the filters is the answer. */
   extract?: (subject: string, text: string) => string | undefined;
+  /** Take only mail whose sender checks passed (AUTH ok): set when --from names the sender, which the From header cannot prove. */
+  requireAuth?: boolean;
+  /** Also take unseen mail that came in this long before the wait began (0: none). Unused when the filters carry --since. */
+  lookbackMs?: number;
+  /** A line for the person or agent that waits (stderr). */
+  note?: (text: string) => void;
+}
+
+/** A failure that a later try may not have: the network, a slow answer, a rate limit, a gateway that is busy or being deployed. */
+export function isTransient(err: unknown): boolean {
+  if (err instanceof NetworkError || err instanceof TimeoutError) return true;
+  return err instanceof HttpError && (err.status === 429 || err.status >= 500);
 }
 
 /**
- * Wait for mail that arrives from now on (or that is newer than --since) and matches the filters.
+ * Wait for mail that arrives from now on and matches the filters.
  *
  * Records the highest message id first, then polls "newer than that" with the filters: the polls never see the mail that
- * was already there. With an extractor, a message without a value is skipped and the wait goes on.
- * Returns undefined when the time is up.
+ * was already there. The first poll also takes unseen mail from the last minute before the wait began (a code is often sent
+ * a moment before the command that waits for it runs), unless --since says how far back to look. With an extractor, a
+ * message without a value is skipped and the wait goes on; with `requireAuth`, so is one whose sender checks failed.
+ * A transient failure is waited out until the time is up. Returns undefined when the time is up.
  */
 export async function waitForMail(options: WaitOptions, deps: WaitDeps = REAL_DEPS): Promise<WaitResult | undefined> {
   const { target, filters, extract } = options;
-  const deadline = deps.now() + options.timeoutMs;
+  const start = deps.now();
+  const deadline = start + options.timeoutMs;
+  const hasSince = filters.has("since");
+  const lookbackFrom = !hasSince && (options.lookbackMs ?? 0) > 0 ? start - options.lookbackMs! : undefined;
   let cursor: number | undefined;
-  if (!filters.has("since")) {
-    cursor = parseList(await mailJson(target, "/api/mail/messages?dir=in&limit=1")).max_id;
-  }
+  let lookbackDone = lookbackFrom === undefined;
   const tried = new Set<number>();
   let delay = options.intervalMs;
+  let noted = false;
+  // No request may run past the deadline: its time limit is what is left, and at most the usual one.
+  const within = (): DeviceTarget => ({ ...target, timeoutMs: Math.max(1000, Math.min(target.timeoutMs, deadline - deps.now())) });
+
   for (;;) {
-    const params = new URLSearchParams(filters);
-    params.set("dir", "in");
-    params.set("limit", "100");
-    if (cursor !== undefined) params.set("after", String(cursor));
-    const list = parseList(await mailJson(target, "/api/mail/messages?" + params.toString()));
-    // The newest first: a code that was sent last is the one that still works.
-    const candidates = list.messages.filter((m) => m.dir === "in" && !tried.has(m.id) && (cursor === undefined || m.id > cursor)).slice(0, CANDIDATES_PER_POLL);
-    for (const meta of candidates) {
-      tried.add(meta.id);
-      const view = await fetchMessage(target, meta.id);
-      if (!extract) return { view };
-      const value = extract(view.meta.subject, view.text);
-      if (value !== undefined && value !== "") return { view, value };
+    try {
+      if (!hasSince && cursor === undefined) cursor = parseList(await mailJson(within(), "/api/mail/messages?dir=in&limit=1")).max_id;
+      const params = new URLSearchParams(filters);
+      params.set("dir", "in");
+      params.set("limit", "100");
+      const lookbackPoll = !lookbackDone && lookbackFrom !== undefined;
+      if (lookbackPoll) {
+        params.set("since", String(Math.max(0, Math.floor(lookbackFrom!))));
+        params.set("unseen", "1");
+      } else if (cursor !== undefined) {
+        params.set("after", String(cursor));
+      }
+      const list = parseList(await mailJson(within(), "/api/mail/messages?" + params.toString()));
+      lookbackDone = true;
+      // The newest first: a code that was sent last is the one that still works.
+      const candidates: MailMeta[] = [];
+      for (const m of list.messages) {
+        if (m.dir !== "in" || tried.has(m.id) || (!lookbackPoll && cursor !== undefined && m.id <= cursor)) continue;
+        if (options.requireAuth && authBadge(m.auth) !== "ok") {
+          tried.add(m.id);
+          options.note?.("skipped mail " + m.id + " from " + (senderOf(m) || "?") + ": it failed the sender checks (" + authBadge(m.auth) + "), so --from proves nothing. --allow-unauthenticated takes such mail.");
+          continue;
+        }
+        candidates.push(m);
+        if (candidates.length >= CANDIDATES_PER_POLL) break;
+      }
+      for (const meta of candidates) {
+        tried.add(meta.id);
+        let view: MailView;
+        try {
+          view = await fetchMessage(within(), meta.id);
+        } catch (err) {
+          // Deleted between the list and the read: not this one.
+          if (err instanceof HttpError && err.status === 404) continue;
+          throw err;
+        }
+        if (!extract) return { view };
+        const value = extract(view.meta.subject, view.text);
+        if (value !== undefined && value !== "") return { view, value };
+      }
+    } catch (err) {
+      if (!isTransient(err)) throw err;
+      if (!noted) {
+        options.note?.("the gateway did not answer as it should (" + (err instanceof Error ? err.message : String(err)) + "): trying again until the time is up");
+        noted = true;
+      }
+      const remaining = deadline - deps.now();
+      if (remaining <= 0) throw err;
+      const retryAfter = err instanceof MailHttpError ? (err.retryAfterMs ?? 0) : 0;
+      await deps.sleep(Math.min(Math.max(delay, retryAfter), remaining));
+      delay = nextDelay(delay, options.intervalMs);
+      continue;
     }
     const remaining = deadline - deps.now();
     if (remaining <= 0) return undefined;
@@ -651,16 +776,17 @@ export async function waitForMail(options: WaitOptions, deps: WaitDeps = REAL_DE
 }
 
 export async function mailsWait(ctx: Ctx): Promise<void> {
-  noExtraArgs(ctx, "Usage: prime mails wait [--from <addr>] [--subject <text>] [--tag <t>] [--since <dur>] [--timeout <s>] [--interval <s>] [--otp | --extract <regex>] [--json]");
-  const seconds = num(ctx.parsed, "timeout") ?? WAIT_DEFAULT_S;
-  if (!(seconds > 0) || seconds > WAIT_MAX_S) throw new UsageError("--timeout must be from 1 to " + WAIT_MAX_S + " seconds");
-  const interval = num(ctx.parsed, "interval") ?? POLL_DEFAULT_S;
-  if (!(interval >= 0.1) || interval > 60) throw new UsageError("--interval must be from 0.1 to 60 seconds");
+  noExtraArgs(ctx, "Usage: prime mails wait [--from <addr>] [--subject <text>] [--tag <t>] [--since <dur>] [--timeout <ms|2m>] [--interval <ms|3s>] [--otp | --extract <regex>] [--allow-unauthenticated] [--json]");
+  const timeoutText = str(ctx.parsed, "timeout");
+  const timeoutMs = timeoutText === undefined ? WAIT_DEFAULT_MS : parseSpan(timeoutText, "--timeout", { min: 1000, max: WAIT_MAX_MS });
+  const intervalText = str(ctx.parsed, "interval");
+  const intervalMs = intervalText === undefined ? POLL_DEFAULT_MS : parseSpan(intervalText, "--interval", { min: 100, max: 60_000 });
   const otp = bool(ctx.parsed, "otp");
   const pattern = str(ctx.parsed, "extract");
   if (otp && pattern !== undefined) throw new UsageError("pass only one of --otp and --extract");
   const extractor = pattern !== undefined ? compileExtract(pattern) : undefined;
   const filters = filterParams(ctx.parsed);
+  const requireAuth = filters.has("from") && !bool(ctx.parsed, "allow-unauthenticated");
   // Each poll is a short request of its own; --timeout here is how long to wait for the mail.
   const target = resolveDeviceTarget(
     ctx.config,
@@ -673,15 +799,25 @@ export async function mailsWait(ctx: Ctx): Promise<void> {
   const found = await waitForMail({
     target,
     filters,
-    timeoutMs: seconds * 1000,
-    intervalMs: Math.round(interval * 1000),
+    timeoutMs,
+    intervalMs,
     extract: otp ? extractOtp : extractor ? (subject, text) => extractWith(extractor, subject, text) : undefined,
+    requireAuth,
+    lookbackMs: LOOKBACK_MS,
+    note: (text) => ctx.note(dim("prime: " + text)),
   });
   if (!found) {
-    throw new TimeoutError("no matching mail arrived within " + seconds + " s", "Check the filters with 'prime mails list', or wait longer with --timeout <seconds>.");
+    throw new TimeoutError("no matching mail arrived within " + Math.round(timeoutMs / 1000) + " s", "Check the filters with 'prime mails list', or wait longer with --timeout (milliseconds, or 5m).");
   }
 
   const value = found.value === undefined ? undefined : untrustedText(found.value, { max: 500 });
+  const badge = authBadge(found.view.meta.auth);
+  if (value !== undefined && badge !== "ok") {
+    // Always on stderr, quiet or not: the value below may have been written by anyone.
+    process.stderr.write(
+      yellow("prime: warning: ") + (badge === "-" ? "the sender of this mail could not be verified" : "this mail failed the sender checks (" + badge + ")") + "; the value may be forged\n",
+    );
+  }
   if (ctx.json) {
     printJson(viewJson(found.view, value !== undefined ? { value } : {}));
     return;
