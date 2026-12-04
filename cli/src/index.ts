@@ -6,6 +6,8 @@
 //   prime serve [--port <n>]           all devices' tools as one MCP server
 //   prime devices connect|disconnect|status|list|rotate-code
 //   prime tools   list|view|call
+//   prime files   list|upload|download
+//   prime mails   address|list|view|send|rm|wait
 //   prime code-mcp [flags]             (advanced) the bundled device buddy
 //   prime service install|uninstall|status   code-mcp as a user service
 //   prime help [topic]
@@ -35,6 +37,8 @@ import {
 import { devicesPush } from "./device-push-cli.ts";
 import { DEVICE_PUSH_FLAGS, EXPECT_KEY_FLAG, SERVE_PUSH_ROOT_FLAG, SPACE_UPGRADE_FLAGS } from "./device-push-flags.ts";
 import { filesDownload, filesList, filesUpload } from "./files.ts";
+import { mailFlagsFor } from "./mail-flags.ts";
+import { mailsAddress, mailsList, mailsRm, mailsSend, mailsView, mailsWait } from "./mails.ts";
 import { EXIT, exitCodeOf, hintOf, UsageError } from "./errors.ts";
 import { TOPIC_HINT, helpFor, rootHelp, usageLine } from "./help.ts";
 import { dim, initColor, red } from "./output.ts";
@@ -367,6 +371,7 @@ async function main(argv: string[]): Promise<void> {
   if (argv[0] === "upgrade") argv = ["update", ...argv.slice(1)];
   if (argv[0] === "upload") argv = ["files", "upload", ...argv.slice(1)];
   if (argv[0] === "download") argv = ["files", "download", ...argv.slice(1)];
+  if (argv[0] === "mail") argv = ["mails", ...argv.slice(1)];
 
   const topic = argv[0]!;
   const rest = argv.slice(1);
@@ -389,7 +394,7 @@ async function main(argv: string[]): Promise<void> {
     }
   }
 
-  if (topic === "devices" || topic === "tools" || topic === "files" || topic === "spaces" || topic === "vaults" || topic === "fleets") {
+  if (topic === "devices" || topic === "tools" || topic === "files" || topic === "mails" || topic === "spaces" || topic === "vaults" || topic === "fleets") {
     if (wantHelp) {
       showHelp(helpFor(topic, sub), topic, sub);
       return;
@@ -535,6 +540,23 @@ async function main(argv: string[]): Promise<void> {
         default:
           throw new UsageError(`unknown files command "${sub}"`, `Valid: list, upload, download. ${usageLine("files")}`);
       }
+    case "mails":
+      switch (sub) {
+        case "address":
+          return mailsAddress(ctx);
+        case "list":
+          return mailsList(ctx);
+        case "view":
+          return mailsView(ctx);
+        case "send":
+          return mailsSend(ctx);
+        case "rm":
+          return mailsRm(ctx);
+        case "wait":
+          return mailsWait(ctx);
+        default:
+          throw new UsageError(`unknown mails command "${sub}"`, `Valid: address, list, view, send, rm, wait. ${usageLine("mails")}`);
+      }
     case "tools":
       switch (sub) {
         case "list":
@@ -655,6 +677,7 @@ function flagsFor(topic: string, sub: string | undefined): FlagSpec[] {
     if (sub === "download") return FILES_DOWNLOAD_FLAGS;
     return [];
   }
+  if (topic === "mails") return mailFlagsFor(sub);
   if (topic === "fleets") {
     return fleetFlagsFor(sub);
   }

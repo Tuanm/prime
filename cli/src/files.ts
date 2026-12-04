@@ -24,26 +24,14 @@ import type { Config } from "./config.ts";
 import type { Ctx } from "./context.ts";
 import { AuthError, CliError, UsageError } from "./errors.ts";
 import { bold, dim, green, printJson, table, yellow } from "./output.ts";
-import { DEFAULT_GATEWAY, ENV, assertDeviceId, normalizeGateway } from "./target.ts";
+import { resolveDeviceTarget, type DeviceTarget, type DeviceTargetFlags } from "./target.ts";
 
 const FILE_ID_RE = /^[a-f0-9]{32}$/;
-const DEFAULT_TIMEOUT_MS = 300_000;
 const PROGRESS_INTERVAL_MS = 150;
 
-export interface FilesTarget {
-  /** http(s) origin, no trailing slash. */
-  gateway: string;
-  device: string;
-  token: string;
-  timeoutMs: number;
-}
-
-export interface FilesTargetFlags {
-  device?: string;
-  gateway?: string;
-  token?: string;
-  timeout?: number;
-}
+/** Where a files command talks to, and as whom (the shared device target of target.ts). */
+export type FilesTarget = DeviceTarget;
+export type FilesTargetFlags = DeviceTargetFlags;
 
 /** The subset of the file record the CLI renders. */
 export interface FileView {
@@ -71,8 +59,8 @@ export interface FilesListResponse {
 /**
  * Decide which gateway/device/token a `prime files` command talks to.
  *
- * Kept pure (config + flags in, target out) so the precedence is unit-tested
- * without a config file on disk.
+ * The precedence lives in target.ts (resolveDeviceTarget) so that every REST
+ * command that acts as a registered device (files, mails) resolves the same way.
  */
 export function resolveFilesTarget(
   config: Config,
@@ -80,48 +68,7 @@ export function resolveFilesTarget(
   configPath: string,
   env: Record<string, string | undefined> = process.env,
 ): FilesTarget {
-  const codeMcp = config.codeMcp ?? {};
-  const fromCodeMcp = (name: string): string | undefined => (typeof codeMcp[name] === "string" ? (codeMcp[name] as string) : undefined);
-
-  const device = flags.device ?? fromCodeMcp("id") ?? Object.keys(config.devices)[0];
-  if (!device) {
-    throw new UsageError(
-      "no device configured for file storage",
-      "Add one with 'prime devices connect <device-id> --token <token>', or pass --device <id> --token <token>. The code-mcp section of " + configPath + " (id, token) works too.",
-    );
-  }
-  assertDeviceId(device);
-
-  const entry = config.devices[device];
-  const gatewayRaw =
-    flags.gateway ??
-    (flags.device !== undefined ? entry?.gateway : undefined) ??
-    fromCodeMcp("gateway") ??
-    entry?.gateway ??
-    config.defaults.gateway ??
-    env[ENV.gateway] ??
-    DEFAULT_GATEWAY;
-
-  // The code-mcp section spells the device credential "gateway-token"; its
-  // plain "token" is code-mcp's local HTTP token, which doubles as the device
-  // credential when no gateway-token is set. Keep that order.
-  const token =
-    flags.token ??
-    (flags.device !== undefined ? entry?.token : undefined) ??
-    fromCodeMcp("gateway-token") ??
-    fromCodeMcp("token") ??
-    entry?.token ??
-    config.defaults.token ??
-    env[ENV.deviceToken];
-  if (!token) {
-    throw new UsageError(
-      "no token for device " + device,
-      "Store it with 'prime devices connect " + device + " --token <token>', pass --token, or set PRIME_DEVICE_TOKEN.",
-    );
-  }
-
-  const timeoutMs = flags.timeout !== undefined && flags.timeout > 0 ? flags.timeout : DEFAULT_TIMEOUT_MS;
-  return { gateway: normalizeGateway(gatewayRaw), device, token, timeoutMs };
+  return resolveDeviceTarget(config, flags, configPath, env, { purpose: "file storage" });
 }
 
 function targetFromCtx(ctx: Ctx): FilesTarget {

@@ -11,10 +11,12 @@
 // the token still comes from the config file.
 
 import type { Config } from "./config.ts";
-import { UsageError } from "./errors.ts";
+import { AuthError, UsageError } from "./errors.ts";
 
 /** Mirrors the gateway's own allowlist (gateway/src/config.ts validDeviceId). */
 const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+/** The ids the gateway gives anonymous devices (api/src/config.ts ANON_ID_RE): a registered device may be named "anon-ci". */
+const ANON_ID_RE = /^anon-[a-f0-9]{16}$/;
 
 export const ENV = {
   gateway: "PRIME_GATEWAY_URL",
@@ -273,4 +275,97 @@ export function entryFromOverrides(overrides: TargetOverrides, now: string): { e
   if (overrides.deviceToken !== undefined) defaults.token = overrides.deviceToken;
   if (overrides.timeoutMs !== undefined) defaults.timeout_ms = overrides.timeoutMs;
   return { entry, defaults };
+}
+
+// ---- the device a REST command acts as ----------------------------------------
+
+/** Where a REST command (prime files, prime mails) talks to, and as whom. */
+export interface DeviceTarget {
+  /** http(s) origin, no trailing slash. */
+  gateway: string;
+  device: string;
+  token: string;
+  timeoutMs: number;
+}
+
+export interface DeviceTargetFlags {
+  device?: string;
+  gateway?: string;
+  token?: string;
+  timeout?: number;
+}
+
+export interface DeviceTargetOptions {
+  /** What the credential is for, worded into the errors: "file storage", "mail". */
+  purpose: string;
+  /** Refuse an anonymous device before any request is made (it has no mailbox, and the gateway would answer 401). */
+  rejectAnonymous?: boolean;
+}
+
+/**
+ * Decide which gateway/device/token a command that acts as a registered device talks to.
+ *
+ * Where the credentials come from, highest priority first:
+ *   1. --device / --token / --gateway flags
+ *   2. the "code-mcp:" section of the config file (id, gateway-token/token, gateway) - the same device "prime service install" runs
+ *   3. a device entry in the config file (or its defaults section)
+ *   4. PRIME_DEVICE_TOKEN / PRIME_GATEWAY_URL
+ *
+ * Kept pure (config + flags in, target out) so the precedence is unit-tested without a config file on disk.
+ */
+export function resolveDeviceTarget(
+  config: Config,
+  flags: DeviceTargetFlags,
+  configPath: string,
+  env: Record<string, string | undefined>,
+  options: DeviceTargetOptions,
+): DeviceTarget {
+  const codeMcp = config.codeMcp ?? {};
+  const fromCodeMcp = (name: string): string | undefined => (typeof codeMcp[name] === "string" ? (codeMcp[name] as string) : undefined);
+
+  const device = flags.device ?? fromCodeMcp("id") ?? Object.keys(config.devices)[0];
+  if (!device) {
+    throw new UsageError(
+      "no device configured for " + options.purpose,
+      "Add one with 'prime devices connect <device-id> --token <token>', or pass --device <id> --token <token>. The code-mcp section of " + configPath + " (id, token) works too.",
+    );
+  }
+  assertDeviceId(device);
+
+  const entry = config.devices[device];
+  if (options.rejectAnonymous && (entry?.anonymous === true || ANON_ID_RE.test(device))) {
+    throw new AuthError(
+      "device " + device + " is anonymous, and anonymous devices have no " + options.purpose,
+      "Use a registered device: pass --device <id> --token <token>, or save one with 'prime devices connect <device-id> --token <token>'.",
+    );
+  }
+  const gatewayRaw =
+    flags.gateway ??
+    (flags.device !== undefined ? entry?.gateway : undefined) ??
+    fromCodeMcp("gateway") ??
+    entry?.gateway ??
+    config.defaults.gateway ??
+    env[ENV.gateway] ??
+    DEFAULT_GATEWAY;
+
+  // The code-mcp section spells the device credential "gateway-token"; its
+  // plain "token" is code-mcp's local HTTP token, which doubles as the device
+  // credential when no gateway-token is set. Keep that order.
+  const token =
+    flags.token ??
+    (flags.device !== undefined ? entry?.token : undefined) ??
+    fromCodeMcp("gateway-token") ??
+    fromCodeMcp("token") ??
+    entry?.token ??
+    config.defaults.token ??
+    env[ENV.deviceToken];
+  if (!token) {
+    throw new UsageError(
+      "no token for device " + device,
+      "Store it with 'prime devices connect " + device + " --token <token>', pass --token, or set PRIME_DEVICE_TOKEN.",
+    );
+  }
+
+  const timeoutMs = flags.timeout !== undefined && flags.timeout > 0 ? flags.timeout : DEFAULT_TIMEOUT_MS;
+  return { gateway: normalizeGateway(gatewayRaw), device, token, timeoutMs };
 }
