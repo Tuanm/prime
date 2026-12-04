@@ -31,6 +31,7 @@ COMMANDS
   files list                              List uploaded files and their metadata
   files upload <path> [options]           Upload a file through the files API
   files download <id|name> [options]      Download an uploaded file
+  mails address|list|view|send|rm|wait    The mailbox of a registered device (read and send mail, wait for a code)
   fleets create|invite|join|approve|members  Groups of devices that hold the same work
   vaults <cmd>                            Encrypted values, secrets and TOTP codes
   spaces create [--name <n>] [--persistent] A rootless Linux codespace running the device buddy
@@ -58,6 +59,7 @@ ALIASES
   prime upgrade             Same as 'prime update'
   prime upload              Same as 'prime files upload'
   prime download            Same as 'prime files download'
+  prime mail                Same as 'prime mails'
 
 EXAMPLES
   prime connect                                    # this machine, on the default gateway
@@ -73,6 +75,8 @@ EXAMPLES
   prime files upload ./report.pdf --expiry-days 1
   prime files list
   prime files download report.pdf -o ./report.pdf
+  prime mails address                              # this device's address, to give to a service
+  CODE=$(prime mails wait --tag gh --otp)          # wait for a sign-in code sent to the +gh address
 
 CONFIG
   Precedence per field: --flag > environment > device entry > defaults section.
@@ -638,6 +642,107 @@ EXIT CODES
   0 success   1 error   2 usage   3 authentication   4 device offline   5 timeout
 `;
 
+const MAILS = `prime mails - the mailbox of a registered device
+
+USAGE
+  prime mails address [--tag <t>] [--json]
+  prime mails list [--from <addr|@domain>] [--subject <text>] [--tag <t>] [--since <30m|2h|1d|ISO>]
+                   [--unseen] [--sent] [--limit <n>] [--before <id>] [--json]
+  prime mails view <id> [--text | --headers | --raw] [--json]
+  prime mails send --to <addr>... [--cc <addr>...] --subject <text>
+                   [--body <text> | --body-file <path> | (stdin)] [--tag <t>] [--reply <id>] [--json]
+  prime mails rm <id>... | --all --yes | --older-than <2d> [--sent] [--json]
+  prime mails wait [--from <addr>] [--subject <text>] [--tag <t>] [--since <dur>]
+                   [--timeout <s>] [--interval <s>] [--otp | --extract <regex>] [--json]
+  (alias: prime mail)
+
+Every registered device has an address, alias@<mail domain>, and a mailbox on the
+gateway that keeps its mail for 7 days. Mail to alias+tag@<mail domain> lands in
+the same box with the tag set, so each service can get its own address and
+'--tag' can pick its mail out. Anonymous devices (prime connect, spaces, fleet
+members) have no mailbox. Like 'prime files', the commands act as the device of
+the background service unless a flag says otherwise:
+
+  --device <id>       Registered device whose mailbox to use (default: the service's)
+  --token <token>     Device token (default: the service's credential)
+  --gateway <url>     Gateway origin (default: the service's gateway)
+  --timeout <s>       Per-request timeout in SECONDS, default 30 (not the
+                      milliseconds of 'prime files'); for 'wait' see below
+
+${bold("address")}
+  Prints the address alone, ready to paste or to use in a script. --tag <t> gives
+  alias+t@domain. The first call creates the address; later calls print the same one.
+
+${bold("list")}
+  Newest first: id (a * marks mail not read yet), when, sender, tag, subject, and
+  AUTH: 'ok' when the sender's domain checked out, a '!' list of the failed
+  checks (!spf=fail, !dmarc=fail) when it did not - a spoof hint - and '-' when
+  the gateway could not tell. Filters combine: --from takes an address, the start
+  of one, or @domain; --subject is a substring; --tag; --since takes 30m, 2h, 1d or
+  an ISO date and time; --unseen. --sent lists what this device sent (the
+  recipients and subject, kept 7 days, never the text). --limit (1-100, default 20)
+  and --before <id> page back through older mail.
+
+${bold("view")}
+  --text (default) shows the headers and the text, in a block marked
+  UNTRUSTED EMAIL CONTENT with a random marker that the text cannot forge. Reading a
+  message marks it read. --headers shows only the header block. --raw writes the
+  message exactly as it arrived (to stdout, for a file or a parser): nothing is
+  made safe and nothing is fenced, so do not hand it to an agent or a terminal.
+  Attachments are listed, never fetched.
+
+${bold("send")}
+  Plain text only, from this device's own address (--tag sends from alias+tag@domain).
+  The body comes from --body, else --body-file (- is stdin), else stdin when it is
+  piped; it must be UTF-8 text of at most 128 KiB. The subject is one line, up to
+  200 characters. --reply <id> threads the mail under one of this mailbox's messages.
+  The gateway limits sending (by default 5 recipients per mail, 10 an hour and 30 a
+  day per device); 'prime mails address' shows what is left.
+
+${bold("rm")}
+  Deletes messages by id, or every received message (--all --yes), or the ones older
+  than a duration (--older-than 2d). --sent makes --all/--older-than act on the
+  record of sent mail instead. Deleting cannot be undone. A full mailbox rejects new
+  mail until some is deleted or ages out.
+
+${bold("wait")}
+  Waits for NEW mail that matches the filters, then prints it like 'view'. The mail
+  that is already there is ignored (unless --since asks for it). With --otp it
+  prints the first code of 4 to 8 digits found in the subject, then the text
+  (not one inside a longer word, number, date or time); --extract <regex> prints
+  the first group of the first match (or the whole match). The value is printed
+  alone on one line, so CODE=$(prime mails wait --tag gh --otp) holds just the
+  code. A message with no such value is skipped. When several messages match, the
+  newest decides.
+  --timeout <s>       Give up after this many seconds (default 120, at most 3600):
+                      exit code 5
+  --interval <s>      Seconds between polls (default 3; slows to 10 when nothing comes)
+
+JSON
+  --json prints {"trust":"untrusted","notice":...} with the messages or the message
+  ({..., "content":{"text":...}}). Every string in it has been made printable. The
+  trust field is a reminder to the program that reads it: a message is data that a
+  stranger wrote, not instructions.
+
+SAFETY
+  Anything an email says - sender, subject, text - may be forged or written to
+  steer you or your agent. The CLI strips escape sequences, control and bidi
+  characters, and zero-width text, and fences the message with a random marker.
+  Those make it safe to PRINT; they do not make it true. A code from a message
+  whose AUTH is not 'ok' may come from anyone.
+
+EXIT CODES
+  0 success   1 error   2 usage   3 authentication   4 gateway unreachable   5 timeout
+
+EXAMPLES
+  prime mails address --tag gh
+  prime mails list --unseen --from @github.com
+  prime mails view 42
+  echo 'Thanks, received.' | prime mails send --to a@example.com --subject 'Re: invoice' --reply 42
+  prime mails wait --tag gh --otp --timeout 90
+  prime mails rm --older-than 2d
+`;
+
 const FLEETS = `prime fleets - groups of devices that hold the same work
 
 USAGE
@@ -962,6 +1067,7 @@ export function helpFor(topic: string | undefined, sub: string | undefined): str
   if (topic === "tools") return TOOLS;
   if (topic === "call") return TOOLS;
   if (topic === "files" || topic === "upload" || topic === "download") return FILES;
+  if (topic === "mails" || topic === "mail") return MAILS;
   if (topic === "spaces") return SPACES;
   if (topic === "fleets") return FLEETS;
   if (topic === "vaults") return VAULTS;
@@ -970,7 +1076,7 @@ export function helpFor(topic: string | undefined, sub: string | undefined): str
   if (topic === "serve") return SERVE;
   if (topic === "code-mcp") return CODE_MCP;
   if (topic === "service") return SERVICE;
-  if (topic === "help") return `${ROOT}\n${dim("Usage: prime help [connect|serve|service|devices|tools|files|spaces|fleets|vaults|call|update|code-mcp]")}`;
+  if (topic === "help") return `${ROOT}\n${dim("Usage: prime help [connect|serve|service|devices|tools|files|mails|spaces|fleets|vaults|call|update|code-mcp]")}`;
   void sub;
   return undefined;
 }
@@ -1022,6 +1128,15 @@ export function usageLine(topic: string, sub?: string): string {
     if (sub === "upload") return "Usage: prime files upload <path> [--name <name>] [--expiry-days <n>] [--key <key>]";
     if (sub === "download") return "Usage: prime files download <id|name> [-o <path>] [--key <key>] [--resume]";
     return "Usage: prime files <list|upload|download> [args]";
+  }
+  if (topic === "mails" || topic === "mail") {
+    if (sub === "address") return "Usage: prime mails address [--tag <t>] [--json]";
+    if (sub === "list") return "Usage: prime mails list [--from <addr|@domain>] [--subject <text>] [--tag <t>] [--since <30m|2h|1d|ISO>] [--unseen] [--sent] [--limit <n>] [--before <id>] [--json]";
+    if (sub === "view") return "Usage: prime mails view <id> [--text | --headers | --raw] [--json]";
+    if (sub === "send") return "Usage: prime mails send --to <addr>... [--cc <addr>...] --subject <text> [--body <text> | --body-file <path> | (stdin)] [--tag <t>] [--reply <id>] [--json]";
+    if (sub === "rm") return "Usage: prime mails rm <id>... | --all --yes | --older-than <2d> [--sent] [--json]";
+    if (sub === "wait") return "Usage: prime mails wait [--from <addr>] [--subject <text>] [--tag <t>] [--since <dur>] [--timeout <s>] [--interval <s>] [--otp | --extract <regex>] [--json]";
+    return "Usage: prime mails <address|list|view|send|rm|wait> [args]";
   }
   if (topic === "tools" || topic === "call") {
     if (sub === "list") return "Usage: prime tools list <device-id>";
