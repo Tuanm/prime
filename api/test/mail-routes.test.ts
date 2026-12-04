@@ -2,6 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { DOMAIN, makeWorld, tick, installWorld, restoreWorld } from "./mail-world";
 import { rfc822 } from "./mail-fakes";
+import { resetMailAliasCache } from "../src/mail-routes";
 
 const mail = (subject: string, body = "hello", from = "Sender <sender@example.org>", extra: Record<string, string> = {}) =>
   rfc822(
@@ -94,6 +95,16 @@ describe("auth and switches", () => {
     await w.registry("/remove", { deviceId: "acme-a" });
     tick();
     expect((await w.api("GET", "/api/mail", { as: a })).status).toBe(401);
+  });
+  test("a device removed while its credential is still cached is 401, not a missing page", async () => {
+    const w = await makeWorld();
+    const a = await w.register("acme-a");
+    expect((await w.api("GET", "/api/mail", { as: a })).status).toBe(200);
+    await w.registry("/remove", { deviceId: "acme-a" });
+    // No tick: the device map (kept for a moment) still holds the device, and so the credential passes; the alias is looked up afresh.
+    resetMailAliasCache();
+    const res = await w.api("GET", "/api/mail", { as: a });
+    expect(res.status).toBe(401);
   });
   test("an unknown path under /api/mail is 404, a wrong method 405", async () => {
     const w = await makeWorld();

@@ -93,6 +93,8 @@ async function aliasFor(env: Env, deviceId: string): Promise<string | Response> 
   if (hit && Date.now() - hit.at < ALIAS_TTL_MS) return hit.alias;
   const result = await callJson(registryStub(env), "https://registry/mail/provision", post({ deviceId }));
   if (result.status === 409) return jsonError(409, "mail-anonymous");
+  // The device was removed after the credential was checked (the device map is kept a moment): it is a stranger now, not a missing page.
+  if (result.status === 404 && result.body.error === "unknown device") return jsonError(401, "unauthorized");
   if (result.status !== 200 || typeof result.body.alias !== "string") {
     console.error("mail provision failed " + JSON.stringify({ status: result.status, error: typeof result.body.error === "string" ? result.body.error : undefined }));
     return result.status === 503 ? jsonError(503, "mail-off", { hint: String(result.body.error ?? "") }) : jsonError(result.status === 404 ? 404 : 502, "mail-unavailable");

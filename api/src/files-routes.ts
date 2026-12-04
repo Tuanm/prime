@@ -76,7 +76,9 @@ let mapCache: { at: number; map: Map<string, string> } | null = null;
 const MAP_CACHE_TTL_MS = 2_000;
 
 async function deviceMap(env: Env): Promise<Map<string, string>> {
-  if (mapCache && Date.now() - mapCache.at < MAP_CACHE_TTL_MS) return mapCache.map;
+  // An age below zero means the clock went back (or the cache is another world's): not a fresh entry.
+  const age = mapCache ? Date.now() - mapCache.at : -1;
+  if (mapCache && age >= 0 && age < MAP_CACHE_TTL_MS) return mapCache.map;
   const map = new Map<string, string>();
   try {
     const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
