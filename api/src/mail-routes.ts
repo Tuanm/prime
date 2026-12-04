@@ -9,6 +9,7 @@
 import type { Env } from "./config";
 import { mailLimits } from "./config";
 import { formatAddress, parseRecipient } from "./mail-address";
+import { handleSend } from "./mail-send";
 import { parseBody, type ParseBudget } from "./mail-mime";
 import { authorizeDevice } from "./files-routes";
 import { clientIp } from "./rate-limit";
@@ -167,6 +168,18 @@ export async function handleMail(ctx: MailRouteContext): Promise<Response | null
         send_per_day: limits.sendPerDay,
       },
       send: { enabled: limits.sendEnabled, left_hour: info.body.left_hour ?? null, left_day: info.body.left_day ?? null },
+    });
+  }
+
+  if (path === "/api/mail/send") {
+    return handleSend({
+      request,
+      env,
+      alias,
+      domain,
+      limits,
+      box: (p, body) => box(p, post(body)),
+      registry: (p, body) => callJson(registryStub(env), "https://registry" + p, post(body)),
     });
   }
 
