@@ -94,6 +94,7 @@ async function aliasFor(env: Env, deviceId: string): Promise<string | Response> 
   const result = await callJson(registryStub(env), "https://registry/mail/provision", post({ deviceId }));
   if (result.status === 409) return jsonError(409, "mail-anonymous");
   if (result.status !== 200 || typeof result.body.alias !== "string") {
+    console.error("mail provision failed " + JSON.stringify({ status: result.status, error: typeof result.body.error === "string" ? result.body.error : undefined }));
     return result.status === 503 ? jsonError(503, "mail-off", { hint: String(result.body.error ?? "") }) : jsonError(result.status === 404 ? 404 : 502, "mail-unavailable");
   }
   if (aliasCache.size >= ALIAS_CACHE_MAX) aliasCache.clear();
