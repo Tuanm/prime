@@ -29,9 +29,11 @@ bindings = [
   { name = "CODING_SANDBOX", class_name = "CodingSandbox" },
   { name = "FILES", class_name = "FilesDO" },
   { name = "FLEET", class_name = "FleetDO" },
+  { name = "MAILBOX", class_name = "MailboxDO" },
 ]
 
-# Once a day, at a quiet hour, the gateway clears away what fleets left in the bucket (src/fleet-sweep.ts).
+# Once a day, at a quiet hour, the gateway clears away what fleets left in the bucket (src/fleet-sweep.ts) and asks every mailbox
+# to delete the mail past its retention (src/mail-routes.ts `sweepMail`).
 [triggers]
 crons = ["17 3 * * *"]
 
@@ -52,6 +54,22 @@ bucket_name = "code-mcp-files"
 binding = "PUSH_BUCKET"
 bucket_name = "prime-push"
 
+# Mail (src/mail-routes.ts): the raw messages, in a bucket of its own. Create it, and its lifecycle, BEFORE the deploy (a deploy that
+# finds no such bucket may make one with no rules, and nothing would then expire). The lifecycle is the backstop under the mailbox's
+# own retention (MAIL_RETENTION_DAYS, 7): one day longer, so it only ever removes what a failed purge or a dead alarm left behind.
+#   wrangler r2 bucket create prime-mail
+#   wrangler r2 bucket lifecycle add prime-mail expire-8d "" --expire-days 8
+#   wrangler r2 bucket lifecycle list prime-mail      # check that the rule is there
+[[r2_buckets]]
+binding = "MAIL_BUCKET"
+bucket_name = "prime-mail"
+
+# Outgoing mail through Cloudflare Email Sending. Unrestricted on purpose: the gateway forces `from` to the caller's own address, and
+# a restriction here (allowed_sender_addresses) would put the mail domain into this committed file. Never use the top-level
+# `addresses = [...]` field either: it writes Email Routing rules and commits the domain.
+[[send_email]]
+name = "MAIL_OUT"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DeviceDO", "RegistryDO"]
@@ -67,6 +85,10 @@ new_sqlite_classes = ["FilesDO"]
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["FleetDO"]
+
+[[migrations]]
+tag = "v5"
+new_sqlite_classes = ["MailboxDO"]
 
 # Coding sandbox container: the dev image the cloud device's shell/fs/jobs
 # tools exec into. Built from ./Dockerfile (needs a local Docker daemon or
@@ -186,6 +208,21 @@ FLEET_SIGNED_INVITES = "on"
 FLEET_INVITE_RATE_MAX = "30"
 FLEET_UNKNOWN_RATE_MAX = "60"
 FLEET_BODY_MAX_BYTES = "65536"
+
+# Mail. MAIL_DOMAIN is NOT here: it is a secret (`wrangler secret put MAIL_DOMAIN`, the apex of a zone with Email Routing). A var would be
+# reset by any deploy that does not name it, and a secret is also the kill switch: delete it and mail is off (the API answers 503, email()
+# refuses every message). Each limit below is its default; 0 turns off a rate counter (not a size). MAIL_SEND = "off" stops sending only.
+MAIL_SEND = "on"
+MAIL_SEND_PER_HOUR = "10" # per device, counted per recipient
+MAIL_SEND_PER_DAY = "30"
+MAIL_SEND_GLOBAL_PER_DAY = "100" # all devices: 100 x 30 days stays inside Email Sending's included 3,000 a month
+MAIL_SEND_MAX_RECIPIENTS = "5"
+MAIL_SEND_MAX_BODY_BYTES = "131072"
+MAIL_MAX_MESSAGE_BYTES = "5242880" # inbound; Cloudflare's own cap is 25 MiB. Five of these do not fill a box
+MAIL_MAX_BOX_BYTES = "67108864" # per mailbox: 100 devices x 64 MiB stays inside R2's free 10 GB
+MAIL_MAX_BOX_MESSAGES = "1000"
+MAIL_IN_PER_HOUR = "120" # per mailbox
+MAIL_RETENTION_DAYS = "7" # at most 7: the bucket's lifecycle (8 days) must outlast every row
 
 # Virtual devices: comma-separated deviceIds handled in-process (no tunnel).
 # Each id must also have a token in the VIRTUAL_DEVICE_TOKENS secret.

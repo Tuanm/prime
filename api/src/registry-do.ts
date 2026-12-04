@@ -18,6 +18,7 @@ import {
   ANON_TOKEN_LENGTH,
   FILE_ID_RE,
   anonConfig,
+  mailLimits,
   anonDeviceLockKey,
   anonLockKey,
   ipBlockKey,
@@ -30,6 +31,7 @@ import {
   virtualDeviceIds,
 } from "./config";
 import { bucketBytes, costOf, HitMeter, meterStorage, monthlyBudget, projectMonth, ZERO_USAGE, type UsageCounts } from "./usage";
+import { aliasKey, pickAlias } from "./mail-address";
 import { fingerprint, isVerifier, pepperFrom, pepperMissingResponse, verifierFor, type TokenKind } from "./token-hash";
 
 const ONLINE_TTL_DEFAULT_MS = 150_000; // longer than keepalive timeout; swept on read
@@ -165,6 +167,12 @@ export class RegistryDO extends DurableObject<Env> {
   // The paused fleets whose operator has opened a roll-call, and when each window ends (persisted). The Worker reads it
   // from the snapshot, so a paused fleet's object is reached only inside a window.
   private rollCalls = new Map<string, number>();
+  // Mail (src/mail-routes.ts): which alias is whose. The alias is derived (src/mail-address.ts) and kept here, so that the
+  // map, not the derivation, is what is true: a rotated pepper changes nothing already given out.
+  private mailAliases = new Map<string, string>(); // alias -> deviceId (persisted)
+  private mailAliasOf = new Map<string, string>(); // deviceId -> alias (from the above)
+  private mailRetired = new Map<string, number>(); // alias -> when it was retired; never given out again (persisted)
+  private mailSendDay: { day: string; count: number } = { day: "", count: 0 }; // every device's sends today (persisted)
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -181,6 +189,19 @@ export class RegistryDO extends DurableObject<Env> {
       try {
         const paused = (await this.storage.get<string[]>("paused_fleets")) || [];
         for (const id of paused) if (validFleetId(id)) this.pausedFleets.add(id);
+      } catch {}
+      try {
+        const aliases = (await this.storage.get<Record<string, string>>("mail-aliases")) || {};
+        for (const [alias, id] of Object.entries(aliases)) {
+          if (typeof id === "string" && validDeviceId(id)) {
+            this.mailAliases.set(alias, id);
+            this.mailAliasOf.set(id, alias);
+          }
+        }
+        const retired = (await this.storage.get<Record<string, number>>("mail-retired")) || {};
+        for (const [alias, at] of Object.entries(retired)) if (typeof at === "number") this.mailRetired.set(alias, at);
+        const day = await this.storage.get<{ day: string; count: number }>("mail-send-day");
+        if (day && typeof day.day === "string" && Number.isFinite(day.count)) this.mailSendDay = { day: day.day, count: Math.max(0, day.count) };
       } catch {}
       try {
         const calls = (await this.storage.get<Record<string, number>>("roll_call_fleets")) || {};
@@ -552,6 +573,59 @@ export class RegistryDO extends DurableObject<Env> {
       const kept: Record<string, string[]> = {};
       for (const [id, rec] of this.anon) if (rec.keptBy && rec.keptBy.length > 0) kept[id] = [...rec.keptBy];
       return Response.json({ kept });
+    }
+
+    // ---- mail (src/mail-routes.ts). Reached only through the REGISTRY binding, never from outside. ----
+
+    if (request.method === "POST" && path === "/mail/provision") {
+      const body = (await request.json().catch(() => ({}))) as { deviceId?: unknown };
+      const id = String(body.deviceId ?? "");
+      if (!validDeviceId(id) || !this.tokens.has(id)) return Response.json({ error: "unknown device" }, { status: 404 });
+      // A box is for a device someone registered: an anonymous one costs nothing to make, and a virtual one has no owner.
+      if (this.anon.has(id) || this.virtual.has(id)) return Response.json({ error: "mail-anonymous" }, { status: 409 });
+      const have = this.mailAliasOf.get(id);
+      if (have) return Response.json({ alias: have });
+      const key = await aliasKey(this.env);
+      if (key === null) return pepperMissingResponse();
+      const alias = await pickAlias(key, id, (a) => this.mailAliases.has(a) || this.mailRetired.has(a));
+      // The derivation awaits: look again, as another request for this device (or its removal) may have run meanwhile.
+      const meanwhile = this.mailAliasOf.get(id);
+      if (meanwhile) return Response.json({ alias: meanwhile });
+      if (!this.tokens.has(id)) return Response.json({ error: "unknown device" }, { status: 404 });
+      this.mailAliases.set(alias, id);
+      this.mailAliasOf.set(id, alias);
+      await this.persistMailAliases();
+      return Response.json({ alias });
+    }
+
+    if (request.method === "GET" && path === "/mail/resolve") {
+      const alias = url.searchParams.get("alias") || "";
+      const id = this.mailAliases.get(alias);
+      if (!id) return Response.json({ state: this.mailRetired.has(alias) ? "retired" : "unknown" }, { status: 404 });
+      return Response.json({ deviceId: id, state: this.disabled.has(id) ? "disabled" : "ok" });
+    }
+
+    // The aliases that have a mailbox to look after, for the daily retention pass.
+    if (request.method === "GET" && path === "/mail/aliases") {
+      return Response.json({ aliases: [...this.mailAliases.keys()] });
+    }
+
+    // Every device's sends in a day, against MAIL_SEND_GLOBAL_PER_DAY. A negative n gives recipients back.
+    if (request.method === "POST" && path === "/mail/send-admit") {
+      const body = (await request.json().catch(() => ({}))) as { n?: unknown };
+      const n = Number(body.n);
+      if (!Number.isSafeInteger(n) || n === 0 || Math.abs(n) > 100) return Response.json({ error: "invalid n" }, { status: 400 });
+      const now = Date.now();
+      const day = new Date(now).toISOString().slice(0, 10);
+      if (this.mailSendDay.day !== day) this.mailSendDay = { day, count: 0 };
+      const cap = mailLimits(this.env).sendGlobalPerDay;
+      if (n > 0 && cap > 0 && this.mailSendDay.count + n > cap) {
+        const retry = Math.max(1, Math.ceil((Date.parse(day) + 86_400_000 - now) / 1000));
+        return Response.json({ error: "send-limit-global", retry_after: retry }, { status: 429 });
+      }
+      this.mailSendDay.count = Math.max(0, this.mailSendDay.count + n);
+      await this.storage.put("mail-send-day", this.mailSendDay);
+      return Response.json({ ok: true, remainingToday: cap > 0 ? Math.max(0, cap - this.mailSendDay.count) : null });
     }
 
     if (request.method === "GET" && path === "/map") {
@@ -985,6 +1059,10 @@ export class RegistryDO extends DurableObject<Env> {
       if (renaming) {
         this.tokens.delete(old);
         this.online.delete(old);
+        // The mailbox is named by its alias, so it follows the device untouched; only the owner changes. A device the new id
+        // replaced loses its own box.
+        await this.retireMailAlias(id);
+        await this.moveMailAlias(old, id);
         if (this.disabled.delete(old)) await this.persistDisabled();
         await this.persist();
       }
@@ -1020,7 +1098,49 @@ export class RegistryDO extends DurableObject<Env> {
     return n;
   }
 
+  private async persistMailAliases(): Promise<void> {
+    await this.storage.put("mail-aliases", Object.fromEntries(this.mailAliases));
+    await this.storage.put("mail-retired", Object.fromEntries(this.mailRetired));
+  }
+
+  /** A renamed device keeps its mailbox: the alias now answers to the new id. */
+  private async moveMailAlias(from: string, to: string): Promise<void> {
+    const alias = this.mailAliasOf.get(from);
+    if (!alias) return;
+    this.mailAliasOf.delete(from);
+    this.mailAliasOf.set(to, alias);
+    this.mailAliases.set(alias, to);
+    await this.persistMailAliases();
+  }
+
+  /**
+   * A removed device's alias is retired for good (so a later device with the same id cannot be handed its mail) and its mailbox
+   * is emptied. The purge runs after the answer; if it fails, the mailbox's own retention still ends the mail.
+   */
+  private async retireMailAlias(id: string): Promise<void> {
+    const alias = this.mailAliasOf.get(id);
+    if (!alias) return;
+    this.mailAliasOf.delete(id);
+    this.mailAliases.delete(alias);
+    this.mailRetired.set(alias, Date.now());
+    await this.persistMailAliases();
+    const ns = this.env.MAILBOX;
+    if (ns) {
+      this.ctx.waitUntil(
+        ns
+          .get(ns.idFromName(alias))
+          .fetch("https://mailbox/purge", { method: "POST", headers: { "x-mail-alias": alias } })
+          .then((r) => {
+            if (!r.ok) console.error("mail purge failed " + JSON.stringify({ alias, status: r.status }));
+            return r.body?.cancel();
+          })
+          .catch(() => console.error("mail purge failed " + JSON.stringify({ alias }))),
+      );
+    }
+  }
+
   private async removeDevice(id: string): Promise<void> {
+    await this.retireMailAlias(id);
     this.tokens.delete(id);
     const hadPrev = this.prevTokens.delete(id);
     this.online.delete(id);

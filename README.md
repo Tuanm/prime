@@ -157,6 +157,7 @@ month has cost.
 - [Join](https://prime.tuanm.workers.dev/join) - what a fleet is, with a picture
 - [Security](https://prime.tuanm.workers.dev/security) - what it does, and what it cannot
 - [docs/fleets.md](docs/fleets.md) - fleets in detail: the lease, joining, failure
+- [docs/mail.md](docs/mail.md) - mail: an inbox and an outbox for each device, and how to set it up
 - [cli/README.md](cli/README.md) - the `prime` CLI: install, commands, configuration
 - [cli/SERVER.md](cli/SERVER.md) - the buddy on the machine: flags and behaviour
 - [api/README.md](api/README.md) - the gateway: endpoints, security, configuration
