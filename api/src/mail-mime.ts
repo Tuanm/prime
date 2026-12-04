@@ -126,30 +126,39 @@ export function decodeEncodedWords(value: string): string {
 
 /** Quoted-printable to bytes. `header` mode is the stricter form used in encoded words (no soft line breaks). */
 export function decodeQuotedPrintable(input: string, header = false): Uint8Array {
-  const out: number[] = [];
+  // Never longer than the input: an escape of three characters is one byte, anything else is itself.
+  const out = new Uint8Array(input.length);
+  let n = 0;
+  const isHex = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
   for (let i = 0; i < input.length; i++) {
-    const c = input[i]!;
-    if (c === "=") {
-      const hex = input.slice(i + 1, i + 3);
-      if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
-        out.push(parseInt(hex, 16));
-        i += 2;
+    const c = input.charCodeAt(i);
+    if (c !== 61) {
+      out[n++] = c & 0xff;
+      continue;
+    }
+    const h1 = input.charCodeAt(i + 1);
+    const h2 = input.charCodeAt(i + 2);
+    if (isHex(h1) && isHex(h2)) {
+      out[n++] = parseInt(input.slice(i + 1, i + 3), 16);
+      i += 2;
+      continue;
+    }
+    if (!header) {
+      // A soft line break: "=" at the end of a line (blanks may stand between). Only a blank or a line end can start one.
+      let j = i + 1;
+      while (input.charCodeAt(j) === 32 || input.charCodeAt(j) === 9) j++;
+      if (input.charCodeAt(j) === 13 && input.charCodeAt(j + 1) === 10) {
+        i = j + 1;
         continue;
       }
-      if (!header) {
-        // A soft line break: "=" at the end of a line.
-        const m = /^[ \t]*\r?\n/.exec(input.slice(i + 1, i + 1 + 64));
-        if (m) {
-          i += m[0].length;
-          continue;
-        }
+      if (input.charCodeAt(j) === 10) {
+        i = j;
+        continue;
       }
-      out.push(61);
-    } else {
-      out.push(input.charCodeAt(i) & 0xff);
     }
+    out[n++] = 61;
   }
-  return Uint8Array.from(out);
+  return out.slice(0, n);
 }
 
 /** One line of text: no control characters, not longer than max. For fields a list shows. */
@@ -166,26 +175,63 @@ export function firstAddress(value: string): string {
   return m ? m[1]!.toLowerCase().slice(0, 320) : "";
 }
 
+/** Split a header value at its `;` clauses, leaving out comments in parentheses and not splitting inside quotes. */
+function resultClauses(value: string): string[] {
+  const clauses: string[] = [];
+  let current = "";
+  let quoted = false;
+  let comment = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i]!;
+    if (quoted) {
+      current += c;
+      if (c === "\\" && i + 1 < value.length) current += value[++i]!;
+      else if (c === '"') quoted = false;
+    } else if (comment > 0) {
+      if (c === "\\") i++;
+      else if (c === "(") comment++;
+      else if (c === ")") comment--;
+    } else if (c === "(") {
+      comment = 1;
+    } else if (c === '"') {
+      quoted = true;
+      current += c;
+    } else if (c === ";") {
+      clauses.push(current.trim());
+      current = "";
+    } else {
+      current += c;
+    }
+  }
+  clauses.push(current.trim());
+  return clauses;
+}
+
+/** The authserv-id of an Authentication-Results value: its first clause, without a version number. */
+function authservId(value: string): string {
+  return (resultClauses(value)[0] ?? "").split(/\s+/)[0]!.toLowerCase();
+}
+
 /**
- * The verdicts Cloudflare recorded for a message: "spf=pass dkim=pass dmarc=fail".
+ * The verdicts Cloudflare recorded for a message: "spf=pass dkim=pass dmarc=fail", or "" when they cannot be trusted.
  *
- * Cloudflare puts its own `Authentication-Results` field (authserv-id mx.cloudflare.net) at the top of the message. Only the
- * FIRST such field is read, and only if it names that server: a sender can add Authentication-Results fields of its own, and
- * those sit below. Empty when there is no such field.
+ * Cloudflare puts its own `Authentication-Results` field (authserv-id mx.cloudflare.net) at the top of the message, above anything the
+ * sender wrote. So only the TOPMOST such field is read, and only when it names Cloudflare's server. A sender can add Authentication-Results
+ * fields of its own, and if more than one field claims to be Cloudflare's one of them is not: the answer is then "unknown" (empty) rather
+ * than a guess at which. Each result is read from its own `;` clause, at the start of the clause, so a method name inside a quoted
+ * value or a comment (`smtp.mailfrom="x dmarc=pass"`) is never a verdict.
  */
 export function cloudflareAuth(fields: HeaderField[]): string {
-  const field = fields.find((f) => f.name === "authentication-results");
-  if (!field) return "";
-  const value = field.value.replace(/\([^()]*\)/g, " ");
-  const semi = value.indexOf(";");
-  const id = (semi === -1 ? value : value.slice(0, semi)).trim().toLowerCase();
-  if (id !== "mx.cloudflare.net") return "";
-  const out: string[] = [];
-  for (const method of ["spf", "dkim", "dmarc"]) {
-    const m = new RegExp("(?:^|[\\s;])" + method + "\\s*=\\s*([a-z]+)", "i").exec(value);
-    if (m) out.push(method + "=" + m[1]!.toLowerCase());
+  const all = fields.filter((f) => f.name === "authentication-results");
+  const top = all[0];
+  if (!top || authservId(top.value) !== "mx.cloudflare.net") return "";
+  if (all.some((f, i) => i > 0 && authservId(f.value) === "mx.cloudflare.net")) return "";
+  const seen = new Map<string, string>();
+  for (const clause of resultClauses(top.value).slice(1)) {
+    const m = /^(spf|dkim|dmarc)\s*=\s*([a-z]+)(?![A-Za-z0-9_-])/i.exec(clause);
+    if (m && !seen.has(m[1]!.toLowerCase())) seen.set(m[1]!.toLowerCase(), m[2]!.toLowerCase());
   }
-  return out.join(" ");
+  return ["spf", "dkim", "dmarc"].filter((k) => seen.has(k)).map((k) => k + "=" + seen.get(k)).join(" ");
 }
 
 export interface MessageSummary {

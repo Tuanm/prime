@@ -62,6 +62,19 @@ describe("decodeEncodedWords", () => {
 });
 
 describe("quoted-printable", () => {
+  test("a crafted body of stray = signs is decoded in linear time", () => {
+    const started = Date.now();
+    const out = decodeQuotedPrintable("=x".repeat(2_000_000));
+    expect(out.length).toBe(4_000_000);
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+  test("an escape cut off by the end of the input", () => {
+    expect(new TextDecoder().decode(decodeQuotedPrintable("a=4"))).toBe("a=4");
+    expect(new TextDecoder().decode(decodeQuotedPrintable("a="))).toBe("a=");
+  });
+  test("lower-case hex and a soft break with trailing blanks", () => {
+    expect(new TextDecoder().decode(decodeQuotedPrintable("caf=c3=a9 =  \r\nok"))).toBe("café ok");
+  });
   test("escapes and soft line breaks", () => {
     expect(new TextDecoder().decode(decodeQuotedPrintable("a=3Db =\r\nc=\nd"))).toBe("a=b cd");
   });
@@ -85,13 +98,40 @@ describe("cloudflareAuth", () => {
     const f = fields("Authentication-Results: mx.cloudflare.net; dkim=pass header.d=example.com; spf=pass smtp.mailfrom=a@example.com; dmarc=fail header.from=example.com");
     expect(cloudflareAuth(f)).toBe("spf=pass dkim=pass dmarc=fail");
   });
-  test("a forged second field is ignored", () => {
+  test("a field below Cloudflare's that claims to be Cloudflare's makes the verdict unknown, not the forger's", () => {
+    // the sender wrote the second one: which of the two is Cloudflare's cannot be told from the message alone, so neither is believed
     const f = fields("Authentication-Results: mx.cloudflare.net; spf=fail; dkim=none\r\nAuthentication-Results: mx.cloudflare.net; spf=pass; dkim=pass; dmarc=pass");
-    expect(cloudflareAuth(f)).toBe("spf=fail dkim=none");
+    expect(cloudflareAuth(f)).toBe("");
+  });
+  test("a forger's field ABOVE Cloudflare's is never taken for it", () => {
+    const f = fields("Authentication-Results: mx.cloudflare.net; spf=pass; dkim=pass; dmarc=pass\r\nAuthentication-Results: mx.cloudflare.net; spf=fail; dmarc=fail");
+    expect(cloudflareAuth(f)).toBe("");
+    // and a forger's field of another name above the real one is the topmost, so nothing is believed either
+    const g = fields("Authentication-Results: mail.evil.example; dmarc=pass\r\nAuthentication-Results: mx.cloudflare.net; dmarc=fail");
+    expect(cloudflareAuth(g)).toBe("");
+  });
+  test("a sender's field of another server below Cloudflare's does not change the verdict", () => {
+    const f = fields("Authentication-Results: mx.cloudflare.net; spf=fail; dmarc=fail\r\nAuthentication-Results: mail.evil.example; spf=pass; dmarc=pass");
+    expect(cloudflareAuth(f)).toBe("spf=fail dmarc=fail");
   });
   test("a first field that is not Cloudflare's gives nothing, even if a later one claims to be", () => {
     const f = fields("Authentication-Results: evil.example; spf=pass; dkim=pass; dmarc=pass\r\nAuthentication-Results: mx.cloudflare.net; spf=pass");
     expect(cloudflareAuth(f)).toBe("");
+  });
+  test("a method name inside a quoted value or a comment is not a verdict", () => {
+    const f = fields('Authentication-Results: mx.cloudflare.net; spf=fail smtp.mailfrom="x; dmarc=pass"@example.org; dkim=none header.i="@a; dkim=pass"');
+    expect(cloudflareAuth(f)).toBe("spf=fail dkim=none");
+    expect(cloudflareAuth(fields("Authentication-Results: mx.cloudflare.net; dmarc=fail reason=\"dmarc=pass\""))).toBe("dmarc=fail");
+  });
+  test("a method that is only part of another word, or has no clause of its own, is not read", () => {
+    expect(cloudflareAuth(fields("Authentication-Results: mx.cloudflare.net; x-dmarc=pass; notspf=pass; spf=softfail"))).toBe("spf=softfail");
+    expect(cloudflareAuth(fields("Authentication-Results: mx.cloudflare.net; dmarc = pass header.from=example.org"))).toBe("dmarc=pass");
+  });
+  test("the first result of a method counts (a second DKIM signature does not override it)", () => {
+    expect(cloudflareAuth(fields("Authentication-Results: mx.cloudflare.net; dkim=fail header.d=a.example; dkim=pass header.d=b.example"))).toBe("dkim=fail");
+  });
+  test("the version after the server id is allowed", () => {
+    expect(cloudflareAuth(fields("Authentication-Results: mx.cloudflare.net 1; spf=pass"))).toBe("spf=pass");
   });
   test("comments are not read as results", () => {
     const f = fields("Authentication-Results: mx.cloudflare.net; spf=fail (dkim=pass in a comment)");
