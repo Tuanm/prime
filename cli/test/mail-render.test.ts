@@ -13,8 +13,10 @@ import {
   newNonce,
   parseDuration,
   parseSince,
+  parseSpan,
   untrustedText,
 } from "../src/mail-render";
+import { UsageError } from "../src/errors";
 import { applyTestTimeout } from "./setup";
 
 applyTestTimeout();
@@ -65,6 +67,19 @@ describe("untrustedText", () => {
     expect(untrustedText(undefined)).toBe("");
     expect(untrustedText(42)).toBe("");
     expect(untrustedText({})).toBe("");
+  });
+
+  test("★ a stray introducer does not swallow the rest of the text, and so not the code in it", () => {
+    expect(untrustedText(`before${ESC}]0;title and then the rest: code 482913`)).toBe("before0;title and then the rest: code 482913");
+    expect(untrustedText(`x${ESC}Ppayload and a code 111222`)).toBe("xpayload and a code 111222");
+    expect(untrustedText(`a${ESC}]0;title\nnext line`)).toBe("a0;title next line");
+    // a terminated one still goes whole
+    expect(untrustedText(`a${ESC}]0;owned\u0007b`)).toBe("ab");
+  });
+
+  test("variation selectors and fillers that hide text go; the emoji form stays", () => {
+    expect(untrustedText("a\ufe00\ufe01b\u3164c\u115fd\uffa0")).toBe("abcd");
+    expect(untrustedText("\u2764\ufe0f")).toBe("\u2764\ufe0f");
   });
 
   test("ordinary text, accents and emoji pass untouched", () => {
@@ -122,6 +137,22 @@ describe("cells and times", () => {
     expect(formatAgo(0, now)).toBe("-");
   });
 
+  test("★ parseSpan: a bare number is milliseconds, a unit is a duration, the range is enforced", () => {
+    const range = { min: 1000, max: 3_600_000 };
+    expect(parseSpan("30000", "--timeout", range)).toBe(30_000);
+    expect(parseSpan("30s", "--timeout", range)).toBe(30_000);
+    expect(parseSpan("2m", "--timeout", range)).toBe(120_000);
+    expect(parseSpan("1500ms", "--timeout", range)).toBe(1500);
+    expect(parseSpan("1h", "--timeout", range)).toBe(3_600_000);
+    for (const bad of ["999", "2h", "0", "-5", "abc", "", "1y"]) expect(() => parseSpan(bad, "--timeout", range)).toThrow(UsageError);
+    expect(() => parseSpan("9999999", "--timeout", range)).toThrow(/out of range/);
+    try {
+      parseSpan("9999999", "--timeout", range);
+    } catch (err) {
+      expect((err as UsageError).hint).toContain("1s to 1h");
+    }
+  });
+
   test("parseDuration and parseSince", () => {
     expect(parseDuration("90s")).toBe(90_000);
     expect(parseDuration("2h")).toBe(7_200_000);
@@ -142,6 +173,26 @@ describe("extracting a value", () => {
     expect(extractOtp("Welcome", "Use 6543 to sign in.")).toBe("6543");
     expect(extractOtp("x", "Code: 12345678.")).toBe("12345678");
     expect(extractOtp("G-123456 is your code", "")).toBe("123456");
+  });
+
+  test("★ extractOtp prefers the number next to a word like code, and the text to the subject", () => {
+    expect(extractOtp("Order #12345 confirmed", "Your code is 482913")).toBe("482913");
+    expect(extractOtp("Your 2026 account code", "code 482913")).toBe("482913");
+    expect(extractOtp("Order 55555 confirmed", "Thanks. Your verification code is 482913. Ref 9999")).toBe("482913");
+    expect(extractOtp("Welcome", "Ref 1234567 and 4321 then 654321")).toBe("654321");
+    expect(extractOtp("Sign in 111111", "Plain text with 222222")).toBe("222222");
+    expect(extractOtp("Your code is 333333", "Order 12345 shipped")).toBe("333333");
+    expect(extractOtp("", "your one-time pin: 5821")).toBe("5821");
+    expect(extractOtp("", "OTP\n907612")).toBe("907612");
+  });
+
+  test("★ extractOtp never takes a year or an order number", () => {
+    expect(extractOtp("Your 2026 account", "Order #12345 shipped in 2025")).toBeUndefined();
+    expect(extractOtp("", "Copyright 2024. Ref #998877")).toBeUndefined();
+    // a year right after the word is a code
+    expect(extractOtp("", "your code: 2026")).toBe("2026");
+    // a word inside another word is not a keyword
+    expect(extractOtp("", "zipcode 90210 and 4455 then 778899")).toBe("778899");
   });
 
   test("★ extractOtp does not take part of a longer number, a date, a time or a word", () => {

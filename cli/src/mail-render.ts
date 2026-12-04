@@ -23,8 +23,10 @@ export const MAX_HEADERS = 65_536;
 // ---- sanitising -----------------------------------------------------------------------------------------------------
 
 // Escape sequences, whole: a CSI/OSC/DCS string is removed with its parameters, not just its first byte, so no "[31m" is left over.
-const OSC = /(?:\x1b\]|\u009d)[^\x07\x1b\u009c]*(?:\x07|\x1b\\|\u009c)?/g;
-const STRING_CONTROL = /(?:\x1bP|\x1bX|\x1b\^|\x1b_|\u0090|\u0098|\u009e|\u009f)[^\x1b\u009c]*(?:\x1b\\|\u009c)?/g;
+// A string sequence is removed only when its terminator follows (within 512 characters, on the same line): a stray introducer in a
+// legitimate message must not swallow the rest of the text, and the code in it. The bare introducer is removed by ESC_OTHER / CONTROLS.
+const OSC = /(?:\x1b\]|\u009d)[^\x07\x1b\u009c\n]{0,512}(?:\x07|\x1b\\|\u009c)/g;
+const STRING_CONTROL = /(?:\x1bP|\x1bX|\x1b\^|\x1b_|\u0090|\u0098|\u009e|\u009f)[^\x1b\u009c\n]{0,512}(?:\x1b\\|\u009c)/g;
 const CSI = /(?:\x1b\[|\u009b)[0-?]*[ -/]*[@-~]?/g;
 const ESC_OTHER = /\x1b[ -/]*[0-~]?/g;
 // C0 except \t \n (a CR was handled before), DEL, C1.
@@ -32,8 +34,9 @@ const ESC_OTHER = /\x1b[ -/]*[0-~]?/g;
 const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 // Invisible or reordering characters: ALM, mongolian vowel separator, zero-width and directional marks (200B-200F), embeddings and
 // overrides (202A-202E), word joiner and invisible operators (2060-2064), isolates and the deprecated format characters (2066-206F),
-// BOM, interlinear annotation, soft hyphen, combining grapheme joiner, and the tag / variation-selector planes that carry hidden text.
-const INVISIBLE = /[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\u{e0000}-\u{e01ef}]/gu;
+// BOM, interlinear annotation, soft hyphen, combining grapheme joiner, Hangul fillers, variation selectors (FE0F, the emoji form, stays),
+// and the tag / variation-selector planes that carry hidden text.
+const INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0e\ufeff\uffa0\ufff9-\ufffb\u3164\u{e0000}-\u{e01ef}]/gu;
 
 /** The last part of a cut string must not be half of a surrogate pair. */
 function cut(text: string, max: number): { text: string; cut: boolean } {
@@ -208,20 +211,48 @@ export function formatWhen(at: number): string {
 
 // ---- durations and times --------------------------------------------------------------------------------------------
 
-const UNIT_MS: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+const UNIT_MS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 
-/** "90s", "30m", "2h", "1d", "1w" as milliseconds. */
+/** "500ms", "90s", "30m", "2h", "1d", "1w" as milliseconds. */
 export function parseDuration(text: string, flagName = "duration"): number {
-  const m = /^(\d+(?:\.\d+)?)\s*([smhdw])$/i.exec(text.trim());
-  if (!m) throw new UsageError("invalid " + flagName + ' "' + text + '"', "Use a number and a unit: 30s, 15m, 2h, 1d, 1w.");
+  const m = /^(\d+(?:\.\d+)?)\s*(ms|[smhdw])$/i.exec(text.trim());
+  if (!m) throw new UsageError("invalid " + flagName + ' "' + text + '"', "Use a number and a unit: 500ms, 30s, 15m, 2h, 1d, 1w.");
   const ms = Math.round(Number(m[1]) * UNIT_MS[m[2]!.toLowerCase()]!);
   if (!Number.isSafeInteger(ms) || ms <= 0) throw new UsageError("invalid " + flagName + ' "' + text + '"', "It must be longer than zero.");
   return ms;
 }
 
+/**
+ * A span of time given to --timeout or --interval, as milliseconds. Like the other commands' --timeout a bare number is
+ * milliseconds; a unit says otherwise (30s, 2m). Outside min..max is a usage error, with the allowed range in the hint.
+ */
+export function parseSpan(text: string, flagName: string, range: { min: number; max: number }): number {
+  const bare = /^\d+(?:\.\d+)?$/.test(text.trim());
+  let ms: number;
+  try {
+    ms = bare ? Math.round(Number(text)) : parseDuration(text, flagName);
+  } catch {
+    throw new UsageError("invalid " + flagName + ' "' + text + '"', flagName + " is in milliseconds, or a duration with a unit: 30000, 30s, 2m.");
+  }
+  if (ms < range.min || ms > range.max) {
+    throw new UsageError(
+      flagName + " " + text + " is out of range",
+      "Use " + formatSpan(range.min) + " to " + formatSpan(range.max) + ". A bare number is milliseconds (30000 or 30s for thirty seconds).",
+    );
+  }
+  return ms;
+}
+
+function formatSpan(ms: number): string {
+  if (ms % 3_600_000 === 0) return ms / 3_600_000 + "h";
+  if (ms % 60_000 === 0) return ms / 60_000 + "m";
+  if (ms % 1000 === 0) return ms / 1000 + "s";
+  return ms + "ms";
+}
+
 /** A point in time for --since: "30m" (ago), "2h", "1d", or an ISO date/time; as ms since the epoch. */
 export function parseSince(text: string, now: number = Date.now()): number {
-  if (/^\d+(?:\.\d+)?\s*[smhdw]$/i.test(text.trim())) return now - parseDuration(text, "--since");
+  if (/^\d+(?:\.\d+)?\s*(?:ms|[smhdw])$/i.test(text.trim())) return now - parseDuration(text, "--since");
   if (/^\d{4}-\d{2}-\d{2}/.test(text.trim())) {
     const at = Date.parse(text.trim());
     if (Number.isFinite(at)) return at;
@@ -231,12 +262,68 @@ export function parseSince(text: string, now: number = Date.now()): number {
 
 // ---- extracting a value ---------------------------------------------------------------------------------------------
 
-/** A group of 4-8 digits that is not part of a longer word, number, date or time. */
-const OTP_RE = /(?<![\w.:/])\d{4,8}(?![\w/]|[.:-]\d)/;
+/** A group of 4-8 digits that is not part of a longer word, number, date or time, and does not follow a "#" (an order number). */
+const OTP_RE = /(?<![\w.:/#])\d{4,8}(?![\w/]|[.:-]\d)/g;
+/** Words that sit next to a one-time code. */
+const OTP_WORD = /\b(?:code|otp\b|pin\b|passcode|verification|verify|one-time|token|m\u00e3)/gi;
+/** A code is looked for this far after such a word ("code is 482913"), or this far before one ("482913 is your code"). */
+const AFTER_WORD = 40;
+const BEFORE_WORD = 25;
 
-/** The first one-time code, looked for in the subject and then in the text. */
+interface Candidate {
+  value: string;
+  /** 0 for the text, 1 for the subject. */
+  source: number;
+  index: number;
+  /** Distance to the nearest word that names a code; Infinity when there is none. */
+  near: number;
+  /** A year (1900-2099) that is not right after such a word is not a code. */
+  year: boolean;
+}
+
+function candidatesIn(source: string, rank: number): Candidate[] {
+  const words = [...source.matchAll(OTP_WORD)].map((w) => ({ start: w.index!, end: w.index! + w[0].length }));
+  const out: Candidate[] = [];
+  for (const m of source.matchAll(OTP_RE)) {
+    const start = m.index!;
+    const end = start + m[0].length;
+    let near = Infinity;
+    let wordBefore = false;
+    for (const w of words) {
+      if (w.end <= start && start - w.end <= AFTER_WORD) {
+        near = Math.min(near, start - w.end);
+        wordBefore = true;
+      } else if (w.start >= end && w.start - end <= BEFORE_WORD) {
+        // after the number: a little less sure than before it
+        near = Math.min(near, (w.start - end) * 1.5);
+      }
+    }
+    const asNumber = Number(m[0]);
+    const year = m[0].length === 4 && asNumber >= 1900 && asNumber <= 2099 && !(wordBefore && near <= 15);
+    out.push({ value: m[0], source: rank, index: start, near, year });
+  }
+  return out;
+}
+
+/**
+ * The one-time code of a message: 4-8 digits, the one closest to a word like "code", "OTP" or "verification" first, and the text
+ * before the subject. Without such a word, the first group of the text and then of the subject; a year or an order number ("#12345")
+ * is never taken, because a wrong code is worse than none: the caller would spend an attempt on it. A 6-digit group wins a tie.
+ */
 export function extractOtp(subject: string, text: string): string | undefined {
-  return OTP_RE.exec(subject)?.[0] ?? OTP_RE.exec(text)?.[0];
+  const all = [...candidatesIn(text, 0), ...candidatesIn(subject, 1)].filter((c) => !c.year);
+  if (all.length === 0) return undefined;
+  const six = (c: Candidate): number => (c.value.length === 6 ? 0 : 1);
+  all.sort((a, b) => {
+    const aw = a.near === Infinity ? 1 : 0;
+    const bw = b.near === Infinity ? 1 : 0;
+    if (aw !== bw) return aw - bw;
+    if (a.near !== b.near) return a.near - b.near;
+    if (a.source !== b.source) return a.source - b.source;
+    if (six(a) !== six(b)) return six(a) - six(b);
+    return a.index - b.index;
+  });
+  return all[0]!.value;
 }
 
 /** The first match of the user's pattern in the subject, then in the text: its first group, or the whole match. */
