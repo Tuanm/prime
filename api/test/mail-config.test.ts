@@ -14,13 +14,18 @@ describe("mailLimits", () => {
       sendGlobalPerDay: 100,
       sendMaxRecipients: 5,
       sendMaxBodyBytes: 131072,
-      maxMessageBytes: 10485760,
-      maxBoxBytes: 52428800,
+      maxMessageBytes: 5242880,
+      maxBoxBytes: 67108864,
       maxBoxMessages: 1000,
       inPerHour: 120,
       retentionMs: 7 * 86_400_000,
       viewMaxText: 262144,
     });
+  });
+  test("a retention past 7 days is read as 7: the bucket's lifecycle must outlast every row", () => {
+    expect(limits({ MAIL_RETENTION_DAYS: "30" }).retentionMs).toBe(7 * 86_400_000);
+    expect(limits({ MAIL_RETENTION_DAYS: "7" }).retentionMs).toBe(7 * 86_400_000);
+    expect(limits({ MAIL_RETENTION_DAYS: "3" }).retentionMs).toBe(3 * 86_400_000);
   });
   test("overrides", () => {
     const l = limits({ MAIL_SEND_PER_HOUR: "3", MAIL_MAX_BOX_MESSAGES: "5", MAIL_RETENTION_DAYS: "0.5" });

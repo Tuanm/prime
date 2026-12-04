@@ -117,8 +117,8 @@ describe("GET /api/mail", () => {
     expect(res.json.domain).toBe(DOMAIN);
     expect(res.json.usage).toEqual({ count: 0, bytes: 0 });
     expect(res.json.limits).toEqual({
-      max_message_bytes: 10485760,
-      max_box_bytes: 52428800,
+      max_message_bytes: 5242880,
+      max_box_bytes: 67108864,
       max_box_messages: 1000,
       retention_days: 7,
       send_max_recipients: 5,

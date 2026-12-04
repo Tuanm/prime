@@ -130,8 +130,8 @@ export const MAIL_LIMIT_DEFAULTS = {
   sendGlobalPerDay: 100,
   sendMaxRecipients: 5,
   sendMaxBodyBytes: 131_072,
-  maxMessageBytes: 10 * 1024 * 1024,
-  maxBoxBytes: 50 * 1024 * 1024,
+  maxMessageBytes: 5 * 1024 * 1024,
+  maxBoxBytes: 64 * 1024 * 1024,
   maxBoxMessages: 1000,
   inPerHour: 120,
   retentionDays: 7,
@@ -143,7 +143,8 @@ export function mailLimits(env: Env): MailLimits {
     const n = num(env, key, def);
     return n > 0 ? n : def;
   };
-  const days = decimal(env, "MAIL_RETENTION_DAYS", MAIL_LIMIT_DEFAULTS.retentionDays);
+  // Never longer than the bucket's lifecycle (8 days) can honour: past 7 days a row would outlive its message.
+  const days = Math.min(decimal(env, "MAIL_RETENTION_DAYS", MAIL_LIMIT_DEFAULTS.retentionDays), MAIL_LIMIT_DEFAULTS.retentionDays);
   return {
     // Fail closed: only an unset var or "on" leaves sending on.
     sendEnabled: (env.MAIL_SEND ?? "").trim() === "" || (env.MAIL_SEND ?? "").trim().toLowerCase() === "on",

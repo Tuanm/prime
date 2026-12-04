@@ -218,11 +218,11 @@ MAIL_SEND_PER_DAY = "30"
 MAIL_SEND_GLOBAL_PER_DAY = "100" # all devices: 100 x 30 days stays inside Email Sending's included 3,000 a month
 MAIL_SEND_MAX_RECIPIENTS = "5"
 MAIL_SEND_MAX_BODY_BYTES = "131072"
-MAIL_MAX_MESSAGE_BYTES = "10485760" # inbound, under Cloudflare's 25 MiB
-MAIL_MAX_BOX_BYTES = "52428800" # per mailbox: 100 devices x 50 MiB stays inside R2's free 10 GB
+MAIL_MAX_MESSAGE_BYTES = "5242880" # inbound; Cloudflare's own cap is 25 MiB. Five of these do not fill a box
+MAIL_MAX_BOX_BYTES = "67108864" # per mailbox: 100 devices x 64 MiB stays inside R2's free 10 GB
 MAIL_MAX_BOX_MESSAGES = "1000"
 MAIL_IN_PER_HOUR = "120" # per mailbox
-MAIL_RETENTION_DAYS = "7"
+MAIL_RETENTION_DAYS = "7" # at most 7: the bucket's lifecycle (8 days) must outlast every row
 
 # Virtual devices: comma-separated deviceIds handled in-process (no tunnel).
 # Each id must also have a token in the VIRTUAL_DEVICE_TOKENS secret.
