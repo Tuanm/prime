@@ -191,6 +191,8 @@ describe("extracting a value", () => {
     expect(extractOtp("", "Copyright 2024. Ref #998877")).toBeUndefined();
     // a year right after the word is a code
     expect(extractOtp("", "your code: 2026")).toBe("2026");
+    // a word that is not right before it does not make a year a code
+    expect(extractOtp("", "Code expires in 2030 seconds. Use 123456")).toBe("123456");
     // a word inside another word is not a keyword
     expect(extractOtp("", "zipcode 90210 and 4455 then 778899")).toBe("778899");
   });

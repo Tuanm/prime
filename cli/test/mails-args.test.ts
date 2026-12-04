@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 
 import { emptyConfig } from "../src/config";
 import { cleanMeta, fenceClose, fenceOpen } from "../src/mail-render";
-import { decodeBody, listRows, mailAddressOf, nextDelay, parseMessageId, parseRecipients, parseSubject, readStreamLimited, renderView, viewJson, type MailView } from "../src/mails";
+import { decodeBody, listRows, mailAddressOf, nextDelay, parseMessageId, parseRecipients, parseSubject, readChunk, readStreamLimited, renderView, viewJson, type MailView } from "../src/mails";
 import { resolveDeviceTarget } from "../src/target";
 import { applyTestTimeout } from "./setup";
 
@@ -149,6 +149,26 @@ describe("arguments", () => {
       },
     });
     expect(new TextDecoder().decode(await readStreamLimited(slow, 100, 100))).toBe("ab");
+  });
+
+  test("★ a streamed message that stops sending is given up on, one that keeps sending is not", async () => {
+    const stuck = new ReadableStream<Uint8Array>({ pull: () => new Promise(() => {}) }).getReader();
+    await expect(readChunk(stuck, 100)).rejects.toThrow(/stopped sending/);
+    let n = 0;
+    const steady = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        await new Promise((r) => setTimeout(r, 40));
+        c.enqueue(new Uint8Array([n++]));
+        if (n === 5) c.close();
+      },
+    }).getReader();
+    let total = 0;
+    for (;;) {
+      const { done, value } = await readChunk(steady, 100);
+      if (done) break;
+      total += value!.byteLength;
+    }
+    expect(total).toBe(5);
   });
 
   test("decodeBody wants non-empty UTF-8 text", () => {

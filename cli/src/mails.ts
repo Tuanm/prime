@@ -162,13 +162,45 @@ async function mailFetch(target: DeviceTarget, path: string, init: RequestInit =
   return response;
 }
 
-async function mailJson(target: DeviceTarget, path: string, init: RequestInit = {}): Promise<Record<string, unknown>> {
+/** The answer as JSON, and the gateway's own clock (ms since the epoch, from the Date header) when it gave one. */
+async function mailJsonAt(target: DeviceTarget, path: string, init: RequestInit = {}): Promise<{ data: Record<string, unknown>; serverTime?: number }> {
   const response = await mailFetch(target, path, init);
+  const date = Date.parse(response.headers.get("date") ?? "");
   try {
     const data: unknown = await response.json();
-    if (data && typeof data === "object" && !Array.isArray(data)) return data as Record<string, unknown>;
+    if (data && typeof data === "object" && !Array.isArray(data)) return { data: data as Record<string, unknown>, ...(Number.isFinite(date) ? { serverTime: date } : {}) };
   } catch {}
   throw new CliError("mail API: the answer is not JSON", "Is " + target.gateway + " a Prime gateway of a version that has the mailbox?");
+}
+
+async function mailJson(target: DeviceTarget, path: string, init: RequestInit = {}): Promise<Record<string, unknown>> {
+  return (await mailJsonAt(target, path, init)).data;
+}
+
+/** The part of a stream reader that readChunk needs. */
+export interface ChunkReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  cancel(reason?: unknown): Promise<void>;
+}
+
+/** Longest a streamed message may send nothing before it is given up on. */
+export const STALL_MS = 60_000;
+
+/** One read of a stream, which fails when no byte comes for `stallMs`: a stream that stops half way must not hang the command. */
+export async function readChunk(reader: ChunkReader, stallMs: number = STALL_MS): Promise<{ done: boolean; value?: Uint8Array }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stalled = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      // reject first: closing the stream ends the pending read, which must not win the race
+      reject(new TimeoutError("the gateway stopped sending the message (nothing for " + Math.round(stallMs / 1000) + " s)", "Try again."));
+      void reader.cancel().catch(() => {});
+    }, stallMs);
+  });
+  try {
+    return await Promise.race([reader.read(), stalled]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 // ---- arguments --------------------------------------------------------------------------------------------------------
@@ -403,8 +435,8 @@ async function readHeaderBlock(response: Response): Promise<string> {
   let text = "";
   try {
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
+      const { done, value } = await readChunk(reader);
+      if (done || !value) break;
       text += decoder.decode(value, { stream: true });
       const end = /\r?\n\r?\n/.exec(text);
       if (end) {
@@ -440,8 +472,8 @@ export async function mailsView(ctx: Ctx): Promise<void> {
     const reader = response.body?.getReader();
     if (!reader) return;
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
+      const { done, value } = await readChunk(reader);
+      if (done || !value) break;
       await new Promise<void>((resolve, reject) => process.stdout.write(value, (err) => (err ? reject(err) : resolve())));
     }
     return;
@@ -705,7 +737,9 @@ export async function waitForMail(options: WaitOptions, deps: WaitDeps = REAL_DE
   const start = deps.now();
   const deadline = start + options.timeoutMs;
   const hasSince = filters.has("since");
-  const lookbackFrom = !hasSince && (options.lookbackMs ?? 0) > 0 ? start - options.lookbackMs! : undefined;
+  const lookbackMs = !hasSince && (options.lookbackMs ?? 0) > 0 ? options.lookbackMs! : 0;
+  // "A minute before" is the gateway's minute: it stamps the mail with its own clock. Until it has said what time it is, this machine's.
+  let lookbackFrom: number | undefined = lookbackMs > 0 ? start - lookbackMs : undefined;
   let cursor: number | undefined;
   let lookbackDone = lookbackFrom === undefined;
   const tried = new Set<number>();
@@ -716,7 +750,14 @@ export async function waitForMail(options: WaitOptions, deps: WaitDeps = REAL_DE
 
   for (;;) {
     try {
-      if (!hasSince && cursor === undefined) cursor = parseList(await mailJson(within(), "/api/mail/messages?dir=in&limit=1")).max_id;
+      if (!hasSince && cursor === undefined) {
+        const first = await mailJsonAt(within(), "/api/mail/messages?dir=in&limit=1");
+        cursor = parseList(first.data).max_id;
+        // Trust its clock when it is plausible (within a day of ours): a skewed laptop must not lose the lookback.
+        if (lookbackMs > 0 && first.serverTime !== undefined && Math.abs(first.serverTime - deps.now()) < 86_400_000) {
+          lookbackFrom = first.serverTime - (deps.now() - start) - lookbackMs;
+        }
+      }
       const params = new URLSearchParams(filters);
       params.set("dir", "in");
       params.set("limit", "100");
@@ -742,15 +783,18 @@ export async function waitForMail(options: WaitOptions, deps: WaitDeps = REAL_DE
         if (candidates.length >= CANDIDATES_PER_POLL) break;
       }
       for (const meta of candidates) {
-        tried.add(meta.id);
         let view: MailView;
         try {
           view = await fetchMessage(within(), meta.id);
         } catch (err) {
-          // Deleted between the list and the read: not this one.
-          if (err instanceof HttpError && err.status === 404) continue;
+          // Deleted between the list and the read: not this one. Any other failure leaves it untried: the next poll reads it again.
+          if (err instanceof HttpError && err.status === 404) {
+            tried.add(meta.id);
+            continue;
+          }
           throw err;
         }
+        tried.add(meta.id);
         if (!extract) return { view };
         const value = extract(view.meta.subject, view.text);
         if (value !== undefined && value !== "") return { view, value };

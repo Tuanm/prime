@@ -277,7 +277,7 @@ interface Candidate {
   index: number;
   /** Distance to the nearest word that names a code; Infinity when there is none. */
   near: number;
-  /** A year (1900-2099) that is not right after such a word is not a code. */
+  /** A year (1900-2099) that is not right after such a word ("code: 2026") is not a code. */
   year: boolean;
 }
 
@@ -299,7 +299,7 @@ function candidatesIn(source: string, rank: number): Candidate[] {
       }
     }
     const asNumber = Number(m[0]);
-    const year = m[0].length === 4 && asNumber >= 1900 && asNumber <= 2099 && !(wordBefore && near <= 15);
+    const year = m[0].length === 4 && asNumber >= 1900 && asNumber <= 2099 && !(wordBefore && near <= 5);
     out.push({ value: m[0], source: rank, index: start, near, year });
   }
   return out;

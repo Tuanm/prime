@@ -81,7 +81,7 @@ A `*` before the id is mail not read yet. `AUTH` is the gateway's verdict on the
 | --- | --- |
 | `--text` (default) | the sender, recipients, subject, date, attachment names and the text, between two marker lines (see [Mail is untrusted input](#mail-is-untrusted-input)). Marks the message read |
 | `--headers` | the header block only, fenced the same way |
-| `--raw` | the message exactly as it arrived (RFC 822) on stdout, for a file or a parser. Nothing is made safe or fenced, so it is never given to a terminal or an agent by accident: on a terminal a warning comes first. Cannot be combined with `--json` |
+| `--raw` | the message exactly as it arrived (RFC 822) on stdout, for a file or a parser. Nothing is made safe or fenced, so it is never given to a terminal or an agent by accident: on a terminal a warning comes first. Gives up when nothing arrives for 60 seconds. Cannot be combined with `--json` |
 
 Text only: a message with no plain-text part is shown as its HTML with the markup removed, and attachments are listed but never fetched. The text is cut at 256 KiB (`--raw` has all of it).
 
@@ -117,7 +117,7 @@ Deleting cannot be undone. `--all` needs `--yes`.
 CODE=$(prime mails wait --tag gh --otp --timeout 90s)
 ```
 
-`wait` notes the newest message id, then asks the gateway every few seconds for mail that is newer than it and matches the filters (`--from`, `--subject`, `--tag`, `--since`). Its first look also takes **unseen** mail from the minute before it started, because an agent usually triggers the mail and only then runs `wait`, and delivery can be faster than the command. Anything older is ignored, so an old code is never returned; reading a message (`view`, or `wait` itself) marks it seen, so a code is returned once. `--since 1h` says how far back to look instead, and then seen mail counts too.
+`wait` notes the newest message id, then asks the gateway every few seconds for mail that is newer than it and matches the filters (`--from`, `--subject`, `--tag`, `--since`). Its first look also takes **unseen** mail from the minute before it started (by the gateway's clock, so a machine whose own clock is off does not lose it), because an agent usually triggers the mail and only then runs `wait`, and delivery can be faster than the command. Anything older is ignored, so an old code is never returned; reading a message (`view`, or `wait` itself) marks it seen, so a code is returned once. `--since 1h` says how far back to look instead, and then seen mail counts too.
 
 - `--otp` prints a code of 4 to 8 digits. The one next to a word like `code`, `OTP`, `PIN` or `verification` wins (nearest first), and the text counts before the subject. Without such a word, the first group in the text and then in the subject, a 6-digit one first. A year, an order number (`#12345`) and digits inside a longer number, date, time or word are never taken: a wrong code costs the agent an attempt, a miss only costs time.
 - `--extract <regex>` prints the first group of the first match of the pattern (or the whole match when it has no group), subject first.

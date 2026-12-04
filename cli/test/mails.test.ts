@@ -75,11 +75,18 @@ class FakeGateway {
   failQueue: Array<{ status: number; body: Record<string, unknown>; headers?: Record<string, string> }> = [];
   /** An answer for the requests that match, whatever else is set. */
   failWhen?: (req: Seen) => { status: number; body: Record<string, unknown> } | undefined;
+  /** How far the gateway's clock is from this machine's, as its Date header says. */
+  skewMs = 0;
   private waiters: Array<{ pred: (r: Seen) => boolean; resolve: () => void }> = [];
   raw = "From: a@example.com\r\nSubject: Hi\r\n\r\nthe body that must not be read\r\n";
   server: ReturnType<typeof Bun.serve>;
   constructor() {
-    this.server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => this.handle(req) });
+    this.server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (req) => {
+        const res = await this.handle(req);
+        res.headers.set("date", new Date(Date.now() + this.skewMs).toUTCString());
+        return res;
+      },
+    });
   }
   get url(): string {
     return "http://127.0.0.1:" + this.server.port;
@@ -90,6 +97,7 @@ class FakeGateway {
     this.fail = undefined;
     this.failQueue = [];
     this.failWhen = undefined;
+    this.skewMs = 0;
     this.waiters = [];
   }
   /** Resolves when a request that matches has been received (now or later): the tests wait on the gateway, not on the clock. */
@@ -637,6 +645,27 @@ describe("prime mails wait", () => {
     expect(r.code).toBe(0);
     expect(r.out).toBe("482913\n");
     expect(r.err).toContain("trying again until the time is up");
+  });
+
+  test("★ a failed read of the matching message is tried again, not forgotten", async () => {
+    let hits = 0;
+    gateway.failWhen = (r) => (r.path === "/api/mail/messages/1" && hits++ === 0 ? { status: 429, body: { error: "rate limited", retry_after: 0 } } : undefined);
+    const run = prime([...WAIT, "--otp"]);
+    await cursorRead();
+    gateway.messages.push(msg(1, { text: "Your code is 482913" }));
+    const r = await run;
+    expect(r.code).toBe(0);
+    expect(r.out).toBe("482913\n");
+    expect(hits).toBeGreaterThanOrEqual(2);
+    expect(r.err).toContain("trying again until the time is up");
+  });
+
+  test("★ the minute before is the gateway's minute, even when this machine's clock is far off", async () => {
+    // the gateway's clock is five minutes behind: its mail of ten seconds ago looks five minutes old to this machine
+    gateway.skewMs = -300_000;
+    gateway.messages = [msg(1, { subject: "Code 424242", received_at: Date.now() - 300_000 - 10_000 }), msg(2, { subject: "Code 999999", received_at: Date.now() - 300_000 - 5 * 60_000 })];
+    const r = await prime([...WAIT, "--otp"]);
+    expect(r.out).toBe("424242\n");
   });
 
   test("a gateway that stays down ends in its error when the time is up; a refused credential is not retried", async () => {
