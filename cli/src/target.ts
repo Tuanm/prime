@@ -15,6 +15,8 @@ import { AuthError, UsageError } from "./errors.ts";
 
 /** Mirrors the gateway's own allowlist (gateway/src/config.ts validDeviceId). */
 const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+/** The ids the gateway gives anonymous devices (api/src/config.ts ANON_ID_RE): a registered device may be named "anon-ci". */
+const ANON_ID_RE = /^anon-[a-f0-9]{16}$/;
 
 export const ENV = {
   gateway: "PRIME_GATEWAY_URL",
@@ -331,7 +333,7 @@ export function resolveDeviceTarget(
   assertDeviceId(device);
 
   const entry = config.devices[device];
-  if (options.rejectAnonymous && (entry?.anonymous === true || device.startsWith("anon-"))) {
+  if (options.rejectAnonymous && (entry?.anonymous === true || ANON_ID_RE.test(device))) {
     throw new AuthError(
       "device " + device + " is anonymous, and anonymous devices have no " + options.purpose,
       "Use a registered device: pass --device <id> --token <token>, or save one with 'prime devices connect <device-id> --token <token>'.",
