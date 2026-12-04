@@ -85,6 +85,20 @@ Files authenticate with the buddy's own id and token, over HTTP Basic. There is 
 | `PATCH /api/files/{id}` | the buddy's own credentials | Set or clear the file's key. |
 | `DELETE /api/files/{id}` | the buddy's own credentials | Delete the file now. |
 
+### Mail
+
+Every registered buddy has a mailbox of its own, `<alias>[+tag]@<MAIL_DOMAIN>`. Mail comes in through Cloudflare Email Routing (a catch-all rule that sends to this Worker), is kept for 7 days, and is read and sent over the same HTTP Basic credential as files. Anonymous buddies have no mailbox. Everything is off until the `MAIL_DOMAIN` secret is set. The user guide and the setup steps are in [docs/mail.md](../docs/mail.md).
+
+| Endpoint | Needs | What it does |
+| --- | --- | --- |
+| `GET /api/mail` | the buddy's own credentials | The address, what the box holds, the limits, and what is left of the send allowance. The first call makes the address. |
+| `GET /api/mail/messages` | the buddy's own credentials | A page of messages, newest first. Filters: `dir=in\|out`, `from`, `subject`, `tag`, `since` (epoch ms), `unseen=1`, `after`, `before`, `limit`. Never reads the bucket. |
+| `GET /api/mail/messages/{id}` | the buddy's own credentials | One message's metadata, or with `?format=text` its readable text and attachment list (marks it read). |
+| `GET /api/mail/messages/{id}/raw` | the buddy's own credentials | The message as received, `message/rfc822` (marks it read). |
+| `DELETE /api/mail/messages/{id}` | the buddy's own credentials | Delete one message. |
+| `DELETE /api/mail/messages` | the buddy's own credentials | Delete many: `all=1`, `before=<id>` or `older_than=<ms of age>`, optionally `dir=in\|out`. |
+| `POST /api/mail/send` | the buddy's own credentials | Send plain text from the buddy's own address. JSON `{to, cc, subject, text, tag, reply_to_id}`. |
+
 ### Fleets
 
 | Endpoint | Needs | What it does |
@@ -157,6 +171,8 @@ These need Cloudflare Access, unless the row says otherwise. The gateway verifie
 
 **Anonymous buddies are kept small.** A stranger can ask for a buddy and get a short code. That buddy is rate-limited harder, cannot store files, and locks for ten minutes after twenty wrong codes. A fleet invite is single use, short lived and stored as a hash, and nothing joins a fleet unnoticed: the operator admits each buddy by hand.
 
+**Mail is a mailbox, not a relay.** A message is stored or refused with a permanent error; the gateway never forwards it, answers it or bounces it, so it cannot be used for backscatter. The recipient is read from the envelope only. A mailbox is an object of its own, and the alias it answers to comes from the registry lookup of the authenticated buddy, so one buddy cannot reach another's mail. A sent message always comes from the sender's own address, with no display name, so a request cannot pose as anyone else and the buddy's id never leaves the gateway. A removed buddy's address is retired for good and never handed to a new buddy that takes the same id. What the sender's mail server says about a message (SPF, DKIM, DMARC) is stored and shown, and the text of a message is untrusted: it is data, not instructions.
+
 **A fleet call is proved once, at the door.** The gateway checks the caller against the fleet's own token, or against its own membership, then relays the call to the member that holds the lease. Which member that is comes from the fleet's lease, never from a string the caller sends, and no token is handed on.
 
 ## Limits
@@ -176,6 +192,13 @@ These need Cloudflare Access, unless the row says otherwise. The gateway verifie
 | One file's life | 7 days |
 | Files per buddy | 5, and 500 MiB together |
 | A ticket download | 100 MiB, 10 minutes, 4 at a time |
+| One message in | 10 MiB |
+| A mailbox | 1000 messages and 50 MiB, then new mail is refused (552) |
+| Mail in per mailbox | 120 an hour |
+| Mail kept | 7 days, sent mail as metadata only |
+| One message out | plain text, 128 KiB, 5 recipients |
+| Mail out per buddy | 10 an hour, 30 a day, per recipient |
+| Mail out, all buddies | 100 a day |
 | Members in a fleet | 32 |
 | An invite | 10 minutes, one use |
 
@@ -273,6 +296,24 @@ npx wrangler deploy                        # publish the gateway
 | `ANON_IDLE_TTL_MS` | 7 days | Delete an anonymous buddy that has been offline this long. |
 | `ANON_AUTH_MAX_FAILURES`, `ANON_AUTH_LOCK_MS` | `20`, 10 minutes | Wrong codes from one address (its /64 for IPv6) before that address is locked out of an anonymous buddy, and for how long. |
 | `ANON_LEGACY_MAX_FAILURES` | `200` | Wrong codes from all addresses together, in the lock window, before a buddy that still has a six-character code is locked for everyone. A 25-character code has none. |
+
+### Mail
+
+`MAIL_DOMAIN` is a secret and not a variable: a variable is reset by a deploy that does not name it, and deleting the secret is the off switch. The other settings are variables; `0` turns off a rate counter, and a size, count or retention of `0` means the default.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `MAIL_DOMAIN` (secret) | unset | The zone apex mail arrives at. Unset: the mail API answers 503 and every inbound message is refused. |
+| `MAIL_ALIAS_KEY` (secret, optional) | derived from `TOKEN_PEPPER` | Keys the derivation of addresses. Set it only to keep addresses stable across a change of pepper. |
+| `MAIL_SEND` | `on` | Anything but `on` stops sending; reading and receiving go on. |
+| `MAIL_SEND_PER_HOUR`, `MAIL_SEND_PER_DAY` | `10`, `30` | Recipients one buddy may send to. |
+| `MAIL_SEND_GLOBAL_PER_DAY` | `100` | Recipients all buddies together may send to in a UTC day. |
+| `MAIL_SEND_MAX_RECIPIENTS`, `MAIL_SEND_MAX_BODY_BYTES` | `5`, 131072 | Recipients (to and cc) and text bytes in one message. |
+| `MAIL_MAX_MESSAGE_BYTES` | 10 MiB | The largest inbound message (Cloudflare's own cap is 25 MiB). |
+| `MAIL_MAX_BOX_BYTES`, `MAIL_MAX_BOX_MESSAGES` | 50 MiB, `1000` | What one mailbox holds of received mail; beyond it new mail is refused with a permanent 552. |
+| `MAIL_IN_PER_HOUR` | `120` | Messages one mailbox takes in an hour. |
+| `MAIL_RETENTION_DAYS` | `7` | How long mail is kept. May be fractional (a test shrinks it). |
+| `MAIL_VIEW_MAX_TEXT` | 262144 | The most text a view returns; beyond it `truncated` is true. |
 
 ### Files and fleets
 
