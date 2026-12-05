@@ -803,14 +803,23 @@ describe("temporary mail in the admin interface", () => {
     const rows = tempList(page);
     expect(rows.length).toBe(2);
     expect(rows[0]!.className).toBe("row tmp-row");
-    expect(rows[0]!.children[0]!.className).toBe("dot on");
-    expect(rows[1]!.children[0]!.className).toBe("dot idle");
+    // grey: the list does not know what has been read (green is unread on /mails)
+    expect(rows[0]!.children[0]!.className).toBe("dot idle");
+    expect(rows[0]!.children[0]!.title).toBe("holds mail");
+    expect(rows[1]!.children[0]!.title).toBe("empty");
     const name = rows[0]!.children[1]!.children[0]!;
-    expect(name.value).toBe("tmp.shop@mail.example.com");
-    expect(name.readOnly).toBe(true);
-    expect(stat(rows[0]!).textContent).toBe("3 msgs \u00b7 2.0 KiB \u00b7 2m ago");
-    expect(stat(rows[1]!).textContent).toContain("0 msgs");
+    // text, not a field: an address is not something to type into, and not a stop for the keyboard
+    expect(name.tagName).toBe("span");
+    expect(name.textContent).toBe("tmp.shop@mail.example.com");
+    expect(stat(rows[0]!).textContent).toBe("3 messages \u00b7 2.0 KiB \u00b7 2m ago");
+    expect(stat(rows[1]!).textContent).toContain("0 messages");
+    const one = loadPage([], { temp: { ...sample, addresses: [{ ...sample.addresses[0]!, count: 1 }] } });
+    return one.settle().then(() => expect(stat(tempList(one)[0]!).textContent).toContain("1 message \u00b7"));
     expect(menuOf(rows[0]!)).toEqual(["Open", "Copy address", "Delete mail", "Delete address"]);
+    // the menu is named for the address it acts on, and says it is a menu
+    const wrap = rows[0]!.children[1]!.children.find((c) => c.className === "menu-wrap")!;
+    expect(wrap.children[0]!.getAttribute("aria-label")).toBe("Actions for tmp.shop@mail.example.com");
+    expect(wrap.children[0]!.getAttribute("aria-haspopup")).toBe("menu");
     expect(action(rows[0]!, "Delete address")!.className).toBe("danger");
   });
 
@@ -830,14 +839,14 @@ describe("temporary mail in the admin interface", () => {
     const bad = loadPage([], { tempStatus: 502, temp: { error: "mail-unavailable" } });
     await bad.settle();
     const toasts = bad.byId["toasts"]!.children;
-    expect(toasts.some((t) => t.className.includes("error") && t.textContent.includes("temporary mail: mail-unavailable"))).toBe(true);
+    expect(toasts.some((t) => t.className.includes("error") && t.textContent.includes("temporary mails: mail-unavailable"))).toBe(true);
   });
 
-  test("the address is set as a value, never as markup", async () => {
+  test("the address is set as text, never as markup", async () => {
     const page = loadPage([], { temp: { ...sample, addresses: [{ id: "x", address: "tmp.<img src=x onerror=alert(1)>@mail.example.com", count: 1, bytes: 1, last_received: 1 }] } });
     await page.settle();
     const row = tempList(page)[0]!;
-    expect(row.children[1]!.children[0]!.value).toContain("<img");
+    expect(row.children[1]!.children[0]!.textContent).toContain("<img");
     expect(row.innerHTML).toBe("");
   });
 });
