@@ -60,11 +60,23 @@ export function htmlCsp(images: boolean): string {
   ].join("; ");
 }
 
-/** A file name for Content-Disposition: ASCII for old readers, the real one as RFC 5987 `filename*`. */
+/**
+ * A file name for Content-Disposition: ASCII for old readers, the real one as RFC 5987 `filename*`. The name is cut by characters,
+ * never in the middle of one (a cut emoji is a lone surrogate, which `encodeURIComponent` refuses), and a name that still cannot be
+ * encoded is given as its ASCII form only: a download never fails because of what its name holds.
+ */
 export function dispositionName(name: string): string {
-  const clean = name.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff/\\:*?"<>|]+/g, "_").trim().slice(0, 150) || "attachment";
+  const stripped = name.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff/\\:*?"<>|]+/g, "_");
+  // A lone surrogate (from a cut elsewhere, or sent that way) is replaced before anything counts or encodes characters.
+  const whole = stripped.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "_");
+  const clean = Array.from(whole).slice(0, 150).join("").trim() || "attachment";
   const ascii = clean.replace(/[^\x20-\x7e]/g, "_").replace(/["\\;]/g, "_");
-  return 'attachment; filename="' + ascii + "\"; filename*=UTF-8''" + encodeURIComponent(clean).replace(/['()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  const head = 'attachment; filename="' + ascii + '"';
+  try {
+    return head + "; filename*=UTF-8''" + encodeURIComponent(clean).replace(/['()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  } catch {
+    return head;
+  }
 }
 
 /** Answer a request to read message `id` of the box in `ctx`. */

@@ -109,6 +109,19 @@ describe("the name an attachment is saved under", () => {
     expect(dispositionName("")).toContain('filename="attachment"');
     expect(dispositionName("a".repeat(500)).length).toBeLessThan(500);
   });
+
+  test("a name cut in the middle of an emoji is still a name: no lone surrogate, no throw", () => {
+    const cut = dispositionName("a".repeat(149) + "\u{1F600}b");
+    expect(cut).toContain("filename*=UTF-8''" + "a".repeat(149));
+    expect(cut).not.toMatch(/%ED%A|%ED%B/); // no encoded surrogate
+    expect(() => dispositionName("a".repeat(149) + "\u{1F600}b")).not.toThrow();
+    // A lone surrogate that arrives that way is replaced, not thrown at.
+    expect(() => dispositionName("x\ud83d.txt")).not.toThrow();
+    expect(dispositionName("x\ud83d.txt")).toContain('filename="x_.txt"');
+    expect(dispositionName("\ude00y")).toContain('filename="_y"');
+    // Whole characters are what counts: 150 emoji are kept as 150, not 75.
+    expect(decodeURIComponent(/filename\*=UTF-8''(.*)$/.exec(dispositionName("\u{1F600}".repeat(200)))![1]!).length).toBe(300);
+  });
 });
 
 describe("the HTML CSP", () => {

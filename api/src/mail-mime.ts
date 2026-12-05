@@ -164,7 +164,10 @@ export function decodeQuotedPrintable(input: string, header = false): Uint8Array
 /** One line of text: no control characters, not longer than max. For fields a list shows. */
 export function oneLine(value: string, max = 998): string {
   // eslint-disable-next-line no-control-regex
-  return value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, max);
+  const cut = value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, max);
+  // Not in the middle of a character: a cut emoji would leave half of a surrogate pair.
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
 /** The addr-spec of the first address in a From-style header, lowercased, or "". */
