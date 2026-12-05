@@ -16,7 +16,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./config";
 import { mailLimits, mailTempLimits, type MailLimits } from "./config";
-import { ALIAS_RE, formatAddress, isTempBox } from "./mail-address";
+import { ALIAS_RE, formatAddress, isTempBox, tempIdOf } from "./mail-address";
 import { oneLine, summarizeHeaders } from "./mail-mime";
 import { HitMeter, sendUsage } from "./usage";
 
@@ -237,6 +237,26 @@ export class MailboxDO extends DurableObject<Env> {
     return { ...this.usage(), last_received: last, ...this.sendLeft(mailLimits(this.env)) };
   }
 
+  /**
+   * A temporary box tells the index what it holds, after every change, so that the operator's list is one call and the index can
+   * tell an empty address from a full one. Best effort: a failure leaves the list a little stale until the next change, and
+   * nothing depends on it for correctness (the box enforces its own limits). `ingest` marks an arrival.
+   */
+  private async syncIndex(alias: string, ingest = false): Promise<void> {
+    const id = tempIdOf(alias);
+    const ns = this.env.MAIL_TEMP_INDEX;
+    if (id === null || !ns) return;
+    try {
+      const info = this.info();
+      const response = await ns.get(ns.idFromName("global")).fetch("https://index/stat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id, count: info.count, bytes: info.bytes, last_received: info.last_received, ingest }),
+      });
+      await response.body?.cancel();
+    } catch {}
+  }
+
   /** What this box may hold: a device's limits, or the tighter ones of a temporary box. */
   private limitsFor(alias: string): MailLimits {
     const device = mailLimits(this.env);
@@ -339,6 +359,7 @@ export class MailboxDO extends DurableObject<Env> {
     this.pendingCount -= 1;
     this.pendingBytes -= size;
     await this.arm();
+    await this.syncIndex(alias, true);
     return json({ ok: true, id });
   }
 
@@ -437,6 +458,7 @@ export class MailboxDO extends DurableObject<Env> {
     if (!Number.isSafeInteger(id) || id <= 0) return json({ error: "invalid id" }, 400);
     const deleted = await this.deleteWhere("id = ?", [id]);
     await this.arm();
+    if (deleted > 0) await this.syncIndex(this.getMeta("alias") ?? "");
     if (deleted === 0) return json({ error: "not-found" }, 404);
     return json({ ok: true });
   }
@@ -471,6 +493,7 @@ export class MailboxDO extends DurableObject<Env> {
     if (!scoped && body.all !== true) return json({ error: "say what to delete: all, before or older_than" }, 400);
     const deleted = await this.deleteWhere(where.length ? where.join(" AND ") : "1 = 1", params);
     await this.arm();
+    if (deleted > 0) await this.syncIndex(this.getMeta("alias") ?? "");
     return json({ ok: true, deleted });
   }
 
@@ -481,6 +504,7 @@ export class MailboxDO extends DurableObject<Env> {
     const limits = mailLimits(this.env);
     const deleted = await this.deleteWhere("received_at < ?", [Date.now() - limits.retentionMs]);
     await this.arm();
+    if (deleted > 0) await this.syncIndex(this.getMeta("alias") ?? "");
     return deleted;
   }
 
@@ -497,15 +521,23 @@ export class MailboxDO extends DurableObject<Env> {
    * Remove everything this box holds: the device is gone. Safe to repeat. A temporary box asked with `{"reuse": true}` is emptied
    * but not retired, so the same address can take mail again; a device's box never is.
    */
-  private async purge(alias: string, request: Request): Promise<{ deleted: number }> {
-    const body = (await request.json().catch(() => ({}))) as { reuse?: unknown };
+  private async purge(alias: string, request: Request): Promise<{ deleted: number; skipped?: true; count?: number; bytes?: number; last_received?: number | null }> {
+    const body = (await request.json().catch(() => ({}))) as { reuse?: unknown; if_empty?: unknown };
     const reuse = body.reuse === true && isTempBox(alias);
+    // "Only if empty" is the box's own check, made where no message can slip in between the look and the purge: a box that holds mail,
+    // or is taking some in, is left alone and says what it holds.
+    const onlyIfEmpty = reuse && body.if_empty === true;
+    if (onlyIfEmpty) {
+      const held = this.info();
+      if (held.count > 0 || this.pendingCount > 0) return { deleted: 0, skipped: true, count: Math.max(held.count, this.pendingCount), bytes: held.bytes, last_received: held.last_received };
+    }
     // First, so that an upload still on its way finds the box closed and removes its own object.
     if (!reuse) this.setMeta("retired", "1");
-    const deleted = await this.deleteWhere("1 = 1", []);
+    // An empty box has nothing to delete and nothing to list: a scan of its prefix would remove the object of a message that is arriving.
+    const deleted = onlyIfEmpty ? 0 : await this.deleteWhere("1 = 1", []);
     const bucket = this.env.MAIL_BUCKET;
     // Objects no row names (an upload that died between the object and its row).
-    if (bucket) {
+    if (bucket && !onlyIfEmpty) {
       for (let round = 0; round < DELETE_ROUNDS; round++) {
         const listed = await bucket.list({ prefix: alias + "/", limit: 1000 });
         this.meter.r2("write");
@@ -517,9 +549,18 @@ export class MailboxDO extends DurableObject<Env> {
     try {
       await this.ctx.storage.deleteAlarm();
     } catch {}
+    if (onlyIfEmpty) {
+      // Looked at again, with nothing awaited between this and the delete: mail that came in meanwhile is kept.
+      const held = this.info();
+      if (held.count > 0 || this.pendingCount > 0) {
+        await this.arm();
+        return { deleted: 0, skipped: true, count: Math.max(held.count, this.pendingCount), bytes: held.bytes, last_received: held.last_received };
+      }
+    }
     await this.ctx.storage.deleteAll();
     this.init();
     if (!reuse) this.setMeta("retired", "1");
+    else await this.syncIndex(alias);
     return { deleted };
   }
 

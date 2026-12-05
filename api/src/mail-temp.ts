@@ -7,11 +7,15 @@
 // name is not one (a ":" is not in an alias).
 //
 // What bounds the cost of a name anyone can make up: the number of addresses, the size, count and hourly rate of a box, and the seven
-// days. A flood of new names is stopped by the cap, and an isolate does not even ask again for a few seconds.
+// days. At the cap a new name pushes out the address that has gone longest without mail (an empty one first), so the list cannot be
+// held full by strangers; how often that may happen is limited too, and past the limit new names are refused and an isolate does not
+// even ask again for a few seconds.
 
 import type { Env } from "./config";
 import { mailTempLimits } from "./config";
-import { isTempBox } from "./mail-address";
+
+/** How many boxes one sweep (or one alarm of the index) looks after; the rest wait for the next. A box call is a subrequest. */
+export const SWEEP_BATCH = 20;
 
 const ADMIT_TTL_MS = 60_000;
 const FULL_TTL_MS = 10_000;
@@ -59,7 +63,7 @@ export async function admitTemp(env: Env, id: string): Promise<"ok" | "full"> {
   return "ok";
 }
 
-/** A temporary address is gone from the list (its mailbox emptied): ask again next time. */
+/** A temporary address is gone from the list (its mailbox emptied, or it was pushed out): ask again next time. */
 export function forgetTemp(id: string): void {
   admitted.delete(id);
   fullUntil = 0;
@@ -71,44 +75,14 @@ export function tempAvailable(env: Env): boolean {
 }
 
 /**
- * The daily pass over temporary boxes: each deletes what is past its retention, and an address that holds nothing and has had no mail
- * for the whole retention leaves the list, which frees its place under the cap.
+ * The daily pass over the temporary list. The index does the work (src/mail-temp-do.ts): it closes the addresses that hold nothing
+ * and have had no mail for the whole retention, and empties the boxes of names pushed out to make room, a few at a time. When more
+ * are waiting than one call takes, its own alarm carries on, so this one call is all the cron spends on temporary boxes.
  */
-export async function sweepTemp(env: Env, retentionMs: number): Promise<{ boxes: number; deleted: number; removed: number; failed: number }> {
-  const report = { boxes: 0, deleted: 0, removed: 0, failed: 0 };
+export async function sweepTemp(env: Env): Promise<{ removed: number; failed: number; remaining: number }> {
+  const report = { removed: 0, failed: 0, remaining: 0 };
   if (!env.MAIL_TEMP_INDEX || !env.MAILBOX) return report;
-  const listed = await indexCall(env, "/list");
-  const rows = Array.isArray(listed.body.addresses) ? (listed.body.addresses as { id?: unknown; last_at?: unknown }[]) : [];
-  for (const row of rows) {
-    if (typeof row.id !== "string" || !isTempBox("tmp:" + row.id)) continue;
-    report.boxes++;
-    const alias = "tmp:" + row.id;
-    const stub = env.MAILBOX.get(env.MAILBOX.idFromName(alias));
-    const call = async (path: string, init?: RequestInit): Promise<{ status: number; body: Record<string, unknown> }> => {
-      const r = await stub.fetch("https://mailbox" + path, { ...init, headers: { "x-mail-alias": alias, ...(init?.headers as Record<string, string> | undefined) } });
-      return { status: r.status, body: ((await r.json().catch(() => ({}))) as Record<string, unknown>) ?? {} };
-    };
-    try {
-      const done = await call("/gc", { method: "POST" });
-      if (done.status !== 200) {
-        report.failed++;
-        continue;
-      }
-      report.deleted += Number(done.body.deleted) || 0;
-      const info = await call("/info");
-      const idle = typeof row.last_at === "number" && Date.now() - row.last_at > retentionMs;
-      if (info.status === 200 && info.body.count === 0 && idle) {
-        // Empty and unused for the whole retention: closed, so the address stops counting. Its objects are listed away too.
-        const purged = await call("/purge", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reuse: true }) });
-        if (purged.status === 200) {
-          await indexCall(env, "/remove", { id: row.id });
-          forgetTemp(row.id);
-          report.removed++;
-        } else report.failed++;
-      }
-    } catch {
-      report.failed++;
-    }
-  }
-  return report;
+  const done = await indexCall(env, "/sweep", {});
+  if (done.status !== 200) return { ...report, failed: 1 };
+  return { removed: Number(done.body.removed) || 0, failed: Number(done.body.failed) || 0, remaining: Number(done.body.remaining) || 0 };
 }

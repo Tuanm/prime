@@ -321,7 +321,8 @@ npx wrangler deploy                        # publish the gateway
 | `MAIL_RETENTION_DAYS` | `7` | How long mail is kept: at most 7 (a larger value is read as 7, since the bucket's lifecycle expires objects after 8 days). May be fractional (a test shrinks it). |
 | `MAIL_VIEW_MAX_TEXT` | 262144 | The most text a view returns; beyond it `truncated` is true. |
 | `MAIL_TEMP` | `on` | Anything but `on` refuses `tmp.`/`temp.` mail as "no such mailbox". |
-| `MAIL_TEMP_MAX_ADDRESSES` | `200` | Live temporary addresses; a new one beyond it is refused (550 5.4.5). |
+| `MAIL_TEMP_MAX_ADDRESSES` | `200` | Live temporary addresses; at the cap a new name pushes out the one longest without mail. |
+| `MAIL_TEMP_EVICT_PER_HOUR` | `60` | How many may be pushed out an hour; past it a new name is refused (550 5.4.5). `0` = no limit. |
 | `MAIL_TEMP_MAX_MESSAGE_BYTES` | 2 MiB | One temporary message (never above `MAIL_MAX_MESSAGE_BYTES`). |
 | `MAIL_TEMP_MAX_BOX_BYTES`, `MAIL_TEMP_MAX_BOX_MESSAGES` | 16 MiB, `100` | What one temporary address holds. |
 | `MAIL_TEMP_IN_PER_HOUR` | `30` | Messages one temporary address takes in an hour (`0` = no limit). |

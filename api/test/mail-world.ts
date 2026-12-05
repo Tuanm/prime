@@ -96,7 +96,12 @@ export async function makeWorld(vars: Record<string, string | undefined> = {}) {
     boxes.set(name, fake);
     return new MailboxDO(fake.ctx as never, env as never) as unknown as { fetch(r: Request): Promise<Response> };
   });
-  const temp = fakeNamespace(() => new MailTempIndexDO(fakeCtx().ctx as never, env as never) as unknown as { fetch(r: Request): Promise<Response> });
+  const tempCtx = new Map<string, ReturnType<typeof fakeCtx>>();
+  const temp = fakeNamespace((name) => {
+    const fake = fakeCtx();
+    tempCtx.set(name, fake);
+    return new MailTempIndexDO(fake.ctx as never, env as never) as unknown as { fetch(r: Request): Promise<Response>; alarm(): Promise<void> };
+  });
   env.REGISTRY = registries;
   if (!("MAILBOX" in vars)) env.MAILBOX = mailboxes;
   if (!("MAIL_TEMP_INDEX" in vars)) env.MAIL_TEMP_INDEX = temp;
@@ -242,5 +247,10 @@ export async function makeWorld(vars: Record<string, string | undefined> = {}) {
     registries,
     temp,
     box: (alias: string) => boxes.get(alias)!,
+    /** The temporary-address index's own storage (its alarm). */
+    tempState: () => tempCtx.get("global")!.state,
+    /** Fire a temporary box's own alarm, as the runtime does when it is due. */
+    boxAlarm: (alias: string) => (mailboxes.peek(alias) as unknown as { alarm(): Promise<void> }).alarm(),
+    indexAlarm: () => (temp.peek("global") as unknown as { alarm(): Promise<void> }).alarm(),
   };
 }

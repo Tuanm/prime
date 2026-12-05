@@ -174,6 +174,8 @@ export interface MailTempLimits {
   maxBoxBytes: number;
   maxBoxMessages: number;
   inPerHour: number;
+  /** How many addresses may be pushed out, an hour, to make room for new ones when the cap is reached (0 = no limit). */
+  evictPerHour: number;
 }
 
 export const MAIL_TEMP_DEFAULTS = {
@@ -182,6 +184,7 @@ export const MAIL_TEMP_DEFAULTS = {
   maxBoxBytes: 16 * 1024 * 1024,
   maxBoxMessages: 100,
   inPerHour: 30,
+  evictPerHour: 60,
 };
 
 export function mailTempLimits(env: Env): MailTempLimits {
@@ -199,6 +202,7 @@ export function mailTempLimits(env: Env): MailTempLimits {
     maxBoxBytes: positive("MAIL_TEMP_MAX_BOX_BYTES", MAIL_TEMP_DEFAULTS.maxBoxBytes),
     maxBoxMessages: positive("MAIL_TEMP_MAX_BOX_MESSAGES", MAIL_TEMP_DEFAULTS.maxBoxMessages),
     inPerHour: num(env, "MAIL_TEMP_IN_PER_HOUR", MAIL_TEMP_DEFAULTS.inPerHour),
+    evictPerHour: num(env, "MAIL_TEMP_EVICT_PER_HOUR", MAIL_TEMP_DEFAULTS.evictPerHour),
   };
 }
 
@@ -364,6 +368,7 @@ export interface Env {
   MAIL_TEMP_MAX_BOX_BYTES?: string;
   MAIL_TEMP_MAX_BOX_MESSAGES?: string;
   MAIL_TEMP_IN_PER_HOUR?: string;
+  MAIL_TEMP_EVICT_PER_HOUR?: string;
   // Cloudflare Access in front of /admin. ACCESS_TEAM_DOMAIN is the team
   // domain (e.g. "tuanm.cloudflareaccess.com") and ACCESS_AUD the admin
   // application's AUD tag; ADMIN_ACCESS is enforce (default), warn or off.

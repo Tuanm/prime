@@ -1,6 +1,6 @@
 // The operator's side of mail: reading and clearing the temporary mailboxes (src/mail-temp.ts). Routes under /admin/api/mail.
 //
-//   GET    /admin/api/mail/temp                                list the addresses: count, size, last received
+//   GET    /admin/api/mail/temp                                list the addresses: count, size, last received (one call: the index holds them)
 //   GET    /admin/api/mail/temp/{id}/messages                  list one address's messages (same filters as a device's list)
 //   GET    /admin/api/mail/temp/{id}/messages/{n}              a message; ?format=text|full to read it (marks it read), and
 //   GET    /admin/api/mail/temp/{id}/messages/{n}/raw          the message as it arrived (download)
@@ -48,26 +48,17 @@ export async function handleMailAdmin(ctx: MailAdminContext): Promise<Response |
     if (method !== "GET") return jsonError(405, "method not allowed", { allow: "GET" });
     const listed = await indexCall(env, "/list");
     if (listed.status !== 200 || !Array.isArray(listed.body.addresses)) return jsonError(502, "mail-unavailable");
-    const rows = listed.body.addresses as { id: string; created_at: number; last_at: number }[];
-    // Each box says what it holds; a few at a time, so that 200 addresses are not 200 requests at once.
-    const addresses: Record<string, unknown>[] = [];
-    for (let i = 0; i < rows.length; i += 10) {
-      const part = await Promise.all(
-        rows.slice(i, i + 10).map(async (row) => {
-          const info = await boxCall(env, "tmp:" + row.id)("/info").catch(() => ({ status: 0, body: {} as Record<string, unknown> }));
-          return {
-            id: row.id,
-            address: "tmp." + row.id + "@" + domain,
-            created_at: row.created_at,
-            last_at: row.last_at,
-            count: info.status === 200 ? info.body.count : null,
-            bytes: info.status === 200 ? info.body.bytes : null,
-            last_received: info.status === 200 ? info.body.last_received : null,
-          };
-        }),
-      );
-      addresses.push(...part);
-    }
+    // The index holds what each box holds (the box reports it after every change), so this is one call, however many addresses there are.
+    const rows = listed.body.addresses as { id: string; created_at: number; last_at: number; count: number; bytes: number; last_received: number | null }[];
+    const addresses = rows.map((row) => ({
+      id: row.id,
+      address: "tmp." + row.id + "@" + domain,
+      created_at: row.created_at,
+      last_at: row.last_at,
+      count: row.count,
+      bytes: row.bytes,
+      last_received: row.last_received,
+    }));
     return jsonOk({
       enabled: temp.enabled,
       domain,
@@ -97,9 +88,10 @@ export async function handleMailAdmin(ctx: MailAdminContext): Promise<Response |
     // can take mail again, and then starts a new box.
     const purged = await box("/purge", post({ reuse: true }));
     if (purged.status !== 200) return jsonError(502, "mail-unavailable");
-    await indexCall(env, "/remove", { id });
+    // Closed only if nothing has arrived since: mail that came in meanwhile makes it a live address again, and it stays listed.
+    const closed = await indexCall(env, "/remove", { id, if_empty: true });
     forgetTemp(id);
-    return jsonOk({ ok: true, deleted: purged.body.deleted });
+    return jsonOk({ ok: true, deleted: purged.body.deleted, removed: closed.body.removed === true });
   }
 
   const messageId = match[3];

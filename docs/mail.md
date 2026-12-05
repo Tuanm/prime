@@ -214,11 +214,14 @@ Mail to `tmp.<id>@<MAIL_DOMAIN>`, `tmp_<id>@`, `temp.<id>@` or `temp_<id>@` (cas
   | One message | 2 MiB | `MAIL_TEMP_MAX_MESSAGE_BYTES` |
   | One address | 100 messages, 16 MiB | `MAIL_TEMP_MAX_BOX_MESSAGES`, `MAIL_TEMP_MAX_BOX_BYTES` |
   | Inbound per address | 30 an hour | `MAIL_TEMP_IN_PER_HOUR` |
+  | Addresses pushed out to make room | 60 an hour | `MAIL_TEMP_EVICT_PER_HOUR` |
   | Switch | on | `MAIL_TEMP` (anything but `on` refuses them as "no such mailbox") |
 
-  A refused message gets a permanent code, since Cloudflare treats every refusal as permanent: `550 5.4.5` for a new address when the cap is reached, `552 5.2.2` for a full address, `550 5.7.1` over the hourly rate, `552 5.3.4` for a message that is too large, `550 5.1.1` when temporary mail is off.
-- **Housekeeping.** An address with no mail left that has seen nothing for the retention (7 days) is dropped by the daily sweep, which frees its place. A whole address can also be deleted on the admin page.
-- **The caveat.** Because the names are free, someone can use up the 200 places with junk names. New names are then refused until the sweep (up to 7 days) or an administrator frees them. Known addresses go on receiving, and device mailboxes are not touched.
+  A refused message gets a permanent code, since Cloudflare treats every refusal as permanent: `550 5.4.5` for a new address when the cap is reached and this hour's pushing out is used up, `552 5.2.2` for a full address, `550 5.7.1` over the hourly rate, `552 5.3.4` for a message that is too large, `550 5.1.1` when temporary mail is off.
+- **At the cap, the oldest goes.** Temporary mail is disposable, and the names are free for anyone to make, so the list is not allowed to be held full: when a new name arrives at the cap, the address that has gone longest without mail is closed and its mail deleted (an empty address first, then the one whose last message is oldest). It is one step in the index object, so the cap holds however many names arrive together; the choice is logged as a count, never as a name. How often this may happen is limited (`MAIL_TEMP_EVICT_PER_HOUR`, 60 by default; `0` removes the limit): past it a new name is refused with `550 5.4.5` until the hour turns. A message that was already on its way to an address that has just been pushed out puts the address back on the list, pushing another out in turn if the allowance lasts, and otherwise leaves the list over its cap by what was in flight until the next new name or the sweep.
+- **Tallies.** Each box tells the index its message count, size and last arrival after every change, so the admin list is one call to the index however many addresses there are (and a box that missed a report is corrected the next time it changes or is looked at by the sweep).
+- **Housekeeping.** An address with no mail left that has seen nothing for the retention (7 days) is closed by the index, which frees its place. The daily cron makes one call to the index, which looks at up to 20 such boxes (each asked to empty itself only if it holds nothing and is taking in nothing) and then carries on from its own alarm, a minute at a time, until none are left, so the cron's subrequest budget is not spent on temporary boxes. A whole address can also be deleted on the admin page; mail that arrives while it is being deleted keeps it listed.
+- **The caveat.** Because anyone can make a name, a stranger who sends mail to enough new names (at most 60 an hour) can push your own addresses out: an address that has had no mail the longest goes first. If an address matters, read its mail soon; the 7-day retention applies anyway.
 
 On the admin page, **Temporary mails** lists each address with its count, size and last message time. A row's menu has Open (the messages, 50 at a time; click one to read it in the same dialog buddies use, with the HTML tab, headers, attachments and a raw download), Copy address, Delete mail and Delete address. Deleting asks first.
 
@@ -350,7 +353,7 @@ On the Workers Paid plan the gateway already uses: Email Routing is free; Email 
 | 503 `mail-off` | `MAIL_DOMAIN` is not set on the gateway, or the `MAILBOX` / `MAIL_BUCKET` bindings are missing. |
 | 401 on `/api/mail` | The credential is wrong, or the device is anonymous (no mailbox). |
 | Mail to the address is bounced "no such mailbox" | The alias has not been made yet (call `GET /api/mail` or `prime mails address` once), the device was removed or switched off, or the address is misspelled. |
-| Mail to `tmp.<id>@` is refused "too many temporary mailboxes" (5.4.5) | 200 temporary addresses are live. Delete some on the admin page, or wait for the sweep to drop the empty, idle ones. |
+| Mail to `tmp.<id>@` is refused "too many temporary mailboxes" (5.4.5) | 200 temporary addresses are live and the hour's pushing out (`MAIL_TEMP_EVICT_PER_HOUR`) is used up. It clears when the hour turns; or delete some on the admin page. |
 | `/mails` shows "Mail is not set up" | `MAIL_DOMAIN` is not set on the gateway. |
 | A sender is told "mailbox full" | The box holds 1000 messages or 64 MiB. Delete some (`prime mails rm --all`), or wait for them to age out. |
 | `mail-send-not-ready` | Email Sending is not set up for `<MAIL_DOMAIN>` (step 3), or not yet verified. |

@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { DOMAIN, makeWorld, tick, installWorld, restoreWorld } from "./mail-world";
 import { rfc822 } from "./mail-fakes";
 import { ALIAS_RE, TEMP_LOCAL_RE, classifyRecipient, isTempBox } from "../src/mail-address";
+import { SWEEP_BATCH } from "../src/mail-temp";
 
 const mail = (subject: string, body = "hello", extra: Record<string, string> = {}) =>
   rfc822({ "Authentication-Results": "mx.cloudflare.net; spf=pass; dkim=pass; dmarc=pass", From: "Sender <sender@example.org>", Subject: subject, ...extra }, body);
@@ -93,14 +94,14 @@ describe("inbound to a temporary address", () => {
     expect((await w.deliver(`tmpabcdefg@${DOMAIN}`, mail("x"))).rejects).toEqual(["550 5.1.1 no such mailbox"]);
     expect(w.temp.instances.size).toBe(0);
   });
-  test("the box is kept for the retention: its alarm is armed and the daily pass deletes old mail and objects", async () => {
+  test("the box is kept for the retention: its alarm is armed, and when it fires old mail and objects go and the list follows", async () => {
     const w = await makeWorld();
     await w.deliver(`tmp.keep@${DOMAIN}`, mail("old"));
     expect(w.box("tmp:keep").state.alarm).toBeGreaterThanOrEqual(Date.now() + 6 * 86_400_000);
     tick(8 * 86_400_000);
-    const report = await w.sweep();
-    expect(report.temp?.deleted).toBe(1);
+    await w.boxAlarm("tmp:keep");
     expect(w.bucket.objects.size).toBe(0);
+    expect((await w.admin("GET", "/admin/api/mail/temp")).json.addresses[0]).toMatchObject({ id: "keep", count: 0, bytes: 0 });
   });
   test("an empty temporary address that has had no mail for the retention leaves the list; one with mail stays", async () => {
     const w = await makeWorld();
@@ -109,40 +110,149 @@ describe("inbound to a temporary address", () => {
     tick(6 * 86_400_000);
     await w.deliver(`tmp.stays@${DOMAIN}`, mail("fresh"));
     tick(2 * 86_400_000);
+    await w.boxAlarm("tmp:gone");
+    await w.boxAlarm("tmp:stays");
     const report = await w.sweep();
-    expect(report.temp).toMatchObject({ boxes: 2, removed: 1, failed: 0 });
+    expect(report.temp).toEqual({ removed: 1, failed: 0, remaining: 0 });
     const ids = (await w.admin("GET", "/admin/api/mail/temp")).json.addresses.map((x: { id: string }) => x.id);
     expect(ids).toEqual(["stays"]);
+    expect(w.mailboxes.peek("tmp:gone")).toBeDefined();
+  });
+  test("a row that says empty while its box holds mail is not closed: the box has the last word, and the row learns the truth", async () => {
+    const w = await makeWorld();
+    await w.deliver(`tmp.live@${DOMAIN}`, mail("kept"));
+    // The index missed an update (a failed report): it says 0 although the box holds one.
+    await w.temp.get("global").fetch("https://index/stat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "live", count: 0, bytes: 0, last_received: null }) });
+    tick(8 * 86_400_000);
+    const report = await w.sweep();
+    expect(report.temp).toEqual({ removed: 0, failed: 0, remaining: 0 });
+    expect((await w.admin("GET", "/admin/api/mail/temp")).json.addresses[0]).toMatchObject({ id: "live", count: 1 });
+    expect((await w.admin("GET", "/admin/api/mail/temp/live/messages")).json.messages).toHaveLength(1);
+  });
+  test("the daily pass looks after a few boxes and its alarm carries on, so the cron spends one call on temporary boxes", async () => {
+    const w = await makeWorld();
+    const names = Array.from({ length: SWEEP_BATCH + 5 }, (_, i) => "n" + i);
+    for (const n of names) await w.deliver(`tmp.${n}@${DOMAIN}`, mail(n));
+    tick(8 * 86_400_000);
+    for (const n of names) await w.boxAlarm("tmp:" + n);
+    const before = w.mailboxes.calls.length;
+    const report = await w.sweep();
+    expect(report.temp).toEqual({ removed: SWEEP_BATCH, failed: 0, remaining: 5 });
+    expect(w.mailboxes.calls.length - before).toBeLessThanOrEqual(SWEEP_BATCH + 1);
+    expect(w.tempState().alarm).not.toBeNull();
+    await w.indexAlarm();
+    expect((await w.admin("GET", "/admin/api/mail/temp")).json.addresses).toEqual([]);
+    expect(w.tempState().alarm).toBeNull();
+  });
+  test("the list is one call to the index, whatever the number of addresses, and follows deletes", async () => {
+    const w = await makeWorld();
+    for (const n of ["a", "b", "c"]) await w.deliver(`tmp.${n}@${DOMAIN}`, mail(n));
+    const before = w.mailboxes.calls.length;
+    const listed = await w.admin("GET", "/admin/api/mail/temp");
+    expect(w.mailboxes.calls.length).toBe(before);
+    expect(listed.json.addresses.map((x: { id: string; count: number }) => [x.id, x.count]).sort()).toEqual([["a", 1], ["b", 1], ["c", 1]]);
+    const id = (await w.admin("GET", "/admin/api/mail/temp/a/messages")).json.messages[0].id;
+    await w.admin("DELETE", `/admin/api/mail/temp/a/messages/${id}`);
+    await w.deliver(`tmp.b@${DOMAIN}`, mail("b2"));
+    const again = (await w.admin("GET", "/admin/api/mail/temp")).json.addresses;
+    expect(again.find((x: { id: string }) => x.id === "a")).toMatchObject({ count: 0, bytes: 0 });
+    expect(again.find((x: { id: string }) => x.id === "b")).toMatchObject({ count: 2 });
   });
 });
 
 describe("what bounds a name anyone can make up", () => {
-  test("the number of addresses: the cap refuses a new name, and a known one goes on", async () => {
+  test("the number of addresses: at the cap a new name pushes out the one that has gone longest without mail, and its mail goes", async () => {
     const w = await makeWorld({ MAIL_TEMP_MAX_ADDRESSES: "2" });
     expect((await w.deliver(`tmp.a@${DOMAIN}`, mail("1"))).rejects).toEqual([]);
+    tick(1000);
     expect((await w.deliver(`tmp.b@${DOMAIN}`, mail("2"))).rejects).toEqual([]);
-    const over = await w.deliver(`tmp.c@${DOMAIN}`, mail("3"));
+    tick(1000);
+    const logged: string[] = [];
+    const realWarn = console.warn;
+    console.warn = (...x: unknown[]) => void logged.push(x.join(" "));
+    try {
+      const over = await w.deliver(`tmp.c@${DOMAIN}`, mail("3"));
+      expect(over).toEqual({ rejects: [], thrown: null });
+    } finally {
+      console.warn = realWarn;
+    }
+    const ids = () => w.admin("GET", "/admin/api/mail/temp").then((r) => r.json.addresses.map((x: { id: string }) => x.id).sort());
+    expect(await ids()).toEqual(["b", "c"]);
+    // a's mail and objects are gone, and the log says it happened without saying whose
+    expect([...w.bucket.objects.keys()].some((k) => k.startsWith("tmp:a/"))).toBe(false);
+    expect(logged.join("\n")).toContain('"evicted":1');
+    expect(logged.join("\n")).not.toMatch(/tmp[:.]a|"a"/);
+    // a known name goes on, and a name that was pushed out starts again (pushing out the oldest, b)
+    tick(1000);
+    expect((await w.deliver(`temp_c@${DOMAIN}`, mail("4"))).rejects).toEqual([]);
+    tick(1000);
+    expect((await w.deliver(`tmp.a@${DOMAIN}`, mail("again"))).rejects).toEqual([]);
+    expect(await ids()).toEqual(["a", "c"]);
+    expect((await w.admin("GET", "/admin/api/mail/temp/a/messages")).json.messages.map((m: { subject: string }) => m.subject)).toEqual(["again"]);
+  });
+  test("an empty address goes first, even if it is newer than one that holds mail", async () => {
+    const w = await makeWorld({ MAIL_TEMP_MAX_ADDRESSES: "2" });
+    await w.deliver(`tmp.old@${DOMAIN}`, mail("1"));
+    tick(1000);
+    await w.deliver(`tmp.fresh@${DOMAIN}`, mail("2"));
+    const id = (await w.admin("GET", "/admin/api/mail/temp/fresh/messages")).json.messages[0].id;
+    await w.admin("DELETE", `/admin/api/mail/temp/fresh/messages/${id}`);
+    tick(1000);
+    await w.deliver(`tmp.new@${DOMAIN}`, mail("3"));
+    const ids = (await w.admin("GET", "/admin/api/mail/temp")).json.addresses.map((x: { id: string }) => x.id).sort();
+    expect(ids).toEqual(["new", "old"]);
+  });
+  test("how often addresses may be pushed out is limited: past it a new name is refused with a 550, until the hour turns", async () => {
+    const w = await makeWorld({ MAIL_TEMP_MAX_ADDRESSES: "1", MAIL_TEMP_EVICT_PER_HOUR: "2" });
+    await w.deliver(`tmp.a@${DOMAIN}`, mail("1"));
+    expect((await w.deliver(`tmp.b@${DOMAIN}`, mail("2"))).rejects).toEqual([]);
+    expect((await w.deliver(`tmp.c@${DOMAIN}`, mail("3"))).rejects).toEqual([]);
+    const over = await w.deliver(`tmp.d@${DOMAIN}`, mail("4"));
     expect(over.rejects).toEqual(["550 5.4.5 too many temporary mailboxes, try later"]);
     expect(over.thrown).toBeNull();
-    expect((await w.deliver(`temp_a@${DOMAIN}`, mail("4"))).rejects).toEqual([]);
-    expect(w.temp.instances.size).toBe(1); // the index
-    expect(w.mailboxes.instances.has("tmp:c")).toBe(false); // no box was made for the refused name
+    expect(w.mailboxes.instances.has("tmp:d")).toBe(false); // no box was made for the refused name
+    expect((await w.deliver(`temp_c@${DOMAIN}`, mail("known"))).rejects).toEqual([]);
+    tick(3_600_000);
+    expect((await w.deliver(`tmp.d@${DOMAIN}`, mail("4"))).rejects).toEqual([]);
   });
-  test("once the cap says no, an isolate does not ask again for every made-up name", async () => {
+  test("new names arriving together never take the list past its cap", async () => {
+    const w = await makeWorld({ MAIL_TEMP_MAX_ADDRESSES: "3" });
+    const names = Array.from({ length: 12 }, (_, i) => "p" + i);
+    const results = await Promise.all(names.map((n) => w.deliver(`tmp.${n}@${DOMAIN}`, mail(n))));
+    expect(results.every((r) => r.thrown === null)).toBe(true);
+    const listed = (await w.admin("GET", "/admin/api/mail/temp")).json.addresses;
+    expect(listed.length).toBeLessThanOrEqual(3);
+    // what is left to empty is emptied by the pass, and nothing is held for a name that is not listed
+    await w.sweep();
+    const keys = new Set([...w.bucket.objects.keys()].map((k) => k.split("/")[0]));
+    for (const k of keys) expect(listed.map((x: { id: string }) => "tmp:" + x.id)).toContain(k);
+  });
+  test("a name that was pushed out and used again before its box was emptied is not emptied", async () => {
     const w = await makeWorld({ MAIL_TEMP_MAX_ADDRESSES: "1" });
     await w.deliver(`tmp.a@${DOMAIN}`, mail("1"));
-    await w.deliver(`tmp.b0@${DOMAIN}`, mail("x"));
-    const before = w.temp.calls.length;
-    for (let i = 1; i < 20; i++) await w.deliver(`tmp.b${i}@${DOMAIN}`, mail("x"));
-    expect(w.temp.calls.length).toBe(before);
+    // b pushes a out but its box is unreachable for the moment: a stays queued to be emptied
+    const realGet = w.mailboxes.get;
+    const dead = { fetch: () => Promise.reject(new Error("down")) };
+    (w.mailboxes as { get: unknown }).get = (id: string) => (id === "tmp:a" ? dead : realGet(id));
+    await w.deliver(`tmp.b@${DOMAIN}`, mail("2"));
+    (w.mailboxes as { get: unknown }).get = realGet;
+    // a comes back: it is a live address again, so the pending emptying must not touch it
+    await w.deliver(`tmp.a@${DOMAIN}`, mail("fresh"));
+    await w.sweep();
+    expect((await w.admin("GET", "/admin/api/mail/temp/a/messages")).json.messages.map((m: { subject: string }) => m.subject)).toContain("fresh");
   });
-  test("a deleted address frees its place", async () => {
-    const w = await makeWorld({ MAIL_TEMP_MAX_ADDRESSES: "1" });
+  test("a deleted address frees its place, and mail that arrives while it is being deleted keeps it listed", async () => {
+    const w = await makeWorld({ MAIL_TEMP_MAX_ADDRESSES: "1", MAIL_TEMP_EVICT_PER_HOUR: "1" });
     await w.deliver(`tmp.a@${DOMAIN}`, mail("1"));
-    expect((await w.deliver(`tmp.b@${DOMAIN}`, mail("2"))).rejects).toHaveLength(1);
-    expect((await w.admin("DELETE", "/admin/api/mail/temp/a")).status).toBe(200);
+    expect((await w.admin("DELETE", "/admin/api/mail/temp/a")).json).toMatchObject({ ok: true, removed: true });
+    expect((await w.admin("GET", "/admin/api/mail/temp")).json.addresses).toEqual([]);
     tick();
     expect((await w.deliver(`tmp.b@${DOMAIN}`, mail("2"))).rejects).toEqual([]);
+    // the index is asked to close the row only if the box is empty: with mail in it, it stays
+    const index = w.temp.get("global");
+    await index.fetch("https://index/stat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "b", count: 1, bytes: 10, last_received: Date.now() }) });
+    const kept = await index.fetch("https://index/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "b", if_empty: true }) });
+    expect((await kept.json()) as { removed: boolean }).toMatchObject({ removed: false });
   });
   test("a box that is full refuses with a 552, by messages and by bytes", async () => {
     const w = await makeWorld({ MAIL_TEMP_MAX_BOX_MESSAGES: "2" });

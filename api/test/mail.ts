@@ -303,9 +303,6 @@ async function mainTemp(B: string): Promise<void> {
   // ---- bounds: 3 addresses, 4 messages a box (see the worker's vars) ----
   check("a second address", (await deliver(`tmp.b@${DOMAIN}`, message("b"))).outcome === "ok");
   check("a third address", (await deliver(`tmp.c@${DOMAIN}`, message("c"))).outcome === "ok");
-  const fourth = await deliver(`tmp.d@${DOMAIN}`, message("d"));
-  check("a fourth is refused, permanently: too many temporary mailboxes", fourth.outcome === "reject" && fourth.text.includes("550 5.4.5"), fourth.text);
-  check("and a refused address is not created", (await json("/admin/api/mail/temp")).body.addresses.length === 3 && (await json("/admin/api/mail/temp/d/messages")).status === 404);
   check("known addresses go on receiving", (await deliver(`tmp.b@${DOMAIN}`, message("b2"))).outcome === "ok");
   for (const i of [3, 4]) await deliver(`tmp.b@${DOMAIN}`, message("b" + i));
   const full5 = await deliver(`tmp.b@${DOMAIN}`, message("b5"));
@@ -321,7 +318,16 @@ async function mainTemp(B: string): Promise<void> {
   check("an address with no mail is still in the list", (await json("/admin/api/mail/temp")).body.addresses.some((a: { id: string }) => a.id === "signup"));
   const gone = await admin("DELETE", "/admin/api/mail/temp/signup");
   check("delete the address", gone.status === 200 && !(await json("/admin/api/mail/temp")).body.addresses.some((a: { id: string }) => a.id === "signup"));
-  check("it frees a place for a new one", (await deliver(`tmp.d@${DOMAIN}`, message("d"))).outcome === "ok");
+  check("it frees a place for a new one", (await deliver(`tmp.d@${DOMAIN}`, message("d"))).outcome === "ok" && (await json("/admin/api/mail/temp")).body.addresses.length === 3);
+  // ---- at the cap a new name pushes out the one that has gone longest without mail, once an hour's allowance (1 here) ----
+  const listOf = async () => ((await json("/admin/api/mail/temp")).body.addresses as { id: string; count: number }[]).map((a) => a.id).sort().join();
+  check("the list says what each address holds without asking the boxes", (await json("/admin/api/mail/temp")).body.addresses.every((a: { count: number; bytes: number; last_received: number }) => a.count > 0 && a.bytes > 0 && a.last_received > 0));
+  const fifth = await deliver(`tmp.e@${DOMAIN}`, message("e"));
+  check("a new name at the cap is accepted and pushes out the address longest without mail (c)", fifth.outcome === "ok" && (await listOf()) === "b,d,e", await listOf());
+  check("the address pushed out is gone, mail and all", (await json("/admin/api/mail/temp/c/messages")).status === 404);
+  const sixth = await deliver(`tmp.f@${DOMAIN}`, message("f"));
+  check("how often that may happen is limited: past it a new name is refused, permanently (550 5.4.5)", sixth.outcome === "reject" && sixth.text.includes("550 5.4.5"), sixth.text);
+  check("and a refused name makes nothing", (await listOf()) === "b,d,e" && (await json("/admin/api/mail/temp/f/messages")).status === 404);
   check("an unknown address is 404, a malformed one 400", (await json("/admin/api/mail/temp/nothing/messages")).status === 404 && (await json("/admin/api/mail/temp/BAD%20ID/messages")).status === 400);
 
   // ---- /mails: the page and the session ----
@@ -369,7 +375,7 @@ const stopGc = await startWorker(PORT_GC, ["MAIL_RETENTION_DAYS:0.00004"]);
 // MAIL_DOMAIN is the placeholder in wrangler.dev.toml; an empty value turns the feature off.
 const stopOff = await startWorker(PORT_OFF, ["MAIL_DOMAIN:"]);
 // Temporary mailboxes: 3 addresses, 4 messages a box, 2 KiB a message (the hourly limit is covered by the unit tests).
-const stopTemp = await startWorker(PORT_TEMP, ["MAIL_TEMP_MAX_ADDRESSES:3", "MAIL_TEMP_MAX_BOX_MESSAGES:4", "MAIL_TEMP_MAX_MESSAGE_BYTES:2048", "MAIL_TEMP_IN_PER_HOUR:5"]);
+const stopTemp = await startWorker(PORT_TEMP, ["MAIL_TEMP_MAX_ADDRESSES:3", "MAIL_TEMP_EVICT_PER_HOUR:1", "MAIL_TEMP_MAX_BOX_MESSAGES:4", "MAIL_TEMP_MAX_MESSAGE_BYTES:2048", "MAIL_TEMP_IN_PER_HOUR:5"]);
 try {
   await main(`http://127.0.0.1:${PORT}`);
   await mainOff(`http://127.0.0.1:${PORT_OFF}`);

@@ -297,7 +297,8 @@ describe("authorization: only a request Cloudflare Access let through reaches th
   });
   test("an assertion for another application, another team, a forged or an expired one: 403", async () => {
     const { call } = await gateway();
-    const forged = (await assertion()).replace(/.$/, "A");
+    // A character in the middle of the signature: the last one carries padding bits, and changing only those leaves the same signature.
+    const forged = (await assertion()).replace(/(\.[A-Za-z0-9_-]{20})([A-Za-z0-9_-])/g, (_all, head: string, c: string) => head + (c === "A" ? "B" : "A"));
     for (const token of [await assertion("ops@example.com", { aud: ["other"] }), await assertion("ops@example.com", { iss: "https://elsewhere.example.com" }), await assertion("ops@example.com", { exp: 1 }), forged]) {
       expect((await call("GET", "/admin/api/mail/temp", { headers: { "cf-access-jwt-assertion": token } })).status).toBe(403);
       expect((await call("DELETE", "/admin/api/mail/temp/shop", { headers: { "cf-access-jwt-assertion": token } })).status).toBe(403);
