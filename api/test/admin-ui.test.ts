@@ -39,6 +39,18 @@ interface El {
   parentNode?: El;
 }
 
+/** The first element under `root` with this class (".x") or id ("#x"), looking down through the children. */
+function findIn(root: El, selector: string): El | null {
+  const want = selector.slice(1);
+  for (const child of root.children) {
+    const hit = selector.startsWith(".") ? child.className.split(/\s+/).includes(want) : selector.startsWith("#") ? (child as unknown as { id?: string }).id === want : false;
+    if (hit) return child;
+    const deeper = findIn(child, selector);
+    if (deeper) return deeper;
+  }
+  return null;
+}
+
 function makeEl(tag: string): El {
   const parts: Record<string, El> = {};
   const el: El = {
@@ -83,6 +95,9 @@ function makeEl(tag: string): El {
     // selector, so what the page writes into a dialog can be read back.
     // Anything else is not found, as before.
     querySelector(selector: string) {
+      // What the page really built (a dialog made of elements) is found first, by class or id.
+      const found = findIn(el, selector);
+      if (found) return found;
       if (!/^(\.dlg-|#copy)/.test(selector)) return null;
       return (parts[selector] ||= makeEl("div"));
     },

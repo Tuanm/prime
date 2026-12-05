@@ -125,54 +125,6 @@ const MAILS_CSS = String.raw`
       .mail-bulk .menu-wrap {
         margin-left: 0;
       }
-      /* Mail rows: select | from | subject | tag | when | size | verdict | menu. */
-      .mail-cols {
-        flex: 1;
-        min-width: 0;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        cursor: pointer;
-        -webkit-tap-highlight-color: transparent;
-      }
-      .mail-cols:focus-visible {
-        outline: 1px dotted #111;
-        outline-offset: 3px;
-      }
-      .mfrom {
-        width: 150px;
-        flex: none;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-      .msubj {
-        flex: 1;
-        min-width: 0;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-      .row.unread .mfrom,
-      .row.unread .msubj {
-        font-weight: 700;
-      }
-      .mwhen {
-        width: 66px;
-        flex: none;
-        font-size: 12px;
-        color: #666;
-        text-align: right;
-      }
-      /* The verdict is an icon, the same as in the message's dialog; its column keeps its width so that the others line up. */
-      .mverdict {
-        width: 20px;
-        flex: none;
-        text-align: center;
-      }
-      .mverdict .mail-verdict {
-        margin-left: 0;
-      }
       .empty.err {
         color: #b91c1c;
         border-color: #b91c1c;
@@ -207,25 +159,6 @@ const MAILS_CSS = String.raw`
       }
       /* Last in the sheet on purpose: a media query wins over a rule of equal specificity only by source order. */
       @media (max-width: 760px) {
-        body {
-          width: auto;
-          margin: 24px 14px;
-        }
-        .mail-cols {
-          flex-wrap: wrap;
-          row-gap: 2px;
-        }
-        .mfrom,
-        .msubj {
-          flex: 1 0 100%;
-          width: auto;
-        }
-        /* On a phone the small columns sit under the subject, from the left. */
-        .mwhen,
-        .mverdict {
-          width: auto;
-          text-align: left;
-        }
         .mail-bulk {
           flex-wrap: wrap;
         }
@@ -354,8 +287,7 @@ const PAGE_SCRIPT = String.raw`
           copy.className = "btn secondary";
           copy.textContent = "Copy";
           copy.addEventListener("click", function () {
-            if (navigator.clipboard) navigator.clipboard.writeText(info.address).then(function () { setStatus("address copied"); }, function () { setStatus(info.address); });
-            else setStatus(info.address);
+            copyText(info.address, "address copied");
           });
           wrap.appendChild(a);
           wrap.appendChild(copy);
@@ -501,23 +433,7 @@ const PAGE_SCRIPT = String.raw`
           checkLabel.className = "mail-check";
           checkLabel.appendChild(cb);
           box.appendChild(checkLabel);
-          var cols = document.createElement("div");
-          cols.className = "mail-cols";
-          cols.tabIndex = 0;
-          cols.setAttribute("role", "button");
-          var who = out ? "To " + mailClean(m.to, 200) : mailClean(m.from_addr || m.from, 200) || "(no sender)";
-          var subject = mailClean(m.subject, 300) || "(no subject)";
-          cols.setAttribute("aria-label", (out ? "Open sent message to " : "Open message from ") + who + ": " + subject + (!out && !m.seen ? " (unread)" : ""));
-          var from = document.createElement("div"); from.className = "mfrom"; from.textContent = who; from.title = out ? mailClean(m.to, 600) : mailClean(m.from, 400);
-          var subj = document.createElement("div"); subj.className = "msubj"; subj.textContent = subject;
-          cols.appendChild(from); cols.appendChild(subj);
-          if (m.tag) { var tag = document.createElement("div"); tag.className = "mtag"; tag.textContent = mailClean(m.tag, 64); tag.title = "tag"; cols.appendChild(tag); }
-          var when = document.createElement("div"); when.className = "mwhen"; when.textContent = mailAgo(m.received_at); when.title = mailWhen(m.received_at) + (out ? "" : " \u00b7 " + mailBytes(m.size));
-          cols.appendChild(when);
-          // The sender's verdict, as the message's dialog shows it: an icon, with its name and the details as label and tooltip.
-          var verdict = document.createElement("div"); verdict.className = "mverdict";
-          if (!out) verdict.appendChild(mailVerdictIcon(mailAuth(m.auth)));
-          cols.appendChild(verdict);
+          var cols = mailRowCols(m, out);
           function open() {
             mailOpenMessage({
               base: "/api/mail/messages",

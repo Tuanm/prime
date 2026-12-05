@@ -67,6 +67,15 @@ export class FakeEl {
     };
   }
 
+  /** Attributes the page sets for a screen reader: kept, not interpreted. */
+  attributes: Record<string, string> = {};
+  setAttribute(name: string, value: string): void {
+    this.attributes[name] = String(value);
+  }
+  getAttribute(name: string): string | null {
+    return this.attributes[name] ?? null;
+  }
+
   /** The element this one was appended to, as in a browser; a toast looks here when it fades. */
   parentNode: FakeEl | null = null;
 
@@ -138,7 +147,7 @@ export interface PageHarness {
 /** Execute the page's inline scripts against a fake document. */
 export function runPage(html: string, init: Record<string, any> = {}): PageHarness {
   const nodes: FakeEl[] = [];
-  const ids = ["list", "toasts", "addBtn", "picker", "usage"];
+  const ids = ["list", "toasts", "addBtn", "picker", "usage", "signout"];
   const els: Record<string, FakeEl> = {};
   for (const id of ids) els[id] = new FakeEl("div", nodes);
 

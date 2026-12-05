@@ -5,7 +5,7 @@
 
 import { FAVICON, UI_CSS } from "./ui-css";
 import { TOASTS_HTML, TOAST_SCRIPT } from "./ui-toast";
-import { MENU_FLIP_SCRIPT } from "./mail-ui-shared";
+import { DIALOG_SCRIPT, MENU_FLIP_SCRIPT } from "./mail-ui-shared";
 import type { FileLimits } from "./config";
 
 const FILES_CSS = `
@@ -297,6 +297,7 @@ function browserScript(): string {
     "        var usageEl = document.getElementById('usage');",
     ...TOAST_SCRIPT.split("\n"),
     ...MENU_FLIP_SCRIPT.split("\n"),
+    ...DIALOG_SCRIPT.split("\n"),
     "        function setStatus(msg, isErr) { toast(msg, isErr ? 'error' : 'success'); }",
     "        function human(ms) {",
     "          if (ms <= 0) return 'expired';",
@@ -438,7 +439,7 @@ function browserScript(): string {
     "                { label: 'Download', run: function () { startDownload(f); } },",
     "                { label: 'Save', disabled: true, run: function () { keyRef.save(); } },",
     "                { label: 'Copy link', run: function () { copy(f.page_url); } },",
-    "                { label: 'Delete', danger: true, run: function () { remove(f.id); } }",
+    "                { label: 'Delete', danger: true, run: function () { confirmDialog('Delete file', 'Delete ' + f.name + '? It cannot be brought back, and its link stops working.', 'Delete', function () { remove(f.id); }, true); } }",
     "              ],",
     "              null, null,",
     "              keyRef",
@@ -523,10 +524,7 @@ function browserScript(): string {
     "          setStatus('downloading ' + f.name + '\u2026');",
     "          window.location = f.download_url;",
     "        }",
-    "        function copy(text) {",
-    "          if (navigator.clipboard) navigator.clipboard.writeText(text).then(function () { setStatus('link copied'); }, function () { setStatus(text); });",
-    "          else setStatus(text);",
-    "        }",
+    "        function copy(text) { copyText(text, 'link copied'); }",
     // XHR rather than fetch so a large upload can report progress; the browser
     // also sets Content-Length for a File body, which keeps the upload on the
     // streamed (non-multipart) path.
@@ -581,8 +579,7 @@ function browserScript(): string {
     "            .then(function (j) { setStatus(j.file && j.file.protected ? 'key saved' : 'protection removed'); refresh(); })",
     "            .catch(function (e) { setStatus('key update failed: ' + e.message, true); refresh(); });",
     "        }",
-    // No confirm dialog: choosing Delete from the menu is the confirmation, and
-    // the menu is two deliberate clicks already.
+    // Delete asks first, as on /mails and /admin: a file cannot be brought back, and the link it was shared with stops working.
     "        function remove(id) {",
     "          setStatus('deleting\u2026');",
     "          fetch('/api/files/' + id, { method: 'DELETE' })",

@@ -639,25 +639,25 @@ async function adminPages(browser: Browser): Promise<void> {
       check("the row menu: Open, Copy address, Delete mail, Delete address", (await page.locator(".menu.open button").allInnerTexts()).join() === "Open,Copy address,Delete mail,Delete address");
       await shot(page, "row-menu");
       await page.locator(".menu.open button", { hasText: "Open" }).click();
-      await page.waitForSelector(".dlg.mail .mrow");
-      check("Open lists the address's messages, newest first", (await page.locator(".mrow .ms").allInnerTexts()).join("|").startsWith("Confirm your email"));
+      await page.waitForSelector(".dlg.mail ul.mail-rows > li.row");
+      check("Open lists the address's messages, newest first", (await page.locator(".mail-rows .msubj").allInnerTexts()).join("|").startsWith("Confirm your email"));
       await shot(page, "box-dialog");
-      await page.locator(".mrow").first().click();
+      await page.locator(".mail-rows .mail-cols").first().click();
       await page.waitForSelector(".mail-subject");
       check("a message opens in the same dialog the buddies use", (await page.locator(".mail-subject").innerText()) === "Confirm your email" && (await page.locator(".mail-text").innerText()).includes("service.example.com/c/abc"));
       check("the admin dialog is a dialog with a name, and the focus is in it", (await page.locator('.overlay .dlg[role="dialog"][aria-labelledby]').count()) === 2 && (await page.evaluate(() => !!document.activeElement?.closest(".dlg"))));
       await shot(page, "message");
       await page.keyboard.press("Escape");
-      check("Escape closes the message and not the list of messages under it", (await page.locator(".overlay").count()) === 1 && (await page.locator(".mrow").count()) === 2);
+      check("Escape closes the message and not the list of messages under it", (await page.locator(".overlay").count()) === 1 && (await page.locator(".mail-rows > li.row").count()) === 2);
       await page.keyboard.press("Escape");
       check("the focus goes back to where the dialog was opened from", (await page.locator(".overlay").count()) === 0);
       // delete an address, with a confirmation
       await page.locator('#tempList li.row[data-temp-id="empty"]').locator(".menu-btn").click();
       await page.locator(".menu.open button", { hasText: "Delete address" }).click();
-      await page.waitForSelector("#confirmYes");
-      check("deleting an address asks first, with the focus on Cancel", (await page.evaluate(() => document.activeElement?.id)) === "confirmNo");
+      await page.waitForSelector(".dlg-actions .btn.danger");
+      check("deleting an address asks first, with the focus on Cancel", (await page.evaluate(() => document.activeElement?.textContent)) === "Cancel");
       await shot(page, "confirm-delete-address");
-      await page.click("#confirmYes");
+      await page.click(".dlg-actions .btn.danger");
       await page.waitForFunction(() => document.querySelectorAll("#tempList > li.row").length === 2);
       check("Delete address removes it from the list", (await json("/admin/api/mail/temp")).body.addresses.length === 2);
     }
@@ -724,7 +724,22 @@ async function syncPages(browser: Browser, address: string): Promise<void> {
       check("the sublines read alike: what the page manages, the device, the way across", seen.files!.sub.startsWith("file management \u00b7 " + DEVICE) && seen.mails!.sub.startsWith("mail management \u00b7 " + DEVICE), JSON.stringify(seen));
     }
     check(`${label}: /files, /mails and /admin do not scroll sideways`, await noOverflow(page));
-    if (label === "desktop") await menuChecks(page);
+    if (label === "desktop") {
+      await sharedBehaviour(page);
+      await menuChecks(page);
+    } else {
+      await page.goto(B + "/mails");
+      await page.waitForSelector("#list .row");
+      const sizes = await page.evaluate(() => ["#refreshBtn", "#composeBtn", "#list .menu-btn", "#bulkMenuBtn"].map((s) => { const r = document.querySelector(s)!.getBoundingClientRect(); return Math.min(r.width, r.height); }));
+      check("on a phone the small controls are 44px: refresh, +, the row menu, the bulk menu", sizes.every((n) => n >= 44), sizes.join());
+      const tabH = await page.evaluate(() => document.querySelector("#mailTabs .utab")!.getBoundingClientRect().height);
+      check("and the tabs and the checkboxes' labels", tabH >= 44 && (await page.evaluate(() => document.querySelector("#list .mail-check")!.getBoundingClientRect().height)) >= 44, String(tabH));
+      await page.locator("#list li.row").first().locator(".mail-cols").tap();
+      await page.waitForSelector(".dlg.mail .mail-subject");
+      const dlgBox = (await page.locator(".dlg.mail.fixed").boundingBox())!;
+      check("the message dialog is the whole screen on a phone, from the top", dlgBox.y === 0 && dlgBox.height >= 780, JSON.stringify(dlgBox));
+      await page.keyboard.press("Escape");
+    }
     await ctx.close();
   }
 }
@@ -774,15 +789,15 @@ async function adminPaging(browser: Browser): Promise<void> {
   if ((await deepRow.count()) === 0) await page.locator("#tempPagerHost .btn", { hasText: "Next" }).click();
   await deepRow.locator(".menu-btn").click();
   await deepRow.locator(".menu button", { hasText: "Open" }).click();
-  await page.waitForSelector(".dlg .mrow");
+  await page.waitForSelector(".dlg ul.mail-rows > li.row");
   const dinfo = () => page.locator(".dlg .pager .pg-info").innerText();
-  check("an address's messages are 25 to a page: 1-25 of 27", (await page.locator(".dlg .mrow").count()) === 25 && (await dinfo()) === "1\u201325 of 27");
+  check("an address's messages are 25 to a page: 1-25 of 27", (await page.locator(".dlg ul.mail-rows > li.row").count()) === 25 && (await dinfo()) === "1\u201325 of 27");
   await shot(page, "box-dialog");
   await page.locator(".dlg .pager .btn", { hasText: "Next" }).click();
-  await page.waitForFunction(() => document.querySelectorAll(".dlg .mrow").length === 2);
+  await page.waitForFunction(() => document.querySelectorAll(".dlg ul.mail-rows > li.row").length === 2);
   check("Next shows the last two: 26-27 of 27", (await dinfo()) === "26\u201327 of 27" && (await page.locator(".dlg .pager .btn", { hasText: "Next" }).isDisabled()));
   await page.locator(".dlg .pager .btn", { hasText: "Prev" }).click();
-  await page.waitForFunction(() => document.querySelectorAll(".dlg .mrow").length === 25);
+  await page.waitForFunction(() => document.querySelectorAll(".dlg ul.mail-rows > li.row").length === 25);
   check("Prev goes back to the first 25", (await dinfo()) === "1\u201325 of 27");
   await page.keyboard.press("Escape");
   await ctx.close();
@@ -830,4 +845,38 @@ async function menuChecks(page: Page): Promise<void> {
   await page.keyboard.press("Escape");
   // and the pages end with room to spare for a menu in a window too small for either
   check("/mails ends with room under the last row", await page.evaluate(() => parseFloat(getComputedStyle(document.body).paddingBottom) >= 100));
+}
+
+/** What the pages share: a delete asks first, a copy that fails says so and shows the value, the toasts are fragments. */
+async function sharedBehaviour(page: Page): Promise<void> {
+  // /files: Delete asks first
+  await page.goto(B + "/files");
+  await page.waitForSelector("#list li.row");
+  await page.locator("#list li.row").first().locator(".menu-btn").click();
+  await page.locator("#list li.row").first().locator(".menu button.danger").click();
+  await page.waitForSelector(".dlg-actions");
+  check("/files: Delete asks first, names the file, and Cancel keeps it", (await page.locator(".dlg-msg").innerText()).includes("report.txt") && (await page.locator(".dlg-head").innerText()).startsWith("Delete file"));
+  await shot0(page, "files-confirm-delete");
+  await page.click(".dlg-actions .btn.secondary");
+  check("/files: after Cancel the file is still there", (await json("/api/files", { headers: basic })).body.files.length === 1 && (await page.locator("#list li.row").count()) === 1);
+  // a copy the browser refuses: an error toast, and the value in a dialog with the text selected
+  await page.addInitScript(() => { Object.defineProperty(navigator, "clipboard", { value: { writeText: () => Promise.reject(new Error("no")) }, configurable: true }); });
+  await page.goto(B + "/mails");
+  await page.waitForSelector("#address .addr");
+  const addr = await page.locator("#address .addr").innerText();
+  await page.locator("#address .btn", { hasText: "Copy" }).click();
+  await page.waitForSelector(".dlg-code");
+  check("a copy the browser refuses: an error toast (not a green one), and the address in a dialog", (await page.locator(".toast.error").last().innerText()) === "copy failed" && (await page.locator(".dlg-code").innerText()) === addr && (await page.locator(".toast.success").count()) === 0);
+  check("with the text selected, so that it can be copied by hand", (await page.evaluate(() => String(window.getSelection()))) === addr);
+  await page.keyboard.press("Escape");
+  // a sentence that reaches a toast is made a fragment
+  await page.evaluate(() => (document.getElementById("toasts") as HTMLElement).replaceChildren());
+  await page.goto(B + "/mails");
+  await page.waitForSelector("#list .row");
+}
+async function shot0(page: Page, name: string): Promise<void> {
+  const out = process.env.SYNC_SHOTS || "";
+  if (!out) return;
+  mkdirSync(out, { recursive: true });
+  await page.screenshot({ path: `${out}/desktop-${name}.png` });
 }

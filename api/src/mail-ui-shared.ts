@@ -249,44 +249,63 @@ export const MAIL_VIEW_CSS = String.raw`
       .dot.idle {
         background: #ccc;
       }
-      /* The messages of one temporary address, in a dialog. */
-      .mrow {
+      /* Mail rows: select | from | subject | tag | when | verdict | menu (the checkbox only where rows can be selected). */
+      .mail-cols {
+        flex: 1;
+        min-width: 0;
         display: flex;
         align-items: center;
         gap: 10px;
-        padding: 8px 12px;
-        border-bottom: 1px solid #eee;
         cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
       }
-      .mrow:hover,
-      .mrow:focus-visible {
-        background: #f5f5f5;
-        outline: none;
+      .mail-cols:focus-visible {
+        outline: 1px dotted #111;
+        outline-offset: 3px;
       }
-      .mrow .mf {
-        width: 190px;
+      .mfrom {
+        width: 150px;
         flex: none;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .mrow.unread .mf,
-      .mrow.unread .ms {
-        font-weight: 700;
-      }
-      .mrow .ms {
+      .msubj {
         flex: 1;
         min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .mrow .mw {
-        width: 72px;
+      .row.unread .mfrom,
+      .row.unread .msubj {
+        font-weight: 700;
+      }
+      .mwhen {
+        width: 66px;
         flex: none;
+        font-size: 12px;
         color: #666;
-        font-size: 11px;
         text-align: right;
+      }
+      /* The verdict is an icon, the same as in the message's dialog; its column keeps its width so that the others line up. */
+      .mverdict {
+        width: 20px;
+        flex: none;
+        text-align: center;
+      }
+      .mverdict .mail-verdict {
+        margin-left: 0;
+      }
+      /* The rows of a mailbox in a dialog: the page's rows, inset like the dialog's other content. */
+      .mail-rows {
+        padding: 8px 12px 0;
+      }
+      .mail-rows .dot {
+        margin-top: 0;
+      }
+      .dlg-bar .mail-close {
+        margin-right: auto;
       }
       /* The address may be as long as the local part allows: it gives way (with an ellipsis) to the count beside it. */
       .tmp-row .id-input {
@@ -305,7 +324,8 @@ export const MAIL_VIEW_CSS = String.raw`
         white-space: nowrap;
       }
       @media (max-width: 760px) {
-        .dlg.mail {
+        .dlg.mail,
+        .dlg.mail.fixed {
           width: 100%;
           max-width: 100vw;
           max-height: 100vh;
@@ -322,14 +342,20 @@ export const MAIL_VIEW_CSS = String.raw`
         .mail-line .k {
           width: 52px;
         }
-        .mrow {
+        .mail-cols {
           flex-wrap: wrap;
           row-gap: 2px;
         }
-        .mrow .mf,
-        .mrow .ms {
+        .mfrom,
+        .msubj {
           flex: 1 0 100%;
           width: auto;
+        }
+        /* On a phone the small columns sit under the subject, from the left. */
+        .mwhen,
+        .mverdict {
+          width: auto;
+          text-align: left;
         }
         /* The count, size and time go under the address, as the mail rows put their small columns under the subject. */
         .tmp-row .box {
@@ -346,10 +372,6 @@ export const MAIL_VIEW_CSS = String.raw`
           order: 3;
           flex: 1 0 100%;
           font-size: 11px;
-        }
-        .mrow .mw {
-          text-align: left;
-          width: auto;
         }
         .mail-text {
           max-height: 40vh;
@@ -707,6 +729,11 @@ export const MAIL_VIEW_SCRIPT = String.raw`
 
           function bar(m, hasRaw) {
             var b = mailEl("div", "dlg-bar");
+            // The way out is first, on the left (a confirmation puts it there too): what the message can be given is on the right.
+            var close = mailEl("button", "btn secondary mail-close", "Close");
+            close.type = "button";
+            close.addEventListener("click", d.close);
+            b.appendChild(close);
             if (hasRaw) {
               var raw = mailEl("a", "btn secondary", "Download .eml");
               raw.href = url + "/raw";
@@ -735,13 +762,38 @@ export const MAIL_VIEW_SCRIPT = String.raw`
               }, true);
             });
             b.appendChild(del);
-            var close = mailEl("button", "btn secondary mail-close", "Close");
-            close.type = "button";
-            close.addEventListener("click", d.close);
-            b.appendChild(close);
             return b;
           }
           return d;
+        }
+
+        // ---- a row of mail ----
+        // The columns of a message in a list, the same on /mails and in the operator's mailbox dialog: from, subject, tag, when, and the
+        // sender's verdict. out: a sent message (to whom, no verdict). The row around it (dot, box, menu) is the page's.
+        function mailRowCols(m, out) {
+          var cols = mailEl("div", "mail-cols");
+          cols.tabIndex = 0;
+          cols.setAttribute("role", "button");
+          var who = out ? "To " + mailClean(m.to, 200) : mailClean(m.from_addr || m.from, 200) || "(no sender)";
+          var subject = mailClean(m.subject, 300) || "(no subject)";
+          cols.setAttribute("aria-label", (out ? "Open sent message to " : "Open message from ") + who + ": " + subject + (!out && !m.seen ? " (unread)" : ""));
+          var from = mailEl("div", "mfrom", who);
+          from.title = out ? mailClean(m.to, 600) : mailClean(m.from, 400);
+          cols.appendChild(from);
+          cols.appendChild(mailEl("div", "msubj", subject));
+          if (m.tag) {
+            var tag = mailEl("div", "mtag", mailClean(m.tag, 64));
+            tag.title = "tag";
+            cols.appendChild(tag);
+          }
+          var when = mailEl("div", "mwhen", mailAgo(m.received_at));
+          when.title = mailWhen(m.received_at) + (out ? "" : " \u00b7 " + mailBytes(m.size));
+          cols.appendChild(when);
+          // The sender's verdict, as the message's dialog shows it: an icon, with its name and the details as label and tooltip.
+          var verdict = mailEl("div", "mverdict");
+          if (!out) verdict.appendChild(mailVerdictIcon(mailAuth(m.auth)));
+          cols.appendChild(verdict);
+          return cols;
         }
 
         // ---- pages ----
@@ -883,10 +935,48 @@ export const DIALOG_SCRIPT = String.raw`
           return handle;
         }
 
+        // Put a value on the clipboard and say so. Where the browser will not (no clipboard, or it refuses), the value is shown in a dialog
+        // with the text selected, and the toast says it failed: a green "copied" for a copy that did not happen would be a lie.
+        function copyText(value, doneMessage) {
+          function show() {
+            toast("copy failed", "error");
+            var d = openDialog("Copy", "");
+            d.bodyEl.textContent = "";
+            var msg = document.createElement("div");
+            msg.className = "dlg-msg";
+            msg.textContent = "The browser did not allow it. Select the text below and copy it yourself.";
+            var code = document.createElement("div");
+            code.className = "dlg-code";
+            code.textContent = value;
+            var actions = document.createElement("div");
+            actions.className = "dlg-actions";
+            var close = document.createElement("button");
+            close.type = "button";
+            close.className = "btn secondary";
+            close.textContent = "Close";
+            close.addEventListener("click", d.close);
+            actions.appendChild(close);
+            d.bodyEl.appendChild(msg);
+            d.bodyEl.appendChild(code);
+            d.bodyEl.appendChild(actions);
+            try {
+              var range = document.createRange();
+              range.selectNodeContents(code);
+              var sel = window.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+            } catch (e) {}
+            close.focus();
+          }
+          if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(value).then(function () { toast(doneMessage || "copied"); }, show);
+          else show();
+        }
+
         // One main answer and one way out; red for a decision that loses something. The same dialog as the admin page's.
         // opts: { safe: true } puts the focus on the way out, so that Enter does not do the destructive thing; { cancelLabel } names it.
         function confirmDialog(title, message, confirmLabel, onConfirm, danger, opts) {
-          opts = opts || {};
+          // (the admin page's calls say "true" for a question whose safe answer is the way out)
+          opts = opts === true ? { safe: true } : opts || {};
           var d = openDialog(title, "");
           d.bodyEl.textContent = "";
           var msg = document.createElement("div");
@@ -926,7 +1016,12 @@ export const MENU_FLIP_SCRIPT = String.raw`
             menu.classList.remove("up");
             var box = menu.getBoundingClientRect();
             var wrap = menu.parentNode.getBoundingClientRect();
-            if (box.bottom > window.innerHeight - 8 && wrap.top - box.height - 4 >= 8) menu.classList.add("up");
+            // A menu in a dialog is cut by the dialog's own scroll area, not by the window.
+            var host = menu.closest ? menu.closest(".dlg-body") : null;
+            var hostBox = host ? host.getBoundingClientRect() : null;
+            var bottom = hostBox ? Math.min(window.innerHeight, hostBox.bottom) : window.innerHeight;
+            var top = hostBox ? Math.max(0, hostBox.top) : 0;
+            if (box.bottom > bottom - 8 && wrap.top - box.height - 4 >= top + 8) menu.classList.add("up");
           }
           new MutationObserver(function (records) {
             records.forEach(function (r) {

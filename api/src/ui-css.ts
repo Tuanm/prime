@@ -657,10 +657,10 @@ export const UI_CSS = `      * {
           bottom: 48px;
         }
         .menu button {
-          padding: 13px 14px;
+          padding: 15px 14px;
         }
         .utab {
-          padding: 13px 14px;
+          padding: 14px 14px;
         }
         .sub a,
         .sub .linklike {

@@ -1,5 +1,6 @@
 import { FAVICON, UI_CSS } from "./ui-css";
-import { MAIL_VIEW_CSS, MAIL_VIEW_SCRIPT, MENU_FLIP_SCRIPT } from "./mail-ui-shared";
+import { DIALOG_SCRIPT, MAIL_VIEW_CSS, MAIL_VIEW_SCRIPT, MENU_FLIP_SCRIPT } from "./mail-ui-shared";
+import { TOAST_SCRIPT } from "./ui-toast";
 
 // Admin UI for the code-mcp gateway device registry. Served at GET /admin.
 // Styled after the browser-mcp extension popup (minimal black/white,
@@ -68,33 +69,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
         var anonListEl = document.getElementById("anonList");
         var countEl = document.getElementById("count");
 
-        var toastsEl = document.getElementById("toasts");
-
-        /**
-         * Say what happened, in a toast that leaves on its own.
-         *
-         * The sandbox page's toast, in the admin page's colours: a short note in
-         * the corner, with a coloured edge for what it is. Several can be up at
-         * once - a poll that fails while another message is showing does not
-         * hide it - and each leaves after a few seconds.
-         */
-        function toast(text, variant) {
-          var msg = String(text == null ? "" : text).slice(0, 300);
-          if (!msg) return;
-          var t = document.createElement("div");
-          t.className = "toast " + (variant === "error" ? "error" : "success");
-          t.textContent = msg;
-          toastsEl.appendChild(t);
-          // A few at a time is enough: the oldest goes when the list grows.
-          while (toastsEl.children.length > 4) toastsEl.removeChild(toastsEl.children[0]);
-          setTimeout(function () {
-            t.classList.add("leaving");
-            setTimeout(function () {
-              if (t.parentNode) t.parentNode.removeChild(t);
-            }, 300);
-          }, variant === "error" ? 6000 : 3500);
-        }
-
+${TOAST_SCRIPT}
         function setStatus(msg, isErr) {
           toast(msg, isErr ? "error" : "success");
         }
@@ -282,7 +257,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
          * last time anyone sees this token on this page.
          */
         function showTokenOnce(title, who, message, token) {
-          var d = openDialog(title, esc(who));
+          var d = openDialog(title, who);
           d.bodyEl.innerHTML =
             '<div class="dlg-msg">' + message + " It is shown only this once: copy it now.</div>" +
             '<div class="dlg-code">' +
@@ -625,92 +600,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
           });
         }
 
-        // Shared dialog scaffolding (black/white, JetBrains Mono vibe).
-        /**
-         * Ask a question in the page's own dialog.
-         *
-         * The browser's confirm() blocks the page, cannot be styled, and reads
-         * as a warning from the browser rather than a decision by the page. This
-         * is the same dialog the page shows everywhere else.
-         */
-        function confirmDialog(title, message, confirmLabel, onConfirm, danger, safe) {
-          var d = openDialog(title, "");
-          // One main answer and one way out. The main one is filled in - black for
-          // what it does, red for a decision that loses something.
-          d.bodyEl.innerHTML =
-            '<div class="dlg-msg">' +
-            esc(message) +
-            "</div>" +
-            '<div class="dlg-actions">' +
-            '<button type="button" class="btn secondary" id="confirmNo">Cancel</button>' +
-            '<button type="button" class="btn' +
-            (danger ? " danger" : "") +
-            '" id="confirmYes">' +
-            esc(confirmLabel) +
-            "</button>" +
-            "</div>";
-          var yes = d.bodyEl.querySelector("#confirmYes");
-          var no = d.bodyEl.querySelector("#confirmNo");
-          if (yes) {
-            yes.addEventListener("click", function () {
-              d.close();
-              onConfirm();
-            });
-          }
-          if (no) no.addEventListener("click", d.close);
-          // For what deletes in bulk the focus starts on Cancel, so that Enter does not.
-          var first = safe ? no : yes;
-          if (first) first.focus();
-          return d;
-        }
-
-        var dialogSeq = 0;
-        function openDialog(title, deviceId) {
-          var overlay = document.createElement("div");
-          overlay.className = "overlay";
-          var returnTo = document.activeElement;
-          var titleId = "dlg-title-" + (++dialogSeq);
-          overlay.innerHTML =
-            '<div class="dlg" role="dialog" aria-modal="true" aria-labelledby="' + titleId + '" tabindex="-1">' +
-            '<div class="dlg-head"><span id="' + titleId + '">' + title + '</span><span class="dlg-id">' + deviceId + '</span>' +
-            '<button type="button" class="dlg-close" title="Close" aria-label="Close">&times;</button></div>' +
-            '<div class="dlg-body"><div class="dlg-msg">Loading&hellip;</div></div>' +
-            "</div>";
-          document.body.appendChild(overlay);
-          var bodyEl = overlay.querySelector(".dlg-body");
-          var closeBtn = overlay.querySelector(".dlg-close");
-          var dlgEl = overlay.querySelector(".dlg");
-          // Only the dialog on top answers Escape and Tab: a confirmation over a message closes before the message does, and the
-          // keyboard stays inside the dialog that is open.
-          function topmost() {
-            var all = document.querySelectorAll(".overlay");
-            return !all.length || all[all.length - 1] === overlay;
-          }
-          function onKey(e) {
-            if (!topmost()) return;
-            if (e.key === "Escape") {
-              e.preventDefault();
-              close();
-            } else if (e.key === "Tab" && dlgEl) {
-              var f = dlgEl.querySelectorAll("button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex='0']");
-              if (!f.length) return;
-              var first = f[0], last = f[f.length - 1];
-              if (e.shiftKey && (document.activeElement === first || document.activeElement === dlgEl)) { e.preventDefault(); last.focus(); }
-              else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-            }
-          }
-          function close() {
-            document.removeEventListener("keydown", onKey, true);
-            if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-            if (returnTo && returnTo.focus && document.body.contains && document.body.contains(returnTo)) returnTo.focus();
-          }
-          closeBtn.addEventListener("click", close);
-          // Escape closes it; clicking the backdrop does not, so a mis-click on
-          // the way to a button never throws away what is in the dialog.
-          document.addEventListener("keydown", onKey, true);
-          if (dlgEl && dlgEl.focus) dlgEl.focus();
-          return { overlay: overlay, bodyEl: bodyEl, close: close };
-        }
+${DIALOG_SCRIPT}
 
         // Escape untrusted text before it can reach innerHTML: device-supplied
         // error messages could otherwise inject markup into the admin page.
@@ -734,7 +624,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
         // Where a device connects from: address, location, network, user agent -
         // and one button to block that address (or lift the block).
         function showViewDialog(label, originPath) {
-          var d = openDialog("View", esc(label));
+          var d = openDialog("Device", label);
           function row(name, value) {
             var el = document.createElement("div");
             el.className = "dlg-tool";
@@ -782,7 +672,8 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
               });
               bar.appendChild(btn);
             }
-            d.bodyEl.appendChild(bar);
+            // The bar only when there is something in it: an empty one is a blank band.
+            if (bar.children.length) d.bodyEl.appendChild(bar);
           }
           function loadView() {
             fetch(originPath)
@@ -809,7 +700,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
         }
 
         function showTools(title, request) {
-          var d = openDialog("Tools", esc(title));
+          var d = openDialog("Tools", title);
           request
             .then(function (r) { return r.json().catch(function () { return {}; }); })
             .then(function (j) {
@@ -845,7 +736,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
         }
 
         function showClients(title, path) {
-          var d = openDialog("Clients", esc(title));
+          var d = openDialog("Clients", title);
           fetch(path)
             .then(function (r) { return r.json().catch(function () { return {}; }); })
             .then(function (j) {
@@ -1411,7 +1302,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
 
         // The code a device was just given, shown once: the gateway keeps only its verifier.
         function showNewCode(label, j) {
-          var d = openDialog("New device code", esc(label));
+          var d = openDialog("New device code", label);
           var hours = j.previous_valid_ms > 0 ? Math.max(1, Math.round(j.previous_valid_ms / 3600000)) : 0;
           d.bodyEl.innerHTML =
             '<div class="dlg-msg">This is the code of the device from now on. It is shown once and is not kept anywhere the gateway can show it again. ' +
@@ -1438,7 +1329,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
 
         // What was done to the fleet, newest last: who, what, to whom. Nothing a call carried is in it.
         function fleetAudit(fleet) {
-          var d = openDialog("Audit log", esc(fleet));
+          var d = openDialog("Audit log", fleet);
           api("/admin/api/fleets/" + encodeURIComponent(fleet) + "/audit?tail=100")
             .then(function (j) {
               var entries = (j && j.entries) || [];
@@ -1666,7 +1557,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the win
           });
           rotateItem.addEventListener("click", function () {
             closeMenus();
-            var d = openDialog("Make the code again", esc(label));
+            var d = openDialog("Make the code again", label);
             d.bodyEl.innerHTML =
               '<div class="dlg-msg">Give this device a new 25-character code? The code it has keeps working for 24 hours, so what holds it can be given the new one; after that it stops. A lock on the device is cleared. The new code is shown once, here.</div>' +
               '<div class="dlg-msg"><label><input type="checkbox" id="revokeNow"> The code it has stops now (for a code that has leaked or been taken: whoever holds it is shut out at once, and what holds it legitimately stops until it is given the new one)</label></div>' +
@@ -1899,11 +1790,10 @@ ${MENU_FLIP_SCRIPT}
           }
           item("Open", false, function () { showTempBox(a); });
           item("Copy address", false, function () {
-            if (navigator.clipboard) navigator.clipboard.writeText(a.address).then(function () { setStatus("address copied"); }, function () { setStatus(a.address); });
-            else setStatus(a.address);
+            copyText(a.address, "address copied");
           });
           item("Delete mail", true, function () {
-            confirmDialog("Delete mail", "Delete every message at " + a.address + "? The address stays on the list.", "Delete", function () {
+            confirmDialog("Delete all mail", "Delete every message at " + a.address + "? The address stays on the list.", "Delete", function () {
               api("/admin/api/mail/temp/" + encodeURIComponent(a.id) + "/messages?all=1", { method: "DELETE" })
                 .then(function (j) { setStatus("deleted " + mailPlural(j.deleted || 0, "message")); loadTemp(true); })
                 .catch(function (e) { setStatus("delete failed: " + e.message, true); });
@@ -2010,12 +1900,13 @@ ${MENU_FLIP_SCRIPT}
 
         // The messages of one address, newest first, in pages. A click opens one.
         function showTempBox(a) {
-          var d = openDialog("Temporary mails", esc(a.address));
+          var d = openDialog("Mailbox", a.address);
           var dlg = d.overlay.querySelector(".dlg");
           if (dlg) dlg.classList.add("mail");
           var base = "/admin/api/mail/temp/" + encodeURIComponent(a.id) + "/messages";
           var BOX_PAGE = 25;
-          var rows = document.createElement("div");
+          var rows = document.createElement("ul");
+          rows.className = "mail-rows";
           var cursors = mailCursors();
           var shownCount = 0;
           var hasMore = false;
@@ -2031,39 +1922,79 @@ ${MENU_FLIP_SCRIPT}
             pager.update({ page: cursors.page(), size: BOX_PAGE, shown: shownCount, total: a.count, more: hasMore, busy: busy });
           }
 
+          // A message is a row of the same make as on /mails: a dot (green while unread), a box with the columns, a menu.
           function addRow(m) {
-            var r = document.createElement("div");
-            r.className = "mrow" + (m.seen ? "" : " unread");
-            r.tabIndex = 0;
-            r.setAttribute("role", "button");
-            r.dataset.id = String(m.id);
-            var from = document.createElement("span");
-            from.className = "mf";
-            from.textContent = mailClean(m.from_addr || m.from, 320) || "(no sender)";
-            var subj = document.createElement("span");
-            subj.className = "ms";
-            subj.textContent = mailClean(m.subject, 300) || "(no subject)";
-            var when = document.createElement("span");
-            when.className = "mw";
-            when.textContent = mailAgo(m.received_at);
-            r.appendChild(from);
-            r.appendChild(subj);
-            if (m.tag) { var chip = document.createElement("span"); chip.className = "mtag"; chip.textContent = mailClean(m.tag, 64); chip.title = "tag"; r.appendChild(chip); }
-            r.appendChild(when);
+            var li = document.createElement("li");
+            li.className = "row" + (m.seen ? "" : " unread");
+            li.dataset.id = String(m.id);
+            var dot = document.createElement("span");
+            dot.className = "dot " + (m.seen ? "idle" : "on");
+            dot.title = m.seen ? "read" : "unread";
+            var box = document.createElement("div");
+            box.className = "box";
+            var cols = mailRowCols(m, false);
             function open() {
               mailOpenMessage({
                 base: base,
                 id: m.id,
                 meta: m,
-                onRead: function () { r.className = "mrow"; m.seen = true; },
+                onRead: function () { li.className = "row"; dot.className = "dot idle"; dot.title = "read"; m.seen = true; },
                 onDelete: function () { a.count = Math.max(0, (a.count || 1) - 1); go("same"); loadTemp(true); },
               });
             }
-            r.addEventListener("click", open);
-            r.addEventListener("keydown", function (e) {
+            cols.addEventListener("click", open);
+            cols.addEventListener("keydown", function (e) {
               if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
             });
-            rows.appendChild(r);
+            box.appendChild(cols);
+            var wrap = document.createElement("div");
+            wrap.className = "menu-wrap";
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "menu-btn";
+            btn.textContent = "\u22ef";
+            btn.setAttribute("aria-label", "Actions for message " + m.id);
+            btn.setAttribute("aria-haspopup", "menu");
+            btn.setAttribute("aria-expanded", "false");
+            var menu = document.createElement("div");
+            menu.className = "menu";
+            menu.setAttribute("role", "menu");
+            function item(label, danger, run) {
+              var b = document.createElement("button");
+              b.type = "button";
+              b.setAttribute("role", "menuitem");
+              b.textContent = label;
+              if (danger) b.className = "danger";
+              b.addEventListener("click", function (ev) { ev.stopPropagation(); closeBoxMenus(); run(); });
+              menu.appendChild(b);
+            }
+            item("Open", false, open);
+            item("Download .eml", false, function () { window.location = base + "/" + m.id + "/raw"; });
+            item("Delete", true, function () {
+              confirmDialog("Delete message", "Delete this message? It cannot be brought back.", "Delete", function () {
+                api(base + "/" + m.id, { method: "DELETE" })
+                  .then(function () { setStatus("deleted"); a.count = Math.max(0, (a.count || 1) - 1); go("same"); loadTemp(true); })
+                  .catch(function (e) { setStatus("delete failed: " + e.message, true); });
+              }, true);
+            });
+            function closeBoxMenus() {
+              var open = rows.querySelectorAll(".menu.open");
+              for (var i = 0; i < open.length; i++) open[i].classList.remove("open");
+              var pop = rows.querySelectorAll('[aria-haspopup="menu"]');
+              for (var k = 0; k < pop.length; k++) pop[k].setAttribute("aria-expanded", "false");
+            }
+            btn.addEventListener("click", function (ev) {
+              ev.stopPropagation();
+              var was = menu.classList.contains("open");
+              closeBoxMenus();
+              if (!was) { menu.classList.add("open"); btn.setAttribute("aria-expanded", "true"); }
+            });
+            wrap.appendChild(btn);
+            wrap.appendChild(menu);
+            box.appendChild(wrap);
+            li.appendChild(dot);
+            li.appendChild(box);
+            rows.appendChild(li);
           }
 
           // how: "first", "same", "next", "prev", by cursor as the mail list is.

@@ -381,15 +381,15 @@ async function main(): Promise<void> {
   // The owner can still share or download a protected file, but the key itself is
   // never rendered back at them.
   checkIncludes("protected keys are masked in the list", pageHtml, "\u2022\u2022\u2022\u2022\u2022\u2022");
-  // A file row carries four columns plus a menu, so the page needs more width
-  // than the admin page's 540px or the filename collapses to an ellipsis.
+  // A file row carries four columns plus a menu, so the page needs the 720px column
+  // every page has or the filename collapses to an ellipsis.
   checkIncludes("files pages are wider than the admin page", pageHtml, "width: 720px");
   // CSS source order decides between rules of equal specificity: a media query
   // placed before the rules it overrides silently does nothing. That bug shipped
   // once and only showed up in a screenshot, so pin the ordering down here.
   check(
     "narrow-screen overrides come after the rules they override",
-    pageHtml.indexOf("@media (max-width: 760px)") > pageHtml.indexOf(".fname {"),
+    pageHtml.lastIndexOf("@media (max-width: 760px)") > pageHtml.indexOf(".fname {"),
     "the mobile block must be last in the stylesheet",
   );
 
@@ -461,15 +461,14 @@ async function main(): Promise<void> {
   dz.els.addBtn!.click();
   check("+ again puts the card away", findZone() === undefined);
 
-  // Delete acts immediately. The harness has no confirm(), so a dialog would
-  // throw here rather than pass quietly.
+  // Delete asks first, in the page's own dialog (the browser check clicks through it): until it is answered nothing is sent.
   const del = runPage(pageHtml);
   const delButton = del.els.list!.descendants().find((n) => n.tag === "button" && n.textContent === "Delete");
   check("a file row offers Delete", Boolean(delButton));
   delButton!.click();
   check(
-    "Delete issues the request without asking first",
-    del.fetches.some((f) => f.method === "DELETE"),
+    "Delete asks first: no request goes out until the dialog is answered",
+    !del.fetches.some((f) => f.method === "DELETE"),
     JSON.stringify(del.fetches.map((f) => f.method)),
   );
 
