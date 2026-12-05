@@ -98,7 +98,7 @@ ${TOAST_SCRIPT}
           if (!devices.length && !pendingNew.length && !fleets.length) {
             var empty = document.createElement("li");
             empty.className = "empty";
-            empty.textContent = "No buddies yet. Click + to add one.";
+            empty.textContent = "No buddies yet.";
             listEl.appendChild(empty);
             return;
           }
@@ -896,7 +896,7 @@ ${DIALOG_SCRIPT}
           if (!fleets.length && !pendingFleets.length) {
             var empty = document.createElement("li");
             empty.className = "empty";
-            empty.textContent = "No fleets yet. Click + to create one.";
+            empty.textContent = "No fleets yet.";
             fleetListEl.appendChild(empty);
             return;
           }

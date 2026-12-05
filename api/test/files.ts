@@ -231,6 +231,10 @@ async function main(): Promise<void> {
   check("ranged download -> 206", ranged.status === 206, String(ranged.status));
   checkIncludes("content-range present", ranged.headers.get("content-range") ?? "", "bytes 0-4/");
   check("unknown id -> 404", (await fetch(`${BASE}/api/files/${"0".repeat(32)}`, { headers: DEMO })).status === 404);
+  // Every page is titled "Prime - ...", the download page and the not-found page too.
+  const dlPage = await (await fetch(`${BASE}/files/${helloId}`)).text();
+  checkIncludes("the download page's title has the Prime prefix", dlPage, "<title>Prime - Download ");
+  checkIncludes("so does the page for a file that is not there", await (await fetch(`${BASE}/files/${"0".repeat(32)}`)).text(), "<title>Prime - File not available</title>");
   check("malformed id -> 400", (await fetch(`${BASE}/api/files/nope`, { headers: DEMO })).status === 400);
   check("chunked content round-trips", (await (await fetch(`${BASE}/api/files/${chunkedId}`, { headers: DEMO })).arrayBuffer()).byteLength === 100);
 

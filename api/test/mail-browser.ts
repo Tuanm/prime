@@ -734,6 +734,14 @@ async function syncPages(browser: Browser, address: string): Promise<void> {
       check("on a phone the small controls are 44px: refresh, +, the row menu, the bulk menu", sizes.every((n) => n >= 44), sizes.join());
       const tabH = await page.evaluate(() => document.querySelector("#mailTabs .utab")!.getBoundingClientRect().height);
       check("and the tabs and the checkboxes' labels", tabH >= 44 && (await page.evaluate(() => document.querySelector("#list .mail-check")!.getBoundingClientRect().height)) >= 44, String(tabH));
+      // The bulk bar stays one line, the same height, with nothing selected and with something: the short count, a 44px button.
+      const bar = () => page.evaluate(() => { const b = document.getElementById("bulk")!.getBoundingClientRect(); const d = document.getElementById("delSel")!.getBoundingClientRect(); const m = document.getElementById("bulkMenuBtn")!.getBoundingClientRect(); return { h: Math.round(b.height), del: Math.round(d.height), menu: Math.round(m.height), text: (document.getElementById("selCount") as HTMLElement).innerText }; });
+      const bar0 = await bar();
+      await page.locator("#list li.row").first().locator("input[type=checkbox]").check();
+      const bar1 = await bar();
+      check("phone bulk bar: one line that does not change height when rows are selected", bar0.h === bar1.h && bar1.h <= 50, JSON.stringify([bar0, bar1]));
+      check("phone bulk bar: short counts, and Delete selected is as tall as the menu button", /^\d+ shown$/.test(bar0.text) && bar1.text === "1 sel." && bar1.del === bar1.menu && bar1.del >= 44, JSON.stringify([bar0, bar1]));
+      await page.locator("#list li.row").first().locator("input[type=checkbox]").uncheck();
       await page.locator("#list li.row").first().locator(".mail-cols").tap();
       await page.waitForSelector(".dlg.mail .mail-subject");
       const dlgBox = (await page.locator(".dlg.mail.fixed").boundingBox())!;
@@ -859,6 +867,18 @@ async function sharedBehaviour(page: Page): Promise<void> {
   await shot0(page, "files-confirm-delete");
   await page.click(".dlg-actions .btn.secondary");
   check("/files: after Cancel the file is still there", (await json("/api/files", { headers: basic })).body.files.length === 1 && (await page.locator("#list li.row").count()) === 1);
+  // a list that cannot be read is said in the error toast, as on /mails (the page re-reads the list after a delete: the delete is faked, the read fails)
+  await page.goto(B + "/files");
+  await page.waitForSelector("#list li.row");
+  await page.route("**/api/files/*", (r) => r.fulfill({ status: 200, contentType: "application/json", body: "{}" }));
+  await page.route("**/api/files", (r) => r.fulfill({ status: 500, contentType: "application/json", body: "{}" }));
+  await page.locator("#list li.row").first().locator(".menu-btn").click();
+  await page.locator("#list li.row").first().locator(".menu button.danger").click();
+  await page.locator(".dlg-actions .btn.danger").click();
+  await page.waitForSelector(".toast.error");
+  check("/files: a refresh that fails is an error toast", (await page.locator(".toast.error").last().innerText()).startsWith("refresh failed"));
+  await page.unroute("**/api/files");
+  await page.unroute("**/api/files/*");
   // a copy the browser refuses: an error toast, and the value in a dialog with the text selected
   await page.addInitScript(() => { Object.defineProperty(navigator, "clipboard", { value: { writeText: () => Promise.reject(new Error("no")) }, configurable: true }); });
   await page.goto(B + "/mails");

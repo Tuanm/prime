@@ -588,12 +588,13 @@ function browserScript(): string {
     "            .catch(function (e) { setStatus('delete failed: ' + e.message, true); });",
     "        }",
     "        function refresh() {",
-    "          fetch('/api/files').then(function (r) { return r.json(); }).then(function (j) {",
+    "          fetch('/api/files').then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then(function (j) {",
     "            files = j.files || [];",
     "            window.__USAGE__ = j.usage || { bytes: 0, count: 0 };",
     "            if (j.budget) window.__BUDGET__ = j.budget;",
     "            render();",
-    "          }).catch(function () {});",
+    // A refresh that fails is said, in the error toast the other pages use; the list on screen stays as it was.
+    "          }).catch(function (e) { setStatus('refresh failed: ' + (e && e.message ? e.message : 'no answer'), true); });",
     "        }",
     // The same sign-out as /mails: it ends the one session both pages use, and the page then shows its sign-in.
     "        document.getElementById('signout').addEventListener('click', function () {",
@@ -773,7 +774,7 @@ export function renderDownloadPage(input: {
     "  </body>",
     "</html>",
   ].join("\n");
-  return head(file ? "Download " + file.name : "File not available") + "\n" + body;
+  return head("Prime - " + (file ? "Download " + file.name : "File not available")) + "\n" + body;
 }
 
 /**

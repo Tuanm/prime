@@ -107,6 +107,12 @@ const MAILS_CSS = String.raw`
       .mail-bulk .grow {
         flex: 1;
       }
+      .mail-bulk .sel-short {
+        display: none;
+      }
+      #selCount {
+        white-space: nowrap;
+      }
       .mail-bulk .btn {
         padding: 5px 12px;
         font-size: 11px;
@@ -159,8 +165,20 @@ const MAILS_CSS = String.raw`
       }
       /* Last in the sheet on purpose: a media query wins over a rule of equal specificity only by source order. */
       @media (max-width: 760px) {
+        /* One line, whatever is selected: the short count, and a Delete button as tall as the menu button beside it. */
         .mail-bulk {
-          flex-wrap: wrap;
+          flex-wrap: nowrap;
+          gap: 6px;
+        }
+        .mail-bulk .sel-long {
+          display: none;
+        }
+        .mail-bulk .sel-short {
+          display: inline;
+        }
+        .mail-bulk .btn {
+          min-height: 44px;
+          white-space: nowrap;
         }
         /* A finger needs more than 14px, and iOS zooms into a field whose text is under 16px. */
         .mail-check {
@@ -400,7 +418,18 @@ const PAGE_SCRIPT = String.raw`
 
         function updateBulk() {
           var n = selectedIds().length;
-          selCount.textContent = n ? n + " selected" : cursors.page() > 0 || state.next ? state.messages.length + " on this page" : mailPlural(state.messages.length, "message");
+          // Two wordings in the one place: the long one, and a short one that CSS shows on a phone, where the bar is one line.
+          var longText = n ? n + " selected" : cursors.page() > 0 || state.next ? state.messages.length + " on this page" : mailPlural(state.messages.length, "message");
+          var shortText = n ? n + " sel." : state.messages.length + " shown";
+          selCount.textContent = "";
+          var longEl = document.createElement("span");
+          longEl.className = "sel-long";
+          longEl.textContent = longText;
+          var shortEl = document.createElement("span");
+          shortEl.className = "sel-short";
+          shortEl.textContent = shortText;
+          selCount.appendChild(longEl);
+          selCount.appendChild(shortEl);
           delSel.disabled = n === 0;
           // Red when there is something selected to delete; the whole-mailbox action is not on the bar but in its menu, and only
           // when no filter narrows the list (it would still delete everything, not what the filter shows).
