@@ -37,6 +37,7 @@ import { SECURITY_HTML } from "./security-page";
 import { handleCloudMcp } from "./cloud-device";
 import { handleFiles } from "./files-routes";
 import { handleEmail, handleMail, sweepMail } from "./mail-routes";
+import { handleMailAdmin } from "./mail-admin";
 import { handleFleetRoutes, markSeen, operatorCredential } from "./fleets-routes";
 import { keyFingerprintLong, LAST_GOOD_MAX_MS, LEASE_LINK_GRACE_MS, MAP_FAIL_CACHE_MS, onlineNow, validFleetId } from "./fleets";
 import { sweepFleets } from "./fleet-sweep";
@@ -54,6 +55,7 @@ export { CodingSandbox } from "./coding-sandbox";
 export { FilesDO } from "./files-do";
 export { FleetDO } from "./fleet-do";
 export { MailboxDO } from "./mail-do";
+export { MailTempIndexDO } from "./mail-temp-do";
 
 const unauthorized = () => Response.json({ error: "unauthorized" }, { status: 401 });
 
@@ -1407,6 +1409,10 @@ const worker = {
     // consumer and it lives behind the same Access app.
     if (url.pathname.startsWith("/admin/api/")) {
       const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));
+
+      // ---- mail: the temporary mailboxes only the operator reads (src/mail-admin.ts) ----
+      const mailAdmin = await handleMailAdmin({ request, env, url });
+      if (mailAdmin) return mailAdmin;
 
       // ---- blocked addresses ----
       if (url.pathname === "/admin/api/blocked") {

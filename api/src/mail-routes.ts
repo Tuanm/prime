@@ -7,31 +7,21 @@
 // MAIL_DOMAIN is a secret. Unset, the feature is off: the API answers 503 and email() refuses every message. That is the kill switch.
 
 import type { Env } from "./config";
-import { mailLimits } from "./config";
-import { formatAddress, parseRecipient } from "./mail-address";
+import { mailLimits, mailTempLimits } from "./config";
+import { classifyRecipient, formatAddress } from "./mail-address";
 import { handleSend } from "./mail-send";
-import { parseBody, type ParseBudget } from "./mail-mime";
-import { authorizeDevice } from "./files-routes";
+import { authorizeDevice, parseBasicAuth } from "./files-routes";
+import { sessionFrom } from "./session";
+import { gateResponse } from "./gate-ui";
+import { MAILS_CSP, renderMailsOffPage, renderMailsPage } from "./mails-ui";
 import { onDevicesChanged } from "./device-state";
 import { clientIp } from "./rate-limit";
-import type { MailMeta } from "./mail-do";
+import { jsonError, jsonOk, viewMessage, type View } from "./mail-view";
+import { admitTemp, resetTempCache, sweepTemp, tempAvailable } from "./mail-temp";
 
-const NO_STORE = { "cache-control": "no-store" } as const;
-/** The most of a message read from R2 to show its text. A longer one is shown from its first bytes, and says so. */
-export const VIEW_MAX_BYTES = 4 * 1024 * 1024;
+export { VIEW_MAX_BYTES } from "./mail-view";
+const NO_STORE_HEADER = { "cache-control": "no-store" } as const;
 const FILTER_MAX = 200;
-
-function jsonError(status: number, error: string, extra: Record<string, unknown> = {}): Response {
-  const retry: Record<string, string> = typeof extra.retry_after === "number" ? { "retry-after": String(Math.ceil(extra.retry_after)) } : {};
-  return new Response(JSON.stringify({ error, ...extra }), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8", ...NO_STORE, ...retry },
-  });
-}
-
-function jsonOk(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8", ...NO_STORE } });
-}
 
 export interface MailRouteContext {
   request: Request;
@@ -42,11 +32,11 @@ export interface MailRouteContext {
 
 // ---- the registry and the box ---------------------------------------------------
 
-function registryStub(env: Env): DurableObjectStub {
+export function registryStub(env: Env): DurableObjectStub {
   return env.REGISTRY.get(env.REGISTRY.idFromName("global"));
 }
 
-async function callJson(stub: DurableObjectStub, url: string, init?: RequestInit): Promise<{ status: number; body: Record<string, unknown> }> {
+export async function callJson(stub: DurableObjectStub, url: string, init?: RequestInit): Promise<{ status: number; body: Record<string, unknown> }> {
   const response = await stub.fetch(url, init);
   let body: Record<string, unknown> = {};
   try {
@@ -55,7 +45,7 @@ async function callJson(stub: DurableObjectStub, url: string, init?: RequestInit
   return { status: response.status, body };
 }
 
-const post = (body: unknown): RequestInit => ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+export const post = (body: unknown): RequestInit => ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
 // A device's alias changes only when the device is removed (and then it cannot sign in), so it is kept briefly per isolate.
 const aliasCache = new Map<string, { alias: string; at: number }>();
@@ -66,6 +56,7 @@ const ALIAS_CACHE_MAX = 200;
 export function resetMailAliasCache(): void {
   aliasCache.clear();
   resolveCache.clear();
+  resetTempCache();
 }
 onDevicesChanged(resetMailAliasCache);
 
@@ -104,11 +95,11 @@ async function aliasFor(env: Env, deviceId: string): Promise<string | Response> 
   return result.body.alias;
 }
 
-function mailboxStub(env: Env, alias: string): DurableObjectStub {
+export function mailboxStub(env: Env, alias: string): DurableObjectStub {
   return env.MAILBOX!.get(env.MAILBOX!.idFromName(alias));
 }
 
-function boxCall(env: Env, alias: string) {
+export function boxCall(env: Env, alias: string) {
   const stub = mailboxStub(env, alias);
   return (path: string, init?: RequestInit): Promise<{ status: number; body: Record<string, unknown> }> => {
     const headers = new Headers(init?.headers);
@@ -130,7 +121,7 @@ function intParam(url: URL, name: string): number | null | false {
 }
 
 /** The list filters the box understands, checked. A Response is a refusal. */
-function listQuery(url: URL): URLSearchParams | Response {
+export function listQuery(url: URL): URLSearchParams | Response {
   const out = new URLSearchParams();
   const dir = url.searchParams.get("dir");
   if (dir !== null && dir !== "in" && dir !== "out") return jsonError(400, "invalid dir");
@@ -152,9 +143,90 @@ function listQuery(url: URL): URLSearchParams | Response {
   return out;
 }
 
-/** The routes of /api/mail, or null when the path is not ours. */
+const IDS_RE = /^[1-9][0-9]{0,14}(,[1-9][0-9]{0,14}){0,99}$/;
+
+/** What `DELETE /messages` is asked to remove, checked, as the body the box takes. A Response is a refusal. */
+export function deleteQuery(url: URL): Record<string, unknown> | Response {
+  const all = url.searchParams.get("all") === "1";
+  const before = intParam(url, "before");
+  const olderThan = intParam(url, "older_than");
+  if (before === false || olderThan === false) return jsonError(400, "invalid before or older_than");
+  const dir = url.searchParams.get("dir");
+  if (dir !== null && dir !== "in" && dir !== "out") return jsonError(400, "invalid dir");
+  const idsRaw = url.searchParams.get("ids");
+  if (idsRaw !== null && !IDS_RE.test(idsRaw)) return jsonError(400, "invalid ids", { hint: "up to 100 message ids, separated by commas" });
+  if (!all && before === null && olderThan === null && idsRaw === null) {
+    return jsonError(400, "say what to delete", { hint: "all=1, ids=<id,id,...>, before=<id> or older_than=<ms>" });
+  }
+  return {
+    ...(all ? { all: true } : {}),
+    ...(before !== null ? { before } : {}),
+    ...(olderThan !== null ? { older_than: olderThan } : {}),
+    ...(idsRaw !== null ? { ids: idsRaw.split(",").map(Number) } : {}),
+    ...(dir ? { dir } : {}),
+  };
+}
+
+/** What of a message a request asks for: its metadata, its text (`format=text`, or `full` with the headers), or one of its parts. */
+export function readView(url: URL, sub: string, attachment?: string): View | Response {
+  if (sub === "raw") return { kind: "raw" };
+  if (sub === "html") {
+    const images = url.searchParams.get("images");
+    if (images !== null && images !== "0" && images !== "1") return jsonError(400, "invalid images");
+    return { kind: "html", images: images === "1" };
+  }
+  if (sub === "attachment") return { kind: "attachment", index: Number(attachment) };
+  const format = url.searchParams.get("format") ?? "meta";
+  if (format !== "meta" && format !== "text" && format !== "full") return jsonError(400, "invalid format");
+  return { kind: format };
+}
+
+/** Whether the credential of this request is the page's session cookie (and not a header a script set on purpose). */
+function usesSessionCookie(request: Request): boolean {
+  if (parseBasicAuth(request) || (request.headers.get("x-device-id") && request.headers.get("x-device-token"))) return false;
+  return sessionFrom(request) !== null;
+}
+
+const PAGE_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY",
+  ...NO_STORE_HEADER,
+} as const;
+
+/**
+ * GET /mails, the page. Signed in, it is the same shell for every device (the mail itself is fetched from /api/mail with the session
+ * cookie); not signed in, it is the sign-in form /files shows, and nothing else. An anonymous device has no mailbox, so it cannot sign in.
+ */
+async function handleMailsPage(ctx: MailRouteContext): Promise<Response> {
+  const { request, env, url, limiter } = ctx;
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("method not allowed", { status: 405, headers: { allow: "GET, HEAD", ...NO_STORE_HEADER } });
+  }
+  if (!limiter.allow(clientIp(request))) return new Response("rate limited", { status: 429, headers: NO_STORE_HEADER });
+  const auth = await authorizeDevice(env, request);
+  if (auth instanceof Response) {
+    // Nothing of the page is sent before the pair checks out: just the form.
+    const error = auth.status === 403 ? ((await auth.json().catch(() => ({}))) as { error?: string }).error : undefined;
+    return gateResponse({ request, title: "Mail", device: null, next: url.pathname, error });
+  }
+  const on = Boolean((env.MAIL_DOMAIN ?? "").trim() && env.MAILBOX && env.MAIL_BUCKET);
+  const body = on ? renderMailsPage({ deviceId: auth.deviceId }) : renderMailsOffPage();
+  return new Response(request.method === "HEAD" ? null : body, {
+    status: on ? 200 : 503,
+    headers: { ...PAGE_HEADERS, "content-security-policy": MAILS_CSP },
+  });
+}
+
+/** The routes of /api/mail and the page at /mails, or null when the path is not ours. */
 export async function handleMail(ctx: MailRouteContext): Promise<Response | null> {
   const { request, env, url, limiter } = ctx;
+  if (url.pathname === "/mails") return handleMailsPage(ctx);
+  // The page's address has no trailing slash (the links and the cookie's path are written without one): /mails/ goes there.
+  if (url.pathname === "/mails/" && (request.method === "GET" || request.method === "HEAD")) {
+    return new Response(null, { status: 308, headers: { location: "/mails" + url.search, ...NO_STORE_HEADER } });
+  }
   if (url.pathname !== "/api/mail" && !url.pathname.startsWith("/api/mail/")) return null;
   const path = url.pathname.replace(/\/+$/, "");
 
@@ -165,6 +237,17 @@ export async function handleMail(ctx: MailRouteContext): Promise<Response | null
   if (request.method !== "GET" && request.method !== "HEAD" && request.headers.get("sec-fetch-site") === "cross-site") {
     request.body?.cancel().catch(() => {});
     return jsonError(403, "cross-site");
+  }
+
+  // A change made with the page's session cookie must come from the gateway's own origin: the cookie is SameSite=Strict, which
+  // still lets a page of a sibling subdomain (same site, other origin) send it. A script that signs each request itself is let through.
+  if (request.method !== "GET" && request.method !== "HEAD" && usesSessionCookie(request)) {
+    const origin = request.headers.get("origin");
+    const site = request.headers.get("sec-fetch-site");
+    if ((origin !== null && origin !== url.origin) || (site !== null && site !== "same-origin" && site !== "none")) {
+      request.body?.cancel().catch(() => {});
+      return jsonError(403, "cross-site");
+    }
   }
 
   const auth = await authorizeDevice(env, request);
@@ -224,72 +307,30 @@ export async function handleMail(ctx: MailRouteContext): Promise<Response | null
       return jsonOk(listed.body);
     }
     if (method === "DELETE") {
-      const all = url.searchParams.get("all") === "1";
-      const before = intParam(url, "before");
-      const olderThan = intParam(url, "older_than");
-      if (before === false || olderThan === false) return jsonError(400, "invalid before or older_than");
-      const dir = url.searchParams.get("dir");
-      if (dir !== null && dir !== "in" && dir !== "out") return jsonError(400, "invalid dir");
-      if (!all && before === null && olderThan === null) return jsonError(400, "say what to delete", { hint: "all=1, before=<id> or older_than=<ms>" });
-      const removed = await box("/delete-many", post({ ...(all ? { all: true } : {}), ...(before !== null ? { before } : {}), ...(olderThan !== null ? { older_than: olderThan } : {}), ...(dir ? { dir } : {}) }));
+      const wanted = deleteQuery(url);
+      if (wanted instanceof Response) return wanted;
+      const removed = await box("/delete-many", post(wanted));
       if (removed.status !== 200) return jsonError(removed.status === 400 ? 400 : 502, String(removed.body.error ?? "mail-unavailable"));
       return jsonOk({ deleted: removed.body.deleted });
     }
     return jsonError(405, "method not allowed", { allow: "GET, DELETE" });
   }
 
-  const match = /^\/api\/mail\/messages\/([^/]+)(\/raw)?$/.exec(path);
+  const match = /^\/api\/mail\/messages\/([^/]+)(?:\/(raw|html)|\/attachments\/([0-9]{1,3}))?$/.exec(path);
   if (match) {
     const id = match[1]!;
-    const raw = match[2] !== undefined;
+    const sub = match[2] ?? (match[3] !== undefined ? "attachment" : "");
     if (!ID_RE.test(id)) return jsonError(400, "invalid message id");
-    if (method === "DELETE" && !raw) {
+    if (method === "DELETE" && sub === "") {
       const removed = await box("/delete", post({ id: Number(id) }));
       if (removed.status === 404) return jsonError(404, "not-found");
       if (removed.status !== 200) return jsonError(502, "mail-unavailable");
       return jsonOk({ ok: true });
     }
-    if (method !== "GET") return jsonError(405, "method not allowed", { allow: raw ? "GET" : "GET, DELETE" });
-
-    const format = url.searchParams.get("format") ?? "meta";
-    if (!raw && format !== "meta" && format !== "text") return jsonError(400, "invalid format");
-    const reading = raw || format === "text";
-    const found = await box(`/get?id=${id}${reading ? "&seen=1" : ""}`);
-    if (found.status === 404) return jsonError(404, "not-found");
-    if (found.status !== 200) return jsonError(502, "mail-unavailable");
-    const message = found.body.message as MailMeta;
-    const key = typeof found.body.r2_key === "string" ? found.body.r2_key : null;
-    if (!reading) return jsonOk(message);
-
-    // Sent messages keep no body.
-    if (key === null) {
-      if (raw) return jsonError(404, "no-body", { hint: "sent messages keep their metadata only" });
-      return jsonOk({ ...message, text: "", attachments: [], truncated: false });
-    }
-    // The key is the box's own: never read one that is not under this alias.
-    if (!key.startsWith(alias + "/")) return jsonError(500, "mail-unavailable");
-
-    if (raw) {
-      const object = await env.MAIL_BUCKET.get(key);
-      if (!object) return jsonError(410, "gone");
-      return new Response(object.body, {
-        headers: {
-          "content-type": "message/rfc822",
-          "content-length": String(object.size),
-          "content-disposition": 'attachment; filename="message.eml"',
-          "x-content-type-options": "nosniff",
-          "content-security-policy": "sandbox",
-          ...NO_STORE,
-        },
-      });
-    }
-
-    const wanted = Math.min(message.size, VIEW_MAX_BYTES);
-    const object = wanted === 0 ? null : await env.MAIL_BUCKET.get(key, { range: { offset: 0, length: wanted } });
-    if (wanted > 0 && !object) return jsonError(410, "gone");
-    const bytes = object ? new Uint8Array(await object.arrayBuffer()) : new Uint8Array(0);
-    const budget: ParseBudget = { maxText: limits.viewMaxText, maxDepth: 8, maxParts: 100, inputTruncated: message.size > VIEW_MAX_BYTES };
-    return jsonOk({ ...message, ...parseBody(bytes, budget) });
+    if (method !== "GET") return jsonError(405, "method not allowed", { allow: sub ? "GET" : "GET, DELETE" });
+    const view = readView(url, sub, match[3]);
+    if (view instanceof Response) return view;
+    return viewMessage({ env, alias, box, limits }, Number(id), view);
   }
 
   return jsonError(404, "not found");
@@ -310,8 +351,8 @@ export async function handleEmail(message: ForwardableEmailMessage, env: Env): P
     return;
   }
   const limits = mailLimits(env);
-  const to = parseRecipient(message.to, domain);
-  if (!to.ok) {
+  const to = classifyRecipient(message.to, domain);
+  if (to.kind === "none") {
     message.setReject(to.reason === "domain" ? "550 5.1.2 unknown domain" : "550 5.1.1 no such mailbox");
     return;
   }
@@ -320,16 +361,38 @@ export async function handleEmail(message: ForwardableEmailMessage, env: Env): P
     return;
   }
 
+  if (to.kind === "temp") {
+    // Temporary addresses are for the operator: kept in a box of their own, under tighter limits and a cap on how many there are.
+    const temp = mailTempLimits(env);
+    if (!tempAvailable(env)) {
+      message.setReject("550 5.1.1 no such mailbox");
+      return;
+    }
+    if (message.rawSize > temp.maxMessageBytes) {
+      message.setReject("552 5.3.4 message too large");
+      return;
+    }
+    if ((await admitTemp(env, to.id)) === "full") {
+      message.setReject("550 5.4.5 too many temporary mailboxes, try later");
+      return;
+    }
+    return deliver(env, message, to.box, to.tag, "temp");
+  }
+
   // An alias nobody holds (or has retired, or whose device is off) is refused here, before any mailbox object exists for it.
   if (!(await aliasReceives(env, to.alias))) {
     message.setReject("550 5.1.1 no such mailbox");
     return;
   }
+  return deliver(env, message, to.alias, to.tag, "device");
+}
 
-  const query = new URLSearchParams({ size: String(message.rawSize), from: message.from, rcpt: message.to, tag: to.tag });
-  const response = await mailboxStub(env, to.alias).fetch("https://mailbox/ingest?" + query.toString(), {
+/** Hand a message to the box that is to keep it, and turn what the box says into a refusal or a failure. */
+async function deliver(env: Env, message: ForwardableEmailMessage, alias: string, tag: string, kind: "device" | "temp"): Promise<void> {
+  const query = new URLSearchParams({ size: String(message.rawSize), from: message.from, rcpt: message.to, tag });
+  const response = await mailboxStub(env, alias).fetch("https://mailbox/ingest?" + query.toString(), {
     method: "POST",
-    headers: { "x-mail-alias": to.alias },
+    headers: { "x-mail-alias": alias },
     body: message.rawSize === 0 ? undefined : message.raw,
   });
   if (response.status === 200) {
@@ -343,7 +406,8 @@ export async function handleEmail(message: ForwardableEmailMessage, env: Env): P
   // The address was retired after the registry's answer was cached.
   if (response.status === 410) return message.setReject("550 5.1.1 no such mailbox");
   // Not a refusal of the message but a failure of ours: thrown, so it shows in the logs (the sender is bounced all the same, see above).
-  console.error("mail ingest failed " + JSON.stringify({ alias: to.alias, status: response.status, error: typeof failure.error === "string" ? failure.error : undefined }));
+  // A temporary address is a name a stranger chose, so it is not logged; a device's alias is ours.
+  console.error("mail ingest failed " + JSON.stringify({ ...(kind === "device" ? { alias } : { temp: true }), status: response.status, error: typeof failure.error === "string" ? failure.error : undefined }));
   throw new Error("mailbox answered " + response.status);
 }
 
@@ -353,8 +417,16 @@ export async function handleEmail(message: ForwardableEmailMessage, env: Env): P
  * The daily pass: ask every mailbox to delete what is past its retention and re-arm its alarm. Each box does this by its own
  * alarm already; this is the net under a dead one.
  */
-export async function sweepMail(env: Env): Promise<{ boxes: number; deleted: number; failed: number }> {
-  const report = { boxes: 0, deleted: 0, failed: 0 };
+export interface SweepReport {
+  boxes: number;
+  deleted: number;
+  failed: number;
+  /** The temporary boxes, when there are any to look after. */
+  temp?: { removed: number; failed: number; remaining: number };
+}
+
+export async function sweepMail(env: Env): Promise<SweepReport> {
+  const report: SweepReport = { boxes: 0, deleted: 0, failed: 0 };
   if (!env.MAILBOX) return report;
   const listed = await callJson(registryStub(env), "https://registry/mail/aliases");
   const aliases = Array.isArray(listed.body.aliases) ? (listed.body.aliases as unknown[]).filter((a): a is string => typeof a === "string") : [];
@@ -364,6 +436,13 @@ export async function sweepMail(env: Env): Promise<{ boxes: number; deleted: num
       const done = await boxCall(env, alias)("/gc", { method: "POST" });
       if (done.status === 200) report.deleted += Number(done.body.deleted) || 0;
       else report.failed++;
+    } catch {
+      report.failed++;
+    }
+  }
+  if (env.MAIL_TEMP_INDEX) {
+    try {
+      report.temp = await sweepTemp(env);
     } catch {
       report.failed++;
     }

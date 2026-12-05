@@ -112,7 +112,7 @@ interface Page {
   settle(): Promise<void>;
 }
 
-function loadPage(fleets: unknown[] = [], opts: { failFleets?: boolean; devices?: unknown[] } = {}): Page {
+function loadPage(fleets: unknown[] = [], opts: { failFleets?: boolean; devices?: unknown[]; temp?: Record<string, unknown>; tempStatus?: number } = {}): Page {
   // The page as it is served: the template already expanded. Reading the .ts
   // source instead would compile the escaping of the template rather than what
   // the browser is given, and a stray backslash would pass unnoticed.
@@ -160,11 +160,13 @@ function loadPage(fleets: unknown[] = [], opts: { failFleets?: boolean; devices?
     calls.push({ path: String(path), method: init.method || "GET", headers: init.headers || {}, body });
     const fleetsCall = String(path).indexOf("/admin/api/fleets") === 0;
     const devicesCall = String(path) === "/admin/api/devices" && (init.method || "GET") === "GET";
+    const tempCall = String(path) === "/admin/api/mail/temp";
     const failing = fleetsCall && opts.failFleets;
+    const status = tempCall && opts.tempStatus ? opts.tempStatus : failing ? 500 : 200;
     return {
-      ok: !failing,
-      status: failing ? 500 : 200,
-      json: async () => (fleetsCall ? { fleets } : devicesCall ? { devices: opts.devices || [] } : {}),
+      ok: status < 400,
+      status,
+      json: async () => (tempCall ? opts.temp || { enabled: true, domain: "mail.example.com", addresses: [] } : fleetsCall ? { fleets } : devicesCall ? { devices: opts.devices || [] } : {}),
       text: async () => "{}",
       headers: { get: () => null },
     };
@@ -779,5 +781,72 @@ describe("the page's script is in the file once", () => {
     for (const once of ['document.getElementById("fleetList")', "setInterval(loadUsage", "setInterval(loadFleets", "addBtn.addEventListener("]) {
       expect(script.split(once).length - 1).toBe(1);
     }
+  });
+});
+
+describe("temporary mail in the admin interface", () => {
+  const sample = {
+    enabled: true,
+    domain: "mail.example.com",
+    max_addresses: 200,
+    addresses: [
+      { id: "shop", address: "tmp.shop@mail.example.com", created_at: 1, last_at: 2, count: 3, bytes: 2048, last_received: Date.now() - 120_000 },
+      { id: "empty", address: "tmp.empty@mail.example.com", created_at: 1, last_at: 2, count: 0, bytes: 0, last_received: null },
+    ],
+  };
+  const tempList = (page: Page) => page.byId["tempList"]!.children;
+  const stat = (row: El) => row.children[1]!.children.find((c) => c.className === "tmp-stat")!;
+
+  test("each address is a row of the device list: a status dot, the address, what it holds, and a menu", async () => {
+    const page = loadPage([], { temp: sample });
+    await page.settle();
+    const rows = tempList(page);
+    expect(rows.length).toBe(2);
+    expect(rows[0]!.className).toBe("row tmp-row");
+    // grey: the list does not know what has been read (green is unread on /mails)
+    expect(rows[0]!.children[0]!.className).toBe("dot idle");
+    expect(rows[0]!.children[0]!.title).toBe("holds mail");
+    expect(rows[1]!.children[0]!.title).toBe("empty");
+    const name = rows[0]!.children[1]!.children[0]!;
+    // text, not a field: an address is not something to type into, and not a stop for the keyboard
+    expect(name.tagName).toBe("span");
+    expect(name.textContent).toBe("tmp.shop@mail.example.com");
+    expect(stat(rows[0]!).textContent).toBe("3 messages \u00b7 2.0 KiB \u00b7 2m ago");
+    expect(stat(rows[1]!).textContent).toContain("0 messages");
+    const one = loadPage([], { temp: { ...sample, addresses: [{ ...sample.addresses[0]!, count: 1 }] } });
+    return one.settle().then(() => expect(stat(tempList(one)[0]!).textContent).toContain("1 message \u00b7"));
+    expect(menuOf(rows[0]!)).toEqual(["Open", "Copy address", "Delete mail", "Delete address"]);
+    // the menu is named for the address it acts on, and says it is a menu
+    const wrap = rows[0]!.children[1]!.children.find((c) => c.className === "menu-wrap")!;
+    expect(wrap.children[0]!.getAttribute("aria-label")).toBe("Actions for tmp.shop@mail.example.com");
+    expect(wrap.children[0]!.getAttribute("aria-haspopup")).toBe("menu");
+    expect(action(rows[0]!, "Delete address")!.className).toBe("danger");
+  });
+
+  test("nothing on the list says how an address is made", async () => {
+    const page = loadPage([], { temp: { enabled: true, domain: "mail.example.com", addresses: [] } });
+    await page.settle();
+    const rows = tempList(page);
+    expect(rows.length).toBe(1);
+    expect(rows[0]!.className).toBe("empty");
+    expect(rows[0]!.textContent).toContain("tmp.<id>@mail.example.com");
+  });
+
+  test("a gateway with no mail set up says so, and a failure is a toast", async () => {
+    const off = loadPage([], { tempStatus: 503, temp: { error: "mail-off" } });
+    await off.settle();
+    expect(tempList(off)[0]!.textContent).toContain("Mail is not set up");
+    const bad = loadPage([], { tempStatus: 502, temp: { error: "mail-unavailable" } });
+    await bad.settle();
+    const toasts = bad.byId["toasts"]!.children;
+    expect(toasts.some((t) => t.className.includes("error") && t.textContent.includes("temporary mails: mail-unavailable"))).toBe(true);
+  });
+
+  test("the address is set as text, never as markup", async () => {
+    const page = loadPage([], { temp: { ...sample, addresses: [{ id: "x", address: "tmp.<img src=x onerror=alert(1)>@mail.example.com", count: 1, bytes: 1, last_received: 1 }] } });
+    await page.settle();
+    const row = tempList(page)[0]!;
+    expect(row.children[1]!.children[0]!.textContent).toContain("<img");
+    expect(row.innerHTML).toBe("");
   });
 });

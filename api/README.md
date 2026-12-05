@@ -87,7 +87,7 @@ Files authenticate with the buddy's own id and token, over HTTP Basic. There is 
 
 ### Mail
 
-Every registered buddy has a mailbox of its own, `<alias>[+tag]@<MAIL_DOMAIN>`. Mail comes in through Cloudflare Email Routing (a catch-all rule that sends to this Worker), is kept for 7 days, and is read and sent over the same HTTP Basic credential as files. Anonymous buddies have no mailbox. Everything is off until the `MAIL_DOMAIN` secret is set. The user guide and the setup steps are in [docs/mail.md](../docs/mail.md).
+Every registered buddy has a mailbox of its own, `<alias>[+tag]@<MAIL_DOMAIN>`. Mail comes in through Cloudflare Email Routing (a catch-all rule that sends to this Worker), is kept for 7 days, and is read and sent over the same HTTP Basic credential as files. Anonymous buddies have no mailbox. The same mailbox is in a browser at `/mails` (the `/files` sign-in and session). Mail to `tmp.<id>@`, `tmp_<id>@`, `temp.<id>@` and `temp_<id>@` is kept in temporary mailboxes only the admin reads (`/admin`, below). Everything is off until the `MAIL_DOMAIN` secret is set. The user guide and the setup steps are in [docs/mail.md](../docs/mail.md).
 
 | Endpoint | Needs | What it does |
 | --- | --- | --- |
@@ -95,8 +95,11 @@ Every registered buddy has a mailbox of its own, `<alias>[+tag]@<MAIL_DOMAIN>`. 
 | `GET /api/mail/messages` | the buddy's own credentials | A page of messages, newest first. Filters: `dir=in\|out`, `from`, `subject`, `tag`, `since` (epoch ms), `unseen=1`, `after`, `before`, `limit`. Never reads the bucket. |
 | `GET /api/mail/messages/{id}` | the buddy's own credentials | One message's metadata, or with `?format=text` its readable text and attachment list (marks it read). |
 | `GET /api/mail/messages/{id}/raw` | the buddy's own credentials | The message as received, `message/rfc822` (marks it read). |
+| `GET /api/mail/messages/{id}?format=full` | the buddy's own credentials | `format=text` plus the decoded headers and `has_html` (marks it read). |
+| `GET /api/mail/messages/{id}/html` | the buddy's own credentials | The HTML part as its own document under a sandbox CSP (no scripts, no remote content unless `?images=1`). |
+| `GET /api/mail/messages/{id}/attachments/{i}` | the buddy's own credentials | One attachment, decoded, as a download. |
 | `DELETE /api/mail/messages/{id}` | the buddy's own credentials | Delete one message. |
-| `DELETE /api/mail/messages` | the buddy's own credentials | Delete many: `all=1`, `before=<id>` or `older_than=<ms of age>`, optionally `dir=in\|out`. |
+| `DELETE /api/mail/messages` | the buddy's own credentials | Delete many: `all=1`, `before=<id>`, `older_than=<ms of age>` or `ids=1,2,3`, optionally `dir=in\|out`. |
 | `POST /api/mail/send` | the buddy's own credentials | Send plain text from the buddy's own address. JSON `{to, cc, subject, text, tag, reply_to_id}`, with `Content-Type: application/json` (anything else is 415). |
 
 ### Fleets
@@ -138,6 +141,9 @@ These need Cloudflare Access, unless the row says otherwise. The gateway verifie
 | `POST /admin/api/devices/{id}/state` | Access | Switch a buddy off or on. Off drops its tunnel and its leases. |
 | `GET /admin/api/devices/{id}/clients` | Access | Who called that buddy lately. |
 | `POST /admin/api/devices/{id}/tools` | Access | The tools it exposes, fetched for the page so the token stays in the gateway. |
+| `GET /admin/api/mail/temp` | Access | The temporary mail addresses: count, bytes, last received, and the limits. |
+| `GET /admin/api/mail/temp/{id}/messages[/{n}[/raw\|/html\|/attachments/{i}]]` | Access | List an address's messages and read one (text, headers, raw, sandboxed HTML, attachments). |
+| `DELETE /admin/api/mail/temp/{id}[/messages[/{n}]]` | Access | Delete a message, several (`ids`, `all`, `before`, `older_than`), or the whole address. |
 | `GET /admin/api/anonymous` | Access | Anonymous buddies by reference. Their ids and codes are never shown. |
 | `POST /admin/api/anonymous/{ref}/state` | Access | Switch one off or on. |
 | `GET /admin/api/anonymous/{ref}/clients` | Access | Who called it lately. |
@@ -314,6 +320,12 @@ npx wrangler deploy                        # publish the gateway
 | `MAIL_IN_PER_HOUR` | `120` | Messages one mailbox takes in an hour. |
 | `MAIL_RETENTION_DAYS` | `7` | How long mail is kept: at most 7 (a larger value is read as 7, since the bucket's lifecycle expires objects after 8 days). May be fractional (a test shrinks it). |
 | `MAIL_VIEW_MAX_TEXT` | 262144 | The most text a view returns; beyond it `truncated` is true. |
+| `MAIL_TEMP` | `on` | Anything but `on` refuses `tmp.`/`temp.` mail as "no such mailbox". |
+| `MAIL_TEMP_MAX_ADDRESSES` | `200` | Live temporary addresses; at the cap a new name pushes out the one longest without mail. |
+| `MAIL_TEMP_EVICT_PER_HOUR` | `60` | How many may be pushed out an hour; past it a new name is refused (550 5.4.5). `0` = no limit. |
+| `MAIL_TEMP_MAX_MESSAGE_BYTES` | 2 MiB | One temporary message (never above `MAIL_MAX_MESSAGE_BYTES`). |
+| `MAIL_TEMP_MAX_BOX_BYTES`, `MAIL_TEMP_MAX_BOX_MESSAGES` | 16 MiB, `100` | What one temporary address holds. |
+| `MAIL_TEMP_IN_PER_HOUR` | `30` | Messages one temporary address takes in an hour (`0` = no limit). |
 
 ### Files and fleets
 

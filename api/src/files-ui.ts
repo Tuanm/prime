@@ -189,6 +189,15 @@ const FILES_CSS = `
         stroke-linecap: round;
         stroke-linejoin: round;
       }
+      /* The way across to the buddy's mail, in the subtitle. */
+      .sub a {
+        color: #999;
+        text-decoration: underline;
+      }
+      .sub a:hover,
+      .sub a:focus-visible {
+        color: #111;
+      }
       .meta {
         font-size: 12px;
         color: #666;
@@ -637,7 +646,7 @@ export function renderFilesPage(input: {
   const body = [
     "  <body>",
     "    <h1>Files</h1>",
-    '    <div class="sub">file management &middot; ' + esc(deviceId) + "</div>",
+    '    <div class="sub">file management &middot; ' + esc(deviceId) + ' &middot; <a href="/mails">mail</a></div>',
     '    <div class="row-head">',
     "      <h2>Files</h2>",
     '      <button class="plus" id="addBtn" type="button" title="Add files">+</button>',

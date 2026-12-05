@@ -1,4 +1,5 @@
 import { FAVICON, UI_CSS } from "./ui-css";
+import { MAIL_VIEW_CSS, MAIL_VIEW_SCRIPT } from "./mail-ui-shared";
 
 // Admin UI for the code-mcp gateway device registry. Served at GET /admin.
 // Styled after the browser-mcp extension popup (minimal black/white,
@@ -20,7 +21,7 @@ export const ADMIN_HTML = `<!doctype html>
       rel="stylesheet"
     />
     <style>
-${UI_CSS}    </style>
+${UI_CSS}${MAIL_VIEW_CSS}    </style>
   </head>
   <body>
     <h1>Admin</h1>
@@ -43,6 +44,11 @@ ${UI_CSS}    </style>
     <div class="utab-panel" data-tab="buddies" role="tabpanel"><ul id="list"></ul></div>
     <div class="utab-panel" data-tab="fleets" role="tabpanel" hidden><ul id="fleetList"></ul></div>
     <div class="utab-panel" data-tab="anonymous" role="tabpanel" hidden><ul id="anonList"></ul></div>
+
+    <div class="row-head section">
+      <h2>Temporary mails</h2>
+    </div>
+    <ul id="tempList"></ul>
 
     <div class="toasts" id="toasts"></div>
 
@@ -620,7 +626,7 @@ ${UI_CSS}    </style>
          * as a warning from the browser rather than a decision by the page. This
          * is the same dialog the page shows everywhere else.
          */
-        function confirmDialog(title, message, confirmLabel, onConfirm, danger) {
+        function confirmDialog(title, message, confirmLabel, onConfirm, danger, safe) {
           var d = openDialog(title, "");
           // One main answer and one way out. The main one is filled in - black for
           // what it does, red for a decision that loses something.
@@ -645,36 +651,57 @@ ${UI_CSS}    </style>
             });
           }
           if (no) no.addEventListener("click", d.close);
-          if (yes) yes.focus();
+          // For what deletes in bulk the focus starts on Cancel, so that Enter does not.
+          var first = safe ? no : yes;
+          if (first) first.focus();
           return d;
         }
 
+        var dialogSeq = 0;
         function openDialog(title, deviceId) {
           var overlay = document.createElement("div");
           overlay.className = "overlay";
+          var returnTo = document.activeElement;
+          var titleId = "dlg-title-" + (++dialogSeq);
           overlay.innerHTML =
-            '<div class="dlg">' +
-            '<div class="dlg-head"><span>' + title + '</span><span class="dlg-id">' + deviceId + '</span>' +
-            '<button type="button" class="dlg-close" title="Close">&times;</button></div>' +
+            '<div class="dlg" role="dialog" aria-modal="true" aria-labelledby="' + titleId + '" tabindex="-1">' +
+            '<div class="dlg-head"><span id="' + titleId + '">' + title + '</span><span class="dlg-id">' + deviceId + '</span>' +
+            '<button type="button" class="dlg-close" title="Close" aria-label="Close">&times;</button></div>' +
             '<div class="dlg-body"><div class="dlg-msg">Loading&hellip;</div></div>' +
             "</div>";
           document.body.appendChild(overlay);
           var bodyEl = overlay.querySelector(".dlg-body");
           var closeBtn = overlay.querySelector(".dlg-close");
+          var dlgEl = overlay.querySelector(".dlg");
+          // Only the dialog on top answers Escape and Tab: a confirmation over a message closes before the message does, and the
+          // keyboard stays inside the dialog that is open.
+          function topmost() {
+            var all = document.querySelectorAll(".overlay");
+            return !all.length || all[all.length - 1] === overlay;
+          }
           function onKey(e) {
+            if (!topmost()) return;
             if (e.key === "Escape") {
               e.preventDefault();
               close();
+            } else if (e.key === "Tab" && dlgEl) {
+              var f = dlgEl.querySelectorAll("button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex='0']");
+              if (!f.length) return;
+              var first = f[0], last = f[f.length - 1];
+              if (e.shiftKey && (document.activeElement === first || document.activeElement === dlgEl)) { e.preventDefault(); last.focus(); }
+              else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
             }
           }
           function close() {
             document.removeEventListener("keydown", onKey, true);
             if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+            if (returnTo && returnTo.focus && document.body.contains && document.body.contains(returnTo)) returnTo.focus();
           }
           closeBtn.addEventListener("click", close);
           // Escape closes it; clicking the backdrop does not, so a mis-click on
           // the way to a button never throws away what is in the dialog.
           document.addEventListener("keydown", onKey, true);
+          if (dlgEl && dlgEl.focus) dlgEl.focus();
           return { overlay: overlay, bodyEl: bodyEl, close: close };
         }
 
@@ -1807,6 +1834,243 @@ ${UI_CSS}    </style>
             })
             .catch(function () {});
         }
+
+        // ---- temporary mail ----
+        // Mail to tmp.<id>, tmp_<id>, temp.<id> or temp_<id> at the mail domain is kept in a box of its own, and only this page reads it: no
+        // device's token opens one. The same dialog that shows a device's own mail shows a message here.
+${MAIL_VIEW_SCRIPT}
+        var tempListEl = document.getElementById("tempList");
+
+        function tempRow(a) {
+          var li = document.createElement("li");
+          li.className = "row tmp-row";
+          li.dataset.tempId = a.id;
+          var dot = document.createElement("span");
+          // Green means unread on /mails and online here; the list does not know what has been read, so the dot is grey.
+          dot.className = "dot idle";
+          dot.title = a.count > 0 ? "holds mail" : "empty";
+          var box = document.createElement("div");
+          box.className = "box";
+          var name = document.createElement("span");
+          name.className = "id-input tmp-addr";
+          name.textContent = a.address;
+          name.title = a.address;
+          var stat = document.createElement("span");
+          stat.className = "tmp-stat";
+          stat.textContent =
+            (a.count == null ? "?" : mailPlural(a.count, "message")) +
+            " \u00b7 " + (a.bytes == null ? "?" : mailBytes(a.bytes)) +
+            (a.last_received ? " \u00b7 " + mailAgo(a.last_received) : "");
+          var wrap = document.createElement("span");
+          wrap.className = "menu-wrap";
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "menu-btn";
+          btn.textContent = "\u22ee";
+          btn.setAttribute("aria-label", "Actions for " + a.address);
+          btn.setAttribute("aria-haspopup", "menu");
+          btn.setAttribute("aria-expanded", "false");
+          var menu = document.createElement("span");
+          menu.className = "menu";
+          menu.setAttribute("role", "menu");
+          function item(label, danger, run) {
+            var b = document.createElement("button");
+            b.type = "button";
+            b.setAttribute("role", "menuitem");
+            b.textContent = label;
+            if (danger) b.className = "danger";
+            b.addEventListener("click", function () { closeTempMenus(); run(); });
+            menu.appendChild(b);
+          }
+          item("Open", false, function () { showTempBox(a); });
+          item("Copy address", false, function () {
+            if (navigator.clipboard) navigator.clipboard.writeText(a.address).then(function () { setStatus("address copied"); }, function () { setStatus(a.address); });
+            else setStatus(a.address);
+          });
+          item("Delete mail", true, function () {
+            confirmDialog("Delete mail", "Delete every message at " + a.address + "? The address stays on the list.", "Delete", function () {
+              api("/admin/api/mail/temp/" + encodeURIComponent(a.id) + "/messages?all=1", { method: "DELETE" })
+                .then(function (j) { setStatus("deleted " + mailPlural(j.deleted || 0, "message")); loadTemp(true); })
+                .catch(function (e) { setStatus("delete failed: " + e.message, true); });
+            }, true, true);
+          });
+          item("Delete address", true, function () {
+            confirmDialog("Delete address", "Delete " + a.address + " and all its mail? The name can take mail again, as a new address.", "Delete", function () {
+              api("/admin/api/mail/temp/" + encodeURIComponent(a.id), { method: "DELETE" })
+                .then(function () { setStatus("deleted " + a.address); loadTemp(true); })
+                .catch(function (e) { setStatus("delete failed: " + e.message, true); });
+            }, true, true);
+          });
+          function closeTempMenus() {
+            var open = document.querySelectorAll(".menu.open");
+            for (var i = 0; i < open.length; i++) open[i].classList.remove("open");
+            var pop = document.querySelectorAll('[aria-haspopup="menu"]');
+            for (var k = 0; k < pop.length; k++) pop[k].setAttribute("aria-expanded", "false");
+          }
+          btn.addEventListener("click", function (e) {
+            e.stopPropagation();
+            var wasOpen = menu.classList.contains("open");
+            closeTempMenus();
+            if (!wasOpen) { menu.classList.add("open"); btn.setAttribute("aria-expanded", "true"); }
+          });
+          document.addEventListener("click", function handler(ev) {
+            if (!li.parentNode) { document.removeEventListener("click", handler); return; }
+            if (!wrap.contains(ev.target)) { menu.classList.remove("open"); btn.setAttribute("aria-expanded", "false"); }
+          });
+          wrap.appendChild(btn);
+          wrap.appendChild(menu);
+          box.appendChild(name);
+          box.appendChild(stat);
+          box.appendChild(wrap);
+          li.appendChild(dot);
+          li.appendChild(box);
+          return li;
+        }
+
+        var tempAddresses = [];
+        var tempSeen = null;
+        function renderTemp(j) {
+          tempAddresses = (j && j.addresses) || [];
+          tempSeen = JSON.stringify(j || {});
+          tempListEl.innerHTML = "";
+          if (!tempAddresses.length) {
+            var empty = document.createElement("li");
+            empty.className = "empty";
+            empty.textContent = j && j.enabled === false
+              ? "Temporary addresses are switched off (MAIL_TEMP)."
+              : "No temporary address has had mail. Mail to tmp.<id>@" + ((j && j.domain) || "your mail domain") + " (or tmp_, temp., temp_) lands here.";
+            tempListEl.appendChild(empty);
+            return;
+          }
+          tempAddresses.forEach(function (a) { tempListEl.appendChild(tempRow(a)); });
+        }
+
+        var tempFailed = false;
+        // The list is read again now and then, but not for a tab nobody is looking at, and not under an open menu or dialog; one that
+        // has not changed is left as it is, so that nothing the person is pointing at is rebuilt. "force" is after a change of ours.
+        function loadTemp(force) {
+          if (force !== true && (document.hidden || document.querySelector(".overlay") || document.querySelector(".menu.open"))) return Promise.resolve();
+          return fetch("/admin/api/mail/temp", { cache: "no-store" })
+            .then(function (r) {
+              if (r.status === 503) return { off: true };
+              return r.json().catch(function () { return {}; }).then(function (j) {
+                if (!r.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
+                return j;
+              });
+            })
+            .then(function (j) {
+              if (j.off) {
+                tempListEl.innerHTML = "";
+                var off = document.createElement("li");
+                off.className = "empty";
+                off.textContent = "Mail is not set up on this gateway (MAIL_DOMAIN and the mail bindings).";
+                tempListEl.appendChild(off);
+                return;
+              }
+              tempFailed = false;
+              if (force !== true && JSON.stringify(j || {}) === tempSeen) return;
+              renderTemp(j);
+            })
+            .catch(function (e) {
+              // Said once, not every thirty seconds for as long as it lasts.
+              if (!tempFailed) setStatus("temporary mails: " + e.message, true);
+              tempFailed = true;
+            });
+        }
+
+        // The messages of one address, newest first, fifty at a time. A click opens one.
+        function showTempBox(a) {
+          var d = openDialog("Temporary mails", esc(a.address));
+          var dlg = d.overlay.querySelector(".dlg");
+          if (dlg) dlg.classList.add("mail");
+          var base = "/admin/api/mail/temp/" + encodeURIComponent(a.id) + "/messages";
+          var rows = document.createElement("div");
+          var more = document.createElement("button");
+          more.type = "button";
+          more.className = "btn secondary";
+          more.textContent = "Load more";
+          more.style.display = "none";
+          var moreWrap = document.createElement("div");
+          moreWrap.className = "dlg-bar";
+          moreWrap.style.display = "none";
+          moreWrap.appendChild(more);
+          d.bodyEl.innerHTML = "";
+          d.bodyEl.appendChild(rows);
+          d.bodyEl.appendChild(moreWrap);
+          var cursor = null;
+
+          function addRow(m) {
+            var r = document.createElement("div");
+            r.className = "mrow" + (m.seen ? "" : " unread");
+            r.tabIndex = 0;
+            r.setAttribute("role", "button");
+            r.dataset.id = String(m.id);
+            var from = document.createElement("span");
+            from.className = "mf";
+            from.textContent = mailClean(m.from_addr || m.from, 320) || "(no sender)";
+            var subj = document.createElement("span");
+            subj.className = "ms";
+            subj.textContent = mailClean(m.subject, 300) || "(no subject)";
+            var when = document.createElement("span");
+            when.className = "mw";
+            when.textContent = mailAgo(m.received_at);
+            r.appendChild(from);
+            r.appendChild(subj);
+            if (m.tag) { var chip = document.createElement("span"); chip.className = "mtag"; chip.textContent = mailClean(m.tag, 64); chip.title = "tag"; r.appendChild(chip); }
+            r.appendChild(when);
+            function open() {
+              mailOpenMessage({
+                base: base,
+                id: m.id,
+                meta: m,
+                onRead: function () { r.className = "mrow"; m.seen = true; },
+                onDelete: function () { if (r.parentNode) r.parentNode.removeChild(r); loadTemp(true); },
+              });
+            }
+            r.addEventListener("click", open);
+            r.addEventListener("keydown", function (e) {
+              if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+            });
+            rows.appendChild(r);
+          }
+
+          function page() {
+            more.disabled = true;
+            return fetch(base + "?limit=50" + (cursor ? "&before=" + cursor : ""), { cache: "no-store" })
+              .then(function (r) {
+                return r.json().catch(function () { return {}; }).then(function (j) {
+                  if (!r.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
+                  return j;
+                });
+              })
+              .then(function (j) {
+                var list = j.messages || [];
+                list.forEach(addRow);
+                cursor = j.next_before || null;
+                moreWrap.style.display = cursor ? "" : "none";
+                more.style.display = cursor ? "" : "none";
+                more.disabled = false;
+                if (!rows.children.length) {
+                  var none = document.createElement("div");
+                  none.className = "dlg-msg";
+                  none.textContent = "No messages.";
+                  rows.appendChild(none);
+                }
+              })
+              .catch(function (e) {
+                more.disabled = false;
+                var err = document.createElement("div");
+                err.className = "dlg-msg err";
+                err.textContent = e.message || "failed to load";
+                rows.appendChild(err);
+              });
+          }
+          more.addEventListener("click", page);
+          page();
+        }
+
+        loadTemp(true);
+        setInterval(loadTemp, 30000);
 
         load();
         loadUsage();

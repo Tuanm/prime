@@ -51,6 +51,60 @@ export function parseRecipient(to: string, domain: string): RecipientResult {
   return { ok: true, alias, tag };
 }
 
+// ---- temporary addresses ---------------------------------------------------------
+
+/**
+ * The local part of a temporary address, before any "+tag": `tmp.<id>`, `tmp_<id>`, `temp.<id>` or `temp_<id>`. These replace an old
+ * forwarder that matched the same names; nothing is forwarded now, the mail is kept for the operator to read.
+ *
+ * Precedence with device aliases is by construction, not by order: an alias is ten characters of `a-z2-7` and a temporary address
+ * has a "." or "_" in its fourth or fifth place, so no string is both. `classifyLocal` still tests the alias first.
+ */
+export const TEMP_LOCAL_RE = /^te?mp[._][a-z0-9][a-z0-9._-]*$/;
+const TEMP_PREFIX_RE = /^te?mp[._]/;
+/** The key of a temporary mailbox: the box and its R2 prefix are named `tmp:<id>`. A ":" cannot be in an alias, so the two cannot meet. */
+export const TEMP_BOX_RE = /^tmp:[a-z0-9][a-z0-9._-]{0,59}$/;
+
+/** Whether a mailbox name (the Durable Object's name, the R2 prefix) is a temporary one. */
+export function isTempBox(name: string): boolean {
+  return TEMP_BOX_RE.test(name);
+}
+
+/** The id of a temporary box (`tmp:<id>`), or null. */
+export function tempIdOf(box: string): string | null {
+  return isTempBox(box) ? box.slice(4) : null;
+}
+
+export type MailTarget =
+  | { kind: "device"; alias: string; tag: string }
+  | { kind: "temp"; id: string; box: string; tag: string };
+
+export type TargetResult = MailTarget | { kind: "none"; reason: "domain" | "syntax" };
+
+/**
+ * Read the envelope recipient of an inbound message and say whose it is: a device's address, or a temporary one. The four
+ * spellings of a temporary address (`tmp.x`, `tmp_x`, `temp.x`, `temp_x`) share one box, named by the part after the prefix.
+ */
+export function classifyRecipient(to: string, domain: string): TargetResult {
+  const device = parseRecipient(to, domain);
+  if (device.ok) return { kind: "device", alias: device.alias, tag: device.tag };
+  if (device.reason === "domain") return { kind: "none", reason: "domain" };
+  const at = to.trim().lastIndexOf("@");
+  if (at <= 0 || at === to.trim().length - 1) return { kind: "none", reason: "syntax" };
+  // The domain is ours here (parseRecipient said so), so there is an "@" and a local part.
+  const address = to.trim().toLowerCase();
+  const local = address.slice(0, address.lastIndexOf("@"));
+  if (local.length === 0 || local.length > LOCAL_MAX) return { kind: "none", reason: "syntax" };
+  const plus = local.indexOf("+");
+  const base = plus === -1 ? local : local.slice(0, plus);
+  const tag = plus === -1 ? "" : local.slice(plus + 1);
+  if (!TEMP_LOCAL_RE.test(base) || (plus !== -1 && !INBOUND_TAG_RE.test(tag))) return { kind: "none", reason: "syntax" };
+  const id = base.replace(TEMP_PREFIX_RE, "");
+  const box = "tmp:" + id;
+  if (!TEMP_BOX_RE.test(box)) return { kind: "none", reason: "syntax" };
+  return { kind: "temp", id, box, tag };
+}
+
 /** The address of a mailbox, with the tag when there is one. */
 export function formatAddress(alias: string, domain: string, tag = ""): string {
   return alias + (tag ? "+" + tag : "") + "@" + domain.trim().toLowerCase();

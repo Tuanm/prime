@@ -547,7 +547,7 @@ describe("retention sweep", () => {
     await w.deliver(addrB, mail("b"));
     w.box(aliasA).state.db.run("UPDATE msg SET received_at = ? WHERE id = 1", [Date.now() - 2 * 86_400_000]);
     const report = await w.sweep();
-    expect(report).toEqual({ boxes: 2, deleted: 1, failed: 0 });
+    expect(report).toMatchObject({ boxes: 2, deleted: 1, failed: 0 });
     expect((await w.api("GET", "/api/mail/messages", { as: a })).json.messages.map((m: { subject: string }) => m.subject)).toEqual(["new"]);
   });
   test("a box that fails is counted and does not stop the others", async () => {
@@ -569,6 +569,6 @@ describe("retention sweep", () => {
   test("no mailbox binding: nothing to do", async () => {
     const w = await makeWorld({ MAILBOX: undefined });
     await w.register("acme-a");
-    expect(await w.sweep()).toEqual({ boxes: 0, deleted: 0, failed: 0 });
+    expect(await w.sweep()).toMatchObject({ boxes: 0, deleted: 0, failed: 0 });
   });
 });

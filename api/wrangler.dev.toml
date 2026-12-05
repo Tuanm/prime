@@ -14,6 +14,7 @@ bindings = [
   { name = "FILES", class_name = "FilesDO" },
   { name = "FLEET", class_name = "FleetDO" },
   { name = "MAILBOX", class_name = "MailboxDO" },
+  { name = "MAIL_TEMP_INDEX", class_name = "MailTempIndexDO" },
 ]
 
 # Local R2: miniflare simulates the bucket on disk, so the whole file pipeline
@@ -55,6 +56,10 @@ new_sqlite_classes = ["FleetDO"]
 [[migrations]]
 tag = "v5"
 new_sqlite_classes = ["MailboxDO"]
+
+[[migrations]]
+tag = "v6"
+new_sqlite_classes = ["MailTempIndexDO"]
 
 # Per-address limits on what a caller with no standing may ask of the fleet routes (src/fleet-limits.ts).
 # Counted across the isolates of a location, with no Durable Object or storage behind them, so they add

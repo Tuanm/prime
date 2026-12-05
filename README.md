@@ -35,7 +35,7 @@ prime files upload report.pdf        # hand a file to someone
 ```
 
 Then open `/connect` for the download button and the platform list, `/files` to
-manage what this machine holds, `/sandbox` for a tool that runs in the page, and
+manage what this machine holds, `/mails` for its mailbox, `/sandbox` for a tool that runs in the page, and
 `/join` for what a fleet is.
 
 ## What you can do

@@ -466,7 +466,8 @@ export const UI_CSS = `      * {
         position: fixed;
         top: 14px;
         right: 14px;
-        z-index: 90;
+        /* Above a dialog's backdrop (100): a failure raised from inside a dialog must be readable, not dimmed behind it. */
+        z-index: 110;
         display: flex;
         flex-direction: column;
         gap: 6px;

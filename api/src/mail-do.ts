@@ -8,12 +8,15 @@
 // Listing reads this database only (never R2). The header fields a list shows are read from the first 64 KiB of the message while
 // it streams past on its way to R2, so there is no second read of the object.
 //
+// A temporary mailbox (`tmp:<id>`, see src/mail-temp.ts) is the same object with tighter limits, no sending, and no owner: only the
+// operator reads it, through the admin routes.
+//
 // Requests come only from the Worker (src/mail-routes.ts), never from a client, and carry the alias in x-mail-alias.
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./config";
-import { mailLimits, type MailLimits } from "./config";
-import { ALIAS_RE, formatAddress } from "./mail-address";
+import { mailLimits, mailTempLimits, type MailLimits } from "./config";
+import { ALIAS_RE, formatAddress, isTempBox, tempIdOf } from "./mail-address";
 import { oneLine, summarizeHeaders } from "./mail-mime";
 import { HitMeter, sendUsage } from "./usage";
 
@@ -115,6 +118,8 @@ export function likeEscape(s: string): string {
   return s.replace(/[\\%_]/g, (c) => "\\" + c);
 }
 
+/** A temporary box that is purged but stays in use leaves objects younger than this: one may belong to a message being stored. */
+const ORPHAN_GRACE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
@@ -157,7 +162,7 @@ export class MailboxDO extends DurableObject<Env> {
       request.body?.cancel().catch(() => {});
       return json({ error }, status);
     };
-    if (!ALIAS_RE.test(alias)) return refuse(400, "invalid alias");
+    if (!ALIAS_RE.test(alias) && !isTempBox(alias)) return refuse(400, "invalid alias");
     // The object is named by its alias; this makes a request that names another a refusal, not a read.
     const pinned = this.getMeta("alias");
     if (pinned === undefined) this.setMeta("alias", alias);
@@ -167,11 +172,13 @@ export class MailboxDO extends DurableObject<Env> {
     const post = request.method === "POST";
     if (post && path === "/ingest") return this.ingest(request, url, alias);
     if (post && path === "/delete-many") return this.deleteMany(request);
+    // A temporary mailbox never sends: it has no owner whose address a message could come from.
+    if (post && (path === "/send-admit" || path === "/send-refund" || path === "/record-out") && isTempBox(alias)) return refuse(403, "temp-no-send");
     if (post && path === "/send-admit") return this.sendAdmit(request);
     if (post && path === "/send-refund") return this.sendRefund(request);
     if (post && path === "/record-out") return this.recordOut(request, alias);
     if (post && path === "/gc") return json({ ok: true, deleted: await this.gc() });
-    if (post && path === "/purge") return json({ ok: true, ...(await this.purge(alias)) });
+    if (post && path === "/purge") return json({ ok: true, ...(await this.purge(alias, request)) });
     if (request.method === "GET" && path === "/list") return this.list(url);
     if (request.method === "GET" && path === "/info") return json(this.info());
     if (request.method === "GET" && path === "/get") return this.get(url);
@@ -227,15 +234,44 @@ export class MailboxDO extends DurableObject<Env> {
     };
   }
 
-  private info(): { count: number; bytes: number; left_hour: number | null; left_day: number | null } {
-    return { ...this.usage(), ...this.sendLeft(mailLimits(this.env)) };
+  private info(): { count: number; bytes: number; last_received: number | null; left_hour: number | null; left_day: number | null } {
+    const last = this.sql.exec<{ t: number | null }>("SELECT MAX(received_at) AS t FROM msg WHERE dir = 'in'").toArray()[0]?.t ?? null;
+    return { ...this.usage(), last_received: last, ...this.sendLeft(mailLimits(this.env)) };
+  }
+
+  /**
+   * A temporary box tells the index what it holds, after every change, so that the operator's list is one call and the index can
+   * tell an empty address from a full one. Best effort: a failure leaves the list a little stale until the next change, and
+   * nothing depends on it for correctness (the box enforces its own limits). `ingest` marks an arrival.
+   */
+  private async syncIndex(alias: string, ingest = false): Promise<void> {
+    const id = tempIdOf(alias);
+    const ns = this.env.MAIL_TEMP_INDEX;
+    if (id === null || !ns) return;
+    try {
+      const info = this.info();
+      const response = await ns.get(ns.idFromName("global")).fetch("https://index/stat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id, count: info.count, bytes: info.bytes, last_received: info.last_received, ingest }),
+      });
+      await response.body?.cancel();
+    } catch {}
+  }
+
+  /** What this box may hold: a device's limits, or the tighter ones of a temporary box. */
+  private limitsFor(alias: string): MailLimits {
+    const device = mailLimits(this.env);
+    if (!isTempBox(alias)) return device;
+    const temp = mailTempLimits(this.env);
+    return { ...device, maxMessageBytes: temp.maxMessageBytes, maxBoxBytes: temp.maxBoxBytes, maxBoxMessages: temp.maxBoxMessages, inPerHour: temp.inPerHour };
   }
 
   // ---- inbound --------------------------------------------------------------
 
   private async ingest(request: Request, url: URL, alias: string): Promise<Response> {
     const bucket = this.env.MAIL_BUCKET;
-    const limits = mailLimits(this.env);
+    const limits = this.limitsFor(alias);
     const size = Number(url.searchParams.get("size"));
     if (!bucket) return this.refuseBody(request, 503, "mail-off");
     if (!Number.isSafeInteger(size) || size < 0) return this.refuseBody(request, 400, "invalid size");
@@ -325,6 +361,7 @@ export class MailboxDO extends DurableObject<Env> {
     this.pendingCount -= 1;
     this.pendingBytes -= size;
     await this.arm();
+    await this.syncIndex(alias, true);
     return json({ ok: true, id });
   }
 
@@ -423,12 +460,13 @@ export class MailboxDO extends DurableObject<Env> {
     if (!Number.isSafeInteger(id) || id <= 0) return json({ error: "invalid id" }, 400);
     const deleted = await this.deleteWhere("id = ?", [id]);
     await this.arm();
+    if (deleted > 0) await this.syncIndex(this.getMeta("alias") ?? "");
     if (deleted === 0) return json({ error: "not-found" }, 404);
     return json({ ok: true });
   }
 
   private async deleteMany(request: Request): Promise<Response> {
-    const body = (await request.json().catch(() => ({}))) as { all?: unknown; before?: unknown; older_than?: unknown; dir?: unknown };
+    const body = (await request.json().catch(() => ({}))) as { all?: unknown; before?: unknown; older_than?: unknown; dir?: unknown; ids?: unknown };
     const where: string[] = [];
     const params: Value[] = [];
     if (body.dir === "in" || body.dir === "out") (where.push("dir = ?"), params.push(body.dir));
@@ -447,9 +485,17 @@ export class MailboxDO extends DurableObject<Env> {
       params.push(Date.now() - age);
       scoped = true;
     }
+    if (body.ids !== undefined) {
+      const ids = Array.isArray(body.ids) ? body.ids.map(Number) : [];
+      if (ids.length === 0 || ids.length > 100 || !ids.every((n) => Number.isSafeInteger(n) && n > 0)) return json({ error: "invalid ids" }, 400);
+      where.push(`id IN (${ids.map(() => "?").join(",")})`);
+      params.push(...ids);
+      scoped = true;
+    }
     if (!scoped && body.all !== true) return json({ error: "say what to delete: all, before or older_than" }, 400);
     const deleted = await this.deleteWhere(where.length ? where.join(" AND ") : "1 = 1", params);
     await this.arm();
+    if (deleted > 0) await this.syncIndex(this.getMeta("alias") ?? "");
     return json({ ok: true, deleted });
   }
 
@@ -460,6 +506,7 @@ export class MailboxDO extends DurableObject<Env> {
     const limits = mailLimits(this.env);
     const deleted = await this.deleteWhere("received_at < ?", [Date.now() - limits.retentionMs]);
     await this.arm();
+    if (deleted > 0) await this.syncIndex(this.getMeta("alias") ?? "");
     return deleted;
   }
 
@@ -472,21 +519,57 @@ export class MailboxDO extends DurableObject<Env> {
     } catch {}
   }
 
-  /** Remove everything this box holds: the device is gone. Safe to repeat. */
-  private async purge(alias: string): Promise<{ deleted: number }> {
+  /**
+   * Remove everything this box holds: the device is gone. Safe to repeat. A temporary box asked with `{"reuse": true}` is emptied
+   * but not retired, so the same address can take mail again; a device's box never is.
+   */
+  private async purge(alias: string, request: Request): Promise<{ deleted: number; skipped?: true; count?: number; bytes?: number; last_received?: number | null }> {
+    const body = (await request.json().catch(() => ({}))) as { reuse?: unknown; if_empty?: unknown; before?: unknown };
+    const reuse = body.reuse === true && isTempBox(alias);
+    const started = Date.now();
+    // Only what was received up to a moment: a name that was pushed out is emptied of what it held then, not of mail that came in
+    // after, and an object whose message is still arriving is not touched (no scan, no delete-all).
+    if (reuse && body.before !== undefined) {
+      const before = Number(body.before);
+      if (!Number.isFinite(before) || before <= 0) return { deleted: 0 };
+      const deleted = await this.deleteWhere("received_at <= ?", [before]);
+      await this.arm();
+      await this.syncIndex(alias);
+      return { deleted };
+    }
+    // "Only if empty" is the box's own check, made where no message can slip in between the look and the purge: a box that holds mail,
+    // or is taking some in, is left alone and says what it holds.
+    const onlyIfEmpty = reuse && body.if_empty === true;
+    if (onlyIfEmpty) {
+      const held = this.info();
+      if (held.count > 0 || this.pendingCount > 0) return { deleted: 0, skipped: true, count: Math.max(held.count, this.pendingCount), bytes: held.bytes, last_received: held.last_received };
+    }
     // First, so that an upload still on its way finds the box closed and removes its own object.
-    this.setMeta("retired", "1");
-    const deleted = await this.deleteWhere("1 = 1", []);
+    if (!reuse) this.setMeta("retired", "1");
+    // An empty box has nothing to delete and nothing to list: a scan of its prefix would remove the object of a message that is arriving.
+    const deleted = onlyIfEmpty ? 0 : await this.deleteWhere("1 = 1", []);
     const bucket = this.env.MAIL_BUCKET;
-    // Objects no row names (an upload that died between the object and its row).
-    if (bucket) {
+    // Objects no row names (an upload that died between the object and its row). A box that stays usable (reuse) leaves the recent ones,
+    // which may be a message whose row is about to be written; the bucket's lifecycle takes what is left.
+    if (bucket && !onlyIfEmpty && !(reuse && this.pendingCount > 0)) {
+      const keep = reuse ? started - ORPHAN_GRACE_MS : Infinity;
+      let cursor: string | undefined;
       for (let round = 0; round < DELETE_ROUNDS; round++) {
-        const listed = await bucket.list({ prefix: alias + "/", limit: 1000 });
+        const listed = await bucket.list({ prefix: alias + "/", limit: 1000, ...(cursor ? { cursor } : {}) });
         this.meter.r2("write");
-        if (listed.objects.length === 0) break;
-        await bucket.delete(listed.objects.map((o) => o.key));
+        const old = listed.objects.filter((o) => o.uploaded.getTime() < keep).map((o) => o.key);
+        if (old.length > 0) await bucket.delete(old);
         if (!listed.truncated) break;
+        cursor = listed.cursor;
+        if (!cursor) break;
       }
+    }
+    if (reuse) {
+      // A box that stays in use is not wiped (delete-all would take a row written by a message that finished a moment ago): its rows
+      // were deleted above, and the alarm is set for whatever is left.
+      await this.arm();
+      await this.syncIndex(alias);
+      return { deleted };
     }
     try {
       await this.ctx.storage.deleteAlarm();

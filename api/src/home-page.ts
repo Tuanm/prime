@@ -1,6 +1,6 @@
-// The front page: Prime, with the three things it does. The full product page
-// lives at /connect; the pages themselves are /files (file sharing) and /sandbox
-// (the browser sandbox).
+// The front page: Prime, with the things it does. The full product page
+// lives at /connect; the pages themselves are /files (file sharing), /mails (a buddy's
+// mailbox) and /sandbox (the browser sandbox).
 
 import { FAVICON } from "./ui-css";
 import { LANDING_CSS } from "./landing-page";
@@ -31,7 +31,7 @@ __CSS__
   </head>
   <body>
     <h1>Prime</h1>
-    <div class="sub">buddies, files, fleets, sandbox</div>
+    <div class="sub">buddies, files, mail, fleets, sandbox</div>
     <p class="desc">A light toolkit for secure execution environments.</p>
 
     <div class="cards">
@@ -44,6 +44,11 @@ __CSS__
         <div class="t">Share</div>
         <div class="d">Hand a file over with a link that expires.</div>
         <div class="u">/files</div>
+      </a>
+      <a class="card" href="/mails">
+        <div class="t">Mail</div>
+        <div class="d">Every buddy gets an inbox of its own.</div>
+        <div class="u">/mails</div>
       </a>
       <a class="card" href="/join">
         <div class="t">Join</div>

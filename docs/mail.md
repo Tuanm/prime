@@ -13,6 +13,8 @@ Every registered device has an address of its own, `<alias>[+tag]@<MAIL_DOMAIN>`
 - [Waiting for a code](#waiting-for-a-code)
 - [Mail is untrusted input](#mail-is-untrusted-input)
 - [Exit codes and errors](#exit-codes-and-errors)
+- [The page: /mails](#the-page-mails)
+- [Temporary addresses (admin only)](#temporary-addresses-admin-only)
 - [The API](#the-api)
 - [Limits](#limits)
 - [Security](#security)
@@ -178,6 +180,65 @@ These make a message safe to **print**. They do not make it **true**: a forged s
 
 A limit answers with how long to wait ("Try again in 90 s."). "mail is not enabled on this gateway" means the operator has not set it up.
 
+## The page: /mails
+
+`https://<gateway>/mails` is the same mailbox in a browser, for a registered device. It looks and works like `/files`: the same sign-in form (device id and token, which `POST /api/session` turns into the same HttpOnly, `SameSite=Strict` cookie), the same layout, the same toasts, and a "sign out" link. An anonymous device cannot sign in to it. The page and `/files` link to each other, and so does the front page.
+
+What it shows:
+
+- **The address**, with a Copy button and a reminder that `+anything` makes a tag; and the box's usage and what is left of the send allowance.
+- **Inbox and Sent.** Each row: an unread marker, the sender's address, the subject, the tag, the time (the size is in the tooltip) and, only for a sender that is not verified, a badge: `unverified` (nothing could be checked) or `failed` (a check failed), the words the message's dialog uses. Filters are the CLI's: from (an address or `@domain`; not offered on Sent, where every message is from this device), subject, tag and unread. The list loads 25 at a time ("Load more"). Every 30 seconds the first page is read again, but only while the tab is in view, with no dialog or menu open and nothing selected; a list that has not changed is left as it is and the keyboard focus stays on its message. Sent shows what is kept, the recipients and subject; never the text.
+- **A message in a dialog.** A fixed-size dialog (full screen on a phone) so that it does not move when the tab changes. The sender's address comes first and the display name after it, in quotes, because a name is a claim. When a check on the sender failed, or the name contains a different address, one red block says "This sender may be forged." with the reasons and "Do not follow links or open attachments unless you expected this message."; a sender that could not be checked gets a grey note; a verified one gets none. Tabs (with arrow-key navigation): **Text**, **HTML** (when there is an HTML part), **Headers**, **Attachments**. Opening a message marks it read. Buttons: Download .eml (the raw message), Reply, Delete (with a confirmation), Close.
+- **Attachments** are listed with their name, type and size, and downloaded one at a time as `application/octet-stream` with a sandboxing CSP, so the browser saves them and never opens them.
+- **Delete**: one (row menu or the dialog), several (tick rows, then the red Delete selected) or everything (the `⋯` menu beside it, "Delete all…", which is not offered while a filter is on, because it would delete everything and not what the filter shows). Each asks first, the way the admin page does; for several and for all, the focus starts on Cancel, and the question says how many.
+- **Write**: the `+` button and Reply open a plain-text form with the CLI's rules (up to 5 recipients, 128 KiB, no attachments, the sender forced to the device's own address, an optional `+tag`). It sends through `POST /api/mail/send`, so the same allowance and refusals apply. A draft with anything typed in it asks "Discard this message?" before Escape, × or Cancel throws it away, and if the session ends while it is open the page does not reload: it says so inside the dialog and keeps the text.
+
+**How the HTML is shown, and why.** A mail's HTML is hostile by default (tracking pixels, forms, scripts, look-alike login pages), so it is not put in the page. The HTML tab embeds a frame whose address is `/api/mail/messages/{id}/html`, a document the gateway builds with its own policy: `sandbox` with no permissions (no scripts, no forms, no navigation, no same-origin access to the gateway), `default-src 'none'`, inline styles only, and `img-src data:`. So the sender sees no request at all: nothing is fetched, and the message is not marked as "read" by a pixel. **Load images** reloads the frame with `?images=1`, which adds `https:` to `img-src` after a click. Links, buttons and fields in it are disabled where possible (the page says "where possible"; a sender can defeat the style that does it, and then a click only navigates the sandboxed frame), which is a courtesy to the reader and not a control (the sandbox and the policy are what keep the sender out), and the bar above it says what loading images tells the sender. If something does navigate the frame, the next time its tab is shown it is loaded again, with images off. If you do not want even this, read the Text tab: it is always there, because it is made from the plain part or, for an HTML-only message, from the HTML with the tags removed.
+
+**Spoofing.** Everything from a message goes into the page as text (`textContent`), never as markup. Escape sequences, control characters, bidirectional overrides ("invoice\u202egpj.exe" reading as "invoice.exe") and zero-width characters are removed from names, addresses, subjects and filenames before they are shown, the same set `prime mails` removes.
+
+**Requests.** The page's own calls use the cookie, and the gateway holds them to the same-origin rule (below). The page itself is served with `x-frame-options: DENY`, a Content-Security-Policy of `default-src 'none'` with only inline script and style, its own origin for requests, the Google Fonts `/files` uses, and `frame-src 'self'` for the HTML frame. If mail is switched off the page says so after sign-in.
+
+## Temporary addresses (admin only)
+
+Mail to `tmp.<id>@<MAIL_DOMAIN>`, `tmp_<id>@`, `temp.<id>@` or `temp_<id>@` (case does not matter; a `+tag` is ignored) is **kept in a temporary mailbox the gateway administrator reads**. They replace the forwarder Worker that used to catch these names. Nothing is forwarded, answered or sent from them. `<id>` is a letter or digit, then letters, digits, `.`, `_` or `-`, up to 60 characters; the four spellings of one id are one box, and nobody has to set one up first: the first message makes it.
+
+- **Who can read them.** Only the gateway administrator, on the `/admin` page, behind Cloudflare Access (and the same checks in the Worker as the rest of the admin API). No device token, buddy or anonymous, reaches them: the device routes open the box of the authenticated device, chosen by the registry, and a temporary box is not in it. There is no way to send from one.
+- **Which name is whose.** A device's address is ten characters of `a-z` and `2-7` with no `.` or `_`, so it can never begin `tmp.` or `temp.`; a device alias is tried first, and only a name that is not one is read as temporary. A name like `tmp.` alone, `tmpx@` or `temp@` is no mailbox.
+- **Same storage.** One mailbox object per address (named `tmp:<id>`, a name no device alias can have), the raw message streamed to the same bucket, the same 7 days and bucket lifecycle. A registry object, `MailTempIndexDO`, lists the live addresses and enforces the cap.
+- **Bounds, because anyone can send to any name.**
+
+  | What | Default | Variable |
+  | --- | --- | --- |
+  | Live temporary addresses | 200 | `MAIL_TEMP_MAX_ADDRESSES` |
+  | One message | 2 MiB | `MAIL_TEMP_MAX_MESSAGE_BYTES` |
+  | One address | 100 messages, 16 MiB | `MAIL_TEMP_MAX_BOX_MESSAGES`, `MAIL_TEMP_MAX_BOX_BYTES` |
+  | Inbound per address | 30 an hour | `MAIL_TEMP_IN_PER_HOUR` |
+  | Addresses pushed out to make room | 60 an hour | `MAIL_TEMP_EVICT_PER_HOUR` |
+  | Switch | on | `MAIL_TEMP` (anything but `on` refuses them as "no such mailbox") |
+
+  A refused message gets a permanent code, since Cloudflare treats every refusal as permanent: `550 5.4.5` for a new address when the cap is reached and this hour's pushing out is used up, `552 5.2.2` for a full address, `550 5.7.1` over the hourly rate, `552 5.3.4` for a message that is too large, `550 5.1.1` when temporary mail is off.
+- **At the cap, the oldest goes.** Temporary mail is disposable, and the names are free for anyone to make, so the list is not allowed to be held full: when a new name arrives at the cap, the address that has gone longest without mail is closed and its mail deleted (an empty address first, then the one whose last message is oldest). It is one step in the index object, so the cap holds however many names arrive together; the choice is logged as a count, never as a name. How often this may happen is limited (`MAIL_TEMP_EVICT_PER_HOUR`, 60 by default; `0` removes the limit): past it a new name is refused with `550 5.4.5` until the hour turns. A message that was already on its way to an address that has just been pushed out puts the address back on the list, pushing another out in turn if the allowance lasts, and otherwise leaves the list over its cap by what was in flight until the next new name or the sweep.
+- **Tallies.** Each box tells the index its message count, size and last arrival after every change, so the admin list is one call to the index however many addresses there are (and a box that missed a report is corrected the next time it changes or is looked at by the sweep).
+- **Housekeeping.** An address with no mail left that has seen nothing for the retention (7 days) is closed by the index, which frees its place. The daily cron makes one call to the index, which looks at up to 20 such boxes (each asked to empty itself only if it holds nothing and is taking in nothing) and then carries on from its own alarm, a minute at a time, until none are left, so the cron's subrequest budget is not spent on temporary boxes. A whole address can also be deleted on the admin page; mail that arrives while it is being deleted keeps it listed.
+- **The caveat.** Because anyone can make a name, a stranger who sends mail to enough new names (at most 60 an hour) can push your own addresses out: an address that has had no mail the longest goes first. If an address matters, read its mail soon; the 7-day retention applies anyway.
+
+On the admin page, **Temporary mails** lists each address with its count, size and last message time (under the address on a phone). A row's menu has Open (the messages, 50 at a time; click one to read it in the same dialog buddies use, with the HTML tab, headers, attachments and a raw download), Copy address, Delete mail and Delete address. Deleting asks first.
+
+The routes (all `no-store`, all behind Access, JSON):
+
+| Route | Answer |
+| --- | --- |
+| `GET /admin/api/mail/temp` | `{enabled, domain, max_addresses, limits, addresses:[{id, address, count, bytes, last_received, created_at, last_at}]}` |
+| `GET /admin/api/mail/temp/{id}/messages` | A page of messages, with the device list's filters (`from`, `subject`, `tag`, `since`, `unseen`, `after`, `before`, `limit`). |
+| `GET /admin/api/mail/temp/{id}/messages/{n}` | Metadata; `?format=text` the text and attachment list; `?format=full` adds headers. |
+| `GET .../{n}/raw`, `.../{n}/html`, `.../{n}/attachments/{i}` | The raw message; the sandboxed HTML document; one attachment. |
+| `DELETE .../messages/{n}` | Delete a message. |
+| `DELETE .../messages?ids=1,2` or `?all=1`, `before`, `older_than` | Delete many. |
+| `DELETE /admin/api/mail/temp/{id}` | Delete the address and all its mail. |
+
+An unknown address is 404 (reading never creates one); a malformed id is 400.
+
 ## The API
 
 All routes are under `/api/mail` and authenticate like `/api/files`: HTTP Basic with the device's id and token, or the `X-Device-Id` and `X-Device-Token` headers. Every answer is `no-store`. Errors are `{"error": "<code>", "hint"?: "...", "retry_after"?: seconds}`, and a 429 also carries `Retry-After`.
@@ -187,9 +248,12 @@ All routes are under `/api/mail` and authenticate like `/api/files`: HTTP Basic 
 | `GET /api/mail` | `{address, alias, domain, usage:{count,bytes}, limits:{...}, send:{enabled, left_hour, left_day}}`. The first call makes the address. `left_*` is null when that limit is off. |
 | `GET /api/mail/messages` | `{messages:[{id, dir, received_at, size, tag, from, from_addr, env_from, to, subject, date, message_id, auth, seen}], next_before, max_id}`. Newest first. It never reads the bucket. |
 | `GET /api/mail/messages/{id}` | The message's metadata. With `?format=text`: the same plus `text`, `html_stripped` (when the text was made from HTML), `attachments:[{name,type,size}]` and `truncated`; this marks it read. |
+| `GET /api/mail/messages/{id}?format=full` | The same as `format=text` plus `headers:[{name,value}]` (decoded, at most 200) and `has_html`. Marks it read. |
 | `GET /api/mail/messages/{id}/raw` | The message as received (`message/rfc822`, as an attachment); marks it read. |
+| `GET /api/mail/messages/{id}/html` | The HTML part as its own sandboxed document (see [The page](#the-page-mails)); `?images=1` allows remote images. 404 when there is none. Does not mark it read. |
+| `GET /api/mail/messages/{id}/attachments/{i}` | Attachment `i` (from the list, 0-based), decoded, as `application/octet-stream` and an attachment. |
 | `DELETE /api/mail/messages/{id}` | `{ok: true}`, or 404. |
-| `DELETE /api/mail/messages` | `{deleted: n}`. One of `all=1`, `before=<id>` or `older_than=<age in ms>` is required; `dir=in\|out` narrows it. |
+| `DELETE /api/mail/messages` | `{deleted: n}`. One of `all=1`, `before=<id>`, `older_than=<age in ms>` or `ids=1,2,3` (at most 100) is required; `dir=in\|out` narrows it. |
 | `POST /api/mail/send` | `{id, message_id, from}`. See below. |
 
 The list takes `dir=in|out` (default `in`; `out` is what the device sent), `after=<id>`, `before=<id>`, `limit` (1 to 100, default 20), `from`, `subject`, `tag`, `since=<epoch ms>` and `unseen=1`. `from` is an exact address when it has an `@` inside, a domain when it starts with `@`, and otherwise the start of the address; `subject` is a case-insensitive substring; `tag` is exact. `next_before` is the lowest id of a full page (pass it as `before` for the next page), else null. `max_id` is the highest id of that direction (0 when empty), which is the cursor to give `after` when waiting for new mail.
@@ -203,7 +267,7 @@ The list takes `dir=in|out` (default `in`; `out` is what the device sent), `afte
 | 404 | `not-found`, `reply-not-found` | No such message in this device's box. |
 | 410 | `gone` | The message's object has left the bucket (it was older than the lifecycle). |
 | 413 | | The request body is too large. |
-| 415 | `unsupported-media-type` | A send must have `Content-Type: application/json`. A request from a page of another site (`Sec-Fetch-Site: cross-site`) that changes anything is refused with 403 `cross-site`. |
+| 415 | `unsupported-media-type` | A send must have `Content-Type: application/json`. A request from a page of another site (`Sec-Fetch-Site: cross-site`) that changes anything is refused with 403 `cross-site`; when the request carries only the page's session cookie, anything but `same-origin` (and a different `Origin`) is refused the same way. |
 | 422 | `recipient-suppressed` | The recipient has asked not to be sent to, or bounced before. |
 | 429 | `send-limit-hour`, `send-limit-day`, `send-limit-global`, `rate-limited` | A send allowance is used up; `retry_after` says when to try again. |
 | 502 | `mail-send-failed` | Cloudflare failed to take the message. |
@@ -232,9 +296,10 @@ A send that Cloudflare surely did not accept (a suppressed recipient, a domain n
 - **The alias hides the device.** It is derived with a key the gateway keeps, so it cannot be guessed from the device's id or worked back to it. The operator can see which alias is whose (the registry holds the map). Replies and sent mail carry no device id and no display name.
 - **Addresses are never reused.** When a device is removed its address is retired for good and its mailbox is emptied, so a new device with the same id cannot receive mail meant for the old one. A rename keeps the address and the mail.
 - **Mail is untrusted.** Anyone can send a message to an address, and the text can try to give an agent instructions. The checks Cloudflare records (SPF, DKIM, DMARC) are shown with each message; a failed one is a sign of a forged sender. Only the topmost `Authentication-Results` field, and only when it names Cloudflare's server, is believed; if two fields claim to be Cloudflare's, or the topmost is not, `auth` is empty (unknown). That rests on Cloudflare putting its own field above whatever the sender wrote, which is checked on the live system. They are not a promise that a passing message is safe to obey.
-- **Only the operator can turn it on.** Setting `MAIL_DOMAIN` is the on switch; no admin page reads mail.
-- **No request log.** The gateway logs the alias, a count and Cloudflare's message id when it sends, and nothing of any address, subject or text.
-- **What is kept.** The raw messages, for 7 days, in the `prime-mail` bucket, and a row of metadata for each (sender, subject, size, time, the verdict on the sender). Of sent mail only the recipients, subject and time are kept, for 7 days, for `prime mails list --sent`; the text is not. No administrator route reads the content of a mailbox; an administrator can disable or remove a device, which cuts off or deletes its mailbox.
+- **Only the operator can turn it on.** Setting `MAIL_DOMAIN` is the on switch. The administrator reads the temporary mailboxes only; no admin route reads a device's mail.
+- **The page and the cookie.** `/mails` uses `/files`' session. A request that changes something and is authenticated by the cookie alone (no Basic or `X-Device-*` header) is refused unless it is `Sec-Fetch-Site: same-origin` or `none` and any `Origin` is the gateway's own, which also shuts out other sites of the same registrable domain that `SameSite=Strict` allows. Scripts using Basic are not affected.
+- **No request log.** The gateway logs the alias, a count and Cloudflare's message id when it sends, and nothing of any address, subject or text. A failure to take a temporary message logs only that it was temporary and the status, never the name.
+- **What is kept.** The raw messages, for 7 days, in the `prime-mail` bucket, and a row of metadata for each (sender, subject, size, time, the verdict on the sender). Of sent mail only the recipients, subject and time are kept, for 7 days, for `prime mails list --sent`; the text is not. No administrator route reads the content of a device's mailbox; an administrator can disable or remove a device, which cuts off or deletes its mailbox. (Temporary mailboxes are the administrator's to read and are kept the same 7 days.)
 
 ## Setup, for the person who runs the gateway
 
@@ -275,7 +340,7 @@ Cloudflare Email Sending is a public beta: its error codes and daily quota for a
 
 ## Trying it on your own machine
 
-`wrangler dev` (with `wrangler.dev.toml`) simulates the bucket, the mailbox objects and the send binding on disk. It uses the placeholder domain `mail.example.com`, logs what would be sent and sends nothing. Inbound mail is injected with `POST /cdn-cgi/local/email?from=<sender>&to=<address>` and the message as the body. `bun test/mail.ts` in `api/` does all of this against local instances with small limits; `bun test test/mail-*.test.ts` runs the unit tests.
+`wrangler dev` (with `wrangler.dev.toml`) simulates the bucket, the mailbox objects and the send binding on disk. It uses the placeholder domain `mail.example.com`, logs what would be sent and sends nothing. Inbound mail is injected with `POST /cdn-cgi/local/email?from=<sender>&to=<address>` and the message as the body. `bun test/mail.ts` in `api/` does all of this against local instances with small limits; `bun test test/mail-*.test.ts test/mails-page.test.ts` runs the unit tests, and `bun test/mail-browser.ts` drives the `/mails` and admin pages in a real browser (Chromium through Playwright) against a local instance, with made-up mail; `SHOTS=<dir>` also saves screenshots.
 
 ## What it costs
 
@@ -288,6 +353,8 @@ On the Workers Paid plan the gateway already uses: Email Routing is free; Email 
 | 503 `mail-off` | `MAIL_DOMAIN` is not set on the gateway, or the `MAILBOX` / `MAIL_BUCKET` bindings are missing. |
 | 401 on `/api/mail` | The credential is wrong, or the device is anonymous (no mailbox). |
 | Mail to the address is bounced "no such mailbox" | The alias has not been made yet (call `GET /api/mail` or `prime mails address` once), the device was removed or switched off, or the address is misspelled. |
+| Mail to `tmp.<id>@` is refused "too many temporary mailboxes" (5.4.5) | 200 temporary addresses are live and the hour's pushing out (`MAIL_TEMP_EVICT_PER_HOUR`) is used up. It clears when the hour turns; or delete some on the admin page. |
+| `/mails` shows "Mail is not set up" | `MAIL_DOMAIN` is not set on the gateway. |
 | A sender is told "mailbox full" | The box holds 1000 messages or 64 MiB. Delete some (`prime mails rm --all`), or wait for them to age out. |
 | `mail-send-not-ready` | Email Sending is not set up for `<MAIL_DOMAIN>` (step 3), or not yet verified. |
 | `recipient-suppressed` | Cloudflare will not send to that address (it bounced or complained before). |
