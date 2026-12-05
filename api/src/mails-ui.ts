@@ -119,14 +119,6 @@ const MAILS_CSS = String.raw`
         padding: 5px 12px;
         font-size: 11px;
       }
-      input[type="checkbox"] {
-        accent-color: #111;
-        width: 14px;
-        height: 14px;
-        flex: none;
-        margin: 0;
-        cursor: pointer;
-      }
       /* The box is small; its label is what is tapped. */
       .mail-check {
         display: inline-flex;

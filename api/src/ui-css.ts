@@ -613,6 +613,47 @@ export const UI_CSS = `      * {
           margin: 24px 14px;
         }
       }
+      /* A checkbox is drawn like the dashboard's (.ucheck in the sandbox page), and stays a real input: its label, keyboard and
+         screen reader behaviour are the browser's. The check is the dashboard's, as a background image (data: is allowed by every
+         page's policy); a part-selected box shows a bar instead. */
+      input[type="checkbox"] {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 14px;
+        height: 14px;
+        margin: 0;
+        padding: 0;
+        flex: none;
+        box-sizing: border-box;
+        border: 1px solid #111;
+        border-radius: 0;
+        background: #fff no-repeat center / 10px 10px;
+        cursor: pointer;
+        vertical-align: middle;
+        outline: none;
+      }
+      input[type="checkbox"]:checked {
+        background-color: #111;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.2 L5 8.6 L9.6 3.6'/%3E%3C/svg%3E");
+      }
+      input[type="checkbox"]:indeterminate {
+        background-color: #111;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M2.5 6 L9.5 6'/%3E%3C/svg%3E");
+      }
+      input[type="checkbox"]:focus-visible {
+        box-shadow: 0 0 0 2px #fff, 0 0 0 3px #111;
+      }
+      input[type="checkbox"]:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      /* A label with words beside its box. */
+      .dlg-msg label {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+      }
 `;
 
 /**

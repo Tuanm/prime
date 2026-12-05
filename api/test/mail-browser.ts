@@ -411,6 +411,15 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.locator("#list > li.row").nth(1).locator('input[type="checkbox"]').check();
   check("selecting rows says how many, and Delete selected is the red one", (await page.locator("#selCount").innerText()) === "2 selected" && (await page.locator("#delSel").isEnabled()) && ((await page.locator("#delSel").getAttribute("class")) ?? "").includes("danger"));
   check("the bar has no red whole-mailbox button: it is in the menu", (await page.locator(".mail-bulk > #delAll").count()) === 0 && (await page.locator("#bulkMenuBtn").getAttribute("aria-haspopup")) === "menu");
+  // The boxes are the house's drawn ones (the dashboard's .ucheck): no native look, a white check on black, a bar when part is selected.
+  const box = await page.evaluate(() => {
+    const css = (el: Element) => getComputedStyle(el);
+    const row = css(document.querySelector('#list > li.row input[type="checkbox"]:checked')!);
+    const all = document.getElementById("selectAll") as HTMLInputElement;
+    return { appearance: row.appearance, w: row.width, h: row.height, radius: row.borderTopLeftRadius, border: row.borderTopWidth + " " + row.borderTopColor, fill: row.backgroundColor, image: row.backgroundImage.startsWith("url("), indeterminate: all.indeterminate, allFill: css(all).backgroundColor, allImage: css(all).backgroundImage.includes("M2.5%206%20L9.5%206") || css(all).backgroundImage.includes("M2.5 6 L9.5 6") };
+  });
+  check("a checked box is drawn like the dashboard's: square 14px, 1px #111 border, #111 fill, the check as an image, no native look", box.appearance === "none" && box.w === "14px" && box.h === "14px" && box.radius === "0px" && box.border === "1px rgb(17, 17, 17)" && box.fill === "rgb(17, 17, 17)" && box.image);
+  check("select all shows a bar when only some rows are selected", box.indeterminate && box.allFill === "rgb(17, 17, 17)" && box.allImage);
   await shot(page, "selected");
   await page.click("#delSel");
   await page.waitForSelector(".dlg-actions");
