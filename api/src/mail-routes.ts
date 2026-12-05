@@ -223,6 +223,10 @@ async function handleMailsPage(ctx: MailRouteContext): Promise<Response> {
 export async function handleMail(ctx: MailRouteContext): Promise<Response | null> {
   const { request, env, url, limiter } = ctx;
   if (url.pathname === "/mails") return handleMailsPage(ctx);
+  // The page's address has no trailing slash (the links and the cookie's path are written without one): /mails/ goes there.
+  if (url.pathname === "/mails/" && (request.method === "GET" || request.method === "HEAD")) {
+    return new Response(null, { status: 308, headers: { location: "/mails" + url.search, ...NO_STORE_HEADER } });
+  }
   if (url.pathname !== "/api/mail" && !url.pathname.startsWith("/api/mail/")) return null;
   const path = url.pathname.replace(/\/+$/, "");
 
@@ -418,7 +422,7 @@ export interface SweepReport {
   deleted: number;
   failed: number;
   /** The temporary boxes, when there are any to look after. */
-  temp?: { boxes: number; deleted: number; removed: number; failed: number };
+  temp?: { removed: number; failed: number; remaining: number };
 }
 
 export async function sweepMail(env: Env): Promise<SweepReport> {
@@ -438,7 +442,7 @@ export async function sweepMail(env: Env): Promise<SweepReport> {
   }
   if (env.MAIL_TEMP_INDEX) {
     try {
-      report.temp = await sweepTemp(env, mailLimits(env).retentionMs);
+      report.temp = await sweepTemp(env);
     } catch {
       report.failed++;
     }

@@ -230,4 +230,13 @@ describe("the page's script", () => {
     expect(MAIL_VIEW_CSS).toContain(".dlg.mail {");
     expect(MAIL_VIEW_CSS).toMatch(/@media \(max-width: 760px\)[\s\S]*\.dlg\.mail[\s\S]*width: 100%/);
   });
+
+  test("/mails/ goes to /mails, with its query, for a read; nothing else is answered there", async () => {
+    const w = await makeWorld();
+    const res = await w.page("GET", "/mails/?x=1");
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toBe("/mails?x=1");
+    expect((await w.page("HEAD", "/mails/")).status).toBe(308);
+    expect((await w.page("POST", "/mails/")).status).not.toBe(308);
+  });
 });
