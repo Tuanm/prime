@@ -457,6 +457,8 @@ async function mobile(browser: Browser, address: string): Promise<void> {
     await page.waitForSelector(".dlg.mail .mail-subject");
     const box = await page.locator(".dlg.mail").boundingBox();
     check(`phone ${dark ? "dark" : "light"}: the message dialog fills the screen`, Boolean(box) && box!.width >= 388 && (await noOverflow(page)), JSON.stringify(box));
+    const pane = await page.locator(".mail-text").evaluate((e) => ({ h: e.clientHeight, sh: e.scrollHeight, vh: window.innerHeight, p: getComputedStyle(e).height + "/" + getComputedStyle(e).maxHeight + "/" + getComputedStyle(e).display }));
+    check(`phone ${dark ? "dark" : "light"}: a short text does not leave an empty pane`, pane.h <= pane.sh + 2, JSON.stringify(pane));
     await shot(page, "message");
     await page.click('.utab[data-tab="html"]');
     await page.waitForSelector("iframe.mail-frame");
