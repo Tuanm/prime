@@ -9,12 +9,17 @@
 /** The holder the toasts land in. Put it in the page, as the last body child. */
 export const TOASTS_HTML = '<div class="toasts" id="toasts"></div>';
 
-/** The function behind it, for a page that builds its script as strings. */
+/**
+ * The function behind it, for a page that builds its script as strings. A toast is a lowercase fragment ("deleted", "delete failed:
+ * ...") on every page: a sentence a caller hands it is made one (the first capital goes, and the full stop at the end).
+ */
 export const TOAST_SCRIPT = `
         function toast(text, variant) {
           var holder = document.getElementById("toasts");
           if (!holder) return;
           var msg = String(text == null ? "" : text).slice(0, 300);
+          if (/^[A-Z][a-z]/.test(msg)) msg = msg.charAt(0).toLowerCase() + msg.slice(1);
+          msg = msg.replace(/\\.$/, "");
           if (!msg) return;
           var t = document.createElement("div");
           t.className = "toast " + (variant === "error" ? "error" : "success");

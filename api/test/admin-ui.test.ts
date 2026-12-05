@@ -6,6 +6,9 @@ import { ADMIN_HTML } from "../src/admin-ui";
 // clicks something are checked: a button that does nothing is easy to write
 // and hard to notice.
 
+/** What the page puts in a token field in place of the token: the same six dots /files uses for a key. */
+const MASK = "\u2022".repeat(6);
+
 interface El {
   tagName: string;
   children: El[];
@@ -566,7 +569,7 @@ describe("the fleets in the admin interface", () => {
     // Its own name is the id it answers to; the token is masked, like every
     // other token on the page, and its fingerprint is in the tooltip.
     expect(box.children[0]!.value).toBe("acme");
-    expect(box.children[1]!.value).toBe("***");
+    expect(box.children[1]!.value).toBe(MASK);
     expect(box.children[1]!.title).toContain("a1b2c3d4");
     // The actions a buddy has, acting on the space that holds the lease.
     expect(menuOf(row)).toEqual(["View", "Tools", "Clients", "Save", "Deactivate", "Refresh token"]);
@@ -607,7 +610,7 @@ describe("the fleets in the admin interface", () => {
     const page = ADMIN_HTML;
     expect(page).toContain("<h2>Devices</h2>");
     // The three lists are tabs of that section, in this order.
-    const order = [...page.matchAll(/class="utab[^"]*" type="button" role="tab" data-tab="([a-z]+)"/g)].map((m) => m[1]);
+    const order = [...page.matchAll(/class="utab[^"]*" type="button" role="tab" aria-selected="[a-z]+" data-tab="([a-z]+)"/g)].map((m) => m[1]);
     expect(order).toEqual(["buddies", "fleets", "anonymous"]);
     // Three tabs fit: the bar must not be a scroll container, which would clip
     // the selected tab's box. Only a bar with more tabs than fit asks for it.
@@ -700,7 +703,7 @@ describe("a buddy's token in the admin interface", () => {
     const page = loadPage([], { devices: [{ deviceId: "d1", fingerprint: "a1b2c3d4", online: true }] });
     await page.settle();
     const row = page.byId["list"]!.children[0]!;
-    expect(field(row, 1).value).toBe("***");
+    expect(field(row, 1).value).toBe(MASK);
     expect(field(row, 1).title).toContain("a1b2c3d4");
     expect(action(row, "Save")!.disabled).toBe(true);
   });
@@ -715,7 +718,7 @@ describe("a buddy's token in the admin interface", () => {
     await page.settle();
     expect(posts(page)[0]!.body).toEqual({ deviceId: "d1", token: "a-new-token" });
     // Typing the mask back is no change at all.
-    type(field(row, 1), "***");
+    type(field(row, 1), MASK);
     expect(action(row, "Save")!.disabled).toBe(true);
   });
 
@@ -724,7 +727,7 @@ describe("a buddy's token in the admin interface", () => {
     await page.settle();
     const row = page.byId["list"]!.children[0]!;
     const tok = row.children.find((c) => c.className === "box")!.children[1]!;
-    type(tok, "***");
+    type(tok, MASK);
     expect(action(row, "Save")!.disabled).toBe(true);
     type(tok, "a-new-fleet-token");
     expect(action(row, "Save")!.disabled).toBe(false);

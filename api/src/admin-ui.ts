@@ -12,7 +12,7 @@ export const ADMIN_HTML = `<!doctype html>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Admin</title>
+    <title>Prime - Admin</title>
     <link rel="icon" href="${FAVICON}" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -21,16 +21,9 @@ export const ADMIN_HTML = `<!doctype html>
       rel="stylesheet"
     />
     <style>
-${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that moving between the pages does not move the page; and room under the last row for a menu. */
+${UI_CSS}${MAIL_VIEW_CSS}      /* Room under the last row for a menu, if the window had no room to open it upward (see MENU_FLIP_SCRIPT). */
       body {
-        width: 720px;
         padding-bottom: 120px;
-      }
-      @media (max-width: 760px) {
-        body {
-          width: auto;
-          margin: 24px 14px;
-        }
       }
     </style>
   </head>
@@ -45,12 +38,12 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
 
     <div class="row-head section">
       <h2>Devices</h2>
-      <button class="plus" id="addBtn" type="button" title="Add a buddy">+</button>
+      <button class="plus" id="addBtn" type="button" title="Add a buddy" aria-label="Add a buddy">+</button>
     </div>
     <div class="utabs-bar" id="deviceTabs" role="tablist">
-      <button class="utab on" type="button" role="tab" data-tab="buddies">Buddies</button>
-      <button class="utab" type="button" role="tab" data-tab="fleets">Fleets</button>
-      <button class="utab" type="button" role="tab" data-tab="anonymous">Anonymous</button>
+      <button class="utab on" type="button" role="tab" aria-selected="true" data-tab="buddies">Buddies</button>
+      <button class="utab" type="button" role="tab" aria-selected="false" data-tab="fleets">Fleets</button>
+      <button class="utab" type="button" role="tab" aria-selected="false" data-tab="anonymous">Anonymous</button>
     </div>
     <div class="utab-panel" data-tab="buddies" role="tabpanel"><ul id="list"></ul></div>
     <div class="utab-panel" data-tab="fleets" role="tabpanel" hidden><ul id="fleetList"></ul></div>
@@ -69,7 +62,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
         var listEl = document.getElementById("list");
         // What a set token looks like on this page. The gateway keeps only a
         // fingerprint of each token, so there is nothing of the token to show.
-        var TOKEN_MASK = "***";
+        var TOKEN_MASK = "\u2022\u2022\u2022\u2022\u2022\u2022";
         // (the old status line is a toast now: see toast() below)
         var addBtn = document.getElementById("addBtn");
         var anonListEl = document.getElementById("anonList");
@@ -228,7 +221,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
             saveSpec,
             {
               text: f.disabled ? "Activate" : "Deactivate",
-              danger: !f.disabled,
+              
               onClick: function () {
                 fleetSaveMeta(f, null, !f.disabled);
               },
@@ -397,7 +390,9 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
           var btn = document.createElement("button");
           btn.type = "button";
           btn.className = "menu-btn";
-          btn.textContent = "⋮";
+          btn.textContent = "\u22ef";
+          btn.setAttribute("aria-label", "Actions");
+          btn.setAttribute("aria-haspopup", "menu");
           var menu = document.createElement("span");
           menu.className = "menu";
           var viewItem = document.createElement("button");
@@ -427,7 +422,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
           var stateItem = document.createElement("button");
           stateItem.type = "button";
           stateItem.textContent = dev.disabled ? "Activate" : "Deactivate";
-          if (!dev.disabled) stateItem.className = "danger";
+          // Deactivating can be undone: it is not drawn as a deletion.
           // A row that is being filled in has nothing to look at yet: it
           // offers Save, and Cancel to throw it away.
           var cancelItem = document.createElement("button");
@@ -545,7 +540,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
             if (tokVal) payload.token = tokVal;
             if (!isNew && id !== dev.deviceId) payload.replaces = dev.deviceId;
             if (!payload.token && !payload.replaces) return setStatus("nothing to save", true);
-            setStatus("saving " + id + " ...");
+            setStatus("saving " + id + "\u2026");
             function fail(e) { setStatus("save failed: " + e.message, true); }
             function done() {
               dropPending();
@@ -562,7 +557,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
             closeMenus();
             var id = dev.deviceId;
             var token = randomToken();
-            setStatus("making a new token for " + id + " ...");
+            setStatus("making a new token for " + id + "\u2026");
             api("/admin/api/devices", { method: "POST", body: JSON.stringify({ deviceId: id, token: token }) })
               .then(function () {
                 showTokenOnce(
@@ -593,7 +588,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
               "Delete the device " + id + "? Its tunnel is dropped, and a client that still has its id and token stops working.",
               "Delete",
               function () {
-                setStatus("deleting " + id + " ...");
+                setStatus("deleting " + id + "\u2026");
                 api("/admin/api/devices/" + encodeURIComponent(id), { method: "DELETE" })
                   .then(function () {
                     setStatus("deleted " + id);
@@ -611,7 +606,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
               var id = (idInput.value || "").trim() || (dev.deviceId || "");
               if (!id) return setStatus("no device to toggle", true);
               var turningOff = !dev.disabled; // current state decides the action
-              setStatus((turningOff ? "deactivating " : "activating ") + id + " ...");
+              setStatus((turningOff ? "deactivating " : "activating ") + id + "\u2026");
               api("/admin/api/devices/" + encodeURIComponent(id) + "/state", {
                 method: "POST",
                 body: JSON.stringify({ disabled: turningOff }),
@@ -885,7 +880,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
 
         function showCount(j) {
           if (j && typeof j.count === "number" && typeof j.max_devices === "number") {
-            countEl.textContent = " \u00b7 " + j.count + " / " + j.max_devices + " devices";
+            countEl.textContent = " \u00b7 " + j.count + " of " + j.max_devices + " devices";
           }
         }
 
@@ -917,14 +912,17 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
         function showTab(name) {
           activeTab = name;
           for (var i = 0; i < tabButtons.length; i++) {
-            tabButtons[i].className = "utab" + (tabButtons[i].getAttribute("data-tab") === name ? " on" : "");
+            var on = tabButtons[i].getAttribute("data-tab") === name;
+            tabButtons[i].className = "utab" + (on ? " on" : "");
+            tabButtons[i].setAttribute("aria-selected", on ? "true" : "false");
           }
           for (var j = 0; j < tabPanels.length; j++) {
             if (tabPanels[j].getAttribute("data-tab") === name) tabPanels[j].removeAttribute("hidden");
             else tabPanels[j].setAttribute("hidden", "");
           }
           // The + button makes whatever the tab you are looking at holds.
-          addBtn.title = name === "fleets" ? "New fleet" : "Add a buddy";
+          addBtn.title = name === "fleets" ? "Add a fleet" : "Add a buddy";
+          addBtn.setAttribute("aria-label", addBtn.title);
           addBtn.style.display = name === "anonymous" ? "none" : "";
         }
         var fleets = [];
@@ -952,7 +950,9 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
           var btn = document.createElement("button");
           btn.type = "button";
           btn.className = "menu-btn";
-          btn.textContent = "\u22ee";
+          btn.textContent = "\u22ef";
+          btn.setAttribute("aria-label", "Actions");
+          btn.setAttribute("aria-haspopup", "menu");
           var menu = document.createElement("span");
           menu.className = "menu";
           items.forEach(function (spec) {
@@ -1081,7 +1081,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
               saveSpec,
               {
                 text: f.disabled ? "Activate" : "Deactivate",
-                danger: !f.disabled,
+                
                 onClick: function () {
                   fleetSaveMeta(f, null, !f.disabled);
                 },
@@ -1250,7 +1250,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
             },
             {
               text: m.disabled ? "Activate" : "Deactivate",
-              danger: !m.disabled,
+              
               onClick: function () {
                 fleetDeviceState(m);
               },
@@ -1351,7 +1351,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
         // A space is a device: the operator can switch it off and on.
         function fleetDeviceState(m) {
           var disabled = !m.disabled;
-          setStatus((disabled ? "deactivating " : "activating ") + fleetName(m) + " ...");
+          setStatus((disabled ? "deactivating " : "activating ") + fleetName(m) + "\u2026");
           api("/admin/api/devices/" + encodeURIComponent(m.deviceId) + "/state", {
             method: "POST",
             body: JSON.stringify({ disabled: disabled }),
@@ -1601,7 +1601,9 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
           var btn = document.createElement("button");
           btn.type = "button";
           btn.className = "menu-btn";
-          btn.textContent = "\u22ee";
+          btn.textContent = "\u22ef";
+          btn.setAttribute("aria-label", "Actions");
+          btn.setAttribute("aria-haspopup", "menu");
           var menu = document.createElement("span");
           menu.className = "menu";
           function item(text, danger) {
@@ -1615,7 +1617,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
           var viewItem = item("View");
           var toolsItem = item("Tools");
           var clientsItem = item("Clients");
-          var stateItem = item(dev.disabled ? "Activate" : "Deactivate", !dev.disabled);
+          var stateItem = item(dev.disabled ? "Activate" : "Deactivate", false);
           var rotateItem = item("Make code again");
           var delItem = item("Delete", true);
           menuWrap.appendChild(btn);
@@ -1654,7 +1656,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
           stateItem.addEventListener("click", function () {
             closeMenus();
             var turningOff = !dev.disabled;
-            setStatus((turningOff ? "deactivating " : "activating ") + label + " ...");
+            setStatus((turningOff ? "deactivating " : "activating ") + label + "\u2026");
             api("/admin/api/anonymous/" + dev.ref + "/state", { method: "POST", body: JSON.stringify({ disabled: turningOff }) })
               .then(function () {
                 setStatus((turningOff ? "deactivated " : "activated ") + label);
@@ -1680,7 +1682,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
               yes.addEventListener("click", function () {
                 var revoke = !!(revokeBox && revokeBox.checked);
                 d.close();
-                setStatus("making a new code for " + label + " ...");
+                setStatus("making a new code for " + label + "\u2026");
                 api("/admin/api/anonymous/" + dev.ref + "/rotate", { method: "POST", body: JSON.stringify({ revoke_previous: revoke }) })
                   .then(function (j) {
                     setStatus("made a new code for " + label);
@@ -1699,7 +1701,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that 
               "Delete the anonymous device " + label + "? Its tunnel is dropped, and a client that still has its code stops working.",
               "Delete",
               function () {
-                setStatus("deleting " + label + " ...");
+                setStatus("deleting " + label + "\u2026");
                 api("/admin/api/anonymous/" + dev.ref, { method: "DELETE" })
                   .then(function () {
                     setStatus("deleted " + label);
@@ -1879,7 +1881,7 @@ ${MENU_FLIP_SCRIPT}
           var btn = document.createElement("button");
           btn.type = "button";
           btn.className = "menu-btn";
-          btn.textContent = "\u22ee";
+          btn.textContent = "\u22ef";
           btn.setAttribute("aria-label", "Actions for " + a.address);
           btn.setAttribute("aria-haspopup", "menu");
           btn.setAttribute("aria-expanded", "false");

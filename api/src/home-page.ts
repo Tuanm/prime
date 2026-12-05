@@ -41,7 +41,7 @@ __CSS__
         <div class="u">/connect</div>
       </a>
       <a class="card" href="/files">
-        <div class="t">Share</div>
+        <div class="t">Files</div>
         <div class="d">Hand a file over with a link that expires.</div>
         <div class="u">/files</div>
       </a>

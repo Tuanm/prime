@@ -11,7 +11,7 @@ export const UI_CSS = `      * {
         box-sizing: border-box;
       }
       body {
-        width: 540px;
+        width: 720px;
         margin: 48px auto;
         font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 13px;
@@ -363,8 +363,8 @@ export const UI_CSS = `      * {
         cursor: default;
       }
       .dlg-close {
-        width: 26px;
-        height: 26px;
+        width: 28px;
+        height: 28px;
         flex: none;
         display: inline-flex;
         align-items: center;
@@ -487,6 +487,8 @@ export const UI_CSS = `      * {
         border-left: 4px solid #111;
         box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
         max-width: min(420px, calc(100vw - 28px));
+        /* A value with no break in it (a link) wraps instead of running off the screen. */
+        overflow-wrap: anywhere;
         animation: toast-in 0.18s ease-out;
         transition: opacity 0.3s;
       }
@@ -511,6 +513,10 @@ export const UI_CSS = `      * {
         padding: 14px;
         border: 1px dashed #999;
         text-align: center;
+      }
+      /* In a list the rows put their box after a 10px dot and a 10px gap: an empty list lines up with them. */
+      ul > li.empty {
+        margin-left: 20px;
       }
       /* ---- fleets ----
          The fleets are roots and the spaces in them are the leaves below.
@@ -612,7 +618,7 @@ export const UI_CSS = `      * {
         word-break: break-all;
         user-select: all;
       }
-      @media (max-width: 600px) {
+      @media (max-width: 760px) {
         body {
           width: auto;
           margin: 24px 14px;
@@ -634,6 +640,34 @@ export const UI_CSS = `      * {
       .sub .linklike:hover,
       .sub .linklike:focus-visible {
         color: #111;
+      }
+      /* A finger needs more than 28px: on a phone the small controls are 44px, as the guidelines ask. */
+      @media (max-width: 760px) {
+        .plus,
+        .menu-btn,
+        .dlg-close {
+          width: 44px;
+          height: 44px;
+        }
+        .menu {
+          top: 48px;
+        }
+        .menu.up {
+          top: auto;
+          bottom: 48px;
+        }
+        .menu button {
+          padding: 13px 14px;
+        }
+        .utab {
+          padding: 13px 14px;
+        }
+        .sub a,
+        .sub .linklike {
+          display: inline-block;
+          padding: 14px 0;
+          margin: -14px 0;
+        }
       }
       /* A checkbox is drawn like the dashboard's (.ucheck in the sandbox page), and stays a real input: its label, keyboard and
          screen reader behaviour are the browser's. The check is the dashboard's, as a background image (data: is allowed by every

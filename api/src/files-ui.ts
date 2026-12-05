@@ -9,13 +9,10 @@ import { MENU_FLIP_SCRIPT } from "./mail-ui-shared";
 import type { FileLimits } from "./config";
 
 const FILES_CSS = `
-      /* The admin page's 540px column is sized for one input per row. A file row
-         carries four columns plus a menu, and a locked file adds a key prompt on
-         top of that, so these pages need a little more room or the filename
-         collapses to an ellipsis. Everything else - colours, borders, type,
-         components - is the admin page's stylesheet, unchanged. */
+      /* A file row carries four columns plus a menu, and a locked file adds a key prompt on top of that:
+         the column is the 720px every page has. Everything else - colours, borders, type, components -
+         is the shared stylesheet, unchanged. */
       body {
-        width: 720px;
         /* Room under the last row for its menu, if the window had no room to open it upward (see MENU_FLIP_SCRIPT). */
         padding-bottom: 120px;
       }
@@ -221,9 +218,11 @@ const FILES_CSS = `
           min-width: 0;
         }
         .fexp,
-        .fkey {
+        .fkey,
+        .fsize {
           width: auto;
           flex: 0 0 auto;
+          text-align: left;
         }
       }
 `;
@@ -349,6 +348,7 @@ function browserScript(): string {
     "          var wrap = document.createElement('div'); wrap.className = 'menu-wrap';",
     "          var btn = document.createElement('button');",
     "          btn.className = 'menu-btn'; btn.type = 'button'; btn.textContent = '\u22ef';",
+    "          btn.setAttribute('aria-label', 'Actions for ' + name); btn.setAttribute('aria-haspopup', 'menu');",
     "          var menu = document.createElement('div'); menu.className = 'menu';",
     "          menuItems.forEach(function (item) {",
     "            var b = document.createElement('button');",
@@ -490,7 +490,7 @@ function browserScript(): string {
           "          var right = document.createElement('span');",
           "          right.className = 'usage-month';",
           "          var days = Math.round((window.__LIMITS__.max_expiry_ms || 0) / 86400000);",
-          "          right.textContent = days ? 'up to ' + days + ' days' : '';",
+          "          right.textContent = days ? 'kept ' + days + ' days' : '';",
           "          top.appendChild(money); top.appendChild(of); top.appendChild(right);",
           "          var bar = document.createElement('div');",
           "          bar.className = 'usage-bar';",
@@ -520,7 +520,7 @@ function browserScript(): string {
     // the gateway accepts in place of a key for the owner, and streams the body
     // natively (no blob in memory). So the page never needs the key itself.
     "        function startDownload(f) {",
-    "          setStatus('downloading ' + f.name + ' ...');",
+    "          setStatus('downloading ' + f.name + '\u2026');",
     "          window.location = f.download_url;",
     "        }",
     "        function copy(text) {",
@@ -566,12 +566,12 @@ function browserScript(): string {
     "            render(); refresh();",
     "          };",
     "          xhr.onerror = function () { paintFail(); setStatus('upload failed', true); };",
-    "          setStatus('uploading ' + q.file.name + ' ...');",
+    "          setStatus('uploading ' + q.file.name + '\u2026');",
     "          xhr.send(q.file);",
     "        }",
     // Protect a file after the fact, or clear its protection with an empty box.
     "        function setKey(id, value) {",
-    "          setStatus('saving key ...');",
+    "          setStatus('saving key\u2026');",
     "          fetch('/api/files/' + id, {",
     "            method: 'PATCH',",
     "            headers: { 'content-type': 'application/json' },",
@@ -584,7 +584,7 @@ function browserScript(): string {
     // No confirm dialog: choosing Delete from the menu is the confirmation, and
     // the menu is two deliberate clicks already.
     "        function remove(id) {",
-    "          setStatus('deleting ...');",
+    "          setStatus('deleting\u2026');",
     "          fetch('/api/files/' + id, { method: 'DELETE' })",
     "            .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j; }); })",
     "            .then(function () { files = files.filter(function (f) { return f.id !== id; }); setStatus('deleted'); render(); refresh(); })",
@@ -795,7 +795,7 @@ function downloadScript(): string {
     // The owner needs no key (their credentials authorise them); a visitor
     // unlocking a protected file supplies one and it travels as a header.
     "        function save(id, name, key) {",
-    "          say('downloading ...');",
+    "          say('downloading\u2026');",
     "          var headers = {};",
     "          if (key) headers['X-File-Key'] = key;",
     "          fetch('/api/files/' + id, { headers: headers })",

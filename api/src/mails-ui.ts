@@ -42,7 +42,6 @@ const MAILS_CSS = String.raw`
       }
       /* Like /files: the admin page's stylesheet, a little wider, because a row carries more columns than one input. */
       body {
-        width: 720px;
         /* Room under the last row for its menu, if the window had no room to open it upward (see MENU_FLIP_SCRIPT). */
         padding-bottom: 120px;
       }
@@ -74,7 +73,7 @@ const MAILS_CSS = String.raw`
       .mail-filters input[type="text"] {
         font-family: inherit;
         font-size: 12px;
-        border: 1px solid #111;
+        border: 1px solid #ddd;
         background: #fff;
         color: #111;
         padding: 5px 7px;
@@ -83,7 +82,7 @@ const MAILS_CSS = String.raw`
       }
       .mail-filters input[type="text"]:focus {
         outline: none;
-        background: #fafafa;
+        border-color: #111;
       }
       .mail-filters label {
         display: inline-flex;
@@ -232,8 +231,8 @@ const MAILS_CSS = String.raw`
         }
         /* A finger needs more than 14px, and iOS zooms into a field whose text is under 16px. */
         .mail-check {
-          min-width: 32px;
-          min-height: 32px;
+          min-width: 44px;
+          min-height: 44px;
         }
         .mail-filters input[type="text"] {
           font-size: 16px;
@@ -299,13 +298,8 @@ const PAGE_SCRIPT = String.raw`
         var fUnseenLabel = document.getElementById("fUnseenLabel");
         var tabButtons = document.querySelectorAll("#mailTabs .utab");
         ${TOAST_SCRIPT}
-        // Toasts are lowercase fragments, as on /files ("deleted", "delete failed: ..."): a sentence is made one.
-        function toastText(msg) {
-          msg = String(msg || "");
-          if (/^[A-Z][a-z]/.test(msg)) msg = msg.charAt(0).toLowerCase() + msg.slice(1);
-          return msg.replace(/\.$/, "");
-        }
-        function setStatus(msg, isErr) { toast(toastText(msg), isErr ? "error" : "success"); }
+        // (toast() makes a sentence into a lowercase fragment, as on every page)
+        function setStatus(msg, isErr) { toast(msg, isErr ? "error" : "success"); }
         ${DIALOG_SCRIPT}
         ${MAIL_VIEW_SCRIPT}
         ${MENU_FLIP_SCRIPT}
