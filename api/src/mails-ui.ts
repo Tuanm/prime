@@ -127,6 +127,34 @@ const MAILS_CSS = String.raw`
         margin: 0;
         cursor: pointer;
       }
+      /* The box is small; its label is what is tapped. */
+      .mail-check {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 24px;
+        min-height: 24px;
+        flex: none;
+        cursor: pointer;
+      }
+      /* The sign-out control is a button that reads as the links beside it. */
+      .sub .linklike {
+        font: inherit;
+        color: #999;
+        background: none;
+        border: 0;
+        padding: 0;
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .sub .linklike:hover,
+      .sub .linklike:focus-visible {
+        color: #111;
+      }
+      /* The overflow menu of the bulk bar: its one item opens to the left, under the button. */
+      .mail-bulk .menu-wrap {
+        margin-left: 0;
+      }
       /* Mail rows: select | from | subject | tag | when | size | verdict | menu. */
       .mail-cols {
         flex: 1;
@@ -135,13 +163,14 @@ const MAILS_CSS = String.raw`
         align-items: center;
         gap: 10px;
         cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
       }
       .mail-cols:focus-visible {
         outline: 1px dotted #111;
         outline-offset: 3px;
       }
       .mfrom {
-        width: 160px;
+        width: 150px;
         flex: none;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -158,17 +187,6 @@ const MAILS_CSS = String.raw`
       .row.unread .msubj {
         font-weight: 700;
       }
-      .mtag {
-        flex: none;
-        max-width: 70px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        font-size: 10px;
-        color: #666;
-        border: 1px solid #ccc;
-        padding: 0 5px;
-      }
       .mwhen {
         width: 66px;
         flex: none;
@@ -176,13 +194,7 @@ const MAILS_CSS = String.raw`
         color: #666;
         text-align: right;
       }
-      .msize {
-        width: 64px;
-        flex: none;
-        font-size: 12px;
-        color: #666;
-        text-align: right;
-      }
+      /* The verdict is shown only when the sender is not verified; its column keeps its width so that the others line up. */
       .mverdict {
         width: 78px;
         flex: none;
@@ -247,13 +259,20 @@ const MAILS_CSS = String.raw`
         }
         /* On a phone the small columns sit under the subject, from the left. */
         .mwhen,
-        .msize,
         .mverdict {
           width: auto;
           text-align: left;
         }
         .mail-bulk {
           flex-wrap: wrap;
+        }
+        /* A finger needs more than 14px, and iOS zooms into a field whose text is under 16px. */
+        .mail-check {
+          min-width: 32px;
+          min-height: 32px;
+        }
+        .mail-filters input[type="text"] {
+          font-size: 16px;
         }
       }
 `;
@@ -304,6 +323,8 @@ const PAGE_SCRIPT = String.raw`
         var selCount = document.getElementById("selCount");
         var delSel = document.getElementById("delSel");
         var delAll = document.getElementById("delAll");
+        var bulkMenuWrap = document.getElementById("bulkMenuWrap");
+        var bulkMenuBtn = document.getElementById("bulkMenuBtn");
         var composeBtn = document.getElementById("composeBtn");
         var refreshBtn = document.getElementById("refreshBtn");
         var filtersEl = document.getElementById("filters");
@@ -314,7 +335,13 @@ const PAGE_SCRIPT = String.raw`
         var fUnseenLabel = document.getElementById("fUnseenLabel");
         var tabButtons = document.querySelectorAll("#mailTabs .utab");
         ${TOAST_SCRIPT}
-        function setStatus(msg, isErr) { toast(msg, isErr ? "error" : "success"); }
+        // Toasts are lowercase fragments, as on /files ("deleted", "delete failed: ..."): a sentence is made one.
+        function toastText(msg) {
+          msg = String(msg || "");
+          if (/^[A-Z][a-z]/.test(msg)) msg = msg.charAt(0).toLowerCase() + msg.slice(1);
+          return msg.replace(/\.$/, "");
+        }
+        function setStatus(msg, isErr) { toast(toastText(msg), isErr ? "error" : "success"); }
         ${DIALOG_SCRIPT}
         ${MAIL_VIEW_SCRIPT}
 
@@ -327,7 +354,8 @@ const PAGE_SCRIPT = String.raw`
           var headers = {};
           if (opts.body !== undefined) headers["content-type"] = "application/json";
           return fetch(path, { method: opts.method || "GET", headers: headers, body: opts.body, credentials: "same-origin", cache: "no-store" }).then(function (r) {
-            if (r.status === 401) { setTimeout(function () { window.location.reload(); }, 600); }
+            // The page goes back to the form on its own, unless a dialog is open: what is typed in one is not thrown away by a reload.
+            if (r.status === 401 && !document.querySelector(".overlay")) { setTimeout(function () { window.location.reload(); }, 600); }
             return r.json().catch(function () { return {}; }).then(function (j) {
               if (!r.ok) {
                 var e = new Error(apiError(r.status, j));
@@ -340,7 +368,7 @@ const PAGE_SCRIPT = String.raw`
         }
         function apiError(status, j) {
           var code = j && typeof j.error === "string" ? j.error : "";
-          if (status === 401) return "Your session ended. Signing in again\u2026";
+          if (status === 401) return document.querySelector(".overlay") ? "Your session ended. Copy what you wrote, then reload the page to sign in." : "Your session ended. Signing in again\u2026";
           if (status === 403 && code === "device disabled") return "This device is disabled.";
           if (status === 429) return "Too many requests" + (j && j.retry_after ? ": try again in " + j.retry_after + " s." : ": try again in a moment.");
           if (status === 503) return "Mail is not available on this gateway right now.";
@@ -430,7 +458,8 @@ const PAGE_SCRIPT = String.raw`
         function filterQuery() {
           var q = [];
           var f = state.filter;
-          if (f.from) q.push("from=" + encodeURIComponent(f.from));
+          // "from" is the sender of received mail; on Sent every message is from this device, so the filter is not offered there.
+          if (f.from && state.dir === "in") q.push("from=" + encodeURIComponent(f.from));
           if (f.subject) q.push("subject=" + encodeURIComponent(f.subject));
           if (f.tag) q.push("tag=" + encodeURIComponent(f.tag));
           if (f.unseen && state.dir === "in") q.push("unseen=1");
@@ -468,10 +497,15 @@ const PAGE_SCRIPT = String.raw`
           var n = selectedIds().length;
           selCount.textContent = n ? n + " selected" : state.messages.length + (state.next ? "+" : "") + (state.messages.length === 1 && !state.next ? " message" : " messages");
           delSel.disabled = n === 0;
+          // Red when there is something selected to delete; the whole-mailbox action is not on the bar but in its menu, and only
+          // when no filter narrows the list (it would still delete everything, not what the filter shows).
+          delSel.className = n ? "btn danger" : "btn secondary";
+          bulkMenuWrap.style.display = state.messages.length && !filterQuery().length ? "" : "none";
           selectAll.checked = n > 0 && n === state.messages.length;
           selectAll.indeterminate = n > 0 && n < state.messages.length;
           bulkEl.style.display = state.messages.length || state.loading ? "" : "none";
           delAll.disabled = !state.messages.length;
+          if (state.messages.length === 0) closeMenus();
         }
 
         function rowFor(m) {
@@ -490,7 +524,10 @@ const PAGE_SCRIPT = String.raw`
           cb.checked = !!state.selected[m.id];
           cb.setAttribute("aria-label", "Select message " + m.id);
           cb.addEventListener("change", function () { state.selected[m.id] = cb.checked; updateBulk(); });
-          box.appendChild(cb);
+          var checkLabel = document.createElement("label");
+          checkLabel.className = "mail-check";
+          checkLabel.appendChild(cb);
+          box.appendChild(checkLabel);
           var cols = document.createElement("div");
           cols.className = "mail-cols";
           cols.tabIndex = 0;
@@ -502,15 +539,18 @@ const PAGE_SCRIPT = String.raw`
           var subj = document.createElement("div"); subj.className = "msubj"; subj.textContent = subject;
           cols.appendChild(from); cols.appendChild(subj);
           if (m.tag) { var tag = document.createElement("div"); tag.className = "mtag"; tag.textContent = mailClean(m.tag, 64); tag.title = "tag"; cols.appendChild(tag); }
-          var when = document.createElement("div"); when.className = "mwhen"; when.textContent = mailAgo(m.received_at); when.title = mailWhen(m.received_at);
-          var size = document.createElement("div"); size.className = "msize"; size.textContent = out ? "" : mailBytes(m.size);
-          cols.appendChild(when); cols.appendChild(size);
+          var when = document.createElement("div"); when.className = "mwhen"; when.textContent = mailAgo(m.received_at); when.title = mailWhen(m.received_at) + (out ? "" : " \u00b7 " + mailBytes(m.size));
+          cols.appendChild(when);
+          // Only a sender that is not verified is marked, with the words the message's dialog uses; a verified one needs no badge.
+          var verdict = document.createElement("div"); verdict.className = "mverdict";
           if (!out) {
             var v = mailAuth(m.auth);
-            var verdict = document.createElement("div"); verdict.className = "mverdict";
-            var badge = document.createElement("span"); badge.className = "mail-badge " + v.kind; badge.textContent = v.kind === "ok" ? "ok" : v.kind === "bad" ? "failed" : "-"; badge.title = v.title;
-            verdict.appendChild(badge); cols.appendChild(verdict);
+            if (v.kind !== "ok") {
+              var badge = document.createElement("span"); badge.className = "mail-badge " + v.kind; badge.textContent = v.kind === "bad" ? "failed" : "unverified"; badge.title = v.title;
+              verdict.appendChild(badge);
+            }
           }
+          cols.appendChild(verdict);
           function open() {
             mailOpenMessage({
               base: "/api/mail/messages",
@@ -526,7 +566,7 @@ const PAGE_SCRIPT = String.raw`
           cols.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
           box.appendChild(cols);
           var wrap = document.createElement("div"); wrap.className = "menu-wrap";
-          var btn = document.createElement("button"); btn.className = "menu-btn"; btn.type = "button"; btn.textContent = "\u22ef"; btn.setAttribute("aria-label", "Actions"); btn.setAttribute("aria-haspopup", "menu");
+          var btn = document.createElement("button"); btn.className = "menu-btn"; btn.type = "button"; btn.textContent = "\u22ef"; btn.setAttribute("aria-label", "Actions"); btn.setAttribute("aria-haspopup", "menu"); btn.setAttribute("aria-expanded", "false");
           var menu = document.createElement("div"); menu.className = "menu"; menu.setAttribute("role", "menu");
           function item(label, danger, run) {
             var b = document.createElement("button"); b.type = "button"; b.textContent = label; b.setAttribute("role", "menuitem");
@@ -537,16 +577,24 @@ const PAGE_SCRIPT = String.raw`
           item("Open", false, open);
           if (!out) item("Download .eml", false, function () { window.location = "/api/mail/messages/" + m.id + "/raw"; });
           item("Delete", true, function () { confirmDelete([m.id], "this message"); });
-          btn.addEventListener("click", function (ev) { ev.stopPropagation(); var was = menu.classList.contains("open"); closeMenus(); if (!was) menu.classList.add("open"); });
+          btn.addEventListener("click", function (ev) { ev.stopPropagation(); var was = menu.classList.contains("open"); closeMenus(); if (!was) { menu.classList.add("open"); btn.setAttribute("aria-expanded", "true"); openMenuBtn = btn; } });
           wrap.appendChild(btn); wrap.appendChild(menu);
           box.appendChild(wrap);
           li.appendChild(box);
           return li;
         }
-        function closeMenus() {
+        var openMenuBtn = null;
+        function closeMenus(giveFocusBack) {
           Array.prototype.forEach.call(document.querySelectorAll(".menu.open"), function (m) { m.classList.remove("open"); });
+          Array.prototype.forEach.call(document.querySelectorAll('[aria-haspopup="menu"]'), function (b) { b.setAttribute("aria-expanded", "false"); });
+          if (giveFocusBack === true && openMenuBtn && document.body.contains(openMenuBtn)) openMenuBtn.focus();
+          openMenuBtn = null;
         }
-        document.addEventListener("click", closeMenus);
+        document.addEventListener("click", function () { closeMenus(); });
+        // Escape closes an open menu and gives the focus back to the button that opened it (a dialog on top has the key first).
+        document.addEventListener("keydown", function (e) {
+          if (e.key === "Escape" && !document.querySelector(".overlay") && document.querySelector(".menu.open")) { e.preventDefault(); closeMenus(true); }
+        });
 
         function emptyRow(text, cls) {
           var li = document.createElement("li");
@@ -573,6 +621,7 @@ const PAGE_SCRIPT = String.raw`
           moreEl.style.display = state.next ? "" : "none";
           moreEl.disabled = state.loading;
           fUnseenLabel.style.display = out ? "none" : "";
+          fFrom.style.display = out ? "none" : "";
           updateBulk();
         }
 
@@ -586,14 +635,15 @@ const PAGE_SCRIPT = String.raw`
         // ---- deleting ----
         // A confirmation first, as the admin page asks before it removes anything: mail cannot be brought back.
         function confirmDelete(ids, what) {
-          confirmDialog("Delete mail", "Delete " + what + "? It cannot be brought back.", "Delete", function () { deleteIds(ids); }, true);
+          // Several at once: the focus starts on Cancel, so that Enter does not delete.
+          confirmDialog("Delete mail", "Delete " + what + "? It cannot be brought back.", "Delete", function () { deleteIds(ids); }, true, { safe: ids.length > 1 });
         }
         function deleteIds(ids) {
           var chunks = [];
           for (var i = 0; i < ids.length; i += 100) chunks.push(ids.slice(i, i + 100));
           var done = 0;
           function next() {
-            if (!chunks.length) { setStatus("deleted " + done + (done === 1 ? " message" : " messages")); loadInfo(); return Promise.resolve(); }
+            if (!chunks.length) { setStatus("deleted " + mailPlural(done, "message")); loadInfo(); return Promise.resolve(); }
             var part = chunks.shift();
             return api("/api/mail/messages?ids=" + part.join(",") + "&dir=" + state.dir, { method: "DELETE" }).then(function (j) { done += j.deleted || 0; removeLocal(part); return next(); });
           }
@@ -603,13 +653,24 @@ const PAGE_SCRIPT = String.raw`
           var ids = selectedIds();
           if (ids.length) confirmDelete(ids, ids.length === 1 ? "the selected message" : "the " + ids.length + " selected messages");
         });
-        delAll.addEventListener("click", function () {
-          var what = state.dir === "out" ? "the record of everything this device sent" : "all received mail, not only the messages shown here";
+        bulkMenuBtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          var menu = bulkMenuWrap.querySelector(".menu");
+          var was = menu.classList.contains("open");
+          closeMenus();
+          if (!was) { menu.classList.add("open"); bulkMenuBtn.setAttribute("aria-expanded", "true"); openMenuBtn = bulkMenuBtn; }
+        });
+        delAll.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          closeMenus();
+          // The count is what the mailbox holds, not what is listed: it can be more than the page shows.
+          var total = state.dir === "in" && state.info && state.info.usage ? state.info.usage.count : null;
+          var what = state.dir === "out" ? "the record of everything this device sent" : "all " + (total !== null ? mailPlural(total, "received message") : "received mail") + ", not only the " + state.messages.length + " shown here";
           confirmDialog("Delete all", "Delete " + what + "? It cannot be brought back.", "Delete all", function () {
             api("/api/mail/messages?all=1&dir=" + state.dir, { method: "DELETE" })
-              .then(function (j) { setStatus("deleted " + j.deleted + " messages"); loadList(false); loadInfo(); })
+              .then(function (j) { setStatus("deleted " + mailPlural(j.deleted || 0, "message")); loadList(false); loadInfo(); })
               .catch(function (e) { setStatus("delete failed: " + e.message, true); });
-          }, true);
+          }, true, { safe: true });
         });
         selectAll.addEventListener("change", function () {
           state.messages.forEach(function (m) { state.selected[m.id] = selectAll.checked; });
@@ -650,12 +711,20 @@ const PAGE_SCRIPT = String.raw`
           problem.className = "mail-warn"; problem.style.display = "none";
           var bar = document.createElement("div");
           bar.className = "dlg-bar";
-          var cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn secondary"; cancel.textContent = "Cancel"; cancel.addEventListener("click", d.close);
+          var cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn secondary"; cancel.textContent = "Cancel"; cancel.addEventListener("click", d.attempt);
           var send = document.createElement("button"); send.type = "button"; send.className = "btn"; send.textContent = "Send";
           bar.appendChild(cancel); bar.appendChild(send);
           d.bodyEl.appendChild(note); d.bodyEl.appendChild(problem); d.bodyEl.appendChild(bar);
+          // What was typed is not thrown away by an Escape or a stray click: a draft with anything in it asks first.
+          var sent = false;
+          function typed() { return ["to", "cc", "subject", "tag", "text"].some(function (k) { return fields[k].value.trim() !== (k === "to" ? (pre.to || "") : k === "subject" ? (pre.subject || "") : ""); }); }
+          d.guard = function () {
+            if (sent || !typed()) return true;
+            confirmDialog("Discard message", "Discard this message? What you wrote is lost.", "Discard", d.close, true, { safe: true, cancelLabel: "Keep editing" });
+            return false;
+          };
           function list(v) { return v.split(/[,;\s]+/).map(function (x) { return x.trim(); }).filter(Boolean); }
-          function fail(text) { problem.textContent = text; problem.style.display = ""; send.disabled = false; }
+          function fail(text) { problem.textContent = text; problem.setAttribute("role", "alert"); problem.style.display = ""; send.disabled = false; }
           send.addEventListener("click", function () {
             var to = list(fields.to.value);
             if (!to.length) { fail("Say who it is for."); return; }
@@ -665,9 +734,10 @@ const PAGE_SCRIPT = String.raw`
             if (fields.tag.value.trim()) body.tag = fields.tag.value.trim();
             if (pre.reply) body.reply_to_id = pre.reply;
             problem.style.display = "none";
+            problem.removeAttribute("role");
             send.disabled = true;
             api("/api/mail/send", { method: "POST", body: JSON.stringify(body) })
-              .then(function () { setStatus("sent"); d.close(); loadInfo(); if (state.dir === "out") loadList(false); })
+              .then(function () { sent = true; setStatus("sent"); d.close(); loadInfo(); if (state.dir === "out") loadList(false); })
               .catch(function (e) { fail(e.message); });
           });
           (pre.to ? fields.text : fields.to).focus();
@@ -700,21 +770,31 @@ const PAGE_SCRIPT = String.raw`
           Promise.all([loadList(false), loadInfo()]).then(function () { refreshBtn.disabled = false; refreshBtn.classList.remove("spin"); });
         });
         document.getElementById("signout").addEventListener("click", function (e) {
-          e.preventDefault();
           fetch("/api/session", { method: "DELETE", credentials: "same-origin" }).then(function () { window.location.reload(); }, function () { window.location.reload(); });
         });
 
-        // New mail shows up without a click: the first page is read again now and then, while the page is in view and nothing is being done.
+        // New mail shows up without a click: the first page is read again now and then, while the page is in view and nothing is being done
+        // (no dialog, no open menu, nothing selected). A list that has not changed is left alone, so that nothing under the cursor or
+        // the keyboard focus is rebuilt for no reason; when it did change, the focus stays on the same message.
+        function signature(list, next) { return list.map(function (m) { return m.id + (m.seen ? "r" : "u"); }).join(",") + "|" + (next || ""); }
         setInterval(function () {
-          if (document.hidden || state.loading || document.querySelector(".overlay") || selectedIds().length || state.messages.length > PAGE) return;
+          if (document.hidden || state.loading || document.querySelector(".overlay") || document.querySelector(".menu.open") || selectedIds().length || state.messages.length > PAGE) return;
           var token = state.token;
           var q = ["dir=" + state.dir, "limit=" + PAGE].concat(filterQuery());
           api("/api/mail/messages?" + q.join("&")).then(function (j) {
-            if (token !== state.token || document.querySelector(".overlay")) return;
+            if (token !== state.token || document.querySelector(".overlay") || document.querySelector(".menu.open")) return;
             var fresh = j.messages || [];
+            if (signature(fresh, j.next_before) === signature(state.messages, state.next)) return;
             var before = state.messages.length ? state.messages[0].id : 0;
+            var held = document.activeElement && listEl.contains(document.activeElement) ? document.activeElement.closest("li.row") : null;
+            var heldId = held ? held.getAttribute("data-id") : null;
+            var wasOnCols = held && document.activeElement.classList.contains("mail-cols");
             state.messages = fresh; state.next = j.next_before || null;
             render();
+            if (heldId) {
+              var again = listEl.querySelector('li.row[data-id="' + heldId + '"] ' + (wasOnCols ? ".mail-cols" : "input"));
+              if (again) again.focus();
+            }
             if (fresh.length && fresh[0].id > before && before) loadInfo();
           }).catch(function () {});
         }, 30000);
@@ -728,7 +808,7 @@ export function renderMailsPage(input: { deviceId: string }): string {
   const body = [
     "  <body>",
     "    <h1>Mail</h1>",
-    '    <div class="sub">mailbox &middot; ' + esc(input.deviceId) + ' &middot; <a href="/files">files</a> &middot; <a href="#" id="signout">sign out</a></div>',
+    '    <div class="sub">mailbox &middot; ' + esc(input.deviceId) + ' &middot; <a href="/files">files</a> &middot; <button type="button" class="linklike" id="signout" title="Signs out of /files too: both pages share the session">sign out</button></div>',
     '    <div class="row-head"><h2>Address</h2></div>',
     '    <div class="usage" id="address"></div>',
     '    <div class="row-head section">',
@@ -741,7 +821,7 @@ export function renderMailsPage(input: { deviceId: string }): string {
     '      <button class="utab" type="button" role="tab" aria-selected="false" data-tab="out">Sent</button>',
     "    </div>",
     '    <form class="mail-filters" id="filters" autocomplete="off">',
-    '      <input type="text" id="fFrom" placeholder="from: address or @domain" aria-label="From" maxlength="200" />',
+    '      <input type="text" id="fFrom" placeholder="from" title="from: an address, or @domain" aria-label="From (an address, or @domain)" maxlength="200" />',
     '      <input type="text" id="fSubject" placeholder="subject contains" aria-label="Subject" maxlength="200" />',
     '      <input type="text" id="fTag" placeholder="+tag" aria-label="Tag" maxlength="53" style="flex:0 1 90px" />',
     '      <label id="fUnseenLabel"><input type="checkbox" id="fUnseen" /> unread</label>',
@@ -749,10 +829,11 @@ export function renderMailsPage(input: { deviceId: string }): string {
     '      <button class="btn secondary" type="button" id="fClear">Clear</button>',
     "    </form>",
     '    <div class="mail-bulk" id="bulk" style="display:none">',
-    '      <input type="checkbox" id="selectAll" aria-label="Select all shown" />',
-    '      <span id="selCount"></span><span class="grow"></span>',
+    '      <label class="mail-check"><input type="checkbox" id="selectAll" aria-label="Select all shown" /></label>',
+    '      <span id="selCount" aria-live="polite"></span><span class="grow"></span>',
     '      <button class="btn secondary" type="button" id="delSel" disabled>Delete selected</button>',
-    '      <button class="btn danger" type="button" id="delAll">Delete all</button>',
+    '      <span class="menu-wrap" id="bulkMenuWrap"><button class="menu-btn" type="button" id="bulkMenuBtn" aria-label="More actions" aria-haspopup="menu" aria-expanded="false">\u22ef</button>',
+    '        <div class="menu" role="menu"><button type="button" role="menuitem" class="danger" id="delAll">Delete all\u2026</button></div></span>',
     "    </div>",
     '    <ul id="list"></ul>',
     '    <div class="more-wrap"><button class="btn secondary" type="button" id="more" style="display:none">Load more</button></div>',

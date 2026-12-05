@@ -239,4 +239,25 @@ describe("the page's script", () => {
     expect((await w.page("HEAD", "/mails/")).status).toBe(308);
     expect((await w.page("POST", "/mails/")).status).not.toBe(308);
   });
+
+  test("the whole-mailbox delete is not on the bulk bar but in its menu; confirmations for several start on Cancel", () => {
+    expect(page).not.toMatch(/<button class="btn danger"[^>]*id="delAll"/);
+    expect(page).toMatch(/<div class="menu" role="menu"><button type="button" role="menuitem" class="danger" id="delAll">Delete all/);
+    expect(page).toContain("{ safe: ids.length > 1 }");
+    expect(page).toContain("{ safe: true });"); // delete all
+    expect(page).toContain('(opts.safe ? no : yes).focus()');
+  });
+  test("a draft asks before it is thrown away, and a session that ends under a dialog does not reload the page", () => {
+    expect(page).toContain("d.guard = function ()");
+    expect(page).toContain('cancelLabel: "Keep editing"');
+    expect(page).toContain('r.status === 401 && !document.querySelector(".overlay")');
+  });
+  test("the poll does not rebuild what has not changed, and skips an open menu", () => {
+    expect(page).toContain("signature(fresh, j.next_before) === signature(state.messages, state.next)");
+    expect(page).toContain('document.querySelector(".menu.open")');
+  });
+  test("a verified sender has no badge in the list; the words are the dialog's", () => {
+    expect(page).toContain('badge.textContent = v.kind === "bad" ? "failed" : "unverified"');
+    expect(page).toContain('if (v.kind !== "ok")');
+  });
 });
