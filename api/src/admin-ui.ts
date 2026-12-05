@@ -46,7 +46,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}    </style>
     <div class="utab-panel" data-tab="anonymous" role="tabpanel" hidden><ul id="anonList"></ul></div>
 
     <div class="row-head section">
-      <h2>Temporary mail</h2>
+      <h2>Temporary mails</h2>
     </div>
     <ul id="tempList"></ul>
 
@@ -1940,7 +1940,7 @@ ${MAIL_VIEW_SCRIPT}
 
         // The messages of one address, newest first, fifty at a time. A click opens one.
         function showTempBox(a) {
-          var d = openDialog("Temporary mail", esc(a.address));
+          var d = openDialog("Temporary mails", esc(a.address));
           var dlg = d.overlay.querySelector(".dlg");
           if (dlg) dlg.classList.add("mail");
           var base = "/admin/api/mail/temp/" + encodeURIComponent(a.id) + "/messages";

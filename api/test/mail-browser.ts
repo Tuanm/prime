@@ -244,6 +244,17 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   check("the page script cannot read the cookie", !(await page.evaluate(() => document.cookie)).includes("mcp_device"));
 
   // ---- the list ----
+  const refresh = page.locator("#refreshBtn");
+  const plusBox = await page.locator("#composeBtn").evaluate((e) => { const c = getComputedStyle(e); return [e.clientWidth, e.clientHeight, c.backgroundColor, c.borderTopWidth].join("/"); });
+  check("Refresh is an icon button like the +: same size and fill, labelled, with an icon and no text", (await refresh.getAttribute("aria-label")) === "Refresh" && (await refresh.getAttribute("title")) === "Refresh" && (await refresh.innerText()).trim() === "" && (await refresh.locator("svg").count()) === 1 && (await refresh.evaluate((e) => { const c = getComputedStyle(e); return [e.clientWidth, e.clientHeight, c.backgroundColor, c.borderTopWidth].join("/"); })) === plusBox, plusBox);
+  await page.keyboard.press("Tab");
+  await refresh.focus();
+  check("Refresh takes keyboard focus and Enter refreshes", (await page.evaluate(() => document.activeElement?.id)) === "refreshBtn");
+  const refreshed = page.waitForResponse((r) => r.url().includes("/api/mail/messages?") && r.status() === 200);
+  await page.keyboard.press("Enter");
+  await refreshed;
+  await page.waitForFunction(() => !(document.getElementById("refreshBtn") as HTMLButtonElement).disabled);
+  check("and it is enabled again when the refresh is done", !(await refresh.evaluate((e) => e.classList.contains("spin"))));
   check("the address is shown", (await page.locator("#address .addr").innerText()) === address);
   const rows = page.locator("#list > li.row");
   check("the first page is 25 messages and there is more", (await rows.count()) === 25 && (await page.locator("#more").isVisible()));
@@ -488,6 +499,7 @@ async function adminPages(browser: Browser): Promise<void> {
     const names = await page.locator("#tempList .id-input").evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value));
     check(`admin ${label}: as tmp.<id> at the mail domain`, names.sort().join() === `tmp.empty@${DOMAIN},tmp.newsletter@${DOMAIN},tmp.signup@${DOMAIN}`, names.join());
     check(`admin ${label}: the signup address holds two messages (tmp. and temp_ share a box)`, (await page.locator('#tempList li.row[data-temp-id="signup"] .tmp-stat').textContent())!.startsWith("2 msgs"));
+    check(`admin ${label}: the section is called Temporary mails`, (await page.locator("h2", { hasText: "Temporary mails" }).count()) === 1);
     check(`admin ${label}: no sideways scroll`, await noOverflow(page));
     await shot(page, "page", { full: true });
     if (label === "desktop") {

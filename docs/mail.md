@@ -220,7 +220,7 @@ Mail to `tmp.<id>@<MAIL_DOMAIN>`, `tmp_<id>@`, `temp.<id>@` or `temp_<id>@` (cas
 - **Housekeeping.** An address with no mail left that has seen nothing for the retention (7 days) is dropped by the daily sweep, which frees its place. A whole address can also be deleted on the admin page.
 - **The caveat.** Because the names are free, someone can use up the 200 places with junk names. New names are then refused until the sweep (up to 7 days) or an administrator frees them. Known addresses go on receiving, and device mailboxes are not touched.
 
-On the admin page, **Temporary mail** lists each address with its count, size and last message time. A row's menu has Open (the messages, 50 at a time; click one to read it in the same dialog buddies use, with the HTML tab, headers, attachments and a raw download), Copy address, Delete mail and Delete address. Deleting asks first.
+On the admin page, **Temporary mails** lists each address with its count, size and last message time. A row's menu has Open (the messages, 50 at a time; click one to read it in the same dialog buddies use, with the HTML tab, headers, attachments and a raw download), Copy address, Delete mail and Delete address. Deleting asks first.
 
 The routes (all `no-store`, all behind Access, JSON):
 

@@ -10,6 +10,36 @@ import { esc } from "./files-ui";
 import { DIALOG_SCRIPT, MAIL_VIEW_CSS, MAIL_VIEW_SCRIPT } from "./mail-ui-shared";
 
 const MAILS_CSS = String.raw`
+      /* The section's two icon buttons, side by side. The refresh one is the "+" button with an icon in it. */
+      .head-actions {
+        display: inline-flex;
+        gap: 6px;
+      }
+      .plus svg {
+        display: block;
+        margin: auto;
+      }
+      .plus:focus-visible {
+        outline: 2px solid #111;
+        outline-offset: 2px;
+      }
+      .plus:disabled {
+        opacity: 0.35;
+        cursor: default;
+      }
+      .plus.spin svg {
+        animation: plus-spin 0.8s linear infinite;
+      }
+      @keyframes plus-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .plus.spin svg {
+          animation: none;
+        }
+      }
       /* Like /files: the admin page's stylesheet, a little wider, because a row carries more columns than one input. */
       body {
         width: 720px;
@@ -247,6 +277,10 @@ function head(title: string): string {
     "  </head>",
   ].join("\n");
 }
+
+/** The refresh icon: the "+" next to it is a glyph in a filled square, this is two arrows in a circle in the same colour (currentColor). */
+const REFRESH_ICON =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" aria-hidden="true" focusable="false"><path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1"/><path d="M13.5 2v3h-3"/></svg>';
 
 /** JSON for embedding in a <script> tag, with the sequences that could close it escaped. */
 function safeJson(value: unknown): string {
@@ -659,7 +693,12 @@ const PAGE_SCRIPT = String.raw`
           });
         });
         moreEl.addEventListener("click", function () { loadList(true); });
-        refreshBtn.addEventListener("click", function () { loadList(false); loadInfo(); });
+        refreshBtn.addEventListener("click", function () {
+          if (refreshBtn.disabled) return;
+          refreshBtn.disabled = true;
+          refreshBtn.classList.add("spin");
+          Promise.all([loadList(false), loadInfo()]).then(function () { refreshBtn.disabled = false; refreshBtn.classList.remove("spin"); });
+        });
         document.getElementById("signout").addEventListener("click", function (e) {
           e.preventDefault();
           fetch("/api/session", { method: "DELETE", credentials: "same-origin" }).then(function () { window.location.reload(); }, function () { window.location.reload(); });
@@ -694,7 +733,7 @@ export function renderMailsPage(input: { deviceId: string }): string {
     '    <div class="usage" id="address"></div>',
     '    <div class="row-head section">',
     "      <h2>Mail</h2>",
-    '      <span><button class="btn secondary" id="refreshBtn" type="button" style="padding:5px 12px;margin-right:6px">Refresh</button>',
+    '      <span class="head-actions"><button class="plus" id="refreshBtn" type="button" title="Refresh" aria-label="Refresh">' + REFRESH_ICON + "</button>",
     '      <button class="plus" id="composeBtn" type="button" title="Write a message" aria-label="Write a message">+</button></span>',
     "    </div>",
     '    <div class="utabs-bar" id="mailTabs" role="tablist">',
