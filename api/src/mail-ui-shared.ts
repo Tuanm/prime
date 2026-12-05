@@ -578,7 +578,7 @@ export const MAIL_VIEW_SCRIPT = String.raw`
                 if (m.truncated) p.appendChild(mailEl("div", "mail-note", "The text is cut short. Download the raw message for all of it."));
               } else if (name === "html") {
                 var frameBar = mailEl("div", "mail-frame-bar");
-                frameBar.appendChild(mailEl("span", "grow", "Scripts, forms, links and remote content are blocked. Loading images tells the sender you opened this message."));
+                frameBar.appendChild(mailEl("span", "grow", "Scripts, forms and remote content are blocked, and links are disabled where possible. Loading images tells the sender you opened this message."));
                 var imgBtn = mailEl("button", "btn secondary", "Load images");
                 imgBtn.type = "button";
                 imgBtn.setAttribute("aria-pressed", "false");

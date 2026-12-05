@@ -9,7 +9,7 @@
 
 import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
-import { port } from "./ports";
+import { port, requireFreePort } from "./ports";
 
 const ROOT = import.meta.dir + "/..";
 const WRANGLER = ROOT + "/node_modules/.bin/wrangler";
@@ -36,6 +36,7 @@ function check(name: string, condition: boolean, why = ""): void {
 const basic = (id: string, token = id) => ({ authorization: "Basic " + btoa(`${id}:${token}`) });
 
 async function startWorker(p: number, vars: string[]): Promise<() => void> {
+  await requireFreePort(p);
   rmSync(ROOT + `/.wrangler/state-${p}`, { recursive: true, force: true });
   const proc = spawn(
     "node",

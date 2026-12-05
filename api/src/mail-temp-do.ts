@@ -35,8 +35,8 @@ const SCHEMA = [
      id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
      count INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, last_received INTEGER
    )`,
-  // Names pushed out to make room, whose boxes still have to be emptied.
-  `CREATE TABLE IF NOT EXISTS closing (id TEXT PRIMARY KEY)`,
+  // Names pushed out to make room, whose boxes still have to be emptied of what they held when they were pushed out.
+  `CREATE TABLE IF NOT EXISTS closing (id TEXT PRIMARY KEY, evicted_at INTEGER NOT NULL)`,
   // How many names were pushed out in the current hour.
   `CREATE TABLE IF NOT EXISTS evicted (hour INTEGER PRIMARY KEY, n INTEGER NOT NULL)`,
 ];
@@ -79,7 +79,7 @@ export class MailTempIndexDO extends DurableObject<Env> {
   }
 
   /** Ask a box to empty itself (it stays usable). `ifEmpty` makes it refuse when it holds, or is taking in, a message. */
-  private async purgeBox(id: string, ifEmpty: boolean): Promise<{ ok: boolean; skipped: boolean; count: number; bytes: number; last_received: number | null }> {
+  private async purgeBox(id: string, how: { ifEmpty?: boolean; before?: number }): Promise<{ ok: boolean; skipped: boolean; count: number; bytes: number; last_received: number | null }> {
     const alias = "tmp:" + id;
     const none = { ok: false, skipped: false, count: 0, bytes: 0, last_received: null };
     if (!this.env.MAILBOX) return none;
@@ -87,7 +87,7 @@ export class MailTempIndexDO extends DurableObject<Env> {
       const response = await this.env.MAILBOX.get(this.env.MAILBOX.idFromName(alias)).fetch("https://mailbox/purge", {
         method: "POST",
         headers: { "x-mail-alias": alias, "content-type": "application/json" },
-        body: JSON.stringify({ reuse: true, if_empty: ifEmpty }),
+        body: JSON.stringify({ reuse: true, ...(how.ifEmpty ? { if_empty: true } : {}), ...(how.before !== undefined ? { before: how.before } : {}) }),
       });
       const body = (await response.json().catch(() => ({}))) as { skipped?: unknown; count?: unknown; bytes?: unknown; last_received?: unknown };
       return {
@@ -102,15 +102,21 @@ export class MailTempIndexDO extends DurableObject<Env> {
     }
   }
 
-  /** Empty the boxes of the names that were pushed out. A name that came back before this ran is not emptied: it is in use again. */
+  /**
+   * Empty the boxes of the names that were pushed out, of the mail they held when they were. A name that came back (it is no longer
+   * marked) is skipped, and is looked at again right before its box is asked, since the loop awaits between names; mail that arrived
+   * after the name was pushed out is not touched by the box (it deletes only what was received up to that moment).
+   */
   private async drain(limit: number): Promise<{ done: number; failed: number }> {
-    const rows = this.sql.exec<{ id: string }>("SELECT id FROM closing LIMIT ?", limit).toArray();
+    const rows = this.sql.exec<{ id: string; evicted_at: number }>("SELECT id, evicted_at FROM closing ORDER BY evicted_at LIMIT ?", limit).toArray();
     let done = 0;
     let failed = 0;
     for (const row of rows) {
-      const result = await this.purgeBox(row.id, false);
+      const still = this.sql.exec<{ evicted_at: number }>("SELECT evicted_at FROM closing WHERE id = ?", row.id).toArray()[0];
+      if (!still || still.evicted_at !== row.evicted_at) continue;
+      const result = await this.purgeBox(row.id, { before: row.evicted_at });
       if (result.ok) {
-        this.sql.exec("DELETE FROM closing WHERE id = ?", row.id);
+        this.sql.exec("DELETE FROM closing WHERE id = ? AND evicted_at = ?", row.id, row.evicted_at);
         done++;
       } else failed++;
     }
@@ -169,7 +175,7 @@ export class MailTempIndexDO extends DurableObject<Env> {
       const victim = this.sql.exec<{ id: string }>("SELECT id FROM temp ORDER BY (count > 0), COALESCE(last_received, last_at) ASC LIMIT 1").toArray()[0];
       if (!victim) break;
       this.sql.exec("DELETE FROM temp WHERE id = ?", victim.id);
-      this.sql.exec("INSERT OR IGNORE INTO closing (id) VALUES (?)", victim.id);
+      this.sql.exec("INSERT INTO closing (id, evicted_at) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET evicted_at = excluded.evicted_at", victim.id, now);
       evicted++;
     }
     this.sql.exec("DELETE FROM evicted WHERE hour < ?", hour);
@@ -247,7 +253,7 @@ export class MailTempIndexDO extends DurableObject<Env> {
       .toArray();
     for (const row of idle) {
       // The box has the last word on whether it is empty, and the row is closed only if nothing was seen since it was read.
-      const purged = await this.purgeBox(row.id, true);
+      const purged = await this.purgeBox(row.id, { ifEmpty: true });
       if (!purged.ok) {
         failed++;
         continue;

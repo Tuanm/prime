@@ -118,6 +118,8 @@ export function likeEscape(s: string): string {
   return s.replace(/[\\%_]/g, (c) => "\\" + c);
 }
 
+/** A temporary box that is purged but stays in use leaves objects younger than this: one may belong to a message being stored. */
+const ORPHAN_GRACE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
@@ -522,8 +524,19 @@ export class MailboxDO extends DurableObject<Env> {
    * but not retired, so the same address can take mail again; a device's box never is.
    */
   private async purge(alias: string, request: Request): Promise<{ deleted: number; skipped?: true; count?: number; bytes?: number; last_received?: number | null }> {
-    const body = (await request.json().catch(() => ({}))) as { reuse?: unknown; if_empty?: unknown };
+    const body = (await request.json().catch(() => ({}))) as { reuse?: unknown; if_empty?: unknown; before?: unknown };
     const reuse = body.reuse === true && isTempBox(alias);
+    const started = Date.now();
+    // Only what was received up to a moment: a name that was pushed out is emptied of what it held then, not of mail that came in
+    // after, and an object whose message is still arriving is not touched (no scan, no delete-all).
+    if (reuse && body.before !== undefined) {
+      const before = Number(body.before);
+      if (!Number.isFinite(before) || before <= 0) return { deleted: 0 };
+      const deleted = await this.deleteWhere("received_at <= ?", [before]);
+      await this.arm();
+      await this.syncIndex(alias);
+      return { deleted };
+    }
     // "Only if empty" is the box's own check, made where no message can slip in between the look and the purge: a box that holds mail,
     // or is taking some in, is left alone and says what it holds.
     const onlyIfEmpty = reuse && body.if_empty === true;
@@ -536,31 +549,34 @@ export class MailboxDO extends DurableObject<Env> {
     // An empty box has nothing to delete and nothing to list: a scan of its prefix would remove the object of a message that is arriving.
     const deleted = onlyIfEmpty ? 0 : await this.deleteWhere("1 = 1", []);
     const bucket = this.env.MAIL_BUCKET;
-    // Objects no row names (an upload that died between the object and its row).
-    if (bucket && !onlyIfEmpty) {
+    // Objects no row names (an upload that died between the object and its row). A box that stays usable (reuse) leaves the recent ones,
+    // which may be a message whose row is about to be written; the bucket's lifecycle takes what is left.
+    if (bucket && !onlyIfEmpty && !(reuse && this.pendingCount > 0)) {
+      const keep = reuse ? started - ORPHAN_GRACE_MS : Infinity;
+      let cursor: string | undefined;
       for (let round = 0; round < DELETE_ROUNDS; round++) {
-        const listed = await bucket.list({ prefix: alias + "/", limit: 1000 });
+        const listed = await bucket.list({ prefix: alias + "/", limit: 1000, ...(cursor ? { cursor } : {}) });
         this.meter.r2("write");
-        if (listed.objects.length === 0) break;
-        await bucket.delete(listed.objects.map((o) => o.key));
+        const old = listed.objects.filter((o) => o.uploaded.getTime() < keep).map((o) => o.key);
+        if (old.length > 0) await bucket.delete(old);
         if (!listed.truncated) break;
+        cursor = listed.cursor;
+        if (!cursor) break;
       }
+    }
+    if (reuse) {
+      // A box that stays in use is not wiped (delete-all would take a row written by a message that finished a moment ago): its rows
+      // were deleted above, and the alarm is set for whatever is left.
+      await this.arm();
+      await this.syncIndex(alias);
+      return { deleted };
     }
     try {
       await this.ctx.storage.deleteAlarm();
     } catch {}
-    if (onlyIfEmpty) {
-      // Looked at again, with nothing awaited between this and the delete: mail that came in meanwhile is kept.
-      const held = this.info();
-      if (held.count > 0 || this.pendingCount > 0) {
-        await this.arm();
-        return { deleted: 0, skipped: true, count: Math.max(held.count, this.pendingCount), bytes: held.bytes, last_received: held.last_received };
-      }
-    }
     await this.ctx.storage.deleteAll();
     this.init();
-    if (!reuse) this.setMeta("retired", "1");
-    else await this.syncIndex(alias);
+    this.setMeta("retired", "1");
     return { deleted };
   }
 

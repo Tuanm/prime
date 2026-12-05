@@ -98,6 +98,8 @@ export function fakeCtx(): FakeCtx {
 
 export interface FakeBucket {
   objects: Map<string, Uint8Array>;
+  /** When each object was stored (the clock the tests move). */
+  uploaded: Map<string, number>;
   puts: string[];
   gets: string[];
   deletes: string[];
@@ -106,7 +108,7 @@ export interface FakeBucket {
   put(key: string, value: ReadableStream<Uint8Array> | Uint8Array | string, options?: unknown): Promise<{ size: number }>;
   get(key: string, options?: { range?: { offset: number; length: number } }): Promise<null | { body: ReadableStream<Uint8Array>; size: number; arrayBuffer(): Promise<ArrayBuffer> }>;
   delete(keys: string | string[]): Promise<void>;
-  list(options?: { prefix?: string; limit?: number }): Promise<{ objects: { key: string }[]; truncated: boolean }>;
+  list(options?: { prefix?: string; limit?: number; cursor?: string }): Promise<{ objects: { key: string; uploaded: Date }[]; truncated: boolean; cursor?: string }>;
 }
 
 async function readAll(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
@@ -132,6 +134,7 @@ async function readAll(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> 
 export function fakeBucket(): FakeBucket {
   const bucket: FakeBucket = {
     objects: new Map(),
+    uploaded: new Map(),
     puts: [],
     gets: [],
     deletes: [],
@@ -142,6 +145,7 @@ export function fakeBucket(): FakeBucket {
       if (bucket.failPut) throw new Error("r2 down");
       const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value instanceof Uint8Array ? value : await readAll(value);
       bucket.objects.set(key, bytes);
+      bucket.uploaded.set(key, Date.now());
       return { size: bytes.byteLength };
     },
     async get(key, options) {
@@ -165,7 +169,10 @@ export function fakeBucket(): FakeBucket {
       bucket.lists++;
       const keys = [...bucket.objects.keys()].filter((k) => !options?.prefix || k.startsWith(options.prefix)).sort();
       const limit = options?.limit ?? 1000;
-      return { objects: keys.slice(0, limit).map((key) => ({ key })), truncated: keys.length > limit };
+      const from = Number(options?.cursor ?? 0) || 0;
+      const page = keys.slice(from, from + limit);
+      const more = keys.length > from + limit;
+      return { objects: page.map((key) => ({ key, uploaded: new Date(bucket.uploaded.get(key) ?? Date.now()) })), truncated: more, ...(more ? { cursor: String(from + limit) } : {}) };
     },
   };
   return bucket;

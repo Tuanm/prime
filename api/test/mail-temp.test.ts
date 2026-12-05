@@ -241,6 +241,70 @@ describe("what bounds a name anyone can make up", () => {
     await w.sweep();
     expect((await w.admin("GET", "/admin/api/mail/temp/a/messages")).json.messages.map((m: { subject: string }) => m.subject)).toContain("fresh");
   });
+  const purgeBox = (w: Awaited<ReturnType<typeof makeWorld>>, id: string, body: Record<string, unknown>) =>
+    w.mailboxes.get("tmp:" + id).fetch("https://mailbox/purge", { method: "POST", headers: { "x-mail-alias": "tmp:" + id, "content-type": "application/json" }, body: JSON.stringify(body) });
+  test("a pushed-out name is emptied only of the mail it held then: what came after is kept, in the box and in the bucket", async () => {
+    const w = await makeWorld();
+    await w.deliver(`tmp.a@${DOMAIN}`, mail("before"));
+    tick(1000);
+    const evictedAt = Date.now();
+    tick(1000);
+    await w.deliver(`tmp.a@${DOMAIN}`, mail("after"));
+    const res = await purgeBox(w, "a", { reuse: true, before: evictedAt });
+    expect(((await res.json()) as { deleted: number }).deleted).toBe(1);
+    const subjects = (await w.admin("GET", "/admin/api/mail/temp/a/messages")).json.messages.map((m: { subject: string }) => m.subject);
+    expect(subjects).toEqual(["after"]);
+    expect(w.bucket.objects.size).toBe(1);
+    expect((await w.admin("GET", "/admin/api/mail/temp")).json.addresses[0]).toMatchObject({ id: "a", count: 1 });
+    // "before" needs a temporary box and a time
+    expect(((await (await purgeBox(w, "a", { reuse: true, before: "x" })).json()) as { deleted: number }).deleted).toBe(0);
+    expect((await w.admin("GET", "/admin/api/mail/temp/a/messages")).json.messages).toHaveLength(1);
+  });
+  test("while names are being emptied one that came back is skipped: it is looked at again right before its box is asked", async () => {
+    const w = await makeWorld({ MAIL_TEMP_MAX_ADDRESSES: "1", MAIL_TEMP_EVICT_PER_HOUR: "100" });
+    const realGet = w.mailboxes.get;
+    const down = { fetch: () => Promise.reject(new Error("down")) };
+    const setDown = (on: boolean) => ((w.mailboxes as { get: unknown }).get = on ? () => down : realGet);
+    await w.deliver(`tmp.p@${DOMAIN}`, mail("p"));
+    setDown(true);
+    await w.deliver(`tmp.a@${DOMAIN}`, mail("a")).catch(() => {}); // evicts p, whose box cannot be reached
+    setDown(false);
+    await w.deliver(`tmp.a@${DOMAIN}`, mail("a")).catch(() => {});
+    setDown(true);
+    await w.deliver(`tmp.b@${DOMAIN}`, mail("b")).catch(() => {}); // evicts a: two names are waiting, p then a
+    setDown(false);
+    // p's box is asked first; while it answers, a comes back (a message to it is admitted)
+    (w.mailboxes as { get: unknown }).get = (id: string) => {
+      const real = realGet(id);
+      if (id !== "tmp:p") return real;
+      return { fetch: async (input: string | Request, init?: RequestInit) => { await w.temp.get("global").fetch("https://index/admit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "a" }) }); return real.fetch(input, init); } };
+    };
+    const calls: string[] = [];
+    const watched = w.mailboxes.get;
+    (w.mailboxes as { get: unknown }).get = (id: string) => { calls.push(id); return watched(id); };
+    await w.sweep();
+    expect(calls).toContain("tmp:p");
+    expect(calls).not.toContain("tmp:a");
+  });
+  test("emptying a box that stays in use does not wipe what a message stored a moment ago, and leaves objects that may belong to one", async () => {
+    const w = await makeWorld();
+    await w.deliver(`tmp.z@${DOMAIN}`, mail("old"));
+    const oldKey = [...w.bucket.objects.keys()][0]!;
+    tick(120_000);
+    // an object whose message is arriving: stored, its row not written yet
+    await w.bucket.put("tmp:z/arriving", new Uint8Array([1]));
+    // and one that nothing names and that is old
+    w.bucket.uploaded.set("tmp:z/orphan", Date.now() - 300_000);
+    w.bucket.objects.set("tmp:z/orphan", new Uint8Array([2]));
+    const res = await purgeBox(w, "z", { reuse: true });
+    expect(res.status).toBe(200);
+    expect(w.bucket.objects.has(oldKey)).toBe(false);
+    expect(w.bucket.objects.has("tmp:z/orphan")).toBe(false);
+    expect(w.bucket.objects.has("tmp:z/arriving")).toBe(true);
+    // the box was not wiped: it still takes mail, and its alias is still pinned
+    expect((await w.deliver(`tmp.z@${DOMAIN}`, mail("again"))).rejects).toEqual([]);
+    expect((await w.admin("GET", "/admin/api/mail/temp/z/messages")).json.messages).toHaveLength(1);
+  });
   test("a deleted address frees its place, and mail that arrives while it is being deleted keeps it listed", async () => {
     const w = await makeWorld({ MAIL_TEMP_MAX_ADDRESSES: "1", MAIL_TEMP_EVICT_PER_HOUR: "1" });
     await w.deliver(`tmp.a@${DOMAIN}`, mail("1"));

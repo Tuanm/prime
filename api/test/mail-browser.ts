@@ -10,7 +10,7 @@
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { spawn } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
-import { port } from "./ports";
+import { port, requireFreePort } from "./ports";
 
 const ROOT = import.meta.dir + "/..";
 const WRANGLER = ROOT + "/node_modules/.bin/wrangler";
@@ -36,6 +36,7 @@ function check(name: string, condition: boolean, why = ""): void {
 }
 
 async function startWorker(vars: string[]): Promise<() => void> {
+  await requireFreePort(PORT);
   rmSync(ROOT + `/.wrangler/state-${PORT}`, { recursive: true, force: true });
   const proc = spawn("node", [WRANGLER, "dev", "--local", "-c", ROOT + "/wrangler.dev.toml", "--port", String(PORT), "--ip", "127.0.0.1", "--persist-to", ROOT + `/.wrangler/state-${PORT}`, ...vars.flatMap((v) => ["--var", v])], {
     cwd: ROOT,
