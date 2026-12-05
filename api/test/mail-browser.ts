@@ -261,7 +261,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   check("unread messages have a green dot and are bold", (await page.locator("#list li.row.unread .dot.on").count()) >= 5);
   check("a read message has a grey dot", (await page.locator("#list li.row:not(.unread) .dot.idle").count()) >= 0);
   check("a failed sender check is flagged in the list", (await page.locator("#list .mail-badge.bad").count()) === 1);
-  check("a message with no verdict is not shown as verified", (await page.locator("#list .mail-badge.ok").count()) < (await rows.count()));
+  check("a verified sender has no badge; one that could not be checked says unverified, in the dialog's words", (await page.locator("#list .mail-badge.ok").count()) === 0 && (await page.locator("#list .mail-badge.unk").first().innerText()) === "unverified" && (await page.locator("#list .mail-badge.bad").first().innerText()) === "failed");
   check("the hostile subject is text, not markup", (await page.locator("#list img").count()) === 0 && (await page.evaluate(() => (window as any).__xss)) === undefined && (await page.locator("#list").innerText()).includes("<img src=x onerror=window.__xss=1> hello"));
   check("bidi and zero-width characters are removed from a subject", (await page.locator("#list").innerText()).includes("invoicegpj.exe hidden words"));
   check("the desktop page does not scroll sideways", await noOverflow(page));
@@ -275,6 +275,19 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   check("the dialog's subject and sender", (await page.locator(".mail-subject").innerText()) === "Your invoice for December" && (await page.locator(".mail-addr").innerText()) === "billing@example.org");
   check("the sender is verified", (await page.locator(".mail-head .mail-badge").innerText()) === "verified");
   check("the plain text is shown", (await page.locator(".mail-text").innerText()).includes("The total is 42.00."));
+  const geometry = await page.evaluate(() => {
+    const d = document.querySelector(".dlg.mail")!.getBoundingClientRect();
+    const bar = document.querySelector(".dlg.mail .dlg-bar") as HTMLElement;
+    const body = document.querySelector(".dlg.mail .dlg-body") as HTMLElement;
+    return { dlgBottom: d.bottom, barBottom: bar.getBoundingClientRect().bottom, barParent: bar.parentElement!.className, bodyH: body.getBoundingClientRect().height, bodyDisplay: getComputedStyle(body).display, barMargin: getComputedStyle(bar).marginTop };
+  });
+  check("the action bar is at the bottom of the dialog, whatever its content", geometry.barBottom >= geometry.dlgBottom - 12, JSON.stringify(geometry));
+  check("a verified message carries no note and no warning", (await page.locator(".dlg.mail .mail-note").count()) === 0 && (await page.locator(".dlg.mail .mail-warn").count()) === 0);
+  check("the dialog is named and its tabs say which is selected", (await page.locator('.dlg[role="dialog"]').getAttribute("aria-labelledby")) !== null && (await page.locator('.dlg .utab[aria-selected="true"]').count()) === 1 && (await page.locator('.dlg .utab[role="tab"][aria-controls]').count()) === 4);
+  await page.locator('.dlg .utab[aria-selected="true"]').focus();
+  await page.keyboard.press("ArrowRight");
+  check("arrow keys move between the tabs", (await page.locator('.dlg .utab[aria-selected="true"]').innerText()) === "HTML" && (await page.evaluate(() => document.activeElement?.textContent)) === "HTML");
+  await page.keyboard.press("Home");
   check("opening it marked it read", (await page.locator("#list li.row", { hasText: "Your invoice for December" }).getAttribute("class"))!.includes("unread") === false);
   await shot(page, "message-text");
   await page.click('.utab[data-tab="headers"]');
@@ -291,6 +304,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
 
   const before = requests.length;
   await page.click('.utab[data-tab="html"]');
+  check("the bar says what loading images tells the sender", (await page.locator(".mail-frame-bar").innerText()).includes("tells the sender you opened this message") && (await page.locator(".mail-frame-bar .btn").getAttribute("aria-pressed")) === "false");
   const frame = page.locator("iframe.mail-frame");
   await frame.waitFor();
   check("the HTML is in a frame with an empty sandbox", (await frame.getAttribute("sandbox")) === "" && (await frame.getAttribute("referrerpolicy")) === "no-referrer");
@@ -299,6 +313,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   const inner = await frameHandle!.contentFrame();
   check("the script in the HTML did not run (title, body)", (await page.title()) === "Prime - Mail" && (await inner!.evaluate(() => document.body.innerText).catch(() => "")).includes("Your invoice"));
   check("no image was fetched from the sender: the browser's own CSP check stopped it", requests.slice(before).every((u) => !u.includes("tracker.example.invalid") || blocked.has(u)), requests.slice(before).join(" "));
+  check("links, buttons and fields in the HTML take no click", await inner!.evaluate(() => ["a", "button", "input"].every((t) => getComputedStyle(document.querySelector(t)!).pointerEvents === "none")));
   await shot(page, "message-html");
   blocked.clear();
   await page.click(".mail-frame-bar .btn");
@@ -319,7 +334,8 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.locator("#list li.row", { hasText: "Verify your account now" }).locator(".mail-cols").click();
   await page.waitForSelector(".dlg.mail .mail-subject");
   check("the real address is first, the name is a quoted claim", (await page.locator(".mail-addr").innerText()) === "alerts@evil.example" && (await page.locator(".mail-name").innerText()).includes("security@bank.example"));
-  check("the failed checks and the lookalike name are warned about", (await page.locator(".mail-warn").count()) === 2 && (await page.locator(".mail-head .mail-badge").innerText()).startsWith("failed:"));
+  const warn = page.locator(".dlg.mail .mail-warn");
+  check("one warning, strongest first, with its reasons and what to do", (await warn.count()) === 1 && (await warn.locator("b").innerText()) === "This sender may be forged." && (await warn.locator("li").count()) === 3 && (await warn.locator("li").nth(0).innerText()).startsWith("The sender check failed (") && (await warn.locator("li").nth(1).innerText()).includes("security@bank.example") && (await warn.locator("li").nth(2).innerText()).startsWith("Do not follow links") && (await warn.getAttribute("role")) === "alert" && (await page.locator(".dlg.mail .mail-note").count()) === 0 && (await page.locator(".mail-head .mail-badge").innerText()).startsWith("failed:"));
   await shot(page, "message-spoofed");
   await page.keyboard.press("Escape");
 
@@ -336,6 +352,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.press("#fFrom", "Enter");
   await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 1);
   check("filter by sender domain", (await page.locator("#list").innerText()).includes("[GitHub]"));
+  check("while a filter is on, there is no delete-all to be mistaken for deleting what is shown", !(await page.locator("#bulkMenuWrap").isVisible()));
   await shot(page, "filtered");
   await page.click("#fClear");
   await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 25);
@@ -371,11 +388,12 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   const countBefore = (await json("/api/mail", { headers: basic })).body.usage.count;
   await page.locator("#list > li.row").nth(0).locator('input[type="checkbox"]').check();
   await page.locator("#list > li.row").nth(1).locator('input[type="checkbox"]').check();
-  check("selecting rows says how many", (await page.locator("#selCount").innerText()) === "2 selected" && (await page.locator("#delSel").isEnabled()));
+  check("selecting rows says how many, and Delete selected is the red one", (await page.locator("#selCount").innerText()) === "2 selected" && (await page.locator("#delSel").isEnabled()) && ((await page.locator("#delSel").getAttribute("class")) ?? "").includes("danger"));
+  check("the bar has no red whole-mailbox button: it is in the menu", (await page.locator(".mail-bulk > #delAll").count()) === 0 && (await page.locator("#bulkMenuBtn").getAttribute("aria-haspopup")) === "menu");
   await shot(page, "selected");
   await page.click("#delSel");
   await page.waitForSelector(".dlg-actions");
-  check("deleting asks first, and Cancel keeps the mail", (await page.locator(".dlg-msg").innerText()).includes("2 selected messages"));
+  check("deleting asks first, says how many, and the focus starts on Cancel", (await page.locator(".dlg-msg").innerText()).includes("2 selected messages") && (await page.evaluate(() => document.activeElement?.textContent)) === "Cancel");
   await shot(page, "confirm-delete");
   await page.click(".dlg-actions .btn.secondary");
   check("Cancel deleted nothing", (await json("/api/mail", { headers: basic })).body.usage.count === countBefore);
@@ -383,7 +401,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.click(".dlg-actions .btn.danger");
   await page.waitForFunction((n) => document.querySelectorAll("#list > li.row").length === n, 32);
   check("the confirmed delete removed exactly those two", (await json("/api/mail", { headers: basic })).body.usage.count === countBefore - 2);
-  check("and the toast says so", (await page.locator(".toast.success").last().innerText()).includes("deleted 2"));
+  check("and the toast says so", (await page.locator(".toast.success").last().innerText()).includes("deleted 2 messages"));
 
   // ---- write a message ----
   await page.click("#composeBtn");
@@ -396,16 +414,32 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.fill("#c-subject", "Hello from the page");
   await page.fill("#c-text", "Plain text only.");
   await page.fill("#c-tag", "loop");
+  // a draft with something in it asks before it is thrown away: Escape asks, Keep editing goes back, Discard closes
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".dlg-actions");
+  check("Escape on a draft asks first, with the focus on Keep editing, and the draft is behind it", (await page.locator(".dlg-msg").innerText()).includes("Discard this message") && (await page.evaluate(() => document.activeElement?.textContent)) === "Keep editing" && (await page.locator(".overlay").count()) === 2);
+  await page.keyboard.press("Escape");
+  check("Escape on the question closes only the question", (await page.locator(".overlay").count()) === 1 && (await page.inputValue("#c-text")) === "Plain text only.");
+  await page.click(".dlg-bar .btn.secondary");
+  await page.waitForSelector(".dlg-actions");
+  await page.click(".dlg-actions .btn.danger");
+  check("Discard closes it", (await page.locator(".overlay").count()) === 0);
+  await page.click("#composeBtn");
+  await page.waitForSelector("#c-to");
+  await page.fill("#c-to", "friend@example.net");
+  await page.fill("#c-subject", "Hello from the page");
+  await page.fill("#c-text", "Plain text only.");
+  await page.fill("#c-tag", "loop");
   await page.click(".dlg-bar .btn:not(.secondary)");
   await page.waitForSelector(".toast.success:has-text('sent')");
   check("a message is sent", (await page.locator(".overlay").count()) === 0);
   await page.click('#mailTabs .utab[data-tab="out"]');
   await page.waitForSelector("#list li.row");
-  check("the Sent tab lists it, with the recipient and no text", (await page.locator("#list").innerText()).includes("friend@example.net") && (await page.locator("#list li.row .dot.idle").count()) === 1);
+  check("the Sent tab lists it, with the recipient and no text, and has no from filter", (await page.locator("#list").innerText()).includes("friend@example.net") && (await page.locator("#list li.row .dot.idle").count()) === 1 && !(await page.locator("#fFrom").isVisible()));
   await shot(page, "sent");
   await page.locator("#list li.row .mail-cols").click();
   await page.waitForSelector(".dlg.mail .mail-subject");
-  check("a sent message shows only what is kept", (await page.locator(".mail-note").innerText()).includes("never the text") && (await page.locator(".dlg.mail .utab").count()) === 0);
+  check("a sent message shows only what is kept", (await page.locator(".mail-note").innerText()).includes("not the text") && (await page.locator(".dlg.mail .utab").count()) === 0);
   await shot(page, "sent-message");
   await page.keyboard.press("Escape");
   const sendInfo = (await json("/api/mail", { headers: basic })).body;
@@ -422,9 +456,17 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.keyboard.press("Escape");
 
   // ---- delete all ----
+  await page.click("#bulkMenuBtn");
+  check("Delete all is a menu item, named with an ellipsis", (await page.locator("#bulkMenuWrap .menu.open button").allInnerTexts()).join() === "Delete all\u2026" && (await page.locator("#bulkMenuBtn").getAttribute("aria-expanded")) === "true");
+  await shot(page, "bulk-menu");
+  await page.keyboard.press("Escape");
+  check("Escape closes the menu and the focus goes back to its button", (await page.locator(".menu.open").count()) === 0 && (await page.evaluate(() => document.activeElement?.id)) === "bulkMenuBtn" && (await page.locator("#bulkMenuBtn").getAttribute("aria-expanded")) === "false");
+  await page.click("#bulkMenuBtn");
   await page.click("#delAll");
   await page.waitForSelector(".dlg-actions");
-  check("delete all says it is all of it, not what is shown", (await page.locator(".dlg-msg").innerText()).includes("not only the messages shown here"));
+  const allText = await page.locator(".dlg-msg").innerText();
+  check("delete all says how many, and that it is all of it and not what is shown, with the focus on Cancel", /all \d+ received messages?, not only the \d+ shown here/.test(allText) && (await page.evaluate(() => document.activeElement?.textContent)) === "Cancel", allText);
+  await shot(page, "confirm-delete-all");
   await page.click(".dlg-actions .btn.danger");
   await page.waitForSelector("#list .empty");
   check("the empty inbox says where mail arrives", (await page.locator("#list .empty").innerText()).includes(address));
@@ -432,6 +474,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await shot(page, "empty");
 
   // ---- sign out ----
+  check("the sign-out control is a button that says what it signs out of", (await page.locator("button#signout").getAttribute("title"))!.includes("/files"));
   await page.click("#signout");
   await page.waitForSelector("#gate");
   check("signing out ends the session", (await ctx.cookies()).filter((c) => c.name === "mcp_device").length === 0 && (await json("/api/mail")).status === 401);
@@ -455,6 +498,7 @@ async function mobile(browser: Browser, address: string): Promise<void> {
   // seed again: the desktop run emptied the box
   for (let i = 1; i <= 6; i++) await deliver(address, plain(`Order update ${i}: a subject that is rather long and will have to wrap on a small screen`, "body " + i, { from: `"Acme Shop" <orders${i}@shop.example.com>` }));
   await deliver(address.replace("@", "+shop@"), rich(), "billing@example.org");
+  await pollCheck(browser, address);
   for (const dark of [false, true]) {
     const ctx = await newContext(browser, { width: 390, height: 844, mobile: true, dark });
     const page = await ctx.newPage();
@@ -484,6 +528,40 @@ async function mobile(browser: Browser, address: string): Promise<void> {
   }
 }
 
+/** The page reads the list again every 30 s. Time is the page's own clock here, moved by hand. */
+async function pollCheck(browser: Browser, address: string): Promise<void> {
+  const ctx = await newContext(browser, { width: 1280, height: 900 });
+  const page = await ctx.newPage();
+  await page.clock.install();
+  await signIn(page);
+  await page.waitForSelector("#list .row");
+  const settle = async () => {
+    // the page's own timers are the clock's: let the network answer, in real time
+    for (let i = 0; i < 20; i++) await Bun.sleep(50);
+  };
+  const marks = () => page.evaluate(() => (document.querySelector("#list li.row") as any).__mark === 1);
+  await page.evaluate(() => { (document.querySelector("#list li.row") as any).__mark = 1; });
+  // an open menu is not closed from under the finger
+  await page.locator("#list > li.row").nth(1).locator(".menu-btn").click();
+  await page.clock.fastForward(31_000);
+  await settle();
+  check("the poll leaves an open row menu alone", (await page.locator(".menu.open").count()) === 1 && (await marks()));
+  await page.keyboard.press("Escape");
+  // a list that has not changed is not rebuilt, and the keyboard focus stays where it is
+  await page.locator("#list > li.row").nth(2).locator(".mail-cols").focus();
+  const focusedId = await page.evaluate(() => (document.activeElement as HTMLElement).closest("li")!.getAttribute("data-id"));
+  await page.clock.fastForward(31_000);
+  await settle();
+  check("a list that has not changed is not rebuilt, and the focus stays", (await marks()) && (await page.evaluate(() => (document.activeElement as HTMLElement).closest("li")?.getAttribute("data-id"))) === focusedId);
+  // new mail is shown without a click, and the focus follows the message it was on
+  await deliver(address, plain("Arrived while you were looking", "fresh"));
+  await page.clock.fastForward(31_000);
+  await settle();
+  check("new mail shows up on its own", (await page.locator("#list > li.row").first().innerText()).includes("Arrived while you were looking") && !(await marks()));
+  check("and the keyboard focus is still on the message it was on", (await page.evaluate(() => (document.activeElement as HTMLElement).closest("li")?.getAttribute("data-id"))) === focusedId);
+  await ctx.close();
+}
+
 async function adminPages(browser: Browser): Promise<void> {
   // the phone first: the desktop run deletes an address
   for (const [label, size] of [["mobile", { width: 390, height: 844, mobile: true }], ["desktop", { width: 1280, height: 900 }]] as const) {
@@ -496,9 +574,11 @@ async function adminPages(browser: Browser): Promise<void> {
     await page.waitForSelector("#tempList .row");
     const rows = page.locator("#tempList > li.row");
     check(`admin ${label}: the temporary addresses are listed`, (await rows.count()) === 3, String(await rows.count()));
-    const names = await page.locator("#tempList .id-input").evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value));
+    const names = await page.locator("#tempList .tmp-addr").evaluateAll((els) => els.map((e) => e.textContent ?? ""));
     check(`admin ${label}: as tmp.<id> at the mail domain`, names.sort().join() === `tmp.empty@${DOMAIN},tmp.newsletter@${DOMAIN},tmp.signup@${DOMAIN}`, names.join());
-    check(`admin ${label}: the signup address holds two messages (tmp. and temp_ share a box)`, (await page.locator('#tempList li.row[data-temp-id="signup"] .tmp-stat').textContent())!.startsWith("2 msgs"));
+    check(`admin ${label}: the signup address holds two messages (tmp. and temp_ share a box)`, (await page.locator('#tempList li.row[data-temp-id="signup"] .tmp-stat').textContent())!.startsWith("2 messages"));
+    check(`admin ${label}: every row shows its count, size and time, on a phone under the address`, (await page.locator("#tempList .tmp-stat:visible").count()) === 3 && (await page.locator("#tempList .tmp-stat").first().evaluate((e) => e.getBoundingClientRect().top - (e.parentElement!.querySelector(".tmp-addr") as HTMLElement).getBoundingClientRect().top)) >= (label === "mobile" ? 8 : -8));
+    check(`admin ${label}: the menu says whose it is`, ((await page.locator("#tempList .menu-btn").first().getAttribute("aria-label")) ?? "").startsWith("Actions for tmp."));
     check(`admin ${label}: the section is called Temporary mails`, (await page.locator("h2", { hasText: "Temporary mails" }).count()) === 1);
     check(`admin ${label}: no sideways scroll`, await noOverflow(page));
     await shot(page, "page", { full: true });
@@ -513,13 +593,17 @@ async function adminPages(browser: Browser): Promise<void> {
       await page.locator(".mrow").first().click();
       await page.waitForSelector(".mail-subject");
       check("a message opens in the same dialog the buddies use", (await page.locator(".mail-subject").innerText()) === "Confirm your email" && (await page.locator(".mail-text").innerText()).includes("service.example.com/c/abc"));
+      check("the admin dialog is a dialog with a name, and the focus is in it", (await page.locator('.overlay .dlg[role="dialog"][aria-labelledby]').count()) === 2 && (await page.evaluate(() => !!document.activeElement?.closest(".dlg"))));
       await shot(page, "message");
       await page.keyboard.press("Escape");
+      check("Escape closes the message and not the list of messages under it", (await page.locator(".overlay").count()) === 1 && (await page.locator(".mrow").count()) === 2);
       await page.keyboard.press("Escape");
+      check("the focus goes back to where the dialog was opened from", (await page.locator(".overlay").count()) === 0);
       // delete an address, with a confirmation
       await page.locator('#tempList li.row[data-temp-id="empty"]').locator(".menu-btn").click();
       await page.locator(".menu.open button", { hasText: "Delete address" }).click();
       await page.waitForSelector("#confirmYes");
+      check("deleting an address asks first, with the focus on Cancel", (await page.evaluate(() => document.activeElement?.id)) === "confirmNo");
       await shot(page, "confirm-delete-address");
       await page.click("#confirmYes");
       await page.waitForFunction(() => document.querySelectorAll("#tempList > li.row").length === 2);
