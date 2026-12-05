@@ -18,7 +18,11 @@ mock.module("cloudflare:workers", () => ({
 }));
 const { RegistryDO } = await import("../src/registry-do");
 const { MailboxDO } = await import("../src/mail-do");
+const { MailTempIndexDO } = await import("../src/mail-temp-do");
 const { handleMail, handleEmail, sweepMail, resetMailAliasCache } = await import("../src/mail-routes");
+const { handleMailAdmin } = await import("../src/mail-admin");
+const { handleFiles } = await import("../src/files-routes");
+const { loadConfig } = await import("../src/config");
 const { invalidateDisabledCache } = await import("../src/device-state");
 const { fakeBucket, fakeCtx, fakeNamespace, streamOf, installStreamPolyfill, removeStreamPolyfill } = await import("./mail-fakes");
 
@@ -60,6 +64,8 @@ export interface Rejection {
 }
 
 export async function makeWorld(vars: Record<string, string | undefined> = {}) {
+  // What a previous world's isolate remembered (aliases, inbound answers, admitted temporary names) is not this world's.
+  resetMailAliasCache();
   const bucket = fakeBucket();
   const sent: SentMail[] = [];
   const outcome: { error?: unknown } = {};
@@ -90,8 +96,10 @@ export async function makeWorld(vars: Record<string, string | undefined> = {}) {
     boxes.set(name, fake);
     return new MailboxDO(fake.ctx as never, env as never) as unknown as { fetch(r: Request): Promise<Response> };
   });
+  const temp = fakeNamespace(() => new MailTempIndexDO(fakeCtx().ctx as never, env as never) as unknown as { fetch(r: Request): Promise<Response> });
   env.REGISTRY = registries;
   if (!("MAILBOX" in vars)) env.MAILBOX = mailboxes;
+  if (!("MAIL_TEMP_INDEX" in vars)) env.MAIL_TEMP_INDEX = temp;
   registries.peek("global");
   await (registryCtx.get("global")!.ctx as { ready(): Promise<void> }).ready();
 
@@ -125,10 +133,11 @@ export async function makeWorld(vars: Record<string, string | undefined> = {}) {
   const api = async (
     method: string,
     path: string,
-    opts: { as?: { deviceId: string; token: string } | null; body?: unknown; rawBody?: string; headers?: Record<string, string>; contentType?: string } = {},
+    opts: { as?: { deviceId: string; token: string } | null; cookie?: string | null; body?: unknown; rawBody?: string; headers?: Record<string, string>; contentType?: string } = {},
   ) => {
     const headers: Record<string, string> = { ...opts.headers };
     if (opts.as) headers.authorization = "Basic " + btoa(opts.as.deviceId + ":" + opts.as.token);
+    if (opts.cookie) headers.cookie = opts.cookie;
     if (opts.body !== undefined || opts.rawBody !== undefined) headers["content-type"] = "application/json";
     // A content type given outright replaces it ("" leaves the request without one).
     if (opts.contentType !== undefined) {
@@ -141,6 +150,46 @@ export async function makeWorld(vars: Record<string, string | undefined> = {}) {
       body: opts.rawBody ?? (opts.body === undefined ? undefined : JSON.stringify(opts.body)),
     });
     const response = await handleMail({ request, env: env as never, url: new URL(request.url), limiter });
+    if (!response) return { status: 0, json: {} as Record<string, any>, text: "", response: null as Response | null, headers: new Headers() };
+    const text = await response.clone().text();
+    let json: Record<string, any> = {};
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: response.status, json, text, response, headers: response.headers };
+  };
+
+  /** The page's own sign-in (POST /api/session, which /files uses), and what a request through it looks like afterwards. */
+  const session = async (body: unknown, opts: { https?: boolean } = {}) => {
+    const request = new Request((opts.https === false ? "http" : "https") + "://gw.example.test/api/session", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const response = await handleFiles({ request, env: env as never, url: new URL(request.url), cfg: loadConfig(env as never), limiter });
+    if (!response) throw new Error("/api/session was not handled");
+    const setCookie = response.headers.get("set-cookie");
+    return { status: response.status, json: (await response.json().catch(() => ({}))) as Record<string, any>, cookie: setCookie ? setCookie.split(";")[0]! : null, setCookie };
+  };
+  /** A request to /mails (the page), as a browser makes it. */
+  const page = async (method: string, path = "/mails", opts: { cookie?: string | null; as?: { deviceId: string; token: string } | null } = {}) => {
+    const headers: Record<string, string> = {};
+    if (opts.cookie) headers.cookie = opts.cookie;
+    if (opts.as) headers.authorization = "Basic " + btoa(opts.as.deviceId + ":" + opts.as.token);
+    const request = new Request("https://gw.example.test" + path, { method, headers });
+    const response = await handleMail({ request, env: env as never, url: new URL(request.url), limiter });
+    if (!response) return { status: 0, text: "", headers: new Headers(), response: null as Response | null };
+    return { status: response.status, text: method === "HEAD" ? "" : await response.clone().text(), headers: response.headers, response };
+  };
+
+  /** A request to /admin/api/mail*, as the handler sees it once Access has let it through (that check is index.ts's, tested with the worker). */
+  const admin = async (method: string, path: string, opts: { body?: unknown; headers?: Record<string, string> } = {}) => {
+    const request = new Request("https://gw.example.test" + path, {
+      method,
+      headers: { ...(opts.body !== undefined ? { "content-type": "application/json" } : {}), ...opts.headers },
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    });
+    const response = await handleMailAdmin({ request, env: env as never, url: new URL(request.url) });
     if (!response) return { status: 0, json: {} as Record<string, any>, text: "", response: null as Response | null, headers: new Headers() };
     const text = await response.clone().text();
     let json: Record<string, any> = {};
@@ -182,12 +231,16 @@ export async function makeWorld(vars: Record<string, string | undefined> = {}) {
     registerAnonymous,
     limiter,
     api,
+    admin,
+    session,
+    page,
     deliver,
     aliasOf,
     sweep: () => sweepMail(env as never),
     boxes,
     mailboxes,
     registries,
+    temp,
     box: (alias: string) => boxes.get(alias)!,
   };
 }

@@ -162,6 +162,46 @@ export function mailLimits(env: Env): MailLimits {
   };
 }
 
+/**
+ * What the temporary mailboxes allow (src/mail-temp.ts). They are open to anyone who knows a name, so every bound is tighter
+ * than a device's: a size, count or number of addresses of 0 is read as unset (the default), and only the hour counter can be
+ * turned off.
+ */
+export interface MailTempLimits {
+  enabled: boolean;
+  maxAddresses: number;
+  maxMessageBytes: number;
+  maxBoxBytes: number;
+  maxBoxMessages: number;
+  inPerHour: number;
+}
+
+export const MAIL_TEMP_DEFAULTS = {
+  maxAddresses: 200,
+  maxMessageBytes: 2 * 1024 * 1024,
+  maxBoxBytes: 16 * 1024 * 1024,
+  maxBoxMessages: 100,
+  inPerHour: 30,
+};
+
+export function mailTempLimits(env: Env): MailTempLimits {
+  const positive = (key: string, def: number): number => {
+    const n = num(env, key, def);
+    return n > 0 ? n : def;
+  };
+  const device = mailLimits(env);
+  return {
+    // Fail closed: only an unset var or "on" leaves temporary addresses on.
+    enabled: (env.MAIL_TEMP ?? "").trim() === "" || (env.MAIL_TEMP ?? "").trim().toLowerCase() === "on",
+    maxAddresses: positive("MAIL_TEMP_MAX_ADDRESSES", MAIL_TEMP_DEFAULTS.maxAddresses),
+    // Never above what a device's mailbox takes: the one inbound size limit still holds.
+    maxMessageBytes: Math.min(positive("MAIL_TEMP_MAX_MESSAGE_BYTES", MAIL_TEMP_DEFAULTS.maxMessageBytes), device.maxMessageBytes),
+    maxBoxBytes: positive("MAIL_TEMP_MAX_BOX_BYTES", MAIL_TEMP_DEFAULTS.maxBoxBytes),
+    maxBoxMessages: positive("MAIL_TEMP_MAX_BOX_MESSAGES", MAIL_TEMP_DEFAULTS.maxBoxMessages),
+    inPerHour: num(env, "MAIL_TEMP_IN_PER_HOUR", MAIL_TEMP_DEFAULTS.inPerHour),
+  };
+}
+
 /** A file id: 32 lowercase hex chars - the same shape as a download ticket. */
 export const FILE_ID_RE = /^[a-f0-9]{32}$/;
 
@@ -316,6 +356,14 @@ export interface Env {
   MAIL_IN_PER_HOUR?: string;
   MAIL_RETENTION_DAYS?: string; // fractional values are allowed (a test shrinks it)
   MAIL_VIEW_MAX_TEXT?: string;
+  /** The registry of temporary mailboxes (src/mail-temp.ts). Without it temporary addresses are refused. */
+  MAIL_TEMP_INDEX?: DurableObjectNamespace;
+  MAIL_TEMP?: string; // "on" (default) or anything else = temporary addresses off
+  MAIL_TEMP_MAX_ADDRESSES?: string;
+  MAIL_TEMP_MAX_MESSAGE_BYTES?: string;
+  MAIL_TEMP_MAX_BOX_BYTES?: string;
+  MAIL_TEMP_MAX_BOX_MESSAGES?: string;
+  MAIL_TEMP_IN_PER_HOUR?: string;
   // Cloudflare Access in front of /admin. ACCESS_TEAM_DOMAIN is the team
   // domain (e.g. "tuanm.cloudflareaccess.com") and ACCESS_AUD the admin
   // application's AUD tag; ADMIN_ACCESS is enforce (default), warn or off.

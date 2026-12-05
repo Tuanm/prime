@@ -8,12 +8,15 @@
 // Listing reads this database only (never R2). The header fields a list shows are read from the first 64 KiB of the message while
 // it streams past on its way to R2, so there is no second read of the object.
 //
+// A temporary mailbox (`tmp:<id>`, see src/mail-temp.ts) is the same object with tighter limits, no sending, and no owner: only the
+// operator reads it, through the admin routes.
+//
 // Requests come only from the Worker (src/mail-routes.ts), never from a client, and carry the alias in x-mail-alias.
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./config";
-import { mailLimits, type MailLimits } from "./config";
-import { ALIAS_RE, formatAddress } from "./mail-address";
+import { mailLimits, mailTempLimits, type MailLimits } from "./config";
+import { ALIAS_RE, formatAddress, isTempBox } from "./mail-address";
 import { oneLine, summarizeHeaders } from "./mail-mime";
 import { HitMeter, sendUsage } from "./usage";
 
@@ -157,7 +160,7 @@ export class MailboxDO extends DurableObject<Env> {
       request.body?.cancel().catch(() => {});
       return json({ error }, status);
     };
-    if (!ALIAS_RE.test(alias)) return refuse(400, "invalid alias");
+    if (!ALIAS_RE.test(alias) && !isTempBox(alias)) return refuse(400, "invalid alias");
     // The object is named by its alias; this makes a request that names another a refusal, not a read.
     const pinned = this.getMeta("alias");
     if (pinned === undefined) this.setMeta("alias", alias);
@@ -167,11 +170,13 @@ export class MailboxDO extends DurableObject<Env> {
     const post = request.method === "POST";
     if (post && path === "/ingest") return this.ingest(request, url, alias);
     if (post && path === "/delete-many") return this.deleteMany(request);
+    // A temporary mailbox never sends: it has no owner whose address a message could come from.
+    if (post && (path === "/send-admit" || path === "/send-refund" || path === "/record-out") && isTempBox(alias)) return refuse(403, "temp-no-send");
     if (post && path === "/send-admit") return this.sendAdmit(request);
     if (post && path === "/send-refund") return this.sendRefund(request);
     if (post && path === "/record-out") return this.recordOut(request, alias);
     if (post && path === "/gc") return json({ ok: true, deleted: await this.gc() });
-    if (post && path === "/purge") return json({ ok: true, ...(await this.purge(alias)) });
+    if (post && path === "/purge") return json({ ok: true, ...(await this.purge(alias, request)) });
     if (request.method === "GET" && path === "/list") return this.list(url);
     if (request.method === "GET" && path === "/info") return json(this.info());
     if (request.method === "GET" && path === "/get") return this.get(url);
@@ -227,15 +232,24 @@ export class MailboxDO extends DurableObject<Env> {
     };
   }
 
-  private info(): { count: number; bytes: number; left_hour: number | null; left_day: number | null } {
-    return { ...this.usage(), ...this.sendLeft(mailLimits(this.env)) };
+  private info(): { count: number; bytes: number; last_received: number | null; left_hour: number | null; left_day: number | null } {
+    const last = this.sql.exec<{ t: number | null }>("SELECT MAX(received_at) AS t FROM msg WHERE dir = 'in'").toArray()[0]?.t ?? null;
+    return { ...this.usage(), last_received: last, ...this.sendLeft(mailLimits(this.env)) };
+  }
+
+  /** What this box may hold: a device's limits, or the tighter ones of a temporary box. */
+  private limitsFor(alias: string): MailLimits {
+    const device = mailLimits(this.env);
+    if (!isTempBox(alias)) return device;
+    const temp = mailTempLimits(this.env);
+    return { ...device, maxMessageBytes: temp.maxMessageBytes, maxBoxBytes: temp.maxBoxBytes, maxBoxMessages: temp.maxBoxMessages, inPerHour: temp.inPerHour };
   }
 
   // ---- inbound --------------------------------------------------------------
 
   private async ingest(request: Request, url: URL, alias: string): Promise<Response> {
     const bucket = this.env.MAIL_BUCKET;
-    const limits = mailLimits(this.env);
+    const limits = this.limitsFor(alias);
     const size = Number(url.searchParams.get("size"));
     if (!bucket) return this.refuseBody(request, 503, "mail-off");
     if (!Number.isSafeInteger(size) || size < 0) return this.refuseBody(request, 400, "invalid size");
@@ -428,7 +442,7 @@ export class MailboxDO extends DurableObject<Env> {
   }
 
   private async deleteMany(request: Request): Promise<Response> {
-    const body = (await request.json().catch(() => ({}))) as { all?: unknown; before?: unknown; older_than?: unknown; dir?: unknown };
+    const body = (await request.json().catch(() => ({}))) as { all?: unknown; before?: unknown; older_than?: unknown; dir?: unknown; ids?: unknown };
     const where: string[] = [];
     const params: Value[] = [];
     if (body.dir === "in" || body.dir === "out") (where.push("dir = ?"), params.push(body.dir));
@@ -445,6 +459,13 @@ export class MailboxDO extends DurableObject<Env> {
       if (!Number.isFinite(age) || age < 0) return json({ error: "invalid older_than" }, 400);
       where.push("received_at < ?");
       params.push(Date.now() - age);
+      scoped = true;
+    }
+    if (body.ids !== undefined) {
+      const ids = Array.isArray(body.ids) ? body.ids.map(Number) : [];
+      if (ids.length === 0 || ids.length > 100 || !ids.every((n) => Number.isSafeInteger(n) && n > 0)) return json({ error: "invalid ids" }, 400);
+      where.push(`id IN (${ids.map(() => "?").join(",")})`);
+      params.push(...ids);
       scoped = true;
     }
     if (!scoped && body.all !== true) return json({ error: "say what to delete: all, before or older_than" }, 400);
@@ -472,10 +493,15 @@ export class MailboxDO extends DurableObject<Env> {
     } catch {}
   }
 
-  /** Remove everything this box holds: the device is gone. Safe to repeat. */
-  private async purge(alias: string): Promise<{ deleted: number }> {
+  /**
+   * Remove everything this box holds: the device is gone. Safe to repeat. A temporary box asked with `{"reuse": true}` is emptied
+   * but not retired, so the same address can take mail again; a device's box never is.
+   */
+  private async purge(alias: string, request: Request): Promise<{ deleted: number }> {
+    const body = (await request.json().catch(() => ({}))) as { reuse?: unknown };
+    const reuse = body.reuse === true && isTempBox(alias);
     // First, so that an upload still on its way finds the box closed and removes its own object.
-    this.setMeta("retired", "1");
+    if (!reuse) this.setMeta("retired", "1");
     const deleted = await this.deleteWhere("1 = 1", []);
     const bucket = this.env.MAIL_BUCKET;
     // Objects no row names (an upload that died between the object and its row).
@@ -493,7 +519,7 @@ export class MailboxDO extends DurableObject<Env> {
     } catch {}
     await this.ctx.storage.deleteAll();
     this.init();
-    this.setMeta("retired", "1");
+    if (!reuse) this.setMeta("retired", "1");
     return { deleted };
   }
 
