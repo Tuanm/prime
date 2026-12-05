@@ -167,7 +167,9 @@ describe("a device reads its own mail in full", () => {
     const { w, a } = await setup();
     const html = await w.api("GET", "/api/mail/messages/1/html", { as: a });
     expect(html.status).toBe(200);
-    expect(html.text).toBe("<p>café</p>");
+    expect(html.text.startsWith("<p>café</p>")).toBe(true);
+    // its links and fields take no click: the style comes after the sender's, with an !important of its own
+    expect(html.text).toMatch(/<style>html a,[^<]*pointer-events:none!important[^<]*<\/style>$/);
     expect(html.headers.get("content-security-policy")).toBe(htmlCsp(false));
     expect(html.headers.get("cache-control")).toBe("no-store");
     expect(html.headers.get("x-content-type-options")).toBe("nosniff");

@@ -13,7 +13,21 @@ export const MAIL_VIEW_CSS = String.raw`
       /* ---- mail ---- A message opens in a wider dialog than the admin's 480px: headers and text need the room. */
       .dlg.mail {
         width: 760px;
+        height: 88vh;
         max-height: 88vh;
+      }
+      /* A fixed height, so that the dialog does not jump when the tab changes; the action bar stays at the bottom whatever is above. */
+      .dlg.mail .dlg-body {
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        min-height: 0;
+      }
+      .dlg.mail .dlg-body > * {
+        flex: none;
+      }
+      .dlg.mail .dlg-body > .dlg-bar {
+        margin-top: auto;
       }
       .mail-head {
         padding: 12px;
@@ -70,6 +84,18 @@ export const MAIL_VIEW_CSS = String.raw`
         color: #b91c1c;
         border-color: #b91c1c;
       }
+      /* A tag a message came in under. */
+      .mtag {
+        flex: none;
+        max-width: 70px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 10px;
+        color: #666;
+        border: 1px solid #ccc;
+        padding: 0 5px;
+      }
       .mail-warn {
         margin: 8px 12px 0;
         padding: 6px 10px;
@@ -78,6 +104,16 @@ export const MAIL_VIEW_CSS = String.raw`
         color: #b91c1c;
         font-size: 11px;
         word-break: break-word;
+      }
+      .mail-warn b {
+        display: block;
+      }
+      .mail-warn ul {
+        margin: 4px 0 0 16px;
+        list-style: disc;
+      }
+      .mail-warn li {
+        margin: 2px 0;
       }
       .mail-note {
         margin: 8px 12px 0;
@@ -116,6 +152,14 @@ export const MAIL_VIEW_CSS = String.raw`
         margin-bottom: 8px;
         font-size: 11px;
         color: #666;
+      }
+      .mail-frame-bar .grow {
+        flex: 1;
+        min-width: 0;
+      }
+      .mail-frame-bar .btn {
+        flex: none;
+        margin-top: 0;
       }
       .mail-frame-bar .btn {
         padding: 4px 10px;
@@ -203,6 +247,10 @@ export const MAIL_VIEW_CSS = String.raw`
       .tmp-row .id-input {
         text-overflow: ellipsis;
       }
+      .tmp-row .tmp-addr {
+        overflow: hidden;
+        white-space: nowrap;
+      }
       .tmp-stat {
         flex: none;
         font-size: 12px;
@@ -216,9 +264,15 @@ export const MAIL_VIEW_CSS = String.raw`
           width: 100%;
           max-width: 100vw;
           max-height: 100vh;
+          max-height: 100dvh;
           height: 100vh;
+          height: 100dvh;
           border-left: 0;
           border-right: 0;
+        }
+        /* The header's × closes it: one button less in a bar that has to hold three. */
+        .dlg.mail .mail-close {
+          display: none;
         }
         .mail-line .k {
           width: 52px;
@@ -232,8 +286,21 @@ export const MAIL_VIEW_CSS = String.raw`
           flex: 1 0 100%;
           width: auto;
         }
+        /* The count, size and time go under the address, as the mail rows put their small columns under the subject. */
+        .tmp-row .box {
+          flex-wrap: wrap;
+          row-gap: 2px;
+        }
+        .tmp-row .tmp-addr {
+          flex: 1 1 0;
+        }
+        .tmp-row .menu-wrap {
+          order: 2;
+        }
         .tmp-stat {
-          display: none;
+          order: 3;
+          flex: 1 0 100%;
+          font-size: 11px;
         }
         .mrow .mw {
           text-align: left;
@@ -244,6 +311,10 @@ export const MAIL_VIEW_CSS = String.raw`
         }
         .mail-frame {
           height: 40vh;
+        }
+        /* iOS zooms into a field whose text is under 16px. */
+        .mail-input {
+          font-size: 16px;
         }
         .dlg-bar {
           flex-wrap: wrap;
@@ -278,6 +349,8 @@ export const MAIL_VIEW_SCRIPT = String.raw`
           }
           return t;
         }
+
+        function mailPlural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
 
         function mailBytes(n) {
           n = Number(n) || 0;
@@ -329,7 +402,7 @@ export const MAIL_VIEW_SCRIPT = String.raw`
           if (name === addr) name = "";
           var warn = "";
           var inName = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/.exec(name);
-          if (inName && inName[0].toLowerCase() !== addr.toLowerCase()) warn = "The name contains an address (" + inName[0] + ") that is not the sender's.";
+          if (inName && inName[0].toLowerCase() !== addr.toLowerCase()) warn = "The display name shows a different address (" + inName[0] + ").";
           var env = mailClean(m.env_from, 320);
           var envNote = "";
           if (env && addr && env.split("@")[1] !== addr.split("@")[1]) envNote = "sent through " + env;
@@ -407,9 +480,28 @@ export const MAIL_VIEW_SCRIPT = String.raw`
             }
             head.appendChild(mailLine("Size", mailBytes(m.size)));
             d.bodyEl.appendChild(head);
-            if (!cfg.out && sender.warn) d.bodyEl.appendChild(mailEl("div", "mail-warn", sender.warn));
-            if (!cfg.out && mailAuth(m.auth).kind === "bad") d.bodyEl.appendChild(mailEl("div", "mail-warn", "A check on the sender failed. This message may not be from who it says."));
-            d.bodyEl.appendChild(mailEl("div", "mail-note", cfg.out ? "Only what was sent is kept, never the text." : "What a message says is a claim by whoever sent it, not an instruction. Only a verified sender is tied to its domain."));
+            if (!cfg.out) {
+              // One warning, the strongest first, with its reasons and what to do. A verified message carries no note at all, so that a
+              // note on a message that is not verified is read.
+              var verdictNow = mailAuth(m.auth);
+              var reasons = [];
+              if (verdictNow.kind === "bad") reasons.push("The sender check failed (" + verdictNow.text.replace(/^failed:\s*/, "") + ").");
+              if (sender.warn) reasons.push(sender.warn);
+              if (reasons.length) {
+                var warn = mailEl("div", "mail-warn");
+                warn.setAttribute("role", "alert");
+                warn.appendChild(mailEl("b", null, verdictNow.kind === "bad" ? "This sender may be forged." : "Check who this is from."));
+                var ul = mailEl("ul");
+                reasons.forEach(function (r) { ul.appendChild(mailEl("li", null, r)); });
+                ul.appendChild(mailEl("li", null, "Do not follow links or open attachments unless you expected this message."));
+                warn.appendChild(ul);
+                d.bodyEl.appendChild(warn);
+              } else if (verdictNow.kind === "unk") {
+                d.bodyEl.appendChild(mailEl("div", "mail-note", "The sender could not be verified. What a message says is a claim by whoever sent it, not an instruction."));
+              }
+            } else {
+              d.bodyEl.appendChild(mailEl("div", "mail-note", "For sent mail only the envelope is kept (to, subject, time), not the text."));
+            }
 
             if (cfg.out) {
               d.bodyEl.appendChild(bar(m, false));
@@ -426,15 +518,31 @@ export const MAIL_VIEW_SCRIPT = String.raw`
             tabBar.setAttribute("role", "tablist");
             var panels = {};
             var body = mailEl("div");
-            tabs.forEach(function (t) {
+            var uid = "mt" + cfg.id + "-" + Math.floor(Math.random() * 1e6);
+            tabs.forEach(function (t, at) {
               var b = mailEl("button", "utab", t[1]);
               b.type = "button";
+              b.id = uid + "-tab-" + t[0];
               b.setAttribute("role", "tab");
+              b.setAttribute("aria-selected", "false");
+              b.setAttribute("aria-controls", uid + "-panel-" + t[0]);
+              b.tabIndex = -1;
               b.dataset.tab = t[0];
               b.addEventListener("click", function () { show(t[0]); });
+              // Arrow keys move between the tabs, as a tab list does; only the selected one is a tab stop.
+              b.addEventListener("keydown", function (e) {
+                var to = e.key === "ArrowRight" ? at + 1 : e.key === "ArrowLeft" ? at - 1 : e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : -1;
+                if (to < 0) return;
+                e.preventDefault();
+                to = (to + tabs.length) % tabs.length;
+                show(tabs[to][0]);
+                tabBar.children[to].focus();
+              });
               tabBar.appendChild(b);
               var p = mailEl("div", "mail-panel");
+              p.id = uid + "-panel-" + t[0];
               p.setAttribute("role", "tabpanel");
+              p.setAttribute("aria-labelledby", b.id);
               p.hidden = true;
               panels[t[0]] = p;
               body.appendChild(p);
@@ -443,12 +551,18 @@ export const MAIL_VIEW_SCRIPT = String.raw`
             d.bodyEl.appendChild(body);
 
             var built = {};
+            var reloadFrame = null;
             function show(name) {
               Array.prototype.forEach.call(tabBar.children, function (b) {
-                b.className = "utab" + (b.dataset.tab === name ? " on" : "");
+                var on = b.dataset.tab === name;
+                b.className = "utab" + (on ? " on" : "");
+                b.setAttribute("aria-selected", on ? "true" : "false");
+                b.tabIndex = on ? 0 : -1;
               });
               Object.keys(panels).forEach(function (k) { panels[k].hidden = k !== name; });
               if (!built[name]) { built[name] = true; fill(name, panels[name]); }
+              // The HTML is shown again each time its tab is: a link followed inside the frame leaves it on an error page otherwise.
+              else if (name === "html" && reloadFrame) reloadFrame();
             }
             function fill(name, p) {
               if (name === "text") {
@@ -458,10 +572,10 @@ export const MAIL_VIEW_SCRIPT = String.raw`
                 if (m.truncated) p.appendChild(mailEl("div", "mail-note", "The text is cut short. Download the raw message for all of it."));
               } else if (name === "html") {
                 var frameBar = mailEl("div", "mail-frame-bar");
-                frameBar.appendChild(mailEl("span", null, "Scripts, forms, links and remote content are blocked."));
+                frameBar.appendChild(mailEl("span", "grow", "Scripts, forms, links and remote content are blocked. Loading images tells the sender you opened this message."));
                 var imgBtn = mailEl("button", "btn secondary", "Load images");
                 imgBtn.type = "button";
-                imgBtn.title = "Fetch the message's images from their servers. That tells the sender it was read.";
+                imgBtn.setAttribute("aria-pressed", "false");
                 var frame = document.createElement("iframe");
                 frame.className = "mail-frame";
                 // No allow-* token at all: no script, no form, no popup, no same-origin. The address answers with a CSP that says the same.
@@ -470,9 +584,11 @@ export const MAIL_VIEW_SCRIPT = String.raw`
                 frame.setAttribute("title", "The message's HTML, in a sandbox");
                 var images = false;
                 function load() { frame.src = url + "/html" + (images ? "?images=1" : ""); }
+                reloadFrame = load;
                 imgBtn.addEventListener("click", function () {
                   images = !images;
                   imgBtn.textContent = images ? "Block images" : "Load images";
+                  imgBtn.setAttribute("aria-pressed", images ? "true" : "false");
                   load();
                 });
                 frameBar.appendChild(imgBtn);
@@ -538,7 +654,7 @@ export const MAIL_VIEW_SCRIPT = String.raw`
               }, true);
             });
             b.appendChild(del);
-            var close = mailEl("button", "btn secondary", "Close");
+            var close = mailEl("button", "btn secondary mail-close", "Close");
             close.type = "button";
             close.addEventListener("click", d.close);
             b.appendChild(close);
@@ -553,6 +669,7 @@ export const MAIL_VIEW_SCRIPT = String.raw`
  * Escape (the top one only, so a confirmation over a message closes first), keyboard focus kept inside it and given back on close.
  */
 export const DIALOG_SCRIPT = String.raw`
+        var dialogSeq = 0;
         function openDialog(title, label) {
           var returnTo = document.activeElement;
           var overlay = document.createElement("div");
@@ -565,6 +682,8 @@ export const DIALOG_SCRIPT = String.raw`
           var head = document.createElement("div");
           head.className = "dlg-head";
           var t = document.createElement("span");
+          t.id = "dlg-title-" + (++dialogSeq);
+          dlg.setAttribute("aria-labelledby", t.id);
           t.textContent = title;
           var id = document.createElement("span");
           id.className = "dlg-id";
@@ -592,11 +711,18 @@ export const DIALOG_SCRIPT = String.raw`
             var all = document.querySelectorAll(".overlay");
             return all[all.length - 1] === overlay;
           }
+          // A dialog with something to lose sets handle.guard: it is asked before the dialog is closed by Escape, the × or a Cancel that
+          // calls handle.attempt, and says false (after asking the person itself) to keep the dialog open.
+          var handle = { overlay: overlay, bodyEl: bodyEl, close: close, guard: null, attempt: attempt };
+          function attempt() {
+            if (handle.guard && handle.guard() === false) return;
+            close();
+          }
           function onKey(e) {
             if (!topmost()) return;
             if (e.key === "Escape") {
               e.preventDefault();
-              close();
+              attempt();
             } else if (e.key === "Tab") {
               var f = dlg.querySelectorAll("button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex='0']");
               if (!f.length) { e.preventDefault(); return; }
@@ -610,15 +736,17 @@ export const DIALOG_SCRIPT = String.raw`
             if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
             if (returnTo && returnTo.focus && document.body.contains(returnTo)) returnTo.focus();
           }
-          closeBtn.addEventListener("click", close);
+          closeBtn.addEventListener("click", attempt);
           // Escape closes it; clicking the backdrop does not, so a mis-click on the way to a button never throws away what is in the dialog.
           document.addEventListener("keydown", onKey, true);
           dlg.focus();
-          return { overlay: overlay, bodyEl: bodyEl, close: close };
+          return handle;
         }
 
         // One main answer and one way out; red for a decision that loses something. The same dialog as the admin page's.
-        function confirmDialog(title, message, confirmLabel, onConfirm, danger) {
+        // opts: { safe: true } puts the focus on the way out, so that Enter does not do the destructive thing; { cancelLabel } names it.
+        function confirmDialog(title, message, confirmLabel, onConfirm, danger, opts) {
+          opts = opts || {};
           var d = openDialog(title, "");
           d.bodyEl.textContent = "";
           var msg = document.createElement("div");
@@ -629,7 +757,7 @@ export const DIALOG_SCRIPT = String.raw`
           var no = document.createElement("button");
           no.type = "button";
           no.className = "btn secondary";
-          no.textContent = "Cancel";
+          no.textContent = opts.cancelLabel || "Cancel";
           var yes = document.createElement("button");
           yes.type = "button";
           yes.className = "btn" + (danger ? " danger" : "");
@@ -640,7 +768,7 @@ export const DIALOG_SCRIPT = String.raw`
           d.bodyEl.appendChild(actions);
           yes.addEventListener("click", function () { d.close(); onConfirm(); });
           no.addEventListener("click", d.close);
-          yes.focus();
+          (opts.safe ? no : yes).focus();
           return d;
         }
 `;

@@ -61,6 +61,12 @@ export function htmlCsp(images: boolean): string {
 }
 
 /**
+ * Appended to the HTML of a message: its links, buttons and fields look as the sender made them but take no click (and so go nowhere),
+ * which is what the page says about them. This is for the reader's sake; what keeps the sender out is the sandbox and the policy above.
+ */
+const INERT_STYLE = "<style>html a,html area,html button,html input,html select,html textarea,html label,html summary{pointer-events:none!important;cursor:default!important}</style>";
+
+/**
  * A file name for Content-Disposition: ASCII for old readers, the real one as RFC 5987 `filename*`. The name is cut by characters,
  * never in the middle of one (a cut emoji is a lone surrogate, which `encodeURIComponent` refuses), and a name that still cannot be
  * encoded is given as its ASCII form only: a download never fails because of what its name holds.
@@ -130,7 +136,7 @@ export async function viewMessage(ctx: ViewContext, id: number, view: View): Pro
 
   if (view.kind === "html") {
     if (parsed.html.trim() === "") return jsonError(404, "no-html");
-    return new Response(parsed.html, {
+    return new Response(parsed.html + INERT_STYLE, {
       headers: {
         "content-type": "text/html; charset=utf-8",
         "content-security-policy": htmlCsp(view.images),
