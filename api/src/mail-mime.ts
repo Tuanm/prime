@@ -448,12 +448,20 @@ export function htmlToText(html: string): string {
     .trim();
 }
 
+/** Where an attachment's body is in the message, so that it can be decoded on request. */
+interface AttachmentRef {
+  start: number;
+  end: number;
+  encoding: string;
+}
+
 interface WalkState {
   budget: ParseBudget;
   parts: number;
   plain: string[];
   html: string[];
   attachments: Attachment[];
+  refs: AttachmentRef[];
   truncated: boolean;
   textBytes: number;
 }
@@ -537,6 +545,7 @@ function walk(str: string, start: number, end: number, depth: number, st: WalkSt
   if (disp.value === "attachment" || !isText) {
     if (st.attachments.length < MAX_ATTACHMENTS) {
       st.attachments.push({ name: sanitizeName(name), type: oneLine(type, 100), size: decodedSize(body, encoding) });
+      st.refs.push({ start: bodyOffset, end, encoding });
     } else {
       st.truncated = true;
     }
@@ -555,15 +564,44 @@ function walk(str: string, start: number, end: number, depth: number, st: WalkSt
   st.textBytes += text.length;
 }
 
+/** One header field as the page shows it: the name as written (lower case), the value unfolded, decoded, on one line. */
+export interface HeaderView {
+  name: string;
+  value: string;
+}
+
+export interface ParsedMessage {
+  body: ParsedBody;
+  /** The text/html parts, decoded and joined; empty when there is none. Markup, so never to be put in a page unguarded. */
+  html: string;
+  /** The top-level header fields, at most 200. */
+  headers: HeaderView[];
+  /** The decoded bytes of the n-th attachment of `body.attachments`, or null when there is none or it cannot be read. */
+  attachment(index: number): Uint8Array | null;
+}
+
+/** Decode a part body by its transfer encoding. */
+function decodeBytesOf(body: string, encoding: string): Uint8Array | null {
+  if (encoding === "base64") return base64ToBytes(body);
+  if (encoding === "quoted-printable") return decodeQuotedPrintable(body);
+  return fromBinaryString(body);
+}
+
 /**
- * The readable text of a message, its attachments, and whether anything was cut off. Prefers text/plain parts; with none, the
- * text/html parts reduced to text. Never throws.
+ * Read a message: its text, attachments, header fields and HTML part. Never throws; what cannot be read is left out.
  */
-export function parseBody(bytes: Uint8Array, budget: ParseBudget = DEFAULT_PARSE_BUDGET): ParsedBody {
-  const st: WalkState = { budget, parts: 0, plain: [], html: [], attachments: [], truncated: budget.inputTruncated === true, textBytes: 0 };
+export function parseMessage(bytes: Uint8Array, budget: ParseBudget = DEFAULT_PARSE_BUDGET): ParsedMessage {
+  const st: WalkState = { budget, parts: 0, plain: [], html: [], attachments: [], refs: [], truncated: budget.inputTruncated === true, textBytes: 0 };
+  let str = "";
+  let headers: HeaderView[] = [];
   try {
-    const str = toBinaryString(bytes);
+    str = toBinaryString(bytes);
     walk(str, 0, str.length, 0, st);
+    headers = parseHeaders(str.slice(0, 65536), 200).fields.map((f) => ({
+      name: f.name.slice(0, 100),
+      // Header text is read as UTF-8, as in the list (SMTPUTF8, and right for ASCII).
+      value: oneLine(decodeEncodedWords(decodeBytes(fromBinaryString(f.value), "utf-8")), 1000),
+    }));
   } catch {
     st.truncated = true;
   }
@@ -574,5 +612,27 @@ export function parseBody(bytes: Uint8Array, budget: ParseBudget = DEFAULT_PARSE
     text = text.slice(0, budget.maxText);
     st.truncated = true;
   }
-  return { text, ...(fromHtml ? { html_stripped: true as const } : {}), attachments: st.attachments, truncated: st.truncated };
+  const body: ParsedBody = { text, ...(fromHtml ? { html_stripped: true as const } : {}), attachments: st.attachments, truncated: st.truncated };
+  return {
+    body,
+    html: st.html.join("\n"),
+    headers,
+    attachment(index) {
+      const ref = st.refs[index];
+      if (!ref) return null;
+      try {
+        return decodeBytesOf(str.slice(ref.start, ref.end), ref.encoding);
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
+/**
+ * The readable text of a message, its attachments, and whether anything was cut off. Prefers text/plain parts; with none, the
+ * text/html parts reduced to text. Never throws.
+ */
+export function parseBody(bytes: Uint8Array, budget: ParseBudget = DEFAULT_PARSE_BUDGET): ParsedBody {
+  return parseMessage(bytes, budget).body;
 }
