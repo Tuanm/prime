@@ -5,6 +5,7 @@
 
 import { FAVICON, UI_CSS } from "./ui-css";
 import { TOASTS_HTML, TOAST_SCRIPT } from "./ui-toast";
+import { MENU_FLIP_SCRIPT } from "./mail-ui-shared";
 import type { FileLimits } from "./config";
 
 const FILES_CSS = `
@@ -15,6 +16,8 @@ const FILES_CSS = `
          components - is the admin page's stylesheet, unchanged. */
       body {
         width: 720px;
+        /* Room under the last row for its menu, if the window had no room to open it upward (see MENU_FLIP_SCRIPT). */
+        padding-bottom: 120px;
       }
       /* File rows: name | expiry | protected key | menu. */
       .cols {
@@ -189,15 +192,6 @@ const FILES_CSS = `
         stroke-linecap: round;
         stroke-linejoin: round;
       }
-      /* The way across to the buddy's mail, in the subtitle. */
-      .sub a {
-        color: #999;
-        text-decoration: underline;
-      }
-      .sub a:hover,
-      .sub a:focus-visible {
-        color: #111;
-      }
       .meta {
         font-size: 12px;
         color: #666;
@@ -303,6 +297,7 @@ function browserScript(): string {
     "        var files = window.__FILES__ || [];",
     "        var usageEl = document.getElementById('usage');",
     ...TOAST_SCRIPT.split("\n"),
+    ...MENU_FLIP_SCRIPT.split("\n"),
     "        function setStatus(msg, isErr) { toast(msg, isErr ? 'error' : 'success'); }",
     "        function human(ms) {",
     "          if (ms <= 0) return 'expired';",
@@ -603,6 +598,10 @@ function browserScript(): string {
     "            render();",
     "          }).catch(function () {});",
     "        }",
+    // The same sign-out as /mails: it ends the one session both pages use, and the page then shows its sign-in.
+    "        document.getElementById('signout').addEventListener('click', function () {",
+    "          fetch('/api/session', { method: 'DELETE', credentials: 'same-origin' }).then(function () { window.location.reload(); }, function () { window.location.reload(); });",
+    "        });",
     "        addBtn.addEventListener('click', function () {",
     "          showDropzone = !showDropzone;",
     "          render();",
@@ -646,10 +645,10 @@ export function renderFilesPage(input: {
   const body = [
     "  <body>",
     "    <h1>Files</h1>",
-    '    <div class="sub">file management &middot; ' + esc(deviceId) + ' &middot; <a href="/mails">mail</a></div>',
+    '    <div class="sub">file management &middot; ' + esc(deviceId) + ' &middot; <a href="/mails">mails</a> &middot; <button type="button" class="linklike" id="signout" title="Signs out of /mails too: both pages share the session">sign out</button></div>',
     '    <div class="row-head">',
     "      <h2>Files</h2>",
-    '      <button class="plus" id="addBtn" type="button" title="Add files">+</button>',
+    '      <button class="plus" id="addBtn" type="button" title="Add files" aria-label="Add files">+</button>',
     "    </div>",
     '    <ul id="list"></ul>',
     "    " + TOASTS_HTML,

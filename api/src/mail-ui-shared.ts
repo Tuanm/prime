@@ -69,24 +69,65 @@ export const MAIL_VIEW_CSS = String.raw`
       .mail-name {
         color: #666;
       }
-      /* The verdict on the sender: the one thing on the page that ties a message to the domain it claims. */
-      .mail-badge {
-        display: inline-block;
-        font-size: 10px;
-        line-height: 1.3;
-        padding: 1px 6px;
-        border: 1px solid #999;
-        color: #666;
-        white-space: nowrap;
-        vertical-align: baseline;
+      /* The verdict on the sender: the one thing on the page that ties a message to the domain it claims. An icon alone (the words are its
+         label and tooltip), in the stroke style of the page's other icons: a shield with a check, a dashed circle, a warning triangle. */
+      .mail-verdict {
+        display: inline-flex;
+        align-items: center;
+        vertical-align: middle;
+        margin-left: 6px;
+        color: #999;
+        cursor: help;
       }
-      .mail-badge.ok {
+      .mail-verdict svg {
+        width: 14px;
+        height: 14px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.6;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .mail-verdict.ok {
         color: #16a34a;
-        border-color: #16a34a;
       }
-      .mail-badge.bad {
+      .mail-verdict.bad {
         color: #b91c1c;
-        border-color: #b91c1c;
+      }
+      /* The pages of a list: Prev, where you are, Next. The same on every list that has more than a page. */
+      .pager {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+        margin: 8px 0 0 20px;
+        font-size: 11px;
+        color: #666;
+      }
+      .pager[hidden] {
+        display: none;
+      }
+      .pager .btn {
+        padding: 5px 12px;
+        font-size: 11px;
+      }
+      .pager .pg-info {
+        min-width: 88px;
+        text-align: center;
+      }
+      .pager .pg-new {
+        margin-right: auto;
+        font: inherit;
+        color: #111;
+        background: none;
+        border: 0;
+        padding: 0;
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .dlg-bar .pager {
+        margin: 0;
+        flex: 1;
       }
       /* A tag a message came in under. */
       .mtag {
@@ -380,6 +421,33 @@ export const MAIL_VIEW_SCRIPT = String.raw`
           return new Date(at).toISOString().slice(0, 10);
         }
 
+        // The three icons, drawn from constants (no mail data goes into them): a shield with a check, a dashed circle, a warning triangle.
+        var MAIL_VERDICT_SHAPES = {
+          ok: [["path", { d: "M8 1.5 13.5 3.5V8c0 3-2.3 5.2-5.5 6.5C4.8 13.2 2.5 11 2.5 8V3.5z" }], ["path", { d: "M5.6 8.1 7.3 9.8 10.6 6.3" }]],
+          unk: [["circle", { cx: "8", cy: "8", r: "6", "stroke-dasharray": "2.2 2.2" }]],
+          bad: [["path", { d: "M8 2 14.5 13.5H1.5z" }], ["path", { d: "M8 6.5v3.2" }], ["path", { d: "M8 11.6v.1" }]]
+        };
+        var MAIL_VERDICT_LABEL = { ok: "sender verified", unk: "sender could not be verified", bad: "sender check failed" };
+        // The verdict as an icon: its name for a screen reader, and the details (spf, dkim, dmarc) in the tooltip.
+        function mailVerdictIcon(verdict) {
+          var icon = mailEl("span", "mail-verdict " + verdict.kind);
+          icon.setAttribute("role", "img");
+          icon.setAttribute("aria-label", MAIL_VERDICT_LABEL[verdict.kind]);
+          icon.title = MAIL_VERDICT_LABEL[verdict.kind].replace(/^./, function (c) { return c.toUpperCase(); }) + ". " + verdict.title;
+          var NS = "http://www.w3.org/2000/svg";
+          var svg = document.createElementNS(NS, "svg");
+          svg.setAttribute("viewBox", "0 0 16 16");
+          svg.setAttribute("aria-hidden", "true");
+          svg.setAttribute("focusable", "false");
+          MAIL_VERDICT_SHAPES[verdict.kind].forEach(function (shape) {
+            var part = document.createElementNS(NS, shape[0]);
+            for (var k in shape[1]) part.setAttribute(k, shape[1][k]);
+            svg.appendChild(part);
+          });
+          icon.appendChild(svg);
+          return icon;
+        }
+
         // The gateway's verdict on the sender ("spf=pass dkim=pass dmarc=fail"), as the command line reads it: verified when the
         // domain passed DMARC, a list of what failed otherwise, unknown when the gateway could not tell.
         function mailAuth(auth) {
@@ -468,6 +536,8 @@ export const MAIL_VIEW_SCRIPT = String.raw`
             head.appendChild(mailEl("div", "mail-subject", mailClean(m.subject, 300) || "(no subject)"));
             var from = mailEl("span");
             from.appendChild(mailEl("span", "mail-addr", cfg.out ? mailClean(m.from_addr, 320) : sender.addr));
+            // How far to trust the address, as an icon straight after it.
+            if (!cfg.out) from.appendChild(mailVerdictIcon(mailAuth(m.auth)));
             if (!cfg.out && sender.name) {
               from.appendChild(mailEl("span", "mail-name", "  \u201c" + sender.name + "\u201d"));
             }
@@ -477,10 +547,6 @@ export const MAIL_VIEW_SCRIPT = String.raw`
             head.appendChild(mailLine(cfg.out ? "Sent" : "Received", when));
             if (m.tag) head.appendChild(mailLine("Tag", mailClean(m.tag, 64)));
             if (!cfg.out) {
-              var verdict = mailAuth(m.auth);
-              var badge = mailEl("span", "mail-badge " + verdict.kind, verdict.text);
-              badge.title = verdict.title;
-              head.appendChild(mailLine("Sender", badge));
               if (sender.env) head.appendChild(mailLine("Via", sender.env));
             }
             head.appendChild(mailLine("Size", mailBytes(m.size)));
@@ -677,6 +743,65 @@ export const MAIL_VIEW_SCRIPT = String.raw`
           }
           return d;
         }
+
+        // ---- pages ----
+        // The pages of a list, the same on every page that has one. A list read by cursor (the mail API's before / next_before) keeps
+        // the cursors of the pages it has been through: Prev goes back to one it knows, Next uses the one the last answer gave.
+        function mailCursors() {
+          var stack = [null];
+          var at = 0;
+          return {
+            page: function () { return at; },
+            before: function () { return stack[at]; },
+            reset: function () { stack = [null]; at = 0; },
+            learn: function (next) { if (next) { stack[at + 1] = next; stack.length = at + 2; } else stack.length = at + 1; },
+            hasNext: function () { return stack.length > at + 1; },
+            go: function (d) { var to = at + d; if (to >= 0 && to < stack.length) at = to; }
+          };
+        }
+        // The controls: Prev, "1-25 of 132" (or just "1-25" where the total is not known), Next, and a "3 new" link when mail has come
+        // in while another page is shown. go(+1), go(-1), go("first"). update() takes { page, size, shown, total, more, busy, fresh }.
+        function mailPager(go) {
+          var nav = mailEl("nav", "pager");
+          nav.setAttribute("aria-label", "Pages");
+          nav.hidden = true;
+          var prev = mailEl("button", "btn secondary", "Prev");
+          prev.type = "button";
+          prev.setAttribute("aria-label", "Previous page");
+          var info = mailEl("span", "pg-info");
+          info.setAttribute("aria-live", "polite");
+          var next = mailEl("button", "btn secondary", "Next");
+          next.type = "button";
+          next.setAttribute("aria-label", "Next page");
+          var fresh = mailEl("button", "pg-new");
+          fresh.type = "button";
+          fresh.hidden = true;
+          prev.addEventListener("click", function () { go(-1); });
+          next.addEventListener("click", function () { go(1); });
+          fresh.addEventListener("click", function () { go("first"); });
+          nav.appendChild(fresh);
+          nav.appendChild(prev);
+          nav.appendChild(info);
+          nav.appendChild(next);
+          function set(button, disabled, other) {
+            // A button that is about to be disabled hands the keyboard to the other one, so that the focus is not lost.
+            if (disabled && document.activeElement === button && !other.disabled) other.focus();
+            button.disabled = disabled;
+          }
+          return {
+            el: nav,
+            update: function (s) {
+              nav.hidden = !(s.page > 0 || s.more);
+              var from = s.shown ? s.page * s.size + 1 : 0;
+              info.textContent = s.shown ? from + "\u2013" + (s.page * s.size + s.shown) + (s.total != null ? " of " + s.total : "") : "0";
+              set(prev, !!s.busy || s.page === 0, next);
+              set(next, !!s.busy || !s.more, prev);
+              fresh.hidden = !s.fresh;
+              fresh.textContent = s.fresh ? s.fresh + " new" : "";
+              fresh.setAttribute("aria-label", s.fresh ? s.fresh + " new, go to the first page" : "");
+            }
+          };
+        }
 `;
 
 /**
@@ -786,4 +911,32 @@ export const DIALOG_SCRIPT = String.raw`
           (opts.safe ? no : yes).focus();
           return d;
         }
+`;
+
+/**
+ * A menu that opens under its button opens above it when the room under it (in the window) is short: the last row of a list must not
+ * need a scroll to be reached. One observer for every menu of the page, so that no call site has to remember; the pages' own bottom
+ * padding is the fallback for a window too small for either.
+ */
+export const MENU_FLIP_SCRIPT = String.raw`
+        (function () {
+          if (typeof MutationObserver === "undefined" || !document.body) return;
+          var placed = [];
+          function place(menu) {
+            menu.classList.remove("up");
+            var box = menu.getBoundingClientRect();
+            var wrap = menu.parentNode.getBoundingClientRect();
+            if (box.bottom > window.innerHeight - 8 && wrap.top - box.height - 4 >= 8) menu.classList.add("up");
+          }
+          new MutationObserver(function (records) {
+            records.forEach(function (r) {
+              var t = r.target;
+              if (!t.classList || !t.classList.contains("menu")) return;
+              var at = placed.indexOf(t);
+              if (t.classList.contains("open")) {
+                if (at < 0) { placed.push(t); place(t); }
+              } else if (at >= 0) placed.splice(at, 1);
+            });
+          }).observe(document.body, { attributes: true, attributeFilter: ["class"], subtree: true });
+        })();
 `;

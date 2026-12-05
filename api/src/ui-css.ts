@@ -249,6 +249,11 @@ export const UI_CSS = `      * {
       .menu.open {
         display: block;
       }
+      /* Opened upward, when there is no room under the button (see MENU_FLIP_SCRIPT). */
+      .menu.up {
+        top: auto;
+        bottom: 32px;
+      }
       .menu button {
         display: block;
         width: 100%;
@@ -612,6 +617,23 @@ export const UI_CSS = `      * {
           width: auto;
           margin: 24px 14px;
         }
+      }
+      /* The subtitle's way across to another page, and the sign-out button that reads as one of those links. */
+      .sub a,
+      .sub .linklike {
+        font: inherit;
+        color: #999;
+        background: none;
+        border: 0;
+        padding: 0;
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .sub a:hover,
+      .sub a:focus-visible,
+      .sub .linklike:hover,
+      .sub .linklike:focus-visible {
+        color: #111;
       }
       /* A checkbox is drawn like the dashboard's (.ucheck in the sandbox page), and stays a real input: its label, keyboard and
          screen reader behaviour are the browser's. The check is the dashboard's, as a background image (data: is allowed by every

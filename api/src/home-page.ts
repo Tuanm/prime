@@ -31,7 +31,7 @@ __CSS__
   </head>
   <body>
     <h1>Prime</h1>
-    <div class="sub">buddies, files, mail, fleets, sandbox</div>
+    <div class="sub">buddies, files, mails, fleets, sandbox</div>
     <p class="desc">A light toolkit for secure execution environments.</p>
 
     <div class="cards">
@@ -46,7 +46,7 @@ __CSS__
         <div class="u">/files</div>
       </a>
       <a class="card" href="/mails">
-        <div class="t">Mail</div>
+        <div class="t">Mails</div>
         <div class="d">Every buddy gets an inbox of its own.</div>
         <div class="u">/mails</div>
       </a>

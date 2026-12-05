@@ -7,7 +7,7 @@
 import { FAVICON, UI_CSS } from "./ui-css";
 import { TOASTS_HTML, TOAST_SCRIPT } from "./ui-toast";
 import { esc } from "./files-ui";
-import { DIALOG_SCRIPT, MAIL_VIEW_CSS, MAIL_VIEW_SCRIPT } from "./mail-ui-shared";
+import { DIALOG_SCRIPT, MAIL_VIEW_CSS, MAIL_VIEW_SCRIPT, MENU_FLIP_SCRIPT } from "./mail-ui-shared";
 
 const MAILS_CSS = String.raw`
       /* The section's two icon buttons, side by side. The refresh one is the "+" button with an icon in it. */
@@ -43,15 +43,8 @@ const MAILS_CSS = String.raw`
       /* Like /files: the admin page's stylesheet, a little wider, because a row carries more columns than one input. */
       body {
         width: 720px;
-      }
-      .sub a {
-        color: #999;
-        text-decoration: underline;
-        cursor: pointer;
-      }
-      .sub a:hover,
-      .sub a:focus-visible {
-        color: #111;
+        /* Room under the last row for its menu, if the window had no room to open it upward (see MENU_FLIP_SCRIPT). */
+        padding-bottom: 120px;
       }
       .addr-card {
         display: flex;
@@ -129,20 +122,6 @@ const MAILS_CSS = String.raw`
         flex: none;
         cursor: pointer;
       }
-      /* The sign-out control is a button that reads as the links beside it. */
-      .sub .linklike {
-        font: inherit;
-        color: #999;
-        background: none;
-        border: 0;
-        padding: 0;
-        text-decoration: underline;
-        cursor: pointer;
-      }
-      .sub .linklike:hover,
-      .sub .linklike:focus-visible {
-        color: #111;
-      }
       /* The overflow menu of the bulk bar: its one item opens to the left, under the button. */
       .mail-bulk .menu-wrap {
         margin-left: 0;
@@ -186,25 +165,18 @@ const MAILS_CSS = String.raw`
         color: #666;
         text-align: right;
       }
-      /* The verdict is shown only when the sender is not verified; its column keeps its width so that the others line up. */
+      /* The verdict is an icon, the same as in the message's dialog; its column keeps its width so that the others line up. */
       .mverdict {
-        width: 78px;
+        width: 20px;
         flex: none;
-        text-align: right;
+        text-align: center;
       }
-      .mverdict .mail-badge {
-        max-width: 78px;
-        overflow: hidden;
-        text-overflow: ellipsis;
+      .mverdict .mail-verdict {
+        margin-left: 0;
       }
       .empty.err {
         color: #b91c1c;
         border-color: #b91c1c;
-      }
-      .more-wrap {
-        display: flex;
-        justify-content: center;
-        margin: 6px 0 0 20px;
       }
       .mail-field {
         display: block;
@@ -309,7 +281,7 @@ const PAGE_SCRIPT = String.raw`
         var listEl = document.getElementById("list");
         var addrEl = document.getElementById("address");
         var usageEl = document.getElementById("usage");
-        var moreEl = document.getElementById("more");
+        var pagerHost = document.getElementById("pagerHost");
         var bulkEl = document.getElementById("bulk");
         var selectAll = document.getElementById("selectAll");
         var selCount = document.getElementById("selCount");
@@ -336,8 +308,12 @@ const PAGE_SCRIPT = String.raw`
         function setStatus(msg, isErr) { toast(toastText(msg), isErr ? "error" : "success"); }
         ${DIALOG_SCRIPT}
         ${MAIL_VIEW_SCRIPT}
+        ${MENU_FLIP_SCRIPT}
 
-        var state = { dir: "in", messages: [], next: null, selected: {}, filter: {}, info: null, loading: false, token: 0 };
+        var state = { dir: "in", messages: [], next: null, selected: {}, filter: {}, info: null, loading: false, token: 0, baseline: null };
+        var cursors = mailCursors();
+        var pager = mailPager(function (to) { loadList(to === "first" ? "first" : to > 0 ? "next" : "prev"); });
+        pagerHost.appendChild(pager.el);
 
         // ---- the gateway ----
         // A 401 is the session ending (an hour, or a rotated token): the page goes back to the sign-in form instead of showing errors.
@@ -443,7 +419,7 @@ const PAGE_SCRIPT = String.raw`
         }
 
         function loadInfo() {
-          return api("/api/mail").then(function (j) { state.info = j; renderAddress(); renderUsage(); }).catch(function (e) { setStatus(e.message, true); });
+          return api("/api/mail").then(function (j) { state.info = j; renderAddress(); renderUsage(); updatePager(); }).catch(function (e) { setStatus(e.message, true); });
         }
 
         // ---- the list ----
@@ -457,20 +433,31 @@ const PAGE_SCRIPT = String.raw`
           if (f.unseen && state.dir === "in") q.push("unseen=1");
           return q;
         }
-        function loadList(more) {
+        // One page of the list. how: "first" (the default: a new search, a tab, a refresh), "same" (after a delete), "next" or "prev".
+        // The pages are read by cursor: Prev goes back to a cursor the list has been through.
+        function loadList(how) {
           var token = ++state.token;
-          if (!more) { state.messages = []; state.next = null; state.selected = {}; }
+          if (how === "next") cursors.go(1);
+          else if (how === "prev") cursors.go(-1);
+          else if (how !== "same") cursors.reset();
+          // Leaving the first page: what the inbox held then is the base for "N new".
+          if (cursors.page() === 0) state.baseline = null;
+          else if (state.baseline == null) state.baseline = state.info && state.info.usage ? state.info.usage.count : null;
+          state.messages = []; state.next = null; state.selected = {};
           state.loading = true;
           render();
           var q = ["dir=" + state.dir, "limit=" + PAGE].concat(filterQuery());
-          if (more && state.next) q.push("before=" + state.next);
+          if (cursors.before()) q.push("before=" + cursors.before());
           return api("/api/mail/messages?" + q.join("&"))
             .then(function (j) {
               if (token !== state.token) return;
               state.loading = false;
               state.error = "";
-              state.messages = state.messages.concat(j.messages || []);
+              state.messages = j.messages || [];
               state.next = j.next_before || null;
+              cursors.learn(state.next);
+              // The page ran out (everything on it was deleted): the one before it.
+              if (!state.messages.length && cursors.page() > 0) return loadList("prev");
               render();
             })
             .catch(function (e) {
@@ -487,7 +474,7 @@ const PAGE_SCRIPT = String.raw`
 
         function updateBulk() {
           var n = selectedIds().length;
-          selCount.textContent = n ? n + " selected" : state.messages.length + (state.next ? "+" : "") + (state.messages.length === 1 && !state.next ? " message" : " messages");
+          selCount.textContent = n ? n + " selected" : cursors.page() > 0 || state.next ? state.messages.length + " on this page" : mailPlural(state.messages.length, "message");
           delSel.disabled = n === 0;
           // Red when there is something selected to delete; the whole-mailbox action is not on the bar but in its menu, and only
           // when no filter narrows the list (it would still delete everything, not what the filter shows).
@@ -533,15 +520,9 @@ const PAGE_SCRIPT = String.raw`
           if (m.tag) { var tag = document.createElement("div"); tag.className = "mtag"; tag.textContent = mailClean(m.tag, 64); tag.title = "tag"; cols.appendChild(tag); }
           var when = document.createElement("div"); when.className = "mwhen"; when.textContent = mailAgo(m.received_at); when.title = mailWhen(m.received_at) + (out ? "" : " \u00b7 " + mailBytes(m.size));
           cols.appendChild(when);
-          // Only a sender that is not verified is marked, with the words the message's dialog uses; a verified one needs no badge.
+          // The sender's verdict, as the message's dialog shows it: an icon, with its name and the details as label and tooltip.
           var verdict = document.createElement("div"); verdict.className = "mverdict";
-          if (!out) {
-            var v = mailAuth(m.auth);
-            if (v.kind !== "ok") {
-              var badge = document.createElement("span"); badge.className = "mail-badge " + v.kind; badge.textContent = v.kind === "bad" ? "failed" : "unverified"; badge.title = v.title;
-              verdict.appendChild(badge);
-            }
-          }
+          if (!out) verdict.appendChild(mailVerdictIcon(mailAuth(m.auth)));
           cols.appendChild(verdict);
           function open() {
             mailOpenMessage({
@@ -550,7 +531,7 @@ const PAGE_SCRIPT = String.raw`
               meta: m,
               out: out,
               onRead: function () { m.seen = true; li.className = "row"; dot.className = "dot idle"; dot.title = "read"; },
-              onDelete: function () { removeLocal([m.id]); loadInfo(); },
+              onDelete: function () { loadList("same"); loadInfo(); },
               reply: out ? null : function (msg) { compose({ to: msg.from_addr, subject: /^re:/i.test(msg.subject) ? msg.subject : "Re: " + msg.subject, reply: msg.id, tag: msg.tag }); },
             });
           }
@@ -610,11 +591,20 @@ const PAGE_SCRIPT = String.raw`
             var filtered = filterQuery().length > 0;
             listEl.appendChild(emptyRow(filtered ? "No message matches." : out ? "Nothing sent yet. What this device sends is listed here for a few days, without its text." : "No mail yet. Mail sent to " + (state.info ? state.info.address : "this address") + " shows up here."));
           } else state.messages.forEach(function (m) { listEl.appendChild(rowFor(m)); });
-          moreEl.style.display = state.next ? "" : "none";
-          moreEl.disabled = state.loading;
+          updatePager();
           fUnseenLabel.style.display = out ? "none" : "";
           fFrom.style.display = out ? "none" : "";
           updateBulk();
+        }
+
+        // Where you are: "26-50 of 132". The total is what the inbox holds, known only when no filter narrows it; Sent has no count.
+        function total() {
+          return state.dir === "in" && !filterQuery().length && state.info && state.info.usage ? state.info.usage.count : null;
+        }
+        function updatePager(fresh) {
+          var t = total();
+          var newMail = state.dir === "in" && cursors.page() > 0 && t != null && state.baseline != null && t > state.baseline ? t - state.baseline : 0;
+          pager.update({ page: cursors.page(), size: PAGE, shown: state.messages.length, total: t, more: !!state.next, busy: state.loading, fresh: newMail });
         }
 
         function removeLocal(ids) {
@@ -639,7 +629,7 @@ const PAGE_SCRIPT = String.raw`
             var part = chunks.shift();
             return api("/api/mail/messages?ids=" + part.join(",") + "&dir=" + state.dir, { method: "DELETE" }).then(function (j) { done += j.deleted || 0; removeLocal(part); return next(); });
           }
-          return next().catch(function (e) { setStatus("delete failed: " + e.message, true); loadList(false); loadInfo(); });
+          return next().then(function () { loadList("same"); }, function (e) { setStatus("delete failed: " + e.message, true); loadList("same"); loadInfo(); });
         }
         delSel.addEventListener("click", function () {
           var ids = selectedIds();
@@ -660,7 +650,7 @@ const PAGE_SCRIPT = String.raw`
           var what = state.dir === "out" ? "the record of everything this device sent" : "all " + (total !== null ? mailPlural(total, "received message") : "received mail") + ", not only the " + state.messages.length + " shown here";
           confirmDialog("Delete all", "Delete " + what + "? It cannot be brought back.", "Delete all", function () {
             api("/api/mail/messages?all=1&dir=" + state.dir, { method: "DELETE" })
-              .then(function (j) { setStatus("deleted " + mailPlural(j.deleted || 0, "message")); loadList(false); loadInfo(); })
+              .then(function (j) { setStatus("deleted " + mailPlural(j.deleted || 0, "message")); loadList("first"); loadInfo(); })
               .catch(function (e) { setStatus("delete failed: " + e.message, true); });
           }, true, { safe: true });
         });
@@ -754,12 +744,11 @@ const PAGE_SCRIPT = String.raw`
             loadList(false);
           });
         });
-        moreEl.addEventListener("click", function () { loadList(true); });
         refreshBtn.addEventListener("click", function () {
           if (refreshBtn.disabled) return;
           refreshBtn.disabled = true;
           refreshBtn.classList.add("spin");
-          Promise.all([loadList(false), loadInfo()]).then(function () { refreshBtn.disabled = false; refreshBtn.classList.remove("spin"); });
+          Promise.all([loadList("same"), loadInfo()]).then(function () { refreshBtn.disabled = false; refreshBtn.classList.remove("spin"); });
         });
         document.getElementById("signout").addEventListener("click", function (e) {
           fetch("/api/session", { method: "DELETE", credentials: "same-origin" }).then(function () { window.location.reload(); }, function () { window.location.reload(); });
@@ -767,10 +756,15 @@ const PAGE_SCRIPT = String.raw`
 
         // New mail shows up without a click: the first page is read again now and then, while the page is in view and nothing is being done
         // (no dialog, no open menu, nothing selected). A list that has not changed is left alone, so that nothing under the cursor or
-        // the keyboard focus is rebuilt for no reason; when it did change, the focus stays on the same message.
+        // the keyboard focus is rebuilt for no reason; when it did change, the focus stays on the same message. Another page is never
+        // replaced under the reader (the list does not jump): only the count is read, and "N new" offers the way back to the first page.
         function signature(list, next) { return list.map(function (m) { return m.id + (m.seen ? "r" : "u"); }).join(",") + "|" + (next || ""); }
         setInterval(function () {
-          if (document.hidden || state.loading || document.querySelector(".overlay") || document.querySelector(".menu.open") || selectedIds().length || state.messages.length > PAGE) return;
+          if (document.hidden || state.loading || document.querySelector(".overlay") || document.querySelector(".menu.open") || selectedIds().length) return;
+          if (cursors.page() > 0) {
+            if (state.dir === "in") api("/api/mail").then(function (j) { if (cursors.page() > 0) { state.info = j; renderUsage(); updatePager(); } }).catch(function () {});
+            return;
+          }
           var token = state.token;
           var q = ["dir=" + state.dir, "limit=" + PAGE].concat(filterQuery());
           api("/api/mail/messages?" + q.join("&")).then(function (j) {
@@ -782,6 +776,7 @@ const PAGE_SCRIPT = String.raw`
             var heldId = held ? held.getAttribute("data-id") : null;
             var wasOnCols = held && document.activeElement.classList.contains("mail-cols");
             state.messages = fresh; state.next = j.next_before || null;
+            cursors.learn(state.next);
             render();
             if (heldId) {
               var again = listEl.querySelector('li.row[data-id="' + heldId + '"] ' + (wasOnCols ? ".mail-cols" : "input"));
@@ -799,12 +794,12 @@ const PAGE_SCRIPT = String.raw`
 export function renderMailsPage(input: { deviceId: string }): string {
   const body = [
     "  <body>",
-    "    <h1>Mail</h1>",
-    '    <div class="sub">mailbox &middot; ' + esc(input.deviceId) + ' &middot; <a href="/files">files</a> &middot; <button type="button" class="linklike" id="signout" title="Signs out of /files too: both pages share the session">sign out</button></div>',
+    "    <h1>Mails</h1>",
+    '    <div class="sub">mail management &middot; ' + esc(input.deviceId) + ' &middot; <a href="/files">files</a> &middot; <button type="button" class="linklike" id="signout" title="Signs out of /files too: both pages share the session">sign out</button></div>',
     '    <div class="row-head"><h2>Address</h2></div>',
     '    <div class="usage" id="address"></div>',
     '    <div class="row-head section">',
-    "      <h2>Mail</h2>",
+    "      <h2>Mails</h2>",
     '      <span class="head-actions"><button class="plus" id="refreshBtn" type="button" title="Refresh" aria-label="Refresh">' + REFRESH_ICON + "</button>",
     '      <button class="plus" id="composeBtn" type="button" title="Write a message" aria-label="Write a message">+</button></span>',
     "    </div>",
@@ -828,7 +823,7 @@ export function renderMailsPage(input: { deviceId: string }): string {
     '        <div class="menu" role="menu"><button type="button" role="menuitem" class="danger" id="delAll">Delete all\u2026</button></div></span>',
     "    </div>",
     '    <ul id="list"></ul>',
-    '    <div class="more-wrap"><button class="btn secondary" type="button" id="more" style="display:none">Load more</button></div>',
+    '    <div id="pagerHost"></div>',
     "    " + TOASTS_HTML,
     '    <div class="row-head section"><h2>Usage</h2></div>',
     '    <div class="usage" id="usage"></div>',
@@ -841,7 +836,7 @@ export function renderMailsPage(input: { deviceId: string }): string {
     "  </body>",
     "</html>",
   ].join("\n");
-  return head("Prime - Mail") + "\n" + body;
+  return head("Prime - Mails") + "\n" + body;
 }
 
 /** The page's CSP: the sign-in form's, and one frame of its own origin for the sandboxed HTML of a message. */
@@ -851,12 +846,12 @@ export const MAILS_CSP =
 /** The page for a gateway where mail is not set up. */
 export function renderMailsOffPage(): string {
   return (
-    head("Prime - Mail") +
+    head("Prime - Mails") +
     "\n" +
     [
       "  <body>",
-      "    <h1>Mail</h1>",
-      '    <div class="sub">mailbox</div>',
+      "    <h1>Mails</h1>",
+      '    <div class="sub">mail management</div>',
       '    <div class="empty err">Mail is not set up on this gateway.</div>',
       "  </body>",
       "</html>",

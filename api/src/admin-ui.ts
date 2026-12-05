@@ -1,5 +1,5 @@
 import { FAVICON, UI_CSS } from "./ui-css";
-import { MAIL_VIEW_CSS, MAIL_VIEW_SCRIPT } from "./mail-ui-shared";
+import { MAIL_VIEW_CSS, MAIL_VIEW_SCRIPT, MENU_FLIP_SCRIPT } from "./mail-ui-shared";
 
 // Admin UI for the code-mcp gateway device registry. Served at GET /admin.
 // Styled after the browser-mcp extension popup (minimal black/white,
@@ -21,7 +21,18 @@ export const ADMIN_HTML = `<!doctype html>
       rel="stylesheet"
     />
     <style>
-${UI_CSS}${MAIL_VIEW_CSS}    </style>
+${UI_CSS}${MAIL_VIEW_CSS}      /* The same column as /files and /mails, so that moving between the pages does not move the page; and room under the last row for a menu. */
+      body {
+        width: 720px;
+        padding-bottom: 120px;
+      }
+      @media (max-width: 760px) {
+        body {
+          width: auto;
+          margin: 24px 14px;
+        }
+      }
+    </style>
   </head>
   <body>
     <h1>Admin</h1>
@@ -49,6 +60,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}    </style>
       <h2>Temporary mails</h2>
     </div>
     <ul id="tempList"></ul>
+    <div id="tempPagerHost"></div>
 
     <div class="toasts" id="toasts"></div>
 
@@ -1839,6 +1851,7 @@ ${UI_CSS}${MAIL_VIEW_CSS}    </style>
         // Mail to tmp.<id>, tmp_<id>, temp.<id> or temp_<id> at the mail domain is kept in a box of its own, and only this page reads it: no
         // device's token opens one. The same dialog that shows a device's own mail shows a message here.
 ${MAIL_VIEW_SCRIPT}
+${MENU_FLIP_SCRIPT}
         var tempListEl = document.getElementById("tempList");
 
         function tempRow(a) {
@@ -1929,11 +1942,24 @@ ${MAIL_VIEW_SCRIPT}
 
         var tempAddresses = [];
         var tempSeen = null;
+        var tempData = null;
+        var tempPage = 0;
+        var TEMP_PAGE = 20;
+        // The addresses come in one answer (there are at most a couple of hundred), so the pages are cut here.
+        var tempPager = mailPager(function (to) {
+          tempPage = to === "first" ? 0 : Math.max(0, tempPage + to);
+          renderTemp(tempData);
+        });
+        document.getElementById("tempPagerHost").appendChild(tempPager.el);
         function renderTemp(j) {
+          tempData = j;
           tempAddresses = (j && j.addresses) || [];
           tempSeen = JSON.stringify(j || {});
           tempListEl.innerHTML = "";
+          var lastPage = Math.max(0, Math.ceil(tempAddresses.length / TEMP_PAGE) - 1);
+          if (tempPage > lastPage) tempPage = lastPage;
           if (!tempAddresses.length) {
+            tempPager.update({ page: 0, size: TEMP_PAGE, shown: 0, total: 0, more: false });
             var empty = document.createElement("li");
             empty.className = "empty";
             empty.textContent = j && j.enabled === false
@@ -1942,7 +1968,9 @@ ${MAIL_VIEW_SCRIPT}
             tempListEl.appendChild(empty);
             return;
           }
-          tempAddresses.forEach(function (a) { tempListEl.appendChild(tempRow(a)); });
+          var shown = tempAddresses.slice(tempPage * TEMP_PAGE, (tempPage + 1) * TEMP_PAGE);
+          shown.forEach(function (a) { tempListEl.appendChild(tempRow(a)); });
+          tempPager.update({ page: tempPage, size: TEMP_PAGE, shown: shown.length, total: tempAddresses.length, more: (tempPage + 1) * TEMP_PAGE < tempAddresses.length });
         }
 
         var tempFailed = false;
@@ -1978,26 +2006,28 @@ ${MAIL_VIEW_SCRIPT}
             });
         }
 
-        // The messages of one address, newest first, fifty at a time. A click opens one.
+        // The messages of one address, newest first, in pages. A click opens one.
         function showTempBox(a) {
           var d = openDialog("Temporary mails", esc(a.address));
           var dlg = d.overlay.querySelector(".dlg");
           if (dlg) dlg.classList.add("mail");
           var base = "/admin/api/mail/temp/" + encodeURIComponent(a.id) + "/messages";
+          var BOX_PAGE = 25;
           var rows = document.createElement("div");
-          var more = document.createElement("button");
-          more.type = "button";
-          more.className = "btn secondary";
-          more.textContent = "Load more";
-          more.style.display = "none";
-          var moreWrap = document.createElement("div");
-          moreWrap.className = "dlg-bar";
-          moreWrap.style.display = "none";
-          moreWrap.appendChild(more);
+          var cursors = mailCursors();
+          var shownCount = 0;
+          var hasMore = false;
+          var busy = false;
+          var pager = mailPager(function (to) { go(to === "first" ? "first" : to > 0 ? "next" : "prev"); });
+          var bar = document.createElement("div");
+          bar.className = "dlg-bar";
+          bar.appendChild(pager.el);
           d.bodyEl.innerHTML = "";
           d.bodyEl.appendChild(rows);
-          d.bodyEl.appendChild(moreWrap);
-          var cursor = null;
+          d.bodyEl.appendChild(bar);
+          function paint() {
+            pager.update({ page: cursors.page(), size: BOX_PAGE, shown: shownCount, total: a.count, more: hasMore, busy: busy });
+          }
 
           function addRow(m) {
             var r = document.createElement("div");
@@ -2024,7 +2054,7 @@ ${MAIL_VIEW_SCRIPT}
                 id: m.id,
                 meta: m,
                 onRead: function () { r.className = "mrow"; m.seen = true; },
-                onDelete: function () { if (r.parentNode) r.parentNode.removeChild(r); loadTemp(true); },
+                onDelete: function () { a.count = Math.max(0, (a.count || 1) - 1); go("same"); loadTemp(true); },
               });
             }
             r.addEventListener("click", open);
@@ -2034,9 +2064,14 @@ ${MAIL_VIEW_SCRIPT}
             rows.appendChild(r);
           }
 
-          function page() {
-            more.disabled = true;
-            return fetch(base + "?limit=50" + (cursor ? "&before=" + cursor : ""), { cache: "no-store" })
+          // how: "first", "same", "next", "prev", by cursor as the mail list is.
+          function go(how) {
+            if (how === "next") cursors.go(1);
+            else if (how === "prev") cursors.go(-1);
+            else if (how === "first") cursors.reset();
+            busy = true;
+            paint();
+            return fetch(base + "?limit=" + BOX_PAGE + (cursors.before() ? "&before=" + cursors.before() : ""), { cache: "no-store" })
               .then(function (r) {
                 return r.json().catch(function () { return {}; }).then(function (j) {
                   if (!r.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
@@ -2045,28 +2080,33 @@ ${MAIL_VIEW_SCRIPT}
               })
               .then(function (j) {
                 var list = j.messages || [];
+                cursors.learn(j.next_before || null);
+                // The page ran out (its messages were deleted): the one before it.
+                if (!list.length && cursors.page() > 0) { busy = false; return go("prev"); }
+                rows.innerHTML = "";
                 list.forEach(addRow);
-                cursor = j.next_before || null;
-                moreWrap.style.display = cursor ? "" : "none";
-                more.style.display = cursor ? "" : "none";
-                more.disabled = false;
-                if (!rows.children.length) {
+                shownCount = list.length;
+                hasMore = !!j.next_before;
+                busy = false;
+                if (!list.length) {
                   var none = document.createElement("div");
                   none.className = "dlg-msg";
                   none.textContent = "No messages.";
                   rows.appendChild(none);
                 }
+                paint();
               })
               .catch(function (e) {
-                more.disabled = false;
+                busy = false;
+                rows.innerHTML = "";
                 var err = document.createElement("div");
                 err.className = "dlg-msg err";
                 err.textContent = e.message || "failed to load";
                 rows.appendChild(err);
+                paint();
               });
           }
-          more.addEventListener("click", page);
-          page();
+          go("first");
         }
 
         loadTemp(true);

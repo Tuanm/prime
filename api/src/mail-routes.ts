@@ -209,7 +209,7 @@ async function handleMailsPage(ctx: MailRouteContext): Promise<Response> {
   if (auth instanceof Response) {
     // Nothing of the page is sent before the pair checks out: just the form.
     const error = auth.status === 403 ? ((await auth.json().catch(() => ({}))) as { error?: string }).error : undefined;
-    return gateResponse({ request, title: "Mail", device: null, next: url.pathname, error });
+    return gateResponse({ request, title: "Mails", device: null, next: url.pathname, error });
   }
   const on = Boolean((env.MAIL_DOMAIN ?? "").trim() && env.MAILBOX && env.MAIL_BUCKET);
   const body = on ? renderMailsPage({ deviceId: auth.deviceId }) : renderMailsOffPage();

@@ -61,7 +61,7 @@ describe("the page", () => {
       expect(res.status).toBe(200);
       expect(res.text).toContain('<form id="gate">');
       expect(res.text).toContain("/api/session");
-      expect(res.text).toContain("<h1>Mail</h1>");
+      expect(res.text).toContain("<h1>Mails</h1>");
       expect(res.text).not.toContain("private");
       expect(res.text).not.toContain(alias);
       expect(res.headers.get("cache-control")).toBe("no-store");
@@ -83,8 +83,8 @@ describe("the page", () => {
     const { w, cookie } = await signedIn();
     const res = await w.page("GET", "/mails", { cookie });
     expect(res.status).toBe(200);
-    expect(res.text).toContain("<title>Prime - Mail</title>");
-    expect(res.text).toContain("<h1>Mail</h1>");
+    expect(res.text).toContain("<title>Prime - Mails</title>");
+    expect(res.text).toContain("<h1>Mails</h1>");
     expect(res.text).toContain("acme-a");
     expect(res.text).not.toContain('<form id="gate">');
     expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
@@ -182,7 +182,8 @@ describe("the page's script", () => {
   test("it fetches only this gateway's paths, and every change is JSON or has no body", () => {
     const urls = [...code.matchAll(/api\("([^"?]+)/g)].map((m) => m[1]!);
     for (const u of urls) expect(u.startsWith("/api/mail")).toBe(true);
-    expect(code).not.toMatch(/https?:\/\/(?!fonts)/);
+    // (the SVG namespace names the kind of element the icons are made of; nothing is fetched from it)
+    expect(code).not.toMatch(/https?:\/\/(?!fonts|www\.w3\.org\/2000\/svg)/);
     expect(code).toContain('headers["content-type"] = "application/json"');
     expect(code).not.toContain("XMLHttpRequest");
   });
@@ -222,7 +223,7 @@ describe("the page's script", () => {
   });
   test("it is linked from /files and from the front page", () => {
     const files = renderFilesPage({ deviceId: "acme-a", files: [], usage: { count: 0, bytes: 0 }, limits: { maxPerDevice: 5, maxUploadBytes: 1, maxTotalBytes: 1, maxExpiryMs: 1 } as never });
-    expect(files).toContain('<a href="/mails">mail</a>');
+    expect(files).toContain('<a href="/mails">mails</a>');
     expect(HOME_HTML).toContain('href="/mails"');
     expect(page).toContain('<a href="/files">files</a>');
   });
@@ -256,8 +257,8 @@ describe("the page's script", () => {
     expect(page).toContain("signature(fresh, j.next_before) === signature(state.messages, state.next)");
     expect(page).toContain('document.querySelector(".menu.open")');
   });
-  test("a verified sender has no badge in the list; the words are the dialog's", () => {
-    expect(page).toContain('badge.textContent = v.kind === "bad" ? "failed" : "unverified"');
-    expect(page).toContain('if (v.kind !== "ok")');
+  test("the sender's verdict is an icon in the list, the same function the dialog uses; no text badge", () => {
+    expect(page).toContain("verdict.appendChild(mailVerdictIcon(mailAuth(m.auth)))");
+    expect(page).not.toContain("mail-badge");
   });
 });

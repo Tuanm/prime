@@ -175,9 +175,12 @@ async function main(): Promise<void> {
 
   const browser = await chromium.launch();
   try {
+    await pagerPollCheck(browser, address);
     await desktop(browser, address);
     await mobile(browser, address);
     await adminPages(browser);
+    await adminPaging(browser);
+    await syncPages(browser, address);
   } finally {
     await browser.close();
   }
@@ -228,7 +231,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
 
   // ---- the gate ----
   await page.goto(B + "/mails");
-  check("not signed in, /mails is the sign-in form", (await page.locator("#gate").count()) === 1 && (await page.locator("h1").innerText()) === "Mail");
+  check("not signed in, /mails is the sign-in form", (await page.locator("#gate").count()) === 1 && (await page.locator("h1").innerText()) === "Mails");
   check("the form says nothing of the mailbox", !(await page.content()).includes(address));
   await shot(page, "gate");
   await page.fill("#gate-device", DEVICE);
@@ -258,11 +261,13 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   check("and it is enabled again when the refresh is done", !(await refresh.evaluate((e) => e.classList.contains("spin"))));
   check("the address is shown", (await page.locator("#address .addr").innerText()) === address);
   const rows = page.locator("#list > li.row");
-  check("the first page is 25 messages and there is more", (await rows.count()) === 25 && (await page.locator("#more").isVisible()));
+  const pgText = () => page.locator("#pagerHost .pg-info").innerText();
+  check("the first page is 25 messages, with the pager saying where you are: 1-25 of 34, Prev off, Next on", (await rows.count()) === 25 && (await pgText()) === "1\u201325 of 34" && (await page.locator("#pagerHost .btn", { hasText: "Prev" }).isDisabled()) && (await page.locator("#pagerHost .btn", { hasText: "Next" }).isEnabled()));
   check("unread messages have a green dot and are bold", (await page.locator("#list li.row.unread .dot.on").count()) >= 5);
   check("a read message has a grey dot", (await page.locator("#list li.row:not(.unread) .dot.idle").count()) >= 0);
-  check("a failed sender check is flagged in the list", (await page.locator("#list .mail-badge.bad").count()) === 1);
-  check("a verified sender has no badge; one that could not be checked says unverified, in the dialog's words", (await page.locator("#list .mail-badge.ok").count()) === 0 && (await page.locator("#list .mail-badge.unk").first().innerText()) === "unverified" && (await page.locator("#list .mail-badge.bad").first().innerText()) === "failed");
+  const verdictOf = (loc: string, kind: string) => page.locator(`${loc} .mail-verdict.${kind}`);
+  check("a failed sender check is flagged in the list, with an icon and no text", (await verdictOf("#list", "bad").count()) === 1 && (await verdictOf("#list", "bad").first().innerText()) === "" && (await verdictOf("#list", "bad").first().getAttribute("aria-label")) === "sender check failed" && (await verdictOf("#list", "bad").first().getAttribute("role")) === "img");
+  check("a verified sender has the check icon, one that could not be checked the dashed circle, each with a name and a tooltip", (await verdictOf("#list", "ok").count()) >= 1 && (await verdictOf("#list", "ok").first().getAttribute("aria-label")) === "sender verified" && ((await verdictOf("#list", "ok").first().getAttribute("title")) ?? "").includes("dmarc=pass") && (await verdictOf("#list", "unk").first().getAttribute("aria-label")) === "sender could not be verified" && (await page.locator("#list .mail-badge").count()) === 0);
   check("the hostile subject is text, not markup", (await page.locator("#list img").count()) === 0 && (await page.evaluate(() => (window as any).__xss)) === undefined && (await page.locator("#list").innerText()).includes("<img src=x onerror=window.__xss=1> hello"));
   check("bidi and zero-width characters are removed from a subject", (await page.locator("#list").innerText()).includes("invoicegpj.exe hidden words"));
   check("the desktop page does not scroll sideways", await noOverflow(page));
@@ -274,7 +279,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.waitForSelector(".dlg.mail .mail-subject");
   check("a message opens in a dialog", (await page.locator('.overlay .dlg[role="dialog"]').count()) === 1);
   check("the dialog's subject and sender", (await page.locator(".mail-subject").innerText()) === "Your invoice for December" && (await page.locator(".mail-addr").innerText()) === "billing@example.org");
-  check("the sender is verified", (await page.locator(".mail-head .mail-badge").innerText()) === "verified");
+  check("the sender is verified: an icon after the address on the From line, no Sender row", (await page.locator(".mail-head .mail-verdict.ok").count()) === 1 && (await page.locator(".mail-head .mail-line .k", { hasText: /^sender$/i }).count()) === 0 && (await page.locator(".mail-head .mail-addr + .mail-verdict.ok").count()) === 1 && (await page.locator(".mail-head .mail-verdict").getAttribute("aria-label")) === "sender verified");
   check("the plain text is shown", (await page.locator(".mail-text").innerText()).includes("The total is 42.00."));
   const geometry = await page.evaluate(() => {
     const d = document.querySelector(".dlg.mail")!.getBoundingClientRect();
@@ -312,7 +317,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.waitForTimeout(800);
   const frameHandle = await frame.elementHandle();
   const inner = await frameHandle!.contentFrame();
-  check("the script in the HTML did not run (title, body)", (await page.title()) === "Prime - Mail" && (await inner!.evaluate(() => document.body.innerText).catch(() => "")).includes("Your invoice"));
+  check("the script in the HTML did not run (title, body)", (await page.title()) === "Prime - Mails" && (await inner!.evaluate(() => document.body.innerText).catch(() => "")).includes("Your invoice"));
   check("no image was fetched from the sender: the browser's own CSP check stopped it", requests.slice(before).every((u) => !u.includes("tracker.example.invalid") || blocked.has(u)), requests.slice(before).join(" "));
   check("links, buttons and fields in the HTML take no click", await inner!.evaluate(() => ["a", "button", "input"].every((t) => getComputedStyle(document.querySelector(t)!).pointerEvents === "none")));
   await shot(page, "message-html");
@@ -356,7 +361,7 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.waitForSelector(".dlg.mail .mail-subject");
   check("the real address is first, the name is a quoted claim", (await page.locator(".mail-addr").innerText()) === "alerts@evil.example" && (await page.locator(".mail-name").innerText()).includes("security@bank.example"));
   const warn = page.locator(".dlg.mail .mail-warn");
-  check("one warning, strongest first, with its reasons and what to do", (await warn.count()) === 1 && (await warn.locator("b").innerText()) === "This sender may be forged." && (await warn.locator("li").count()) === 3 && (await warn.locator("li").nth(0).innerText()).startsWith("The sender check failed (") && (await warn.locator("li").nth(1).innerText()).includes("security@bank.example") && (await warn.locator("li").nth(2).innerText()).startsWith("Do not follow links") && (await warn.getAttribute("role")) === "alert" && (await page.locator(".dlg.mail .mail-note").count()) === 0 && (await page.locator(".mail-head .mail-badge").innerText()).startsWith("failed:"));
+  check("one warning, strongest first, with its reasons and what to do", (await warn.count()) === 1 && (await warn.locator("b").innerText()) === "This sender may be forged." && (await warn.locator("li").count()) === 3 && (await warn.locator("li").nth(0).innerText()).startsWith("The sender check failed (") && (await warn.locator("li").nth(1).innerText()).includes("security@bank.example") && (await warn.locator("li").nth(2).innerText()).startsWith("Do not follow links") && (await warn.getAttribute("role")) === "alert" && (await page.locator(".dlg.mail .mail-note").count()) === 0 && (await page.locator(".mail-head .mail-verdict.bad").getAttribute("aria-label")) === "sender check failed" && ((await page.locator(".mail-head .mail-verdict.bad").getAttribute("title")) ?? "").includes("forged"));
   await shot(page, "message-spoofed");
   await page.keyboard.press("Escape");
 
@@ -396,9 +401,26 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 25);
 
   // ---- paging ----
-  await page.click("#more");
-  await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 34);
-  check("Load more adds the rest (34 in all)", (await page.locator("#more").isVisible()) === false);
+  await shot(page, "pager");
+  await page.locator("#pagerHost .btn", { hasText: "Next" }).click();
+  await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 9);
+  check("Next shows the rest on a page of its own: 26-34 of 34, Next off, Prev on", (await pgText()) === "26\u201334 of 34" && (await page.locator("#pagerHost .btn", { hasText: "Next" }).isDisabled()) && (await page.locator("#pagerHost .btn", { hasText: "Prev" }).isEnabled()) && (await page.locator("#selCount").innerText()) === "9 on this page");
+  check("the pager is a nav with a name, and its buttons are real buttons with names", (await page.locator('nav.pager[aria-label="Pages"]').count()) === 1 && (await page.locator('#pagerHost button[aria-label="Previous page"]').count()) === 1 && (await page.locator('#pagerHost button[aria-label="Next page"]').count()) === 1);
+  // the keyboard: Prev is reached and used without the mouse
+  await page.locator("#pagerHost .btn", { hasText: "Prev" }).focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 25);
+  check("Prev by keyboard goes back to the first page (the cursor it came from)", (await pgText()) === "1\u201325 of 34");
+  // a new search starts at the first page
+  await page.locator("#pagerHost .btn", { hasText: "Next" }).click();
+  await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 9);
+  await page.fill("#fSubject", "Newsletter");
+  await page.press("#fSubject", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 25);
+  check("a filter goes back to page 1, and the total is not claimed while it is on (no 'of')", (await pgText()) === "1\u201325" && (await page.locator("#pagerHost .btn", { hasText: "Prev" }).isDisabled()));
+  await page.click("#fClear");
+  await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 25);
+  check("Clear is page 1 of everything again", (await pgText()) === "1\u201325 of 34");
 
   // ---- delete: a menu, a confirmation, several at once ----
   await page.locator("#list > li.row").nth(0).locator(".menu-btn").click();
@@ -429,8 +451,8 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   check("Cancel deleted nothing", (await json("/api/mail", { headers: basic })).body.usage.count === countBefore);
   await page.click("#delSel");
   await page.click(".dlg-actions .btn.danger");
-  await page.waitForFunction((n) => document.querySelectorAll("#list > li.row").length === n, 32);
-  check("the confirmed delete removed exactly those two", (await json("/api/mail", { headers: basic })).body.usage.count === countBefore - 2);
+  await page.waitForFunction(() => document.querySelector("#pagerHost .pg-info")?.textContent === "1\u201325 of 32");
+  check("the confirmed delete removed exactly those two, and the page was filled up again from the next one", (await json("/api/mail", { headers: basic })).body.usage.count === countBefore - 2 && (await page.locator("#list > li.row").count()) === 25);
   check("and the toast says so", (await page.locator(".toast.success").last().innerText()).includes("deleted 2 messages"));
 
   // ---- write a message ----
@@ -644,7 +666,8 @@ async function adminPages(browser: Browser): Promise<void> {
   }
 }
 
-const stop = await startWorker([]);
+// The pages make many requests from one address in a few minutes: the per-address limit (100 a minute) is raised for the run.
+const stop = await startWorker(["RATE_LIMIT_MAX:100000"]);
 try {
   await main();
 } catch (err) {
@@ -657,4 +680,154 @@ console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) {
   console.log("\nFailures:\n" + failures.map((f) => "  - " + f).join("\n"));
   process.exit(1);
+}
+
+/**
+ * /files, /mails and /admin in the same widths with some content, for the pages to be looked at side by side (SYNC_SHOTS names the folder),
+ * and the checks that the things they share are the same on all of them.
+ */
+async function syncPages(browser: Browser, address: string): Promise<void> {
+  const out = process.env.SYNC_SHOTS || "";
+  await json("/api/files?name=report.txt&expiry_days=3", { method: "POST", headers: { ...basic, "content-type": "text/plain" }, body: "a small file" });
+  await deliver(address, plain("Your invoice for December", "Hello.", { from: '"Acme Billing" <billing@example.org>' }));
+  await deliver(address, plain("Welcome", "Hello.", { from: "hello@example.org" }));
+  for (const [label, size] of [["desktop", { width: 1100, height: 800 }], ["mobile", { width: 390, height: 780, mobile: true }]] as const) {
+    const ctx = await newContext(browser, size);
+    const page = await ctx.newPage();
+    const take = async (name: string) => {
+      if (!out) return;
+      mkdirSync(out, { recursive: true });
+      await page.screenshot({ path: `${out}/${label}-${name}.png`, fullPage: true });
+    };
+    const seen: Record<string, { h1: string; sub: string; links: string[]; heads: string[] }> = {};
+    const read = () => page.evaluate(() => ({
+      h1: document.querySelector("h1")!.textContent!,
+      sub: document.querySelector(".sub")!.textContent!.replace(/\s+/g, " ").trim(),
+      links: [...document.querySelectorAll(".sub a, .sub button")].map((e) => e.textContent + (e.getAttribute("title") ? " (" + e.getAttribute("title") + ")" : "")),
+      heads: [...document.querySelectorAll("h2")].map((e) => e.textContent!),
+    }));
+    await signIn(page, "/files");
+    await page.waitForSelector("#list li, .toast.error", { timeout: 15000 });
+    if (await page.locator(".toast.error").count()) console.log("SIGNIN-ERR", (await page.locator(".toast.error").first().innerText()).slice(0, 100));
+    seen.files = await read();
+    await take("files");
+    await page.goto(B + "/mails");
+    await page.waitForSelector("#list .row");
+    seen.mails = await read();
+    await take("mails");
+    await page.goto(B + "/admin");
+    await page.waitForSelector("#tempList li.row");
+    seen.admin = await read();
+    await take("admin");
+    if (label === "desktop") {
+      check("/files and /mails share the header: a title, a subline with the device, the other page, and sign out", seen.files!.h1 === "Files" && seen.mails!.h1 === "Mails" && seen.files!.links.join("|") === "mails|sign out (Signs out of /mails too: both pages share the session)" && seen.mails!.links.join("|") === "files|sign out (Signs out of /files too: both pages share the session)", JSON.stringify(seen));
+      check("the sublines read alike: what the page manages, the device, the way across", seen.files!.sub.startsWith("file management \u00b7 " + DEVICE) && seen.mails!.sub.startsWith("mail management \u00b7 " + DEVICE), JSON.stringify(seen));
+    }
+    check(`${label}: /files, /mails and /admin do not scroll sideways`, await noOverflow(page));
+    if (label === "desktop") await menuChecks(page);
+    await ctx.close();
+  }
+}
+
+/** A list that is on its second page is not replaced under the reader when mail comes in: "1 new" says so, and takes you to the first. */
+async function pagerPollCheck(browser: Browser, address: string): Promise<void> {
+  const ctx = await newContext(browser, { width: 1280, height: 900 });
+  const page = await ctx.newPage();
+  await page.clock.install();
+  await signIn(page);
+  await page.waitForSelector("#list .row");
+  await page.locator("#pagerHost .btn", { hasText: "Next" }).click();
+  await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 9);
+  await page.evaluate(() => { (document.querySelector("#list li.row") as any).__mark = 1; });
+  await deliver(address, plain("Arrived while on page two", "fresh"));
+  await page.clock.fastForward(31_000);
+  for (let i = 0; i < 20; i++) await Bun.sleep(50);
+  check("mail that arrives while page 2 is shown does not change page 2: the same rows, not rebuilt", (await page.locator("#list > li.row").count()) === 9 && (await page.evaluate(() => (document.querySelector("#list li.row") as any).__mark === 1)));
+  check("the pager says '1 new' and the total moves on", (await page.locator("#pagerHost .pg-new").innerText()) === "1 new" && (await page.locator("#pagerHost .pg-info").innerText()) === "26\u201334 of 35");
+  await page.locator("#pagerHost .pg-new").click();
+  await page.waitForFunction(() => document.querySelectorAll("#list > li.row").length === 25);
+  check("'1 new' goes to the first page, where the new mail is first", (await page.locator("#list > li.row").first().innerText()).includes("Arrived while on page two") && (await page.locator("#pagerHost .pg-new").isHidden()));
+  const id = (await json("/api/mail/messages?limit=1", { headers: basic })).body.messages[0].id;
+  await json("/api/mail/messages?ids=" + id, { method: "DELETE", headers: basic });
+  await ctx.close();
+}
+
+/** The operator's lists are paged by the same component: the addresses (cut on the page) and one address's messages (by cursor). */
+async function adminPaging(browser: Browser): Promise<void> {
+  for (let i = 1; i <= 21; i++) await deliver(`tmp.page${String(i).padStart(2, "0")}@${DOMAIN}`, plain("p" + i, "x"));
+  for (let i = 1; i <= 27; i++) await deliver(`tmp.deep@${DOMAIN}`, plain("Deep " + i, "x"));
+  const ctx = await newContext(browser, { width: 1280, height: 900 });
+  const page = await ctx.newPage();
+  const shot = makeShot("admin-paging");
+  await page.goto(B + "/admin");
+  await page.waitForSelector("#tempList li.row");
+  const total = (await json("/admin/api/mail/temp")).body.addresses.length;
+  const info = () => page.locator("#tempPagerHost .pg-info").innerText();
+  check("the addresses are 20 to a page, with the pager saying how many there are", (await page.locator("#tempList li.row").count()) === 20 && (await info()) === `1\u201320 of ${total}`, await info());
+  await shot(page, "addresses");
+  await page.locator("#tempPagerHost .btn", { hasText: "Next" }).click();
+  check("Next shows the rest", (await page.locator("#tempList li.row").count()) === total - 20 && (await info()) === `21\u2013${total} of ${total}` && (await page.locator("#tempPagerHost .btn", { hasText: "Next" }).isDisabled()));
+  await page.locator("#tempPagerHost .btn", { hasText: "Prev" }).click();
+  check("and Prev goes back", (await page.locator("#tempList li.row").count()) === 20);
+  // one address's messages
+  const deepRow = page.locator("#tempList li.row", { hasText: "tmp.deep@" });
+  if ((await deepRow.count()) === 0) await page.locator("#tempPagerHost .btn", { hasText: "Next" }).click();
+  await deepRow.locator(".menu-btn").click();
+  await deepRow.locator(".menu button", { hasText: "Open" }).click();
+  await page.waitForSelector(".dlg .mrow");
+  const dinfo = () => page.locator(".dlg .pager .pg-info").innerText();
+  check("an address's messages are 25 to a page: 1-25 of 27", (await page.locator(".dlg .mrow").count()) === 25 && (await dinfo()) === "1\u201325 of 27");
+  await shot(page, "box-dialog");
+  await page.locator(".dlg .pager .btn", { hasText: "Next" }).click();
+  await page.waitForFunction(() => document.querySelectorAll(".dlg .mrow").length === 2);
+  check("Next shows the last two: 26-27 of 27", (await dinfo()) === "26\u201327 of 27" && (await page.locator(".dlg .pager .btn", { hasText: "Next" }).isDisabled()));
+  await page.locator(".dlg .pager .btn", { hasText: "Prev" }).click();
+  await page.waitForFunction(() => document.querySelectorAll(".dlg .mrow").length === 25);
+  check("Prev goes back to the first 25", (await dinfo()) === "1\u201325 of 27");
+  await page.keyboard.press("Escape");
+  await ctx.close();
+}
+
+/**
+ * The menu of the last row, opened with the row at the bottom of a short window, is in view without a scroll: it opens upward when the
+ * room under the button is short. On /files, /mails (a row and the bulk bar's) and /admin.
+ */
+async function menuChecks(page: Page): Promise<void> {
+  await page.setViewportSize({ width: 1100, height: 400 });
+  const run = async (name: string, path: string, rowSel: string, btnSel: string, height = 400) => {
+    await page.setViewportSize({ width: 1100, height });
+    await page.goto(B + path);
+    await page.waitForSelector(rowSel);
+    const rows = page.locator(rowSel);
+    const last = rows.nth((await rows.count()) - 1);
+    await last.scrollIntoViewIfNeeded();
+    // the row at the very bottom of the window: the least room under its button
+    await page.evaluate((sel) => {
+      const all = document.querySelectorAll(sel);
+      const r = all[all.length - 1]!.getBoundingClientRect();
+      window.scrollBy(0, r.bottom - (window.innerHeight - 6));
+    }, rowSel);
+    const y = await page.evaluate(() => window.scrollY);
+    await last.locator(btnSel).click();
+    const menu = last.locator(".menu.open");
+    await menu.waitFor();
+    const box = (await menu.boundingBox())!;
+    const inView = box.y >= 0 && box.y + box.height <= height;
+    check(`${name}: the last row's menu is fully in view without scrolling (${Math.round(box.y)}+${Math.round(box.height)} of ${height})`, inView && (await page.evaluate(() => window.scrollY)) === y);
+    check(`${name}: it opened upward because there was no room under the button`, await menu.evaluate((e) => e.classList.contains("up")));
+    await page.keyboard.press("Escape");
+    await page.mouse.click(2, 2);
+  };
+  await run("/files", "/files", "#list > li.row", ".menu-btn", 290);
+  await run("/mails", "/mails", "#list > li.row", ".menu-btn");
+  await run("/admin", "/admin", "#tempList > li.row", ".menu-btn");
+  // with room under the button it opens downward, as before
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await page.goto(B + "/mails");
+  await page.waitForSelector("#list > li.row");
+  await page.locator("#list > li.row").first().locator(".menu-btn").click();
+  check("/mails: with room under it a menu opens downward", !(await page.locator("#list > li.row").first().locator(".menu.open").evaluate((e) => e.classList.contains("up"))));
+  await page.keyboard.press("Escape");
+  // and the pages end with room to spare for a menu in a window too small for either
+  check("/mails ends with room under the last row", await page.evaluate(() => parseFloat(getComputedStyle(document.body).paddingBottom) >= 100));
 }
