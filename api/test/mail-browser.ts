@@ -315,6 +315,26 @@ async function desktop(browser: Browser, address: string): Promise<void> {
   check("no image was fetched from the sender: the browser's own CSP check stopped it", requests.slice(before).every((u) => !u.includes("tracker.example.invalid") || blocked.has(u)), requests.slice(before).join(" "));
   check("links, buttons and fields in the HTML take no click", await inner!.evaluate(() => ["a", "button", "input"].every((t) => getComputedStyle(document.querySelector(t)!).pointerEvents === "none")));
   await shot(page, "message-html");
+  // The keyboard can still follow a link inside the frame (the mouse cannot): the frame is then on an error page. Showing its tab again
+  // puts it right, with images off.
+  await page.click('.utab[data-tab="text"]');
+  check("a received message's dialog is the fixed height, and the others are not", (await page.locator(".dlg.mail.fixed").count()) === 1);
+  await page.click('.utab[data-tab="html"]');
+  const sameFrame = (await frame.elementHandle())!;
+  const innerLink = (await sameFrame.contentFrame())!.locator("a");
+  await innerLink.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(600);
+  await page.click('.utab[data-tab="text"]');
+  const reqBefore = requests.length;
+  await page.click('.utab[data-tab="html"]');
+  await page.waitForTimeout(600);
+  check("a frame that was navigated from inside is loaded again, with images off", requests.slice(reqBefore).some((u) => u.includes("/html")) && !requests.slice(reqBefore).some((u) => u.includes("images=1")) && (await page.locator(".mail-frame-bar .btn").getAttribute("aria-pressed")) === "false");
+  const reqIdle = requests.length;
+  await page.click('.utab[data-tab="text"]');
+  await page.click('.utab[data-tab="html"]');
+  await page.waitForTimeout(300);
+  check("and one that was not is left as it is: no second read signal", !requests.slice(reqIdle).some((u) => u.includes("/html")));
   blocked.clear();
   await page.click(".mail-frame-bar .btn");
   await page.waitForTimeout(800);

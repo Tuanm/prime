@@ -13,10 +13,14 @@ export const MAIL_VIEW_CSS = String.raw`
       /* ---- mail ---- A message opens in a wider dialog than the admin's 480px: headers and text need the room. */
       .dlg.mail {
         width: 760px;
-        height: 88vh;
         max-height: 88vh;
       }
-      /* A fixed height, so that the dialog does not jump when the tab changes; the action bar stays at the bottom whatever is above. */
+      /* A received message has tabs of different heights: it keeps one height, so that the dialog does not jump when the tab changes.
+         The other mail dialogs (an address's list, a sent message, a draft) are as tall as what they hold. */
+      .dlg.mail.fixed {
+        height: 88vh;
+      }
+      /* The action bar stays at the bottom whatever is above. */
       .dlg.mail .dlg-body {
         display: flex;
         flex-direction: column;
@@ -442,6 +446,7 @@ export const MAIL_VIEW_SCRIPT = String.raw`
           var d = openDialog("Message", "#" + cfg.id);
           var dlg = d.overlay.querySelector(".dlg");
           if (dlg) dlg.classList.add("mail");
+          if (dlg && !cfg.out) dlg.classList.add("fixed");
           var url = cfg.base + "/" + cfg.id;
           fetch(url + "?format=full", { credentials: "same-origin", cache: "no-store" })
             .then(function (r) {
@@ -561,8 +566,9 @@ export const MAIL_VIEW_SCRIPT = String.raw`
               });
               Object.keys(panels).forEach(function (k) { panels[k].hidden = k !== name; });
               if (!built[name]) { built[name] = true; fill(name, panels[name]); }
-              // The HTML is shown again each time its tab is: a link followed inside the frame leaves it on an error page otherwise.
-              else if (name === "html" && reloadFrame) reloadFrame();
+              // A link followed inside the frame (the keyboard can still do it) leaves it on an error page: only then is it shown again,
+              // and with images off, so that no second read signal goes out unasked.
+              else if (name === "html" && reloadFrame) reloadFrame(true);
             }
             function fill(name, p) {
               if (name === "text") {
@@ -579,18 +585,27 @@ export const MAIL_VIEW_SCRIPT = String.raw`
                 var frame = document.createElement("iframe");
                 frame.className = "mail-frame";
                 // No allow-* token at all: no script, no form, no popup, no same-origin. The address answers with a CSP that says the same.
+                // (The links and fields in it also take no click, but that is for the reader: it is not what keeps the sender out.)
                 frame.setAttribute("sandbox", "");
                 frame.setAttribute("referrerpolicy", "no-referrer");
                 frame.setAttribute("title", "The message's HTML, in a sandbox");
                 var images = false;
-                function load() { frame.src = url + "/html" + (images ? "?images=1" : ""); }
-                reloadFrame = load;
-                imgBtn.addEventListener("click", function () {
-                  images = !images;
+                // Every load of the frame we start fires one load event; one more means something navigated it from inside.
+                var expected = 0;
+                var navigated = false;
+                frame.addEventListener("load", function () { if (expected > 0) expected--; else navigated = true; });
+                function load() { expected++; navigated = false; frame.src = url + "/html" + (images ? "?images=1" : ""); }
+                function setImages(on) {
+                  images = on;
                   imgBtn.textContent = images ? "Block images" : "Load images";
                   imgBtn.setAttribute("aria-pressed", images ? "true" : "false");
+                }
+                reloadFrame = function (onlyIfNavigated) {
+                  if (onlyIfNavigated && !navigated) return;
+                  setImages(false);
                   load();
-                });
+                };
+                imgBtn.addEventListener("click", function () { setImages(!images); load(); });
                 frameBar.appendChild(imgBtn);
                 p.appendChild(frameBar);
                 p.appendChild(frame);
