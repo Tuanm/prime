@@ -173,6 +173,8 @@ ADMIN_ACCESS = "enforce"
 # FLEET_OPERATOR_SSO_ONLY = "1"
 RATE_LIMIT_WINDOW_MS = "60000"
 RATE_LIMIT_MAX = "100"
+# Relay requests per client IP per window, per anonymous device (code default 30; production 90).
+ANON_RATE_LIMIT_MAX = "90"
 TIMEOUT_MS = "300000" # 5 min: long tool calls (record, wait_for, downloads)
 MAX_PENDING_PER_DEVICE = "100"
 MAX_BODY_BYTES = "1048576"

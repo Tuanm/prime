@@ -192,7 +192,7 @@ These need Cloudflare Access, unless the row says otherwise. The gateway verifie
 | Event streams per buddy | 32 |
 | Buddies on the gateway | 100, anonymous included |
 | Calls from one address | 100 per minute |
-| Calls to an anonymous buddy | 30 per minute per address |
+| Calls to an anonymous buddy | 90 per minute per address |
 | New anonymous buddies | 5 per address per hour |
 | One file | 200 MiB |
 | One file's life | 7 days |
@@ -296,7 +296,7 @@ npx wrangler deploy                        # publish the gateway
 | --- | --- | --- |
 | `MAX_DEVICES` | `100` | Buddies the gateway holds, anonymous included. Ids the gateway answers itself do not count. |
 | `ANON_DEVICES` | on | `off` turns anonymous registration off. |
-| `ANON_RATE_LIMIT_MAX` | `30` | Calls per address per window for one anonymous buddy. |
+| `ANON_RATE_LIMIT_MAX` | `30` | Calls per address per window for one anonymous buddy (this deployment runs 90, set in `wrangler.toml`). |
 | `ANON_CREATE_MAX`, `ANON_CREATE_WINDOW_MS` | `5`, one hour | New anonymous buddies per address. |
 | `ANON_UNUSED_TTL_MS` | one hour | Delete an anonymous buddy that never connects within this time. |
 | `ANON_IDLE_TTL_MS` | 7 days | Delete an anonymous buddy that has been offline this long. |
