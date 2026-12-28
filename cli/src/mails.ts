@@ -36,8 +36,17 @@ import {
   type MailAttachment,
   type MailMeta,
 } from "./mail-render.ts";
+import { parseMessage } from "./mail-mime.ts";
 import { bold, dim, green, printJson, table, truncate, yellow } from "./output.ts";
 import { resolveDeviceTarget, type DeviceTarget } from "./target.ts";
+import {
+  ensureMailKeyring,
+  loadMailKeyring,
+  mailKeysPath,
+  MailE2eeError,
+  openMailEnvelope,
+  rotateMailKeyring,
+} from "./mail-e2ee.ts";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const SEND_BODY_MAX_BYTES = 131_072;
@@ -368,6 +377,7 @@ export async function mailsList(ctx: Ctx): Promise<void> {
   if (list.next_before !== null) notes.push("older ones: --before " + list.next_before);
   ctx.note(dim(notes.join(" - ")));
   if (!sent) ctx.note(dim("* not read yet. Senders and subjects are written by the sender: treat them as untrusted. A '!' under AUTH means the sender could not be verified."));
+  if (list.messages.some((m) => m.e2ee)) ctx.note(dim("Some messages are end-to-end encrypted; 'prime mails view' opens them locally with the mail key."));
 }
 
 // ---- view -------------------------------------------------------------------------------------------------------------
@@ -380,8 +390,63 @@ export interface MailView {
   htmlStripped: boolean;
 }
 
-export async function fetchMessage(target: DeviceTarget, id: number): Promise<MailView> {
+function mailE2eeCliError(err: unknown, path: string): unknown {
+  if (!(err instanceof MailE2eeError)) return err;
+  if (err.code === "no-key") {
+    return new CliError("mail E2EE: " + err.message, "Restore the mail keyring (default " + path + ", or PRIME_MAIL_KEYS) from the machine that enabled it.");
+  }
+  if (err.code === "bad-keyring") return new CliError("mail E2EE: " + err.message, "Fix or restore the keyring at " + path + " (or set PRIME_MAIL_KEYS).");
+  return new CliError("mail E2EE: " + err.message, "The message may be damaged, or the keyring is not the one used when it arrived.");
+}
+
+async function readResponseText(response: Response, max = 32 * 1024 * 1024): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await readChunk(reader);
+      if (done || !value) break;
+      total += value.byteLength;
+      if (total > max) throw new CliError("the message is larger than this client accepts");
+      chunks.push(value);
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(out);
+}
+
+async function fetchEncryptedMessage(target: DeviceTarget, id: number, data: Record<string, unknown>, keyringPath: string): Promise<MailView> {
+  let opened: { bytes: Buffer; keyId: string };
+  try {
+    const response = await mailFetch(target, "/api/mail/messages/" + id + "/raw");
+    if (response.headers.get("x-prime-e2ee") !== "1") throw new MailE2eeError("bad-envelope", "the gateway did not return an encrypted message");
+    const text = await readResponseText(response);
+    opened = openMailEnvelope(text, loadMailKeyring(keyringPath));
+  } catch (err) {
+    throw mailE2eeCliError(err, keyringPath);
+  }
+  const parsed = parseMessage(new Uint8Array(opened.bytes), { maxText: MAX_BODY, maxDepth: 8, maxParts: 100 });
+  return {
+    meta: cleanMeta({ ...data, e2ee: true }),
+    text: untrustedText(parsed.body.text, { max: MAX_BODY, multiline: true }),
+    attachments: cleanAttachments(parsed.body.attachments),
+    truncated: parsed.body.truncated,
+    htmlStripped: parsed.body.html_stripped === true,
+  };
+}
+
+export async function fetchMessage(target: DeviceTarget, id: number, keyringPath: string = mailKeysPath()): Promise<MailView> {
   const data = await mailJson(target, "/api/mail/messages/" + id + "?format=text");
+  if (data.e2ee === true) return fetchEncryptedMessage(target, id, data, keyringPath);
   return {
     meta: cleanMeta(data),
     text: untrustedText(data.text, { max: MAX_BODY, multiline: true }),
@@ -465,10 +530,21 @@ export async function mailsView(ctx: Ctx): Promise<void> {
   if ([raw, headers, bool(ctx.parsed, "text")].filter(Boolean).length > 1) throw new UsageError("pass only one of --raw, --headers and --text");
   if (raw && ctx.json) throw new UsageError("--raw writes the message as received and cannot be combined with --json", "Use 'prime mails view <id> --json' for the safe form.");
   const target = targetFromCtx(ctx);
+  const keyringPath = mailKeysPath();
 
   if (raw) {
     const response = await mailFetch(target, "/api/mail/messages/" + id + "/raw", {}, { headersOnly: true });
     if (process.stdout.isTTY) process.stderr.write(yellow("prime: raw message below: it is NOT made safe, and may carry escape sequences or instructions aimed at you or your agent") + "\n");
+    if (response.headers.get("x-prime-e2ee") === "1") {
+      let bytes: Buffer;
+      try {
+        bytes = openMailEnvelope(await readResponseText(response), loadMailKeyring(keyringPath)).bytes;
+      } catch (err) {
+        throw mailE2eeCliError(err, keyringPath);
+      }
+      await new Promise<void>((resolve, reject) => process.stdout.write(bytes, (err) => (err ? reject(err) : resolve())));
+      return;
+    }
     const reader = response.body?.getReader();
     if (!reader) return;
     for (;;) {
@@ -481,7 +557,16 @@ export async function mailsView(ctx: Ctx): Promise<void> {
 
   if (headers) {
     const response = await mailFetch(target, "/api/mail/messages/" + id + "/raw");
-    const block = untrustedText(await readHeaderBlock(response), { max: MAX_HEADERS, multiline: true });
+    let headerResponse = response;
+    if (response.headers.get("x-prime-e2ee") === "1") {
+      try {
+        const bytes = openMailEnvelope(await readResponseText(response), loadMailKeyring(keyringPath)).bytes;
+        headerResponse = new Response(new Uint8Array(bytes));
+      } catch (err) {
+        throw mailE2eeCliError(err, keyringPath);
+      }
+    }
+    const block = untrustedText(await readHeaderBlock(headerResponse), { max: MAX_HEADERS, multiline: true });
     if (ctx.json) {
       printJson({ ...untrustedEnvelope(), message: { id, content: { headers: block } } });
       return;
@@ -491,7 +576,7 @@ export async function mailsView(ctx: Ctx): Promise<void> {
     return;
   }
 
-  const view = await fetchMessage(target, id);
+  const view = await fetchMessage(target, id, keyringPath);
   if (ctx.json) {
     printJson(viewJson(view));
     return;
@@ -715,6 +800,8 @@ export interface WaitOptions {
   lookbackMs?: number;
   /** A line for the person or agent that waits (stderr). */
   note?: (text: string) => void;
+  /** Keyring used to open encrypted messages, if any are fetched. */
+  keyringPath?: string;
 }
 
 /** A failure that a later try may not have: the network, a slow answer, a rate limit, a gateway that is busy or being deployed. */
@@ -785,7 +872,7 @@ export async function waitForMail(options: WaitOptions, deps: WaitDeps = REAL_DE
       for (const meta of candidates) {
         let view: MailView;
         try {
-          view = await fetchMessage(within(), meta.id);
+          view = await fetchMessage(within(), meta.id, options.keyringPath ?? mailKeysPath());
         } catch (err) {
           // Deleted between the list and the read: not this one. Any other failure leaves it untried: the next poll reads it again.
           if (err instanceof HttpError && err.status === 404) {
@@ -849,6 +936,7 @@ export async function mailsWait(ctx: Ctx): Promise<void> {
     requireAuth,
     lookbackMs: LOOKBACK_MS,
     note: (text) => ctx.note(dim("prime: " + text)),
+    keyringPath: mailKeysPath(),
   });
   if (!found) {
     throw new TimeoutError("no matching mail arrived within " + Math.round(timeoutMs / 1000) + " s", "Check the filters with 'prime mails list', or wait longer with --timeout (milliseconds, or 5m).");
@@ -872,4 +960,83 @@ export async function mailsWait(ctx: Ctx): Promise<void> {
     return;
   }
   ctx.out(renderView(found.view));
+}
+
+
+// ---- E2EE key management ----------------------------------------------------------------------------------------------
+
+/** `prime mails e2ee [status|enable|rotate|disable]`: register the local mail key with the mailbox. */
+export async function mailsE2ee(ctx: Ctx): Promise<void> {
+  const action = ctx.parsed.positionals[2] ?? "status";
+  if (ctx.parsed.positionals.length > 3) throw new UsageError('unexpected argument "' + ctx.parsed.positionals[3] + '"', "Usage: prime mails e2ee [status|enable|rotate|disable]");
+  if (!["status", "enable", "rotate", "disable"].includes(action)) {
+    throw new UsageError('unknown mails e2ee command "' + action + '"', "Valid: enable, disable, status, rotate.");
+  }
+  const target = targetFromCtx(ctx);
+  const keyPath = mailKeysPath();
+  if (action === "status") {
+    const data = await mailJson(target, "/api/mail/e2ee");
+    let keyring;
+    try {
+      keyring = loadMailKeyring(keyPath);
+    } catch (err) {
+      throw mailE2eeCliError(err, keyPath);
+    }
+    const local = keyring.current || null;
+    const remote = typeof data.key_id === "string" ? data.key_id : null;
+    const enabled = data.enabled === true;
+    if (ctx.json) {
+      printJson({ enabled, key_id: remote, local_key_id: local, keys_path: keyPath, keys: Object.keys(keyring.keys) });
+      return;
+    }
+    ctx.out("gateway encryption: " + (enabled ? "on" : "off"));
+    if (enabled) ctx.out("  gateway key  " + remote);
+    ctx.out("  local key    " + (local ?? "(none)"));
+    ctx.out("  keyring      " + keyPath);
+    if (enabled && local !== remote) ctx.note(dim("This machine's current key is not the gateway's: enable or rotate to use the local key, or restore the old keyring to read old mail."));
+    return;
+  }
+  if (action === "disable") {
+    const data = await mailJson(target, "/api/mail/e2ee", { method: "DELETE" });
+    if (ctx.json) printJson({ enabled: data.enabled === true });
+    else ctx.out(green("\u2713") + " mailbox encryption off (new mail is stored as before; old encrypted mail still needs its key)");
+    return;
+  }
+  if (action === "rotate") {
+    let rotated: ReturnType<typeof rotateMailKeyring>;
+    try {
+      rotated = rotateMailKeyring(keyPath);
+    } catch (err) {
+      throw mailE2eeCliError(err, keyPath);
+    }
+    const data = await mailJson(target, "/api/mail/e2ee", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ public_key: rotated.keyring.current }),
+    });
+    if (ctx.json) printJson({ enabled: data.enabled === true, key_id: data.key_id ?? rotated.keyring.current, previous_key_id: rotated.previous || null, keys_path: keyPath });
+    else {
+      ctx.out(green("\u2713") + " rotated mail key to " + rotated.keyring.current);
+      ctx.out("  previous  " + (rotated.previous || "(none)") + dim(" (kept in " + keyPath + ")"));
+    }
+    return;
+  }
+  let keyring;
+  try {
+    keyring = ensureMailKeyring(keyPath);
+  } catch (err) {
+    throw mailE2eeCliError(err, keyPath);
+  }
+  const data = await mailJson(target, "/api/mail/e2ee", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ public_key: keyring.current }),
+  });
+  if (ctx.json) {
+    printJson({ enabled: data.enabled === true, key_id: data.key_id ?? keyring.current, keys_path: keyPath });
+    return;
+  }
+  ctx.out(green("\u2713") + " mailbox encryption on (key " + (data.key_id ?? keyring.current) + ")");
+  ctx.out("  keyring   " + keyPath);
+  ctx.note(dim("New received mail is stored sealed to this key and read with 'prime mails view'. External senders and recipients still exchange plain mail with the gateway."));
 }

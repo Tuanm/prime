@@ -107,7 +107,7 @@ export async function openDevicePushDeps(ctx: Ctx, deviceRef: string, io: Device
   const signer = new CallSigner({ warn: note });
   const callerKey = signer.callerKey();
   if (!callerKey) throw new CliError("this machine has no caller key to sign a push with" + (signer.problem() ? ": " + signer.problem() : ""));
-  const client = new GatewayClient(t, { signer, notice: note });
+  const client = new GatewayClient(t, { signer, notice: note, ...(bool(ctx.parsed, "e2ee") ? { e2ee: {} } : {}) });
   const home = homedir();
   const sensitive = new Set<string>();
   for (const d of sensitiveDirectories(home)) {

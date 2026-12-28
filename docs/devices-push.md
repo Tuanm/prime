@@ -386,7 +386,7 @@ A space passes `--push-root /root/work` itself. Its trust state and binary are o
 | Offsets, sizes, timing | Error detail, paths in refusals, backups paths |
 | The status and code of every answer (for example `applied`, `refused`, `conflict`, `unfinished-push`), and JSON-RPC errors with their data (`not-a-caller`, `push-off` and its reason, `busy` and its wait) | The rest of each answer (counts, verdicts), which is sealed |
 
-Documents are sealed to the device's push key. Answers are sealed to a per-push key and signed by the device's reply key.
+Documents are sealed to the device's push key. Answers are sealed to a per-push key and signed by the device's reply key. When the call is made through `prime serve --e2ee`, the outer relay call is also an HPKE E2EE envelope, hiding the operation names and sizes above from the gateway as well; older clients keep the sealed-payload protocol unchanged. Fleet pushes carry sealed envelopes too (`prime fleets push`).
 
 ## Troubleshooting by error code
 

@@ -6470,11 +6470,27 @@ if (gatewayDomain) {
             ws.send(JSON.stringify({ id: msg.id, responseText: errorPayload, ...(sig ? { replySig: sig } : {}) }));
             return;
           }
+          const sendSealed = (response: unknown): void => {
+            const responseText = JSON.stringify(response ?? null);
+            const sealed = sealE2eeResponse(admitted.raw, opened.epk, responseText);
+            const sig = admitted.reply ? callerAuth.replySig(admitted.reply, sealed.envelopeText) : undefined;
+            ws.send(JSON.stringify({ id: msg.id, responseText: sealed.envelopeText, ...(sig ? { replySig: sig } : {}) }));
+          };
+          // Hidden device-push tool: its payload and answers are already sealed, and inside an E2EE envelope the caller key check is the one
+          // admitE2ee just made. Fleet push keeps its signed-frame channel (the host verifies the inner frame itself).
+          if (isDevicePushCall(inner)) {
+            activityJournal?.record("prime.push", admitted.keyId ?? "e2ee");
+            const resp = await devicePush.handle({
+              request: inner,
+              keyId: admitted.keyId,
+              fleet: admitted.reply?.fleet === true,
+              nonce: admitted.reply?.nonce,
+            });
+            sendSealed(resp);
+            return;
+          }
           const resp = await handle(inner, admitted.keyId ?? "e2ee");
-          const responseText = JSON.stringify(resp ?? null);
-          const sealed = sealE2eeResponse(admitted.raw, opened.epk, responseText);
-          const sig = admitted.reply ? callerAuth.replySig(admitted.reply, sealed.envelopeText) : undefined;
-          ws.send(JSON.stringify({ id: msg.id, responseText: sealed.envelopeText, ...(sig ? { replySig: sig } : {}) }));
+          sendSealed(resp);
           return;
         }
         // A call runs only if a key this device trusts signed it (a signed call runs from the body

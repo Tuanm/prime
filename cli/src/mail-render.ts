@@ -128,6 +128,7 @@ export interface MailMeta {
   message_id: string;
   auth: string;
   seen: boolean;
+  e2ee?: boolean;
 }
 
 export interface MailAttachment {
@@ -162,6 +163,7 @@ export function cleanMeta(raw: unknown): MailMeta {
     message_id: line(r.message_id, 300),
     auth: line(r.auth, 200),
     seen: r.seen === true || r.seen === 1,
+    ...(r.e2ee === true ? { e2ee: true } : {}),
   };
 }
 

@@ -15,6 +15,7 @@
 // response chunks straight to disk, with an optional --resume that continues an
 // interrupted transfer with a Range request.
 
+import { randomBytes } from "node:crypto";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -25,6 +26,22 @@ import type { Ctx } from "./context.ts";
 import { AuthError, CliError, UsageError } from "./errors.ts";
 import { bold, dim, green, printJson, table, yellow } from "./output.ts";
 import { resolveDeviceTarget, type DeviceTarget, type DeviceTargetFlags } from "./target.ts";
+import {
+  decryptFileMeta,
+  encryptFileMetaWithKey,
+  encryptFileStream,
+  fileCipherSize,
+  fileResumeCipherOffset,
+  fileStorageKeyPath,
+  FileE2eeDecryptor,
+  FileE2eeError,
+  FILE_E2EE_CHUNK_SIZE,
+  FILE_E2EE_HEADER,
+  FILE_E2EE_META_HEADER,
+  loadFileStorageKey,
+  loadOrCreateFileStorageKey,
+  type FileE2eeMeta,
+} from "./file-e2ee.ts";
 
 const FILE_ID_RE = /^[a-f0-9]{32}$/;
 const PROGRESS_INTERVAL_MS = 150;
@@ -45,6 +62,10 @@ export interface FileView {
   status: string;
   protected: boolean;
   key?: string;
+  e2ee?: boolean;
+  e2ee_meta?: string;
+  cipher_size?: number;
+  decrypted?: boolean;
   download_url: string;
   page_url: string;
 }
@@ -77,6 +98,31 @@ function targetFromCtx(ctx: Ctx): FilesTarget {
     { device: str(ctx.parsed, "device"), gateway: str(ctx.parsed, "gateway"), token: str(ctx.parsed, "token"), timeout: num(ctx.parsed, "timeout") },
     ctx.configPath,
   );
+}
+
+function e2eeKeyPath(ctx: Ctx): string {
+  return fileStorageKeyPath(str(ctx.parsed, "e2ee-key-file"));
+}
+
+function e2eeCliError(err: unknown): unknown {
+  if (!(err instanceof FileE2eeError)) return err;
+  if (err.code === "no-key") {
+    return new CliError(err.message, "Load the key made by 'prime files upload --e2ee' with --e2ee-key-file <path> or PRIME_FILE_E2EE_KEY.");
+  }
+  if (err.code === "bad-resume") return new UsageError(err.message);
+  return new CliError("files E2EE: " + err.message, err.code === "bad-meta" || err.code === "bad-envelope" ? "Make sure --e2ee-key-file / PRIME_FILE_E2EE_KEY names the key used to upload." : undefined);
+}
+
+/** Fill an encrypted file's decrypted metadata into its view when the local key is available. */
+function decorateFileView(file: FileView, deviceId: string, keyPath: string): FileView & { decrypted?: boolean } {
+  if (!file.e2ee || !file.e2ee_meta) return file;
+  try {
+    const master = loadFileStorageKey(keyPath);
+    const meta = decryptFileMeta(master, deviceId, file.e2ee_meta);
+    return { ...file, name: meta.name, content_type: meta.content_type, cipher_size: file.size, size: meta.size, decrypted: true };
+  } catch {
+    return { ...file, decrypted: false };
+  }
 }
 
 // ---- HTTP ---------------------------------------------------------------
@@ -251,8 +297,10 @@ export async function filesList(ctx: Ctx): Promise<void> {
   const target = targetFromCtx(ctx);
   const response = await apiFetch(target, "/api/files");
   const data = (await response.json()) as FilesListResponse;
-  const files = data.files ?? [];
+  const keyPath = e2eeKeyPath(ctx);
+  const files = (data.files ?? []).map((file) => decorateFileView(file, target.device, keyPath));
   const showKeys = bool(ctx.parsed, "show-keys");
+  const lockedE2ee = files.filter((file) => file.e2ee && file.decrypted === false).length;
 
   if (ctx.json) {
     printJson({
@@ -280,7 +328,7 @@ export async function filesList(ctx: Ctx): Promise<void> {
     file.content_type,
     formatTimestamp(file.created_at),
     formatExpiry(file.expires_at),
-    file.protected ? (showKeys && file.key ? "key " + file.key : "yes") : dim("no"),
+    file.e2ee ? (file.decrypted ? "e2ee" : "e2ee (locked)") : file.protected ? (showKeys && file.key ? "key " + file.key : "yes") : dim("no"),
   ]);
   ctx.out(table(["NAME", "ID", "SIZE", "TYPE", "CREATED", "EXPIRES", "LOCKED"], rows));
 
@@ -289,6 +337,7 @@ export async function filesList(ctx: Ctx): Promise<void> {
   if (data.limits) summary.push(formatBytes(data.limits.max_upload_bytes) + " per file", data.limits.max_files + " files max");
   ctx.note(dim(summary.join(" - ")));
   if (!showKeys && files.some((file) => file.protected)) ctx.note(dim("Protected files show 'yes'; --show-keys prints the key (owner only)."));
+  if (lockedE2ee > 0) ctx.note(dim(lockedE2ee + " encrypted file" + (lockedE2ee === 1 ? " needs its local key" : "s need their local key") + ": pass --e2ee-key-file <path> or set PRIME_FILE_E2EE_KEY."));
 }
 
 // ---- upload -------------------------------------------------------------
@@ -307,16 +356,34 @@ export async function filesUpload(ctx: Ctx): Promise<void> {
   const name = str(ctx.parsed, "name") ?? basename(filePath);
   const contentType = str(ctx.parsed, "content-type") ?? Bun.file(filePath).type ?? "application/octet-stream";
   const key = str(ctx.parsed, "key");
-  const params = new URLSearchParams({ name });
+  const e2ee = bool(ctx.parsed, "e2ee");
+  const keyPath = e2eeKeyPath(ctx);
+  let master: Buffer | undefined;
+  let e2eeMeta: string | undefined;
+  const storedName = e2ee ? "encrypted-" + randomBytes(4).toString("hex") : name;
+  if (e2ee) {
+    try {
+      master = loadOrCreateFileStorageKey(keyPath);
+      e2eeMeta = encryptFileMetaWithKey(master, target.device, { name, content_type: contentType, size: stat.size });
+    } catch (err) {
+      throw e2eeCliError(err);
+    }
+  }
+  const params = new URLSearchParams({ name: storedName });
   for (const [param, value] of expiryParams(ctx.parsed)) params.set(param, value);
 
-  const headers = new Headers({ "content-type": contentType });
+  const headers = new Headers({ "content-type": e2ee ? "application/vnd.prime.e2ee" : contentType });
   headers.set("authorization", basicAuth(target.device, target.token));
   headers.set("user-agent", "prime-cli");
   if (key !== undefined && key !== "") headers.set("x-file-key", key);
+  if (e2ee && e2eeMeta) {
+    headers.set(FILE_E2EE_HEADER, "1");
+    headers.set(FILE_E2EE_META_HEADER, e2eeMeta);
+  }
 
   const progress = new Progress("uploading", stat.size, progressEnabled(ctx, false));
-  const body = countingStream(Bun.file(filePath).stream(), (sent) => progress.update(sent));
+  const plain = countingStream(Bun.file(filePath).stream(), (sent) => progress.update(sent));
+  const body = e2ee && master ? encryptFileStream(plain, stat.size, master) : plain;
   let response: Response;
   try {
     response = await fetch(target.gateway + "/api/files?" + params.toString(), {
@@ -333,23 +400,28 @@ export async function filesUpload(ctx: Ctx): Promise<void> {
   const payload = (await response.json()) as { file?: FileView };
   const file = payload.file;
   if (!file) throw new CliError("files API: upload response carried no file record");
-  if (file.size !== stat.size) {
+  const expectedStored = e2ee ? fileCipherSize(stat.size) : stat.size;
+  if (file.size !== expectedStored) {
     throw new CliError(
-      "upload size mismatch: sent " + formatBytes(stat.size) + ", stored " + formatBytes(file.size),
+      "upload size mismatch: sent " + formatBytes(e2ee ? expectedStored : stat.size) + ", stored " + formatBytes(file.size),
       "The transfer was truncated; retry the upload.",
     );
   }
+  const shown: FileView = e2ee
+    ? { ...file, name, content_type: contentType, cipher_size: file.size, size: stat.size, decrypted: true }
+    : file;
 
   if (ctx.json) {
-    printJson({ config_path: ctx.configPath, gateway: target.gateway, device: target.device, file });
+    printJson({ config_path: ctx.configPath, gateway: target.gateway, device: target.device, file: shown });
     return;
   }
-  ctx.out(green("\u2713") + " uploaded " + bold(file.name) + " (" + formatBytes(file.size) + ")");
+  ctx.out(green("\u2713") + " uploaded " + bold(name) + " (" + formatBytes(stat.size) + (e2ee ? ", end-to-end encrypted" : "") + ")");
   ctx.out("  id        " + file.id);
   ctx.out("  expires   " + formatTimestamp(file.expires_at) + " (" + formatExpiry(file.expires_at) + ")");
   if (file.protected) ctx.out("  key       " + yellow("set - downloads need --key"));
+  if (e2ee) ctx.out("  e2ee      " + "client-side encrypted; key at " + keyPath);
   ctx.out("  page      " + file.page_url);
-  ctx.out("  download  " + dim("prime download " + file.id + " -o " + JSON.stringify(file.name)));
+  ctx.out("  download  " + dim("prime download " + file.id + " -o " + JSON.stringify(name)));
 }
 
 // ---- download -----------------------------------------------------------
@@ -369,10 +441,10 @@ function contentRangeTotal(header: string | null): number | undefined {
   return match ? Number(match[3]) : undefined;
 }
 
-async function idForName(target: FilesTarget, name: string): Promise<string> {
+async function idForName(target: FilesTarget, name: string, deviceId: string, keyPath: string): Promise<string> {
   const response = await apiFetch(target, "/api/files");
   const data = (await response.json()) as FilesListResponse;
-  const matches = (data.files ?? []).filter((file) => file.name === name);
+  const matches = (data.files ?? []).map((file) => decorateFileView(file, deviceId, keyPath)).filter((file) => file.name === name);
   if (matches.length === 0) {
     throw new CliError('no file named "' + name + '" for device ' + target.device, "Run 'prime files list' to see the stored names, or pass the file id.");
   }
@@ -388,7 +460,8 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
   if (args.length > 1) throw new UsageError('unexpected argument "' + args[1] + '"', "Usage: prime files download <file-id|name> [options]");
   const wanted = args[0]!;
   const target = targetFromCtx(ctx);
-  const id = FILE_ID_RE.test(wanted) ? wanted : await idForName(target, wanted);
+  const keyPath = e2eeKeyPath(ctx);
+  const id = FILE_ID_RE.test(wanted) ? wanted : await idForName(target, wanted, target.device, keyPath);
   const key = str(ctx.parsed, "key");
   const output = str(ctx.parsed, "output");
   const force = bool(ctx.parsed, "force");
@@ -423,25 +496,136 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
   if (key !== undefined && key !== "") headers.set("x-file-key", key);
   if (existing > 0) headers.set("range", "bytes=" + existing + "-");
 
+  // An encrypted file's Range is in ciphertext bytes, so ask its record first
+  // when resuming: the plaintext offset on disk maps to a whole chunk boundary.
+  if (existing > 0) {
+    try {
+      const listResponse = await apiFetch(target, "/api/files");
+      const data = (await listResponse.json()) as FilesListResponse;
+      const record = (data.files ?? []).find((f) => f.id === id);
+      if (record?.e2ee && record.e2ee_meta) {
+        const master = loadFileStorageKey(keyPath);
+        const meta = decryptFileMeta(master, target.device, record.e2ee_meta);
+        if (existing === meta.size) {
+          if (ctx.json) printJson({ downloaded: true, path: outPath, size: existing, resumed: true, file: { id, name: meta.name, size: existing } });
+          else ctx.out(green("\u2713") + " downloaded " + bold(meta.name) + " (" + formatBytes(existing) + ")" + dim(" (resumed)") + "\n  saved to  " + outPath);
+          return;
+        }
+        if (existing > meta.size) throw new FileE2eeError("bad-resume", "the partial file is larger than the encrypted download");
+        headers.set("range", "bytes=" + fileResumeCipherOffset(existing) + "-");
+      }
+    } catch (err) {
+      if (err instanceof FileE2eeError) throw e2eeCliError(err);
+      // The list was unavailable: keep the legacy Range; the response headers will tell whether it was E2EE.
+    }
+  }
+
   const response = await fetch(target.gateway + "/api/files/" + encodeURIComponent(id), {
     headers,
     signal: AbortSignal.timeout(target.timeoutMs),
   });
   if (!response.ok) throw await apiError(response);
 
-  const fileName = parseContentDispositionName(response.headers.get("content-disposition")) ?? id;
+  if (response.headers.get(FILE_E2EE_HEADER) !== "1") {
+    const fileName = parseContentDispositionName(response.headers.get("content-disposition")) ?? id;
+
+    if (toStdout) {
+      const total = Number(response.headers.get("content-length") ?? "0");
+      let written = 0;
+      const reader = response.body!.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        written += value.byteLength;
+        await new Promise<void>((resolve, reject) => process.stdout.write(value, (err) => (err ? reject(err) : resolve())));
+      }
+      if (total > 0 && written !== total) throw new CliError("download truncated: received " + formatBytes(written) + " of " + formatBytes(total));
+      if (ctx.json) printJson({ downloaded: true, path: "-", size: written, file: { id, name: fileName } });
+      return;
+    }
+
+    if (outPath === undefined) {
+      const dir = output !== undefined && isDirectory(output) ? output : process.cwd();
+      outPath = join(dir, fileName);
+      if (existsSync(outPath) && !force) {
+        void response.body?.cancel().catch(() => {});
+        throw new CliError("refusing to overwrite " + outPath, "Pass --force, or -o <path> to choose another name.");
+      }
+    }
+
+    const append = existing > 0;
+    const total = append
+      ? contentRangeTotal(response.headers.get("content-range"))
+      : Number(response.headers.get("content-length") ?? "0") || undefined;
+    const progress = new Progress("downloading", total ?? 0, progressEnabled(ctx, false));
+    const handle = await open(outPath, append ? "a" : "w");
+    let written = existing;
+    try {
+      const reader = response.body!.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        await handle.write(value);
+        written += value.byteLength;
+        progress.update(written);
+      }
+    } catch (err) {
+      progress.finish();
+      await handle.close();
+      if (!append) rmSync(outPath, { force: true });
+      throw err;
+    }
+    progress.finish();
+    await handle.close();
+
+    if (total !== undefined && written !== total) {
+      if (!append) rmSync(outPath, { force: true });
+      throw new CliError(
+        "download incomplete: " + formatBytes(written) + " of " + formatBytes(total),
+        "Re-run with --resume to continue where it stopped.",
+      );
+    }
+
+    if (ctx.json) {
+      printJson({ downloaded: true, path: outPath, size: written, resumed: append, file: { id, name: fileName, size: written } });
+      return;
+    }
+    ctx.out(green("\u2713") + " downloaded " + bold(fileName) + " (" + formatBytes(written) + ")" + (append ? dim(" (resumed)") : ""));
+    ctx.out("  saved to  " + outPath);
+    return;
+  }
+
+  // ---- end-to-end encrypted download -------------------------------------
+  let master: Buffer;
+  let meta: FileE2eeMeta;
+  try {
+    const metaHeader = response.headers.get(FILE_E2EE_META_HEADER);
+    if (!metaHeader) throw new FileE2eeError("bad-meta", "the E2EE download has no encrypted metadata");
+    master = loadFileStorageKey(keyPath);
+    meta = decryptFileMeta(master, target.device, metaHeader);
+  } catch (err) {
+    void response.body?.cancel().catch(() => {});
+    throw e2eeCliError(err);
+  }
+  const fileName = meta.name;
 
   if (toStdout) {
-    const total = Number(response.headers.get("content-length") ?? "0");
-    let written = 0;
-    const reader = response.body!.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      written += value.byteLength;
-      await new Promise<void>((resolve, reject) => process.stdout.write(value, (err) => (err ? reject(err) : resolve())));
+    const decryptor = new FileE2eeDecryptor(master, meta.size);
+    try {
+      const reader = response.body!.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const plain of decryptor.feed(value)) {
+          await new Promise<void>((resolve, reject) => process.stdout.write(plain, (err) => (err ? reject(err) : resolve())));
+        }
+      }
+      decryptor.finish();
+    } catch (err) {
+      throw e2eeCliError(err);
     }
-    if (total > 0 && written !== total) throw new CliError("download truncated: received " + formatBytes(written) + " of " + formatBytes(total));
+    const written = decryptor.written;
+    if (written !== meta.size) throw new CliError("download truncated: received " + formatBytes(written) + " of " + formatBytes(meta.size));
     if (ctx.json) printJson({ downloaded: true, path: "-", size: written, file: { id, name: fileName } });
     return;
   }
@@ -456,34 +640,43 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
   }
 
   const append = existing > 0;
-  const total = append
-    ? contentRangeTotal(response.headers.get("content-range"))
-    : Number(response.headers.get("content-length") ?? "0") || undefined;
-  const progress = new Progress("downloading", total ?? 0, progressEnabled(ctx, false));
+  if (append && response.status !== 206) {
+    void response.body?.cancel().catch(() => {});
+    throw new CliError("the gateway did not resume the encrypted download", "Try again without --resume, or with a fresh -o <path>.");
+  }
+  if (append && existing % FILE_E2EE_CHUNK_SIZE !== 0) {
+    void response.body?.cancel().catch(() => {});
+    throw new UsageError(`an encrypted download can resume only at a ${FILE_E2EE_CHUNK_SIZE}-byte chunk boundary`, "Download it again without --resume.");
+  }
+  const startChunk = append ? existing / FILE_E2EE_CHUNK_SIZE : 0;
+  const decryptor = new FileE2eeDecryptor(master, meta.size, startChunk);
+  const progress = new Progress("downloading", meta.size, progressEnabled(ctx, false));
   const handle = await open(outPath, append ? "a" : "w");
-  let written = existing;
   try {
     const reader = response.body!.getReader();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      await handle.write(value);
-      written += value.byteLength;
-      progress.update(written);
+      for (const plain of decryptor.feed(value)) {
+        await handle.write(plain);
+        progress.update(decryptor.written);
+      }
     }
+    decryptor.finish();
   } catch (err) {
     progress.finish();
     await handle.close();
     if (!append) rmSync(outPath, { force: true });
-    throw err;
+    throw e2eeCliError(err);
   }
   progress.finish();
   await handle.close();
 
-  if (total !== undefined && written !== total) {
+  const written = decryptor.written;
+  if (written !== meta.size) {
     if (!append) rmSync(outPath, { force: true });
     throw new CliError(
-      "download incomplete: " + formatBytes(written) + " of " + formatBytes(total),
+      "download incomplete: " + formatBytes(written) + " of " + formatBytes(meta.size),
       "Re-run with --resume to continue where it stopped.",
     );
   }

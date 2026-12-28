@@ -38,7 +38,7 @@ import { devicesPush } from "./device-push-cli.ts";
 import { DEVICE_PUSH_FLAGS, EXPECT_KEY_FLAG, SERVE_PUSH_ROOT_FLAG, SPACE_UPGRADE_FLAGS } from "./device-push-flags.ts";
 import { filesDownload, filesList, filesUpload } from "./files.ts";
 import { mailFlagsFor } from "./mail-flags.ts";
-import { mailsAddress, mailsList, mailsRm, mailsSend, mailsView, mailsWait } from "./mails.ts";
+import { mailsAddress, mailsE2ee, mailsList, mailsRm, mailsSend, mailsView, mailsWait } from "./mails.ts";
 import { EXIT, exitCodeOf, hintOf, UsageError } from "./errors.ts";
 import { TOPIC_HINT, helpFor, rootHelp, usageLine } from "./help.ts";
 import { dim, initColor, red } from "./output.ts";
@@ -201,6 +201,7 @@ const FILES_TARGET_FLAGS: FlagSpec[] = [
   flag("gateway", "string", "Gateway origin", { placeholder: "<url>" }),
   flag("token", "string", "Device token", { placeholder: "<token>" }),
   flag("timeout", "number", "Per-request timeout in milliseconds", { placeholder: "<ms>" }),
+  flag("e2ee-key-file", "string", "Local key for files --e2ee (default: file-e2ee.key beside the config, or PRIME_FILE_E2EE_KEY)", { placeholder: "<path>" }),
 ];
 
 const FILES_LIST_FLAGS: FlagSpec[] = [
@@ -210,6 +211,7 @@ const FILES_LIST_FLAGS: FlagSpec[] = [
 
 const FILES_UPLOAD_FLAGS: FlagSpec[] = [
   ...FILES_TARGET_FLAGS,
+  flag("e2ee", "boolean", "Encrypt the file and its metadata on this machine before upload; the gateway stores ciphertext only"),
   flag("name", "string", "Stored file name (default: the path's basename)", { placeholder: "<name>" }),
   flag("key", "string", "Protect the file with this key; downloads then need --key", { placeholder: "<key>" }),
   flag("content-type", "string", "MIME type (default: from the file)", { placeholder: "<type>" }),
@@ -557,8 +559,10 @@ async function main(argv: string[]): Promise<void> {
           return mailsRm(ctx);
         case "wait":
           return mailsWait(ctx);
+        case "e2ee":
+          return mailsE2ee(ctx);
         default:
-          throw new UsageError(`unknown mails command "${sub}"`, `Valid: address, list, view, send, rm, wait. ${usageLine("mails")}`);
+          throw new UsageError(`unknown mails command "${sub}"`, `Valid: address, list, view, send, rm, wait, e2ee. ${usageLine("mails")}`);
       }
     case "tools":
       switch (sub) {

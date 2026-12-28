@@ -7,8 +7,9 @@ import { existsSync, readFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { REPLY_SIG_HEADER } from "../src/caller-auth.ts";
-import { CALL_SIG_HEADER, CallSigner } from "../src/caller-key.ts";
+import { REPLY_SIG_HEADER, verifyReplySig } from "../src/caller-auth.ts";
+import { CALL_SIG_HEADER, CallSigner, signCall } from "../src/caller-key.ts";
+import { loadOrCreateX25519KeyFile, openE2eeResponse, sealE2eeRequest } from "../src/e2ee.ts";
 import { GatewayClient } from "../src/client.ts";
 import { checkDeviceKey } from "../src/device-pins.ts";
 import { ClientDeviceCaller } from "../src/device-push-cli.ts";
@@ -411,6 +412,29 @@ pdescribe("through the client and a real code-mcp", () => {
     const e = await pushToDevice(deps, { src: dir, dest: "site" }).then(() => undefined, (x: unknown) => x as PushError);
     expect(e?.code).toBe("unauthenticated");
     expect(existsSync(join(d.root, "site", "extra.txt"))).toBe(false);
+  });
+
+  test("an E2EE-wrapped prime.push call reaches the hidden push handler and its sealed answer opens", async () => {
+    const { d } = await stack();
+    await d.ping();
+    const x = loadOrCreateX25519KeyFile(join(d.stateDir, "device-x25519.pem"));
+    const inner = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 91,
+      method: "tools/call",
+      params: { name: "prime.push", arguments: { v: 1, op: "hello", pushId: randomBytes(16).toString("base64url"), epk: randomBytes(32).toString("base64url"), waitMs: 0 } },
+    });
+    const sealed = sealE2eeRequest({ deviceId: "laptop", deviceX25519: x.publicB64u, clientKeyId: d.caller.keyId, requestText: inner });
+    const sig = signCall(d.caller, "device:laptop", sealed.envelopeText);
+    const reply = await d.frame({ e2ee: sealed.envelopeText, callerSig: sig });
+    expect(typeof reply.responseText).toBe("string");
+    const nonce = sig.split(".")[3]!;
+    const pub = verifyReplySig(reply.replySig, nonce, sealed.envelopeText, reply.responseText);
+    expect(pub?.toString("base64url")).toBe(d.replySpub());
+    const opened = JSON.parse(openE2eeResponse(sealed, reply.responseText)) as { result?: { structuredContent?: { v?: number; status?: string } }; error?: unknown };
+    expect(opened.error).toBeUndefined();
+    expect(opened.result?.structuredContent?.v).toBe(1);
+    expect(typeof opened.result?.structuredContent?.status).toBe("string");
   });
 
   test("a call the gateway alters after it was signed is refused by the device, and the root is as it was", async () => {

@@ -90,7 +90,9 @@ X25519 encryption key) in its register frame; the gateway serves it at
 `GET /device/{id}/identity`. Local clients using `prime serve --e2ee` seal
 HPKE envelopes to that X25519 key and sign them with the caller key; the device
 verifies the caller signature and replay rules, opens the envelope, and seals
-and signs its reply. The gateway sees only ciphertext.
+and signs its reply. The gateway sees only ciphertext. The same E2EE envelope
+carries the hidden `prime.push` tool when a client seals push calls, and the
+legacy SSE `/messages` transport relays it opaquely as well.
 
 An argument is shown by `ps` to every user of the machine, and an environment
 variable stays readable in `/proc/<pid>/environ` by every process of the same

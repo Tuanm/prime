@@ -32,6 +32,7 @@ COMMANDS
   files upload <path> [options]           Upload a file through the files API
   files download <id|name> [options]      Download an uploaded file
   mails address|list|view|send|rm|wait    The mailbox of a registered device (read and send mail, wait for a code)
+  mails e2ee [status|enable|rotate|disable]  Seal stored mail to this machine's key (client-side E2EE)
   fleets create|invite|join|approve|members  Groups of devices that hold the same work
   vaults <cmd>                            Encrypted values, secrets and TOTP codes
   spaces create [--name <n>] [--persistent] A rootless Linux codespace running the device buddy
@@ -82,7 +83,8 @@ CONFIG
   Precedence per field: --flag > environment > device entry > defaults section.
   With no gateway configured anywhere, https://prime.tuanm.workers.dev is used.
   Environment: PRIME_CONFIG, PRIME_GATEWAY_URL, PRIME_GATEWAY_TOKEN,
-  PRIME_OAUTH_TOKEN, PRIME_DEVICE_TOKEN, PRIME_TIMEOUT_MS.
+  PRIME_OAUTH_TOKEN, PRIME_DEVICE_TOKEN, PRIME_TIMEOUT_MS,
+  PRIME_FILE_E2EE_KEY, PRIME_MAIL_KEYS.
 
 EXIT CODES
   0 success   1 error   2 usage   3 authentication   4 device offline   5 timeout
@@ -640,6 +642,11 @@ ${bold("upload")}
   Streams the file to POST /api/files - nothing is buffered, so a large file
   is never held in memory. Progress is drawn on stderr when it is a TTY.
 
+  --e2ee                 Encrypt the file contents and its metadata on this
+                         machine with the local files key (default file-e2ee.key
+                         beside the config, or PRIME_FILE_E2EE_KEY /
+                         --e2ee-key-file) before upload; the gateway stores only
+                         ciphertext and an opaque metadata envelope.
   --name <name>          Stored name (default: the path basename)
   --key <key>            Protect the file at creation; downloads then need the
                          same key, sent as a request header
@@ -656,8 +663,10 @@ ${bold("download")}
   -o, --output <path>    Output path (- writes the bytes to stdout)
   --key <key>            Key for a protected file (owner auth also works)
   --resume               Continue a partial download with a Range request
-                         (needs a concrete -o)
+                         (needs a concrete -o; an E2EE file resumes at a
+                         1 MiB chunk boundary)
   --force                Overwrite an existing output file
+  --e2ee-key-file <path> Key used to open an E2EE file (or PRIME_FILE_E2EE_KEY)
   --json                 Machine-readable result
 
   A file may be named instead of an id when exactly one file on the device has
@@ -680,6 +689,7 @@ USAGE
   prime mails wait [--from <addr>] [--subject <text>] [--tag <t>] [--since <dur>]
                    [--timeout <ms|2m>] [--interval <ms|3s>] [--otp | --extract <regex>]
                    [--allow-unauthenticated] [--json]
+  prime mails e2ee [status | enable | rotate | disable] [--json]
   (alias: prime mail)
 
 Every registered device has an address, alias@<mail domain>, and a mailbox on the
@@ -731,6 +741,18 @@ ${bold("rm")}
   than a duration (--older-than 2d). --sent makes --all/--older-than act on the
   record of sent mail instead. Deleting cannot be undone. A full mailbox rejects new
   mail until some is deleted or ages out.
+
+${bold("e2ee")}
+  'enable' generates a local X25519 mail key (unless one exists) in the keyring
+  (default mail-keys.json beside the config, or PRIME_MAIL_KEYS) and registers its
+  public key with the mailbox. New received mail is then sealed to that key before
+  the gateway stores it; 'view', 'raw', 'headers' and 'wait' open it locally with
+  the keyring. 'rotate' makes a new key and keeps the old ones for existing mail;
+  'disable' turns the feature off for newly received mail; 'status' shows both
+  sides. The gateway still sees a message while Email Routing delivers it and
+  when this device sends outbound mail to external recipients; metadata used for
+  listing (sender, subject, tag, size, time, auth) stays readable to the gateway.
+  The keyring is a secret: back it up with the config or restore the old key.
 
 ${bold("wait")}
   Waits for NEW mail that matches the filters, then prints it like 'view'. It takes
@@ -1165,8 +1187,8 @@ export function usageLine(topic: string, sub?: string): string {
   }
   if (topic === "files" || topic === "upload" || topic === "download") {
     if (sub === "list") return "Usage: prime files list [--device <id>] [--json]";
-    if (sub === "upload") return "Usage: prime files upload <path> [--name <name>] [--expiry-days <n>] [--key <key>]";
-    if (sub === "download") return "Usage: prime files download <id|name> [-o <path>] [--key <key>] [--resume]";
+    if (sub === "upload") return "Usage: prime files upload <path> [--name <name>] [--expiry-days <n>] [--key <key>] [--e2ee]";
+    if (sub === "download") return "Usage: prime files download <id|name> [-o <path>] [--key <key>] [--resume] [--e2ee-key-file <path>]";
     return "Usage: prime files <list|upload|download> [args]";
   }
   if (topic === "mails" || topic === "mail") {
@@ -1176,7 +1198,8 @@ export function usageLine(topic: string, sub?: string): string {
     if (sub === "send") return "Usage: prime mails send --to <addr>... [--cc <addr>...] --subject <text> [--body <text> | --body-file <path> | (stdin)] [--tag <t>] [--reply <id>] [--json]";
     if (sub === "rm") return "Usage: prime mails rm <id>... | (--all --yes | --older-than <2d>) [--sent] [--json]";
     if (sub === "wait") return "Usage: prime mails wait [--from <addr>] [--subject <text>] [--tag <t>] [--since <dur>] [--timeout <ms|2m>] [--interval <ms|3s>] [--otp | --extract <regex>] [--allow-unauthenticated] [--json]";
-    return "Usage: prime mails <address|list|view|send|rm|wait> [args]";
+    if (sub === "e2ee") return "Usage: prime mails e2ee [status | enable | rotate | disable] [--json]";
+    return "Usage: prime mails <address|list|view|send|rm|wait|e2ee> [args]";
   }
   if (topic === "tools" || topic === "call") {
     if (sub === "list") return "Usage: prime tools list <device-id>";

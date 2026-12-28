@@ -17,6 +17,7 @@ Every registered device has an address of its own, `<alias>[+tag]@<MAIL_DOMAIN>`
 - [Temporary addresses (admin only)](#temporary-addresses-admin-only)
 - [The API](#the-api)
 - [Limits](#limits)
+- [Client-held encryption](#client-held-encryption)
 - [Security](#security)
 - [Setup, for the person who runs the gateway](#setup-for-the-person-who-runs-the-gateway)
 - [Turning it off](#turning-it-off)
@@ -290,6 +291,37 @@ Every limit is a variable (see [api/README.md](../api/README.md#mail)); `0` turn
 
 A send that Cloudflare surely did not accept (a suppressed recipient, a domain not set up) gives its allowance back; one that may have gone out does not.
 
+## Client-held encryption
+
+A device can register a local X25519 mail key and have new incoming mail sealed
+to it before the gateway stores the raw message in R2:
+
+```bash
+prime mails e2ee enable     # creates mail-keys.json beside the config (0600) and registers its public key
+prime mails list            # metadata still lists normally; encrypted messages carry e2ee
+prime mails view 42         # view/--raw/--headers/--json decrypt locally and parse the MIME in the CLI
+prime mails wait --otp
+prime mails e2ee rotate     # new key; old keys stay in the keyring so old mail still opens
+prime mails e2ee disable    # new mail is plaintext again; old encrypted mail still needs the keyring
+prime mails e2ee status
+```
+
+The keyring is `mail-keys.json` beside the config (override with
+`PRIME_MAIL_KEYS`). A message sealed to a key that is not in the keyring fails
+closed with the key id named; back up or copy the keyring to read the mail on
+another machine. The gateway stores only an HPKE envelope for the raw message
+(`{v:1,kind:"mail-e2ee",keyId,epk,ct}`), and `/api/mail/e2ee` (GET/POST/DELETE,
+registered device credential) manages the public key.
+
+**Boundary.** External mail arrives at Email Routing as plaintext, so the gateway
+reads a message while it delivers it, then seals it before writing to R2 and can
+never read the stored bytes back. Outbound mail is sent to external recipients in
+plaintext as before, and sent records keep metadata only (no body). Message
+metadata used for listing (sender, subject, tag, size, time, auth) remains
+readable to the gateway; the `/mails` page cannot decrypt encrypted content and
+tells the reader to use `prime mails view`. Legacy mailboxes with no key keep
+their previous plaintext storage and API behaviour.
+
 ## Security
 
 - **The token also opens the mail.** A device's token now reads that device's mail, which can hold codes and reset links. Treat it as you would the mailbox's password, and rotate it from the operator page if it leaks. A rotated token stops working at the next call.
@@ -299,7 +331,7 @@ A send that Cloudflare surely did not accept (a suppressed recipient, a domain n
 - **Only the operator can turn it on.** Setting `MAIL_DOMAIN` is the on switch. The administrator reads the temporary mailboxes only; no admin route reads a device's mail.
 - **The page and the cookie.** `/mails` uses `/files`' session. A request that changes something and is authenticated by the cookie alone (no Basic or `X-Device-*` header) is refused unless it is `Sec-Fetch-Site: same-origin` or `none` and any `Origin` is the gateway's own, which also shuts out other sites of the same registrable domain that `SameSite=Strict` allows. Scripts using Basic are not affected.
 - **No request log.** The gateway logs the alias, a count and Cloudflare's message id when it sends, and nothing of any address, subject or text. A failure to take a temporary message logs only that it was temporary and the status, never the name.
-- **What is kept.** The raw messages, for 7 days, in the `prime-mail` bucket, and a row of metadata for each (sender, subject, size, time, the verdict on the sender). Of sent mail only the recipients, subject and time are kept, for 7 days, for `prime mails list --sent`; the text is not. No administrator route reads the content of a device's mailbox; an administrator can disable or remove a device, which cuts off or deletes its mailbox. (Temporary mailboxes are the administrator's to read and are kept the same 7 days.)
+- **What is kept.** The raw messages, for 7 days, in the `prime-mail` bucket, and a row of metadata for each (sender, subject, size, time, the verdict on the sender). With a registered mail key the raw message is stored as a client-held envelope the gateway cannot open; the gateway still sees plaintext during SMTP receipt and outbound send. Of sent mail only the recipients, subject and time are kept, for 7 days, for `prime mails list --sent`; the text is not. No administrator route reads the content of a device's mailbox; an administrator can disable or remove a device, which cuts off or deletes its mailbox. (Temporary mailboxes are the administrator's to read and are kept the same 7 days.)
 
 ## Setup, for the person who runs the gateway
 

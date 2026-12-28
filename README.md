@@ -152,7 +152,12 @@ reaches whichever one is answering.
   gateway's storage holds only a fingerprint of each token, never the token.
 - Hosted MCP clients can authorize with OAuth 2.1 (`/oauth/*`); local clients can
   add `prime serve --e2ee` so the gateway only relays HPKE-sealed calls and the
-  device verifies the client's Ed25519 signature itself.
+  device verifies the client's Ed25519 signature itself. That envelope also works
+  over the legacy SSE transport and for device push calls.
+- Files upload with `prime files upload --e2ee` are encrypted on the client,
+  metadata included; a registered mail key seals incoming stored mail to the
+  device (`prime mails e2ee enable`; SMTP receipt and external send still cross
+  the gateway in plaintext, and listing metadata stays visible).
 - What the gateway stores for a space is sealed for that space's key.
 - A space is rootless, in its own network, with no host folder and no socket.
 

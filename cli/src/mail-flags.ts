@@ -72,6 +72,9 @@ export const MAIL_WAIT_FLAGS: FlagSpec[] = [
   flag("extract", "string", "Print the first match (its first group) of this pattern, alone", { placeholder: "<regex>" }),
 ];
 
+/** `prime mails e2ee [enable|disable|status|rotate]`. */
+export const MAIL_E2EE_FLAGS: FlagSpec[] = [...MAIL_TARGET, MAIL_TIMEOUT];
+
 export function mailFlagsFor(sub: string | undefined): FlagSpec[] {
   switch (sub) {
     case "address":
@@ -86,6 +89,8 @@ export function mailFlagsFor(sub: string | undefined): FlagSpec[] {
       return MAIL_RM_FLAGS;
     case "wait":
       return MAIL_WAIT_FLAGS;
+    case "e2ee":
+      return MAIL_E2EE_FLAGS;
     default:
       return [];
   }
