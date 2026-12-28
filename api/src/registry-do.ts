@@ -102,6 +102,57 @@ function randomHex(bytes: number): string {
   return Array.from(a, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function randomBase64Url(bytes: number): string {
+  const a = new Uint8Array(bytes);
+  crypto.getRandomValues(a);
+  return b64urlBytes(a);
+}
+
+function b64urlBytes(a: Uint8Array): string {
+  let text = "";
+  for (const b of a) text += String.fromCharCode(b);
+  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** An OAuth redirect URI: HTTPS anywhere, or HTTP only on loopback (RFC 8252 / OAuth 2.1 native apps). */
+function isOAuthRedirectUri(value: unknown): boolean {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2048) return false;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.hash) return false;
+  if (url.protocol === "https:") return true;
+  if (url.protocol === "http:") return url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
+  return false;
+}
+
+interface OAuthClientRecord {
+  client_id: string;
+  client_name: string;
+  redirect_uris: string[];
+  token_endpoint_auth_method: "none" | "client_secret_basic" | "client_secret_post";
+  secret_hash?: string;
+  grant_types: string[];
+  response_types: string[];
+  issued_at: number;
+}
+
+type OAuthJwk = JsonWebKey & { kid?: string; alg?: string; use?: string };
+
+interface OAuthSigningKey {
+  privateJwk: OAuthJwk;
+  publicJwk: OAuthJwk;
+  kid: string;
+}
+
 /** Unbiased device code: rejection-sample bytes into the 36-symbol alphabet. */
 function randomDeviceCode(): string {
   const n = ANON_TOKEN_ALPHABET.length; // 36
@@ -321,6 +372,141 @@ export class RegistryDO extends DurableObject<Env> {
   private async serve(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+
+    // ---- OAuth 2.1 broker state -------------------------------------------------
+    // Registration, one-time authorization codes, rotating refresh tokens, and
+    // the gateway's ES256 signing key all live in this object so they are shared
+    // across every Worker isolate (and survive isolate eviction).
+
+    if (request.method === "GET" && path === "/oauth/key") {
+      const key = await this.oauthSigningKey();
+      return Response.json(key, { headers: { "cache-control": "no-store" } });
+    }
+
+    if (request.method === "POST" && path === "/oauth/register") {
+      await this.pruneOAuth();
+      let body: Record<string, unknown>;
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return Response.json({ error: "invalid_request", error_description: "invalid JSON" }, { status: 400 });
+      }
+      const redirects = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+      if (redirects.length === 0 || redirects.length > 10 || !redirects.every(isOAuthRedirectUri)) {
+        return Response.json({ error: "invalid_redirect_uri", error_description: "redirect_uris must be 1 to 10 absolute https or loopback URLs" }, { status: 400 });
+      }
+      const name = typeof body.client_name === "string" ? body.client_name.trim().slice(0, 120) : "OAuth client";
+      const requestedAuth = typeof body.token_endpoint_auth_method === "string" ? body.token_endpoint_auth_method : "none";
+      const authMethod = requestedAuth === "client_secret_basic" || requestedAuth === "client_secret_post" ? requestedAuth : "none";
+      const clientId = "pc_" + randomBase64Url(18);
+      const issuedAt = Math.floor(Date.now() / 1000);
+      const record: OAuthClientRecord = {
+        client_id: clientId,
+        client_name: name,
+        redirect_uris: redirects.map((u) => String(u)),
+        token_endpoint_auth_method: authMethod,
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        issued_at: issuedAt,
+      };
+      let secret: string | undefined;
+      if (authMethod !== "none") {
+        secret = "ps_" + randomBase64Url(32);
+        record.secret_hash = await sha256Hex(secret);
+      }
+      await this.storage.put("oauth_client:" + clientId, record);
+      return Response.json(
+        {
+          ...record,
+          ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
+        },
+        { status: 201, headers: { "cache-control": "no-store" } },
+      );
+    }
+
+    if (request.method === "GET" && path === "/oauth/client") {
+      const id = url.searchParams.get("id") || "";
+      if (!/^[A-Za-z0-9_-]{8,128}$/.test(id)) return Response.json({ error: "invalid_client" }, { status: 400 });
+      const record = await this.storage.get<OAuthClientRecord>("oauth_client:" + id);
+      return record ? Response.json(record, { headers: { "cache-control": "no-store" } }) : Response.json({ error: "invalid_client" }, { status: 404 });
+    }
+
+    if (request.method === "POST" && path === "/oauth/code") {
+      await this.pruneOAuth();
+      let body: Record<string, unknown>;
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return Response.json({ error: "invalid_request" }, { status: 400 });
+      }
+      const hash = typeof body.code_hash === "string" ? body.code_hash : "";
+      const record = body.record;
+      if (!/^[a-f0-9]{64}$/.test(hash) || !record || typeof record !== "object") return Response.json({ error: "invalid_request" }, { status: 400 });
+      await this.storage.put("oauth_code:" + hash, record);
+      return Response.json({ ok: true });
+    }
+
+    if (request.method === "POST" && path === "/oauth/code/consume") {
+      const body = (await request.json().catch(() => ({}))) as { code_hash?: unknown };
+      const hash = typeof body.code_hash === "string" ? body.code_hash : "";
+      if (!/^[a-f0-9]{64}$/.test(hash)) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      const key = "oauth_code:" + hash;
+      const record = await this.storage.get<Record<string, unknown>>(key);
+      if (!record) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      await this.storage.delete(key);
+      const expires = Number((record as { expires_at?: unknown }).expires_at);
+      if (!Number.isFinite(expires) || expires <= Date.now()) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      return Response.json({ record });
+    }
+
+    if (request.method === "POST" && path === "/oauth/refresh") {
+      await this.pruneOAuth();
+      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; record?: unknown };
+      const hash = typeof body.token_hash === "string" ? body.token_hash : "";
+      if (!/^[a-f0-9]{64}$/.test(hash) || !body.record || typeof body.record !== "object") return Response.json({ error: "invalid_request" }, { status: 400 });
+      await this.storage.put("oauth_refresh:" + hash, body.record);
+      return Response.json({ ok: true });
+    }
+
+    if (request.method === "POST" && path === "/oauth/refresh/consume") {
+      await this.pruneOAuth();
+      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown };
+      const hash = typeof body.token_hash === "string" ? body.token_hash : "";
+      if (!/^[a-f0-9]{64}$/.test(hash)) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      const key = "oauth_refresh:" + hash;
+      const record = await this.storage.get<Record<string, unknown>>(key);
+      if (!record) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      await this.storage.delete(key);
+      const expires = Number((record as { expires_at?: unknown }).expires_at);
+      if (!Number.isFinite(expires) || expires <= Date.now()) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      return Response.json({ record });
+    }
+
+    if (request.method === "POST" && path === "/oauth/refresh/revoke") {
+      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown };
+      const hash = typeof body.token_hash === "string" ? body.token_hash : "";
+      if (!/^[a-f0-9]{64}$/.test(hash)) return Response.json({ ok: true, revoked: false });
+      const key = "oauth_refresh:" + hash;
+      const existed = (await this.storage.get<unknown>(key)) !== undefined;
+      if (existed) await this.storage.delete(key);
+      return Response.json({ ok: true, revoked: existed });
+    }
+
+    if (request.method === "POST" && path === "/oauth/revoke-device") {
+      const id = url.searchParams.get("id") || "";
+      if (!validDeviceId(id)) return Response.json({ error: "invalid deviceId" }, { status: 400 });
+      let removed = 0;
+      try {
+        const all = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_refresh:" });
+        for (const [key, rec] of all) {
+          if (rec && rec.device_id === id) {
+            await this.storage.delete(key);
+            removed++;
+          }
+        }
+      } catch {}
+      return Response.json({ ok: true, removed });
+    }
 
     if (request.method === "POST" && path === "/register") {
       const id = url.searchParams.get("id") || "";
@@ -1515,6 +1701,57 @@ export class RegistryDO extends DurableObject<Env> {
 
   private async persistBudget(): Promise<void> {
     await this.storage.put("r2_budget", this.budget);
+  }
+
+  /** Remove expired OAuth codes/refresh tokens and cap long-lived DCR client records. Run lazily at most every five minutes. */
+  private lastOAuthPruneAt = 0;
+  private async pruneOAuth(now = Date.now()): Promise<void> {
+    if (now - this.lastOAuthPruneAt < 5 * 60_000) return;
+    this.lastOAuthPruneAt = now;
+    try {
+      const rows = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_" });
+      const remove: string[] = [];
+      const clients: { key: string; issued: number }[] = [];
+      for (const [key, rec] of rows) {
+        if (key === "oauth_signing_key") continue;
+        if (key.startsWith("oauth_client:")) {
+          const issued = Number(rec && (rec as { issued_at?: unknown }).issued_at);
+          clients.push({ key, issued: Number.isFinite(issued) ? issued : 0 });
+        } else if (key.startsWith("oauth_code:") || key.startsWith("oauth_refresh:")) {
+          const expires = Number(rec && (rec as { expires_at?: unknown }).expires_at);
+          if (!Number.isFinite(expires) || expires <= now) remove.push(key);
+        }
+      }
+      clients.sort((a, b) => a.issued - b.issued);
+      while (clients.length > 500) remove.push(clients.shift()!.key);
+      for (const key of remove) await this.storage.delete(key);
+    } catch {}
+  }
+
+  /**
+   * The gateway's OAuth access-token signing key (ES256 / P-256). It is made
+   * once per gateway and kept in durable storage so every isolate signs and
+   * verifies with the same key across restarts.
+   */
+  private oauthKey: OAuthSigningKey | null = null;
+  private async oauthSigningKey(): Promise<OAuthSigningKey> {
+    if (this.oauthKey) return this.oauthKey;
+    const saved = await this.storage.get<OAuthSigningKey>("oauth_signing_key");
+    if (saved && saved.privateJwk && saved.publicJwk && typeof saved.kid === "string") {
+      this.oauthKey = saved;
+      return saved;
+    }
+    const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const privateJwk = (await crypto.subtle.exportKey("jwk", pair.privateKey)) as JsonWebKey;
+    const publicJwk = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(publicJwk)));
+    const kid = b64urlBytes(new Uint8Array(digest).slice(0, 12));
+    const pub = { ...publicJwk, kid, alg: "ES256", use: "sig" } as OAuthJwk;
+    const priv = { ...privateJwk, kid, alg: "ES256", use: "sig" } as OAuthJwk;
+    const made = { privateJwk: priv, publicJwk: pub, kid };
+    await this.storage.put("oauth_signing_key", made);
+    this.oauthKey = made;
+    return made;
   }
 
   private async persistFileIndex(): Promise<void> {

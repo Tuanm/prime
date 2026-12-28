@@ -51,13 +51,33 @@ Every endpoint is a URL the gateway answers. The paths below are the ones to use
 | `POST /api/devices/anonymous/{id}/rotate` | `FLEET_OPERATOR_TOKEN` | The operator's: no code of the buddy is needed and a lock does not stop it (the locks are cleared). `prime devices rotate-code --operator`. |
 | `POST /admin/api/anonymous/{ref}/rotate` | Access | The same, from the admin side; the new code is answered once. |
 | `WS /device/ws/{deviceId}` | the buddy's token, or a one-use ticket | Open the tunnel the gateway keeps. |
-| `POST /device/{deviceId}` | gateway token and the buddy's token | Carry one JSON-RPC call and return the answer. |
+| `POST /device/{deviceId}` | gateway token and the buddy's token, **or** OAuth `Authorization: Bearer <access_token>` | Carry one JSON-RPC call and return the answer. With `content-type: application/vnd.prime.e2ee+json` the body is an opaque E2EE envelope relayed without parsing (gateway sees ciphertext only). |
+| `GET /device/{deviceId}/identity` | public | The device's signed E2EE identity bundle (Ed25519 reply key + X25519 encryption key). |
 | `GET /device/sse/{deviceId}` | gateway token and the buddy's token | Open an event stream. The first event names the URL for posting calls. |
 | `POST /device/messages/{deviceId}?session=` | gateway token and the buddy's token | Send one call over that stream. The answer arrives on the stream. |
 | `GET /device/{deviceId}/download/{ticket}` | gateway token and the buddy's token | Download a file the buddy hands out by ticket. |
 | `POST /device/{fleetId}` | the fleet's token | Send a call to whichever member holds the lease. |
 
 The older paths `/mcp/{deviceId}`, `/sse/{deviceId}`, `/messages/{deviceId}` and `/ws/{deviceId}` are the same endpoints. A second connect from the same buddy replaces a tunnel that has gone quiet. It is refused while the old tunnel is still live.
+
+### OAuth 2.1 and E2EE
+
+Hosted MCP clients (ChatGPT web, Claude remote connectors, Gemini Apps/Enterprise) cannot send a custom device token header or hold a client signing key. The gateway is an OAuth 2.1 authorization server and protected resource for each device endpoint:
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /.well-known/oauth-protected-resource[/device/{id}]` | RFC 9728 metadata; scopes `mcp:device:{id}`, `offline_access`. A `401` from `/device/{id}` carries `WWW-Authenticate: Bearer resource_metadata="..."`. |
+| `GET /.well-known/oauth-authorization-server` | Authorization server metadata (ES256, PKCE S256, DCR, refresh tokens). |
+| `POST /oauth/register` | Dynamic Client Registration (public `none` or confidential `client_secret_basic`/`client_secret_post`). |
+| `GET /oauth/authorize` | Authorization code + PKCE S256. Authenticated by Cloudflare Access when it fronts the path, or by HTTP Basic with that device's id + token (the browser prompts for them when Access is not configured on `/oauth/authorize`). `ADMIN_ACCESS=off` is only for local development. The code is bound to one device and one resource URL. |
+| `POST /oauth/token` | Authorization code and rotating refresh token grants; returns an ES256 access token and refresh token. |
+| `GET /oauth/jwks.json` | Public signing key set used by devices to verify forwarded tokens. |
+| `POST /oauth/revoke` | RFC 7009-style revocation of a refresh token (client-authenticated; short-lived access tokens expire naturally). |
+| `GET /oauth` internals | DCR is rate-limited per IP (`OAUTH_REGISTER_RATE_MAX`, default 30/min); expired codes/refresh tokens are pruned, DCR clients are capped at 500. Disabling or deleting a device revokes its refresh tokens. |
+
+Legacy callers (`?token=`, `X-Device-Token`, `GATEWAY_TOKEN`) are unchanged. OAuth access tokens are accepted only when the token verifies, is bound to that device and carries `mcp:device:{id}`. The raw token is forwarded in the tunnel frame (`auth.token`) and **not** as an HTTP header; the device verifies the ES256 JWT itself against `/oauth/jwks.json` (issuer, expiry, `device_id`, scope) before running a hosted call.
+
+For the local ZeroTrust tier, a client can send an HPKE-encrypted, Ed25519-signed envelope with `content-type: application/vnd.prime.e2ee+json`. The gateway relays the exact envelope bytes without parsing JSON-RPC; the device verifies the caller signature and replay/clock rules, opens the envelope with its X25519 key, executes the call, and returns a signed, sealed reply. `prime serve --e2ee` and `prime tools call --e2ee` are the client side; devices publish their signed identity at `/device/{id}/identity`.
 
 ### Pages
 

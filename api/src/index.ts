@@ -47,6 +47,13 @@ import { effectiveDisabledSet, invalidateDisabledCache } from "./device-state";
 import { forwardCallerSig } from "./call-sig";
 import { ipBlockKey } from "./config";
 import { actorOf, emailAllowed, verifyAccessJwt, forwardableHeaders } from "./access";
+import {
+  handleOAuth,
+  oauthClaimsAllowDevice,
+  oauthWwwAuthenticate,
+  verifyOAuthAccessToken,
+  type OAuthClaims,
+} from "./oauth";
 import { sandboxAsset } from "./sandbox-assets";
 
 export { DeviceDO } from "./device-do";
@@ -142,6 +149,7 @@ const MAP_CACHE_TTL_MS = 2_000;
 // enforced by the device's DeviceDO, which every one of its requests reaches -
 // so it holds globally, not per isolate. The forwarders mark the DO request.
 const anonymousRequests = new WeakSet<Request>();
+const oauthRequests = new WeakMap<Request, { token: string; claims: OAuthClaims }>();
 
 function markAnonymous(headers: Headers, request: Request, cfg: GatewayConfig, env: Env): void {
   if (!anonymousRequests.has(request)) return;
@@ -316,6 +324,37 @@ interface DeviceAuth {
   expected?: string; // what the device's credential must match: a verifier, or the shared DEVICE_TOKEN (undefined in open mode)
   presented?: string; // the caller's credential in the same form as `expected`, once it matched
   anonymous: boolean;
+  oauth?: OAuthClaims; // an OAuth 2.1 access token authorizes this call instead of a device token
+}
+
+/** 401 with the MCP OAuth challenge for a device endpoint, so hosted connectors can discover the authorization server. */
+function unauthorizedForDevice(url: URL, deviceId?: string, alias: "device" | "mcp" = "device"): Response {
+  const headers = new Headers({ "content-type": "application/json" });
+  if (deviceId) headers.set("www-authenticate", oauthWwwAuthenticate(url.origin, deviceId, alias));
+  return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers });
+}
+
+/** The bearer token when it looks like an OAuth JWT (three base64url parts); other Bearer tokens stay on the legacy paths. */
+function oauthBearerToken(request: Request): string | null {
+  const auth = request.headers.get("authorization");
+  if (!auth) return null;
+  const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  if (!m) return null;
+  const token = m[1]!.trim();
+  return token.split(".").length === 3 && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token) ? token : null;
+}
+
+/** Verify a Bearer token when it is one of our OAuth JWTs; null when absent or not a valid token. */
+async function oauthCaller(request: Request, env: Env, url: URL): Promise<{ token: string; claims: OAuthClaims } | null> {
+  const token = oauthBearerToken(request);
+  if (!token) return null;
+  const claims = await verifyOAuthAccessToken(env, token, url.origin);
+  if (!claims) return null;
+  return { token, claims };
+}
+
+function oauthForDevice(caller: { token: string; claims: OAuthClaims } | null, deviceId: string, origin: string) {
+  return caller && oauthClaimsAllowDevice(caller.claims, deviceId, origin) ? caller : null;
 }
 
 /**
@@ -885,7 +924,13 @@ async function setFleetPaused(env: Env, fleetId: string, paused: boolean): Promi
   } catch {}
 }
 
-const INTERNAL_HEADERS = ["x-prime-actor", "x-prime-caller", "x-prime-fleet"];
+const INTERNAL_HEADERS = [
+  "x-prime-actor",
+  "x-prime-caller",
+  "x-prime-fleet",
+  "x-prime-oauth-token",
+  "x-prime-e2ee",
+];
 
 async function adminFleetAction(env: Env, fleetId: string, step: string, body: Record<string, unknown>, actor?: string): Promise<Response> {
   if (!env.FLEET) return Response.json({ error: "fleets are not enabled on this gateway" }, { status: 503 });
@@ -915,28 +960,43 @@ async function authorizeDevice(
   // A sandbox ticket for this device that the caller has already verified: it
   // stands in for the token, which a browser WebSocket cannot send.
   ticketVerified = false,
+  // An OAuth 2.1 access token already verified by the entry: it authorizes this
+  // device call in place of the legacy device token.
+  oauth?: OAuthClaims,
 ): Promise<DeviceAuth> {
   // Without the pepper no token can be checked, so none is accepted - and the
   // refusal says why, instead of passing for an open gateway or a wrong token.
-  if (pepperFrom(env) === null) return { denied: pepperMissingResponse(), anonymous: false };
+  // OAuth access tokens use their own ES256 signing key, not the token pepper.
+  if (!oauth && pepperFrom(env) === null) return { denied: pepperMissingResponse(), anonymous: false };
   let snap = await effectiveSnapshot(env);
   if (!snap.map.has(deviceId)) {
-    // An id the cache does not know is read again from the registry, in case it was made a moment ago
-    // elsewhere (see resolveSnapshot). A caller that is making ids up would cost a registry read for
-    // each, so each address is held to a few of them a minute. Only where an unknown id is always refused
-    // (the registry has devices): a gateway with none is open, and every id is unknown there. A caller
-    // that presents the one shared device token is exempt too: none of the devices of a gateway that
-    // uses it is in the registry.
-    const given = extractDeviceToken(request, url);
-    const shared = !!cfg.deviceToken && !!given && timingSafeEq(given, cfg.deviceToken);
-    if (!shared && hasNonVirtualDevice(snap, env)) {
-      const limited = await limitAsk(env, "unknown-device", request);
-      if (limited) return { denied: limited, anonymous: false };
+    if (!oauth) {
+      // An id the cache does not know is read again from the registry, in case it was made a moment ago
+      // elsewhere (see resolveSnapshot). A caller that is making ids up would cost a registry read for
+      // each, so each address is held to a few of them a minute. Only where an unknown id is always refused
+      // (the registry has devices): a gateway with none is open, and every id is unknown there. A caller
+      // that presents the one shared device token is exempt too: none of the devices of a gateway that
+      // uses it is in the registry.
+      const given = extractDeviceToken(request, url);
+      const shared = !!cfg.deviceToken && !!given && timingSafeEq(given, cfg.deviceToken);
+      if (!shared && hasNonVirtualDevice(snap, env)) {
+        const limited = await limitAsk(env, "unknown-device", request);
+        if (limited) return { denied: limited, anonymous: false };
+      }
     }
     snap = await resolveSnapshot(env, deviceId);
   }
   const anonymous = snap.anon.has(deviceId);
-  if (hasNonVirtualDevice(snap, env) && !snap.map.has(deviceId)) return { denied: unauthorized(), anonymous };
+  if (hasNonVirtualDevice(snap, env) && !snap.map.has(deviceId)) {
+    return { denied: oauth ? unauthorizedForDevice(url, deviceId) : unauthorized(), anonymous };
+  }
+  if (oauth) {
+    if (!oauthClaimsAllowDevice(oauth, deviceId, url.origin)) return { denied: unauthorizedForDevice(url, deviceId), anonymous: false };
+    if (snap.disabled.has(deviceId)) {
+      return { denied: Response.json({ error: "device disabled" }, { status: 403 }), anonymous, oauth };
+    }
+    return { denied: null, anonymous, oauth };
+  }
   // Locked after too many wrong codes: that address is refused, the right code included, or the lock
   // would not stop it guessing. Only that address: another one, with the right code, is let in, so a
   // stranger's wrong codes cannot shut the member out. (A device with a six-character code can also be
@@ -982,7 +1042,7 @@ async function authorizeDevice(
           if (j.locked) mapCache = null; // pick the lock up on the next request
         } catch {}
       }
-      return { denied: unauthorized(), expected, anonymous };
+      return { denied: unauthorizedForDevice(url, deviceId), expected, anonymous };
     }
   }
   // Read from the snapshot the credential was checked against: one ask.
@@ -1062,18 +1122,22 @@ async function authorizeRelay(
   cfg: GatewayConfig,
   env: Env,
 ): Promise<Response | null> {
-  if (cfg.gatewayToken) {
+  const oauthCall = validDeviceId(deviceId) ? await oauthCaller(request, env, url) : null;
+  const oauth = oauthForDevice(oauthCall, deviceId, url.origin);
+  if (oauthCall && !oauth) return unauthorizedForDevice(url, deviceId);
+  if (!oauth && cfg.gatewayToken) {
     const t = extractToken(request, url, "auth");
-    if (!t || !timingSafeEq(t, cfg.gatewayToken)) return unauthorized();
+    if (!t || !timingSafeEq(t, cfg.gatewayToken)) return unauthorizedForDevice(url, validDeviceId(deviceId) ? deviceId : undefined);
   }
   const rateLimited = generalLimit(cfg, request);
   if (rateLimited) return rateLimited;
   if (!validDeviceId(deviceId)) {
     return Response.json({ error: "invalid deviceId" }, { status: 400 });
   }
-  const auth = await authorizeDevice(deviceId, request, url, cfg, env);
+  const auth = await authorizeDevice(deviceId, request, url, cfg, env, false, oauth?.claims);
   if (auth.denied) return auth.denied;
   if (auth.anonymous) anonymousRequests.add(request);
+  if (oauth) oauthRequests.set(request, oauth);
   if (virtualDeviceIds(env).has(deviceId)) {
     // Virtual devices are in-process only (handleCloudMcp) - there is no tunnel
     // to stream over, so SSE cannot serve them (same as the WS upgrade).
@@ -1114,6 +1178,10 @@ const worker = {
         return Response.json({ error: "blocked", code: "blocked" }, { status: 403, headers: { "cache-control": "no-store" } });
       }
     }
+
+    // ---- OAuth 2.1 broker (metadata, DCR, authorize, token, JWKS) ----
+    const oauthResponse = await handleOAuth(request, env, url, cfg);
+    if (oauthResponse) return oauthResponse;
 
     // ---- One canonical URL per page ----
     // "/files/", "/mcp/" and "/mcp/{device}/" used to answer 404/405 with no
@@ -1736,6 +1804,9 @@ const worker = {
           }),
         );
         const dropped = disabled ? await kickDeviceTunnel(env, deviceId) : false;
+        if (disabled) {
+          await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(deviceId), { method: "POST" }).catch(() => null);
+        }
         if (!res.ok) return res;
         // A space that has been switched off must not keep driving its fleet:
         // the lease goes back, and the next member that asks takes its place.
@@ -1756,6 +1827,7 @@ const worker = {
           }),
         );
         await kickDeviceTunnel(env, deviceId);
+        await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(deviceId), { method: "POST" }).catch(() => null);
         return res;
       }
       return Response.json({ error: "not found" }, { status: 404 });
@@ -1828,6 +1900,13 @@ const worker = {
       if ((request.headers.get("accept") || "").includes("text/html")) return redirectTo(url, "/connect/" + oldPage[2]);
     }
 
+    // Public device identity bundle for E2EE clients: GET /device/{id}/identity.
+    if (request.method === "GET" && /^\/device\/[^/]+\/identity$/.test(url.pathname)) {
+      const deviceId = url.pathname.slice("/device/".length, -"/identity".length);
+      if (!validDeviceId(deviceId)) return Response.json({ error: "invalid deviceId" }, { status: 400 });
+      return env.DEVICES.get(env.DEVICES.idFromName(deviceId)).fetch(new Request("https://device/identity"));
+    }
+
     // Non-POST on /device/{deviceId} (or the old /mcp/{deviceId}): this is a
     // POST-only JSON-RPC endpoint. Return a clear 405 instead of a bare 404 so
     // opening the URL in a browser gets an actionable message.
@@ -1841,45 +1920,49 @@ const worker = {
     // POST /device/{deviceId} (the old /mcp/{deviceId} alias stays for clients
     // that have not moved yet)
     if (request.method === "POST" && (/^\/device\/[^/]*$/.test(url.pathname) || /^\/mcp\/[^/]*$/.test(url.pathname))) {
-      if (cfg.gatewayToken) {
+      const alias: "device" | "mcp" = url.pathname.startsWith("/device/") ? "device" : "mcp";
+      const deviceId = alias === "device" ? url.pathname.slice("/device/".length) : url.pathname.slice(5);
+      if (!validDeviceId(deviceId)) {
+        return Response.json({ error: "invalid deviceId" }, { status: 400 });
+      }
+
+      // Hosted MCP connectors authorize with OAuth 2.1 (Authorization: Bearer
+      // <access token>). Legacy clients keep using GATEWAY_TOKEN and the device
+      // token exactly as before: only a token that verifies as our ES256 JWT
+      // takes the OAuth path.
+      const oauthCall = await oauthCaller(request, env, url);
+      const oauth = oauthForDevice(oauthCall, deviceId, url.origin);
+      if (oauthCall && !oauth) return unauthorizedForDevice(url, deviceId, alias);
+      if (!oauth && cfg.gatewayToken) {
         const t = extractToken(request, url, "auth");
-        if (!t || !timingSafeEq(t, cfg.gatewayToken)) return unauthorized();
+        if (!t || !timingSafeEq(t, cfg.gatewayToken)) return unauthorizedForDevice(url, deviceId, alias);
       }
 
       // Cheap per-isolate rate limit (global enforcement via CF edge rules).
       const rateLimited = generalLimit(cfg, request);
       if (rateLimited) return rateLimited;
 
-      const deviceId = url.pathname.startsWith("/device/") ? url.pathname.slice("/device/".length) : url.pathname.slice(5);
-      if (!validDeviceId(deviceId)) {
-        return Response.json({ error: "invalid deviceId" }, { status: 400 });
-      }
-
-      // Device credential check BEFORE touching the DeviceDO. The registry is
-      // the source of truth (admin UI + DEVICE_TOKENS seed). In per-device
-      // mode an unknown deviceId is rejected outright (no existence oracle)
-      // and unauthenticated probes get 401 - never instantiating a Durable
-      // Object for them (no DO churn / cost).
-      // Deactivated devices are rejected outright (admin UI toggle), inside
-      // authorizeDevice, after the credential check.
       // A client may address a fleet instead of a device. The call goes to
       // the member that holds the lease, so a client talks to the fleet and
-      // not to one machine that happens to be up.
-      const fleetId = url.searchParams.get("fleet");
-      if (fleetId) {
-        return await relayToFleet(env, request, url, cfg, fleetId, deviceId);
+      // not to one machine that happens to be up. OAuth tokens are bound to a
+      // single device, so they take the direct device path only.
+      if (!oauth) {
+        const fleetId = url.searchParams.get("fleet");
+        if (fleetId) {
+          return await relayToFleet(env, request, url, cfg, fleetId, deviceId);
+        }
+
+        // A fleet also answers to its own name, with the token the operator
+        // gave it: the client does not have to be a member of the fleet.
+        const buddy = await fleetBuddyToken(env, deviceId);
+        if (buddy !== undefined) {
+          if (pepperFrom(env) === null) return pepperMissingResponse();
+          if (!buddy || !(await tokenMatches(env, request, url, buddy))) return unauthorizedForDevice(url, deviceId, alias);
+          return await relayToFleet(env, request, url, cfg, deviceId, deviceId, true);
+        }
       }
 
-      // A fleet also answers to its own name, with the token the operator
-      // gave it: the client does not have to be a member of the fleet.
-      const buddy = await fleetBuddyToken(env, deviceId);
-      if (buddy !== undefined) {
-        if (pepperFrom(env) === null) return pepperMissingResponse();
-        if (!buddy || !(await tokenMatches(env, request, url, buddy))) return unauthorized();
-        return await relayToFleet(env, request, url, cfg, deviceId, deviceId, true);
-      }
-
-      const auth = await authorizeDevice(deviceId, request, url, cfg, env);
+      const auth = await authorizeDevice(deviceId, request, url, cfg, env, false, oauth?.claims);
       if (auth.denied) return auth.denied;
       if (auth.anonymous) anonymousRequests.add(request);
 
@@ -1911,9 +1994,22 @@ const worker = {
       const sid = request.headers.get("mcp-session-id");
       if (sid && /^[\x21-\x7e]{1,128}$/.test(sid)) headers.set("mcp-session-id", sid);
       forwardCallerSig(request, headers);
-      // Preserve auth params for the DO's own device-auth check.
-      const t = extractToken(request, url, "auth");
-      if (t) headers.set("x-auth-token", t);
+      if (oauth) {
+        // Forward the raw OAuth access token inside the tunnel frame so the
+        // device can verify the authorization itself. The token is never
+        // exposed as an HTTP authorization header to the device.
+        headers.set("x-prime-oauth-token", oauth.token);
+      } else {
+        // Preserve auth params for the DO's own device-auth check.
+        const t = extractToken(request, url, "auth");
+        if (t) headers.set("x-auth-token", t);
+      }
+      // Local E2EE tiers send an opaque envelope to /device/{id} with the E2EE
+      // media type; the gateway relays it without parsing JSON-RPC. The internal
+      // marker is set by us and cannot be spoofed by a client.
+      if ((request.headers.get("content-type") || "").toLowerCase().startsWith("application/vnd.prime.e2ee")) {
+        headers.set("x-prime-e2ee", "1");
+      }
       markAnonymous(headers, request, cfg, env);
       const body = await readBounded(request, cfg.maxBodyBytes);
       if (body instanceof Response) return body;
@@ -1943,8 +2039,12 @@ const worker = {
       headers.set("x-device-id", deviceId);
       const cip = clientIp(request);
       if (cip && cip !== "unknown") headers.set("x-client-ip", cip);
-      const t = extractToken(request, url, "auth");
-      if (t) headers.set("x-auth-token", t);
+      const relayOauth = oauthRequests.get(request);
+      if (relayOauth) headers.set("x-prime-oauth-token", relayOauth.token);
+      else {
+        const t = extractToken(request, url, "auth");
+        if (t) headers.set("x-auth-token", t);
+      }
       markAnonymous(headers, request, cfg, env);
       return stub.fetch(new Request(doUrl, { method: "GET", headers }));
     }
@@ -1971,8 +2071,12 @@ const worker = {
       const xdt = request.headers.get("x-device-token");
       if (xdt) headers.set("x-device-token", xdt);
       forwardCallerSig(request, headers);
-      const t = extractToken(request, url, "auth");
-      if (t) headers.set("x-auth-token", t);
+      const relayOauth = oauthRequests.get(request);
+      if (relayOauth) headers.set("x-prime-oauth-token", relayOauth.token);
+      else {
+        const t = extractToken(request, url, "auth");
+        if (t) headers.set("x-auth-token", t);
+      }
       markAnonymous(headers, request, cfg, env);
       const body = await readBounded(request, cfg.maxBodyBytes);
       if (body instanceof Response) return body;

@@ -184,6 +184,11 @@ PING_INTERVAL_MS = "30000"
 PING_MAX_MISSES = "2"
 IDLE_TIMEOUT_MS = "120000"
 ENVIRONMENT = "production"
+# OAuth 2.1 broker (src/oauth.ts): access and refresh token lifetimes in seconds,
+# and dynamic client registrations per IP per minute.
+OAUTH_ACCESS_TTL_S = "3600"
+OAUTH_REFRESH_TTL_S = "2592000"
+OAUTH_REGISTER_RATE_MAX = "30"
 # Temporary file limits (src/files-do.ts). Defaults shown; raise deliberately.
 FILES_MAX_UPLOAD_BYTES = "209715200" # 200 MiB per file
 FILES_MAX_EXPIRY_MS = "604800000" # 7 days

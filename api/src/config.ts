@@ -266,6 +266,10 @@ export interface Env {
   // Keys the verifiers the gateway keeps instead of tokens (src/token-hash.ts).
   // A secret of at least 32 characters; without it no device token is checked.
   TOKEN_PEPPER?: string;
+  /** OAuth 2.1 access/refresh token lifetimes (seconds); defaults 1 hour and 30 days. */
+  OAUTH_ACCESS_TTL_S?: string;
+  OAUTH_REFRESH_TTL_S?: string;
+  OAUTH_REGISTER_RATE_MAX?: string; // dynamic client registrations per IP per minute (default 30)
   RATE_LIMIT_WINDOW_MS?: string;
   RATE_LIMIT_MAX?: string;
   TIMEOUT_MS?: string;

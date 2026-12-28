@@ -37,6 +37,10 @@ export interface TunnelRequest {
   raw?: string;
   /** Only on a call the client signed: the `x-prime-call-sig` header as it arrived. */
   callerSig?: string;
+  /** Hosted OAuth authorization context: an ES256 access token the device verifies itself. */
+  auth?: { token: string };
+  /** Local E2EE call: the exact opaque envelope text; `request` is absent. */
+  e2ee?: string;
 }
 
 export interface TunnelResponse {

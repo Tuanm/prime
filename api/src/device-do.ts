@@ -170,6 +170,19 @@ export class DeviceDO extends DurableObject<Env> {
       return this.handleUpgrade(request, url, authToken);
     }
 
+    // Public device identity bundle (Ed25519 reply key + X25519 encryption key),
+    // published by the device in its register frame. Clients verify its
+    // self-signature and pin the Ed25519 key before encrypting to it.
+    if (request.method === "GET" && url.pathname === "/identity") {
+      let identity = this.deviceIdentity;
+      if (identity == null) {
+        try {
+          identity = (await this.storage.get<unknown>("device-identity")) ?? null;
+        } catch {}
+      }
+      return identity == null ? Response.json({ error: "no identity" }, { status: 404 }) : Response.json({ identity });
+    }
+
     // Internal: where this device's tunnel comes from (IP, country, city, ASN,
     // user agent, when). Empty when nothing is connected.
     if (request.method === "GET" && url.pathname === "/origin") {
@@ -436,6 +449,13 @@ export class DeviceDO extends DurableObject<Env> {
         return;
       }
       this.deviceCaps = capabilitiesOf((msg as { capabilities?: unknown }).capabilities);
+      const identity = (msg as { identity?: unknown }).identity;
+      if (identity && typeof identity === "object" && !Array.isArray(identity)) {
+        this.deviceIdentity = identity;
+        try {
+          await this.storage.put("device-identity", identity);
+        } catch {}
+      }
       try {
         ws.serializeAttachment({ deviceId: this.deviceId, lastSeen: this.lastSeen, origin: this.tunnelOrigin, caps: [...this.deviceCaps], acc: this.acceptedAt });
       } catch {}
@@ -518,6 +538,8 @@ export class DeviceDO extends DurableObject<Env> {
   private tunnelOrigin: unknown = null;
   /** What the device said it can do in its register frame (kept with the socket, so a woken object still knows). */
   private deviceCaps = new Set<string>();
+  /** Public identity bundle from the device's register frame (persisted in DO storage). */
+  private deviceIdentity: unknown = null;
   private acceptedAt = 0; // when the current tunnel was accepted
   private issuedSessions = new WeakMap<Request, string>();
   private sessionNames = new Map<string, string>();
@@ -642,6 +664,8 @@ export class DeviceDO extends DurableObject<Env> {
     if (!this.deviceId || !validDeviceId(this.deviceId)) {
       return Response.json({ error: "invalid deviceId" }, { status: 400 });
     }
+    const e2ee = request.headers.get("x-prime-e2ee") === "1";
+    const oauthToken = request.headers.get("x-prime-oauth-token") || undefined;
     // NOTE: the device token is NOT checked here - it only gates the WS upgrade
     // (handleUpgrade). The /mcp relay is authenticated by the gateway token in
     // the worker entry; requiring the device token here would break clients that
@@ -670,10 +694,16 @@ export class DeviceDO extends DurableObject<Env> {
       return Response.json({ error: "invalid body" }, { status: 400 });
     }
     let body: unknown;
-    try {
-      body = JSON.parse(raw);
-    } catch {
-      return Response.json({ error: "invalid json" }, { status: 400 });
+    if (e2ee) {
+      // Opaque E2EE envelope: the gateway never parses the inner JSON-RPC.
+      if (!raw) return Response.json({ error: "invalid body" }, { status: 400 });
+      body = undefined;
+    } else {
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return Response.json({ error: "invalid json" }, { status: 400 });
+      }
     }
 
     // Track relay clients (admin "Clients" view): keyed by client IP, with
@@ -685,7 +715,7 @@ export class DeviceDO extends DurableObject<Env> {
       request.headers.get("x-device-token") || new URL(request.url).searchParams.get("token") || undefined;
 
     const id = crypto.randomUUID();
-    const tunnelReq = this.callFrame(id, body, relayToken, await this.clientTag(request, body), request, exact);
+    const tunnelReq = this.callFrame(id, body, relayToken, await this.clientTag(request, body), request, exact, e2ee ? (exact ?? raw) : undefined);
     const frame = JSON.stringify(tunnelReq);
     if (!frameFits(frame)) return frameTooLarge();
 
@@ -826,7 +856,30 @@ export class DeviceDO extends DurableObject<Env> {
   // The frame that carries a call to the device. A signed call carries its body as sent (`raw`) and the
   // signature; a device that says it reads the call from `raw` alone (`call-raw-only`) is not also sent the parsed
   // copy, which would double the frame and with escapes triple it. Every other call is sent as it always was.
-  private callFrame(id: string, body: unknown, token: string | undefined, client: TunnelRequest["client"], request: Request, exact: string | null): TunnelRequest {
+  private callFrame(
+    id: string,
+    body: unknown,
+    token: string | undefined,
+    client: TunnelRequest["client"],
+    request: Request,
+    exact: string | null,
+    e2ee?: string,
+  ): TunnelRequest {
+    const oauthToken = request.headers.get("x-prime-oauth-token") || undefined;
+    const auth = oauthToken ? { token: oauthToken } : undefined;
+    if (e2ee !== undefined) {
+      // E2EE envelope: carry the exact outer bytes for the caller signature and
+      // no plaintext request; the device opens the envelope itself.
+      const callerSig = callerSigOf(request.headers);
+      return {
+        id,
+        ...(callerSig ? { callerSig } : {}),
+        e2ee,
+        ...(auth ? { auth } : {}),
+        ...(token ? { token } : {}),
+        client,
+      };
+    }
     const signed = signedCall(request, exact);
     const rawOnly = signed.raw !== undefined && this.deviceCaps.has(CALL_RAW_ONLY);
     return {
@@ -834,6 +887,7 @@ export class DeviceDO extends DurableObject<Env> {
       ...(!rawOnly && { request: body as NonNullable<TunnelRequest["request"]> }),
       ...(token && { token }),
       client,
+      ...(auth ? { auth } : {}),
       ...signed,
     };
   }
