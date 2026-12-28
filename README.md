@@ -150,6 +150,9 @@ reaches whichever one is answering.
 - Nothing listens on your machine; the only connections are ones it makes.
 - Every request carries an id and a token, checked before anything moves; the
   gateway's storage holds only a fingerprint of each token, never the token.
+- Hosted MCP clients can authorize with OAuth 2.1 (`/oauth/*`); local clients can
+  add `prime serve --e2ee` so the gateway only relays HPKE-sealed calls and the
+  device verifies the client's Ed25519 signature itself.
 - What the gateway stores for a space is sealed for that space's key.
 - A space is rootless, in its own network, with no host folder and no socket.
 

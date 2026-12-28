@@ -563,12 +563,13 @@ export async function serveCommand(ctx: Ctx, version: string): Promise<void> {
   const targets = await serveTargets(ctx, positionals.length > 0 ? positionals : Object.keys(ctx.config.devices).sort(), overrides);
   const deviceIds = [...targets.keys()].sort();
   const signer = new CallSigner({ warn: note });
+  const e2ee = bool(ctx.parsed, "e2ee");
   const fleetOf = fleetOfTargets(targets);
   const push = pushSetup(ctx, { cwd: process.cwd(), http: !stdio, note, fleetOf, deviceIds });
   const devicePush = devicePushSetup(ctx, { cwd: process.cwd(), http: !stdio, named: positionals, targets, note });
   const server: AggregateServer = new AggregateServer({
     deviceIds,
-    clientFor: (id) => new GatewayClient(targets.get(id)!, { signer }),
+    clientFor: (id) => new GatewayClient(targets.get(id)!, { signer, ...(e2ee ? { e2ee: {} } : {}) }),
     version,
     note,
     signer,

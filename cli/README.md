@@ -148,6 +148,28 @@ prime files download 1a2b3c -o ./part.pdf --resume
 
 `prime upload` and `prime download` are the same commands with less typing.
 
+## Local MCP clients: `prime serve` and E2EE
+
+`prime serve` exposes all configured devices as one local MCP server (stdio by
+default). Local apps such as Claude Desktop, ChatGPT desktop/Codex, Gemini CLI,
+Cursor or VS Code can use it as their MCP command/server.
+
+```bash
+prime serve --e2ee
+```
+
+With `--e2ee`, every call is sealed to the device with HPKE, signed by this
+machine's caller key, and verified by the device's pinned Ed25519 identity; the
+gateway relays only ciphertext. Hosted OAuth connectors (ChatGPT web, Claude
+remote connectors, Gemini Apps) use `Authorization: Bearer <access_token>` from
+the gateway's OAuth 2.1 broker instead.
+
+On the device, hosted OAuth calls are verified locally against the gateway JWKS
+(`--oauth-jwks`, `--oauth-issuer`, or pin a public key with `--oauth-public-key`).
+Use `--hosted-read-only` to let hosted apps call only builtin read-only tools, or
+`--hosted-tools read,grep` to name the allowed tools; `--hosted-auth off|warn|enforce`
+controls verification strictness.
+
 Limits are per buddy: 200 MiB each, five files and 500 MiB held, seven days at most. An expired file drops out of the listing. A protected file needs its key to come back; `--show-keys` prints the keys to the owner.
 
 The buddy is the one your service runs as, so these commands need no flags once the service is installed. `--device`, `--token` and `--gateway` override it.

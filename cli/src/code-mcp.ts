@@ -24,9 +24,10 @@ import { isPushCall, runPushCall, type PushChannelDirs } from "./push-inbox-writ
 import { DevicePush, isDevicePushCall } from "./device-push-serve.ts";
 import { CALL_RAW_ONLY, CallerAuth, type ReplyBinding, SPACE_ENV, enforcesFromStart, parseCallerAuthMode } from "./caller-auth.ts";
 import { callersPath } from "./caller-key.ts";
+import { E2eeError, openE2eeRequest, sealE2eeResponse } from "./e2ee.ts";
 import { spawn, spawnSync, file, write } from "bun";
 import { pickPowerShell, probeExits, type ProbeSpawn } from "./probe.ts";
-import { chmodSync, mkdtempSync, readdirSync, statSync, mkdirSync, rmdirSync, rmSync, realpathSync, lstatSync, constants as fsConstants } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, statSync, mkdirSync, rmdirSync, rmSync, realpathSync, lstatSync, constants as fsConstants } from "node:fs";
 import { opendir as fsOpenDir, open as fsOpen, rename as fsRename, unlink as fsUnlink, stat as fsStat } from "node:fs/promises";
 import { resolve, sep, basename, dirname, isAbsolute, relative, parse as parsePath } from "node:path";
 import { tmpdir } from "node:os";
@@ -168,6 +169,18 @@ Options:
                          the config); edit it with 'prime devices allow-caller'
   --caller-state <dir>   Where the device keeps its reply key and the log of calls that
                          were not signed (default: caller-auth/ beside the callers file)
+  --hosted-auth <mode>   How hosted-app OAuth tokens forwarded by the gateway are
+                         checked: enforce (default: verify ES256 JWT + device scope
+                         before running), warn (run and log if invalid), off (ignore)
+  --hosted-read-only     Hosted OAuth calls may only use builtin read-only tools
+                         (read, grep, find, ls, preview, guide, recall) and metadata
+  --hosted-tools <list>  Hosted OAuth calls may only invoke these tools (comma list)
+  --oauth-jwks <url>     JWKS used to verify hosted OAuth tokens (default:
+                         <gateway>/oauth/jwks.json)
+  --oauth-issuer <url>   Expected OAuth issuer (default: gateway origin)
+  --oauth-public-key <jwk>
+                         Pin a gateway OAuth public JWK (JSON or path to a file) instead
+                         of trusting the JWKS fetched from the gateway URL
   --activity-log <file>  Keep a journal of the tool calls (time, tool, and the key
                          that signed it or "unsigned"; never the arguments),
                          at most 1 MiB, oldest lines dropped first
@@ -212,6 +225,12 @@ try {
       "caller-auth": { type: "string" },
       callers: { type: "string" },
       "caller-state": { type: "string" },
+      "hosted-auth": { type: "string" },
+      "hosted-read-only": { type: "boolean" },
+      "hosted-tools": { type: "string" },
+      "oauth-jwks": { type: "string" },
+      "oauth-issuer": { type: "string" },
+      "oauth-public-key": { type: "string" },
       "activity-log": { type: "string" },
       "push-in": { type: "string" },
       "push-out": { type: "string" },
@@ -264,6 +283,17 @@ const disallowedTools: string[] = args["disallowed-tools"]
 const makePublic = args.public === true;
 const domain: string | undefined = args.domain;
 const gatewayDomain: string | undefined = args.gateway;
+
+function httpOriginOfGateway(domain: string | undefined): string | undefined {
+  if (!domain) return undefined;
+  try {
+    const normalized = /^[a-z]+:\/\//i.test(domain) ? domain : (domain.startsWith("localhost") || /^127\./.test(domain) ? "http://" : "https://") + domain;
+    const url = new URL(normalized.replace(/^ws/i, "http"));
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
 const assignedDeviceId: string | undefined = args.id;
 const mcpConfigPath: string | undefined = args.mcp;
 
@@ -6243,6 +6273,36 @@ if (gatewayDomain) {
   const deviceId = assignedDeviceId ?? randomUUID();
   // Which tool calls the gateway tunnels in are signed by a key this device trusts (see caller-auth.ts).
   const callersFile = typeof args.callers === "string" ? resolve(args.callers) : callersPath();
+  const hostedMode = args["hosted-auth"] === undefined ? "enforce" : String(args["hosted-auth"]);
+  if (hostedMode !== "enforce" && hostedMode !== "warn" && hostedMode !== "off") {
+    console.error(`error: invalid --hosted-auth: ${hostedMode} (use enforce, warn or off)`);
+    process.exit(2);
+  }
+  const gatewayOrigin = httpOriginOfGateway(gatewayDomain);
+  const oauthJwks = typeof args["oauth-jwks"] === "string" && args["oauth-jwks"] ? args["oauth-jwks"] : gatewayOrigin ? gatewayOrigin + "/oauth/jwks.json" : undefined;
+  const oauthIssuer = typeof args["oauth-issuer"] === "string" && args["oauth-issuer"] ? args["oauth-issuer"] : gatewayOrigin;
+  let oauthPublicJwk: Record<string, unknown> | undefined;
+  if (typeof args["oauth-public-key"] === "string" && args["oauth-public-key"]) {
+    try {
+      const raw = existsSync(args["oauth-public-key"]) ? readFileSync(args["oauth-public-key"], "utf8") : args["oauth-public-key"];
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not a JWK object");
+      oauthPublicJwk = parsed as Record<string, unknown>;
+    } catch (err) {
+      console.error(`error: invalid --oauth-public-key: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(2);
+    }
+  }
+  const hostedToolsRaw = typeof args["hosted-tools"] === "string" ? args["hosted-tools"] : "";
+  const hostedTools = hostedToolsRaw ? hostedToolsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+  const hostedReadOnly = args["hosted-read-only"] === true;
+  if (hostedTools && hostedTools.length === 0) {
+    console.error("error: --hosted-tools must name at least one tool");
+    process.exit(2);
+  }
+  const hostedAuth = hostedMode !== "off" && (oauthJwks || oauthPublicJwk)
+    ? { ...(oauthJwks ? { jwksUrl: oauthJwks } : {}), issuer: oauthIssuer, deviceId, ...(oauthPublicJwk ? { publicJwk: oauthPublicJwk } : {}) }
+    : undefined;
   const callerAuth = new CallerAuth({
     ...(callerAuthMode ? { mode: callerAuthMode } : {}),
     // --push-root on a host device (given, whether or not it is later refused: the operator meant to take pushes) enforces from the start;
@@ -6252,6 +6312,10 @@ if (gatewayDomain) {
     deviceId,
     callersFile,
     ...(typeof args["caller-state"] === "string" && args["caller-state"] ? { stateDir: resolve(args["caller-state"]) } : {}),
+    ...(hostedAuth ? { hostedAuth } : {}),
+    hostedMode,
+    ...(hostedTools ? { hostedTools } : {}),
+    ...(hostedReadOnly ? { hostedReadOnly: true } : {}),
     parse: (text) => parseMcpJson(text),
     log: (text) => console.error(`[${deviceId}] ${text}`),
   });
@@ -6329,7 +6393,9 @@ if (gatewayDomain) {
       everOpened = true;
       retries = 0;
       // `capabilities`: a gateway that knows one may use it, one that does not ignores the field.
-      ws.send(JSON.stringify({ type: "register", deviceId, capabilities: [CALL_RAW_ONLY] }));
+      // `identity`: Ed25519 reply key + X25519 encryption key (signed binding) for E2EE clients.
+      const identity = callerAuth.e2eeIdentity();
+      ws.send(JSON.stringify({ type: "register", deviceId, capabilities: [CALL_RAW_ONLY], ...(identity ? { identity } : {}) }));
       armWatchdog();
       keepaliveTimer = setInterval(() => {
         try { ws.send(JSON.stringify({ type: "keepalive" })); }
@@ -6344,12 +6410,13 @@ if (gatewayDomain) {
       armWatchdog();
       try {
         // One additional container belongs to the gateway envelope.
-        const msg = parseMcpJson(e.data as string, 257) as { id?: string; request?: Json; raw?: string; callerSig?: string; token?: string; type?: string };
+        const msg = parseMcpJson(e.data as string, 257) as { id?: string; request?: Json; raw?: string; callerSig?: string; token?: string; type?: string; auth?: { token?: string }; e2ee?: string };
         if (msg.type === "keepalive-ack") return;
         // A frame has `request`, or (of a gateway that was told this device takes them) `raw` alone, and then the
         // reply is `responseText` alone as well: the one text the reply signature covers, not written twice.
         const rawOnly = !Object.hasOwn(msg, "request");
-        if (msg.id == null || (rawOnly && typeof msg.raw !== "string")) return;
+        const isE2ee = typeof msg.e2ee === "string";
+        if (msg.id == null || (rawOnly && !isE2ee && typeof msg.raw !== "string")) return;
         // A reply carries `response` and, when it is signed or the frame had no `request`, `responseText`: the exact text
         // the signature covers, which the gateway sends as the body as it is.
         const reply = (response: unknown, binding?: ReplyBinding): void => {
@@ -6361,9 +6428,60 @@ if (gatewayDomain) {
           }
           ws.send(JSON.stringify({ id: msg.id, ...(rawOnly ? {} : { response }), responseText: text, ...(signature ? { replySig: signature } : {}) }));
         };
+        // Local ZeroTrust tier: an opaque HPKE envelope signed by the caller.
+        if (typeof msg.e2ee === "string") {
+          const admitted = callerAuth.admitE2ee(msg);
+          if (!admitted.ok) {
+            const refusal = admitted.admission;
+            if (refusal.action === "refuse") {
+              const refusalText = JSON.stringify(refusal.response);
+              const sig = refusal.reply ? callerAuth.replySig(refusal.reply, refusalText) : undefined;
+              ws.send(
+                JSON.stringify(
+                  refusal.reply
+                    ? { id: msg.id, responseText: refusalText, ...(sig ? { replySig: sig } : {}) }
+                    : { id: msg.id, response: refusal.response },
+                ),
+              );
+            }
+            return;
+          }
+          const secret = callerAuth.e2eeSecret();
+          if (!secret) {
+            ws.send(JSON.stringify({ id: msg.id, response: { jsonrpc: "2.0", id: null, error: { code: -32001, message: "this device has no E2EE key" } } }));
+            return;
+          }
+          let opened: ReturnType<typeof openE2eeRequest>;
+          try {
+            opened = openE2eeRequest(admitted.raw, secret, deviceId);
+          } catch (err) {
+            const message = err instanceof E2eeError ? err.message : "invalid E2EE envelope";
+            const errorPayload = JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message } });
+            const sig = admitted.reply ? callerAuth.replySig(admitted.reply, errorPayload) : undefined;
+            ws.send(JSON.stringify({ id: msg.id, responseText: errorPayload, ...(sig ? { replySig: sig } : {}) }));
+            return;
+          }
+          let inner: Json;
+          try {
+            inner = parseMcpJson(opened.requestText);
+          } catch (err) {
+            const errorPayload = JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "the decrypted request is not JSON" } });
+            const sig = admitted.reply ? callerAuth.replySig(admitted.reply, errorPayload) : undefined;
+            ws.send(JSON.stringify({ id: msg.id, responseText: errorPayload, ...(sig ? { replySig: sig } : {}) }));
+            return;
+          }
+          const resp = await handle(inner, admitted.keyId ?? "e2ee");
+          const responseText = JSON.stringify(resp ?? null);
+          const sealed = sealE2eeResponse(admitted.raw, opened.epk, responseText);
+          const sig = admitted.reply ? callerAuth.replySig(admitted.reply, sealed.envelopeText) : undefined;
+          ws.send(JSON.stringify({ id: msg.id, responseText: sealed.envelopeText, ...(sig ? { replySig: sig } : {}) }));
+          return;
+        }
         // A call runs only if a key this device trusts signed it (a signed call runs from the body
-        // that was signed, not from `request`), unless the mode lets it through.
-        const admission = callerAuth.admit(msg);
+        // that was signed, not from `request`), unless the mode lets it through. Hosted clients use
+        // an OAuth access token forwarded by the gateway; the device verifies that token itself.
+        const hostedToken = typeof msg.auth?.token === "string" ? msg.auth.token : undefined;
+        const admission = hostedToken && !msg.callerSig ? await callerAuth.admitHosted(msg, hostedToken) : callerAuth.admit(msg);
         if (admission.action === "refuse") {
           reply(admission.response, admission.reply);
           return;

@@ -98,7 +98,8 @@ export async function toolsList(ctx: Ctx): Promise<void> {
   if (positionals.length > 1) throw new UsageError(`unexpected argument "${positionals[1]}"`);
   const deviceId = positionals[0]!;
   const target = await targetForRef(ctx, deviceId);
-  const client = new GatewayClient(target);
+  const e2ee = bool(ctx.parsed, "e2ee");
+  const client = new GatewayClient(target, e2ee ? { signer: new CallSigner({ warn: (text) => ctx.note(text) }), e2ee: {} } : {});
   const tools = await client.listTools({ handshake: handshakeMode(ctx) });
 
   if (ctx.json) {
@@ -120,7 +121,8 @@ export async function toolsView(ctx: Ctx): Promise<void> {
   }
   const { deviceId, toolName } = resolveLabel(ctx, positionals[0]!);
   const target = await targetForRef(ctx, deviceId);
-  const client = new GatewayClient(target);
+  const e2ee = bool(ctx.parsed, "e2ee");
+  const client = new GatewayClient(target, e2ee ? { signer: new CallSigner({ warn: (text) => ctx.note(text) }), e2ee: {} } : {});
   const tools = await client.listTools({ handshake: handshakeMode(ctx) });
   const tool = tools.find((t) => t.name === toolName);
   if (!tool) {
@@ -416,6 +418,7 @@ export async function toolsCall(ctx: Ctx): Promise<void> {
   // once per device rather than once per call.
   // Every call is signed with this machine's caller key (--no-sign sends it bare, for debugging).
   const signer = bool(ctx.parsed, "no-sign") ? undefined : new CallSigner({ warn: (text) => ctx.note(text) });
+  const e2ee = bool(ctx.parsed, "e2ee");
   const clients = new Map<string, GatewayClient>();
   const plan = await Promise.all(
     requests.map(async (request) => {
@@ -423,7 +426,7 @@ export async function toolsCall(ctx: Ctx): Promise<void> {
       let client = clients.get(deviceId);
       if (!client) {
         const target = await targetForRef(ctx, deviceId);
-        client = new GatewayClient(target, { signer });
+        client = new GatewayClient(target, { signer, ...(e2ee ? { e2ee: {} } : {}) });
         clients.set(deviceId, client);
       }
       return { request, deviceId, toolName, client };

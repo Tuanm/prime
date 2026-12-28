@@ -78,9 +78,19 @@ storage.
 | `--public` | Expose the endpoint through a Cloudflare quick tunnel. Needs `cloudflared`. | off |
 | `--domain <host>` | Serve under a hostname you already route to the port. Cannot be combined with `--public`. | none |
 | `--mcp <path>` | Add the tools of other servers, read from a config file. | none |
+| `--hosted-auth <off\\|warn\\|enforce>` | Verify gateway-forwarded OAuth access tokens on hosted-app calls (ES256 JWT against JWKS, device binding and scope). | `enforce` |
+| `--oauth-jwks <url>` | JWKS used to verify hosted OAuth tokens. | `<gateway>/oauth/jwks.json` |
+| `--oauth-issuer <url>` | Expected OAuth issuer. | gateway origin |
 
 `--token` guards the local endpoint. `--gateway-token` proves the device to
 the gateway. Set both when they differ.
+
+The device also publishes a signed E2EE identity bundle (Ed25519 reply key +
+X25519 encryption key) in its register frame; the gateway serves it at
+`GET /device/{id}/identity`. Local clients using `prime serve --e2ee` seal
+HPKE envelopes to that X25519 key and sign them with the caller key; the device
+verifies the caller signature and replay rules, opens the envelope, and seals
+and signs its reply. The gateway sees only ciphertext.
 
 An argument is shown by `ps` to every user of the machine, and an environment
 variable stays readable in `/proc/<pid>/environ` by every process of the same

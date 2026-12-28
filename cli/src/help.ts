@@ -299,6 +299,10 @@ ${bold("call")}
                         (debugging). A device that only runs signed calls then
                         refuses them; the refusal prints the key to allow
                         ('prime devices allow-caller').
+    --e2ee              Seal calls end-to-end to the device with HPKE (signed by
+                        this machine's caller key). The gateway relays only
+                        ciphertext; the device must run a current prime with an
+                        E2EE identity, and its key is pinned like its reply key.
 
   A single reference without arguments calls the tool with {}.
 
@@ -383,6 +387,11 @@ OPTIONS
   --allow-remote           Required for a non-loopback --host. The server has NO
                            authentication: anyone who reaches it can run every
                            device's tools, shell included
+  --e2ee                   Seal every tool call end-to-end to its device with
+                           HPKE (signed by this machine's caller key). The gateway
+                           sees only ciphertext; each device's Ed25519 identity
+                           is pinned (TOFU, or pre-pin with devices connect
+                           --expect-key) and its X25519 key is bound by that identity
   --push-root <dir>        A directory the push tools may READ from on this
                            machine (repeatable; compare code-mcp's --push-root,
                            which limits what a device WRITES). Without it the
@@ -441,6 +450,12 @@ OPTIONS FROM THE CONFIG
       caller-auth: "warn"        # off | warn | enforce, see below
       callers: "/path/callers.json"
       caller-state: "/path/caller-auth"
+      hosted-auth: "enforce"     # off | warn | enforce: verify OAuth tokens on hosted calls
+      hosted-read-only: true     # hosted calls may only use builtin read-only tools
+      hosted-tools: "read,grep"  # or allow only these tools
+      oauth-jwks: "https://gateway/oauth/jwks.json"
+      oauth-issuer: "https://gateway"
+      oauth-public-key: "/path/gateway-jwk.json"   # optional pinned gateway JWK
       activity-log: "/path/activity.jsonl"
       push-root: "/root/work"                # accept 'prime devices push' into this directory (what a push WRITES; not prime serve's --push-root, which limits what is read)
       push-in: "/run/prime-state/push-in"    # a fleet space: where jobs for the host's agent are written
@@ -461,6 +476,16 @@ OPTIONS FROM THE CONFIG
   A callers file that cannot be read refuses every signed call under enforce (under
   warn they run and are logged).
   Listing tools, ping and initialize never need a signature.
+
+  Hosted OAuth clients (ChatGPT web, Claude remote connectors, Gemini Apps)
+  cannot sign calls. The gateway forwards their OAuth access token in the tunnel
+  frame; with --hosted-auth enforce (the default) the device verifies the ES256
+  JWT itself against the gateway's /oauth/jwks.json (--oauth-jwks, --oauth-issuer),
+  including issuer, expiry, device binding and mcp:device:<id> scope. warn runs
+  and logs an unverified token; off ignores it. --oauth-public-key pins the
+  gateway public JWK instead of fetching it. --hosted-read-only allows hosted
+  calls only to builtin read-only tools (read, grep, find, ls, preview, guide,
+  recall); --hosted-tools names the only tools hosted calls may invoke.
 
   --activity-log <file> keeps a journal of the tool calls: one JSON line with
   the time, the tool and who signed the call (the signer's key id, "unsigned",

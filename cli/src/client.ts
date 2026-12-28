@@ -15,9 +15,18 @@ import {
 } from "./errors.ts";
 import { REPLY_SIG_HEADER, replyCertOf, verifyReplySig } from "./caller-auth.ts";
 import { FleetAuthority } from "./fleet-reply-trust.ts";
-import { CALLER_REFUSED_CODE, CALL_SIG_HEADER, type CallSigner, FLEET_PROBE_TOOL, methodNeedsSignature, parseCallSig } from "./caller-key.ts";
+import { CALLER_REFUSED_CODE, CALL_SIG_HEADER, type CallSigner, FLEET_PROBE_TOOL, methodNeedsSignature, parseCallSig, signCall, signTarget } from "./caller-key.ts";
 import { checkDeviceKey, deviceKeyLabel, pinnedDeviceKey } from "./device-pins.ts";
 import type { Target } from "./target.ts";
+import {
+  E2eeError,
+  fetchVerifiedDeviceIdentity,
+  openE2eeResponse,
+  sealE2eeRequest,
+  verifyDeviceIdentity,
+  type DeviceIdentity,
+  type SealedRequestState,
+} from "./e2ee.ts";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
@@ -178,11 +187,33 @@ export class GatewayClient {
    * that only runs calls signed by a key it trusts accepts it. Without one the call goes out unsigned.
    * `notice` hears of what is wrong with a reply that is not refused.
    */
-  constructor(target: Target, options: { signer?: CallSigner; notice?: (text: string) => void; authority?: FleetAuthority } = {}) {
+  private readonly e2ee: { identity?: DeviceIdentity; requireSignedReply?: boolean } | undefined;
+  private e2eeIdentityCache: (DeviceIdentity & { x25519B64u: string; ed25519B64u: string; keyId: string }) | undefined;
+
+  constructor(
+    target: Target,
+    options: { signer?: CallSigner; notice?: (text: string) => void; authority?: FleetAuthority; e2ee?: { identity?: DeviceIdentity; requireSignedReply?: boolean } } = {},
+  ) {
     this.target = target;
     this.injectedAuthority = options.authority;
     this.signer = options.signer;
     this.notice = options.notice ?? ((text) => process.stderr.write(`${text}\n`));
+    this.e2ee = options.e2ee;
+  }
+
+  /** Resolve and verify the device's E2EE identity once per client (gateway identity endpoint + pinned Ed25519 key). */
+  private async ensureE2eeIdentity(): Promise<{ x25519B64u: string }> {
+    if (this.target.fleet || this.target.fleetBuddy) throw new CliError("E2EE calls are supported for direct devices only");
+    if (this.e2eeIdentityCache) return this.e2eeIdentityCache;
+    if (this.e2ee?.identity) {
+      const verified = verifyDeviceIdentity(this.e2ee.identity);
+      if (!verified) throw new E2eeError("bad-identity", "the device identity bundle signature does not verify");
+      if (verified.deviceId !== this.target.deviceId) throw new E2eeError("wrong-device", "the device identity names another device");
+      this.e2eeIdentityCache = { ...this.e2ee.identity, x25519B64u: verified.x25519B64u, ed25519B64u: verified.ed25519B64u, keyId: verified.keyId };
+    } else {
+      this.e2eeIdentityCache = await fetchVerifiedDeviceIdentity(this.target.gateway, this.target.deviceId);
+    }
+    return this.e2eeIdentityCache;
   }
 
   get lastRoundTripMs(): number {
@@ -374,9 +405,30 @@ export class GatewayClient {
     for (let attempt = 1; ; attempt++) {
       this.lastAttempts = attempt;
       let response: Response;
-      const headers = this.headers(method, body, member);
+      let requestBody = body;
+      let e2eeState: SealedRequestState | undefined;
+      let headers: Record<string, string>;
+      if (this.e2ee) {
+        const key = this.signer?.callerKey();
+        if (!key) throw new CliError("E2EE calls need this machine's caller key", "Run without --no-sign, or repair the caller key file.");
+        if (this.target.fleet || this.target.fleetBuddy) throw new CliError("E2EE calls are supported for direct devices only");
+        const identity = await this.ensureE2eeIdentity();
+        e2eeState = sealE2eeRequest({
+          deviceId: this.target.deviceId,
+          deviceX25519: identity.x25519B64u,
+          clientKeyId: key.keyId,
+          requestText: body,
+          now: Date.now(),
+        });
+        requestBody = e2eeState.envelopeText;
+        headers = this.baseHeaders();
+        headers["content-type"] = "application/vnd.prime.e2ee+json";
+        headers[CALL_SIG_HEADER] = signCall(key, signTarget(this.target), requestBody);
+      } else {
+        headers = this.headers(method, body, member);
+      }
       try {
-        response = await fetch(this.endpoint(), { method: "POST", headers, body, signal });
+        response = await fetch(this.endpoint(), { method: "POST", headers, body: requestBody, signal });
       } catch (err) {
         this.lastMs = Math.round(performance.now() - started);
         // Never retried: a dropped connection may have reached the device, and
@@ -407,10 +459,26 @@ export class GatewayClient {
         await sleep(backoffMs);
         continue;
       }
-      const replyKey = this.checkReply(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text, opts.requireSignedReply === true);
-      if (opts.requireCertified) await this.requireCertified(headers[CALL_SIG_HEADER], body, response.headers.get(REPLY_SIG_HEADER), text, member, opts.requireCertified.fresh, opts.requireCertified.readOnly === true);
+      const strictReply = this.e2ee ? true : opts.requireSignedReply === true;
+      const replyKey = this.checkReply(headers[CALL_SIG_HEADER], requestBody, response.headers.get(REPLY_SIG_HEADER), text, strictReply);
+      if (opts.requireCertified) await this.requireCertified(headers[CALL_SIG_HEADER], requestBody, response.headers.get(REPLY_SIG_HEADER), text, member, opts.requireCertified.fresh, opts.requireCertified.readOnly === true);
+      let resultText = text;
+      if (e2eeState) {
+        try {
+          resultText = openE2eeResponse(e2eeState, text);
+        } catch (err) {
+          // A signed refusal may arrive as plain JSON-RPC (the device refused before
+          // opening the envelope). Keep it when it is valid JSON; otherwise fail.
+          try {
+            JSON.parse(text);
+            resultText = text;
+          } catch {
+            throw err;
+          }
+        }
+      }
       try {
-        return { result: this.parseBody(response.status, text), nonce: parseCallSig(headers[CALL_SIG_HEADER] ?? "")?.nonce, member, ...(replyKey ? { replyKey } : {}) };
+        return { result: this.parseBody(response.status, resultText), nonce: parseCallSig(headers[CALL_SIG_HEADER] ?? "")?.nonce, member, ...(replyKey ? { replyKey } : {}) };
       } catch (err) {
         if (err instanceof McpError && err.code === CALLER_REFUSED_CODE) {
           // Refused: the member that was named may not be the one the fleet sends calls to any more, so the next call asks again.

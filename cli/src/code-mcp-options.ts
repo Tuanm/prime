@@ -29,6 +29,12 @@ export const CODE_MCP_OPTIONS: Readonly<Record<string, OptionType>> = {
   "caller-auth": "string",
   callers: "string",
   "caller-state": "string",
+  "hosted-auth": "string",
+  "hosted-read-only": "boolean",
+  "hosted-tools": "string",
+  "oauth-jwks": "string",
+  "oauth-issuer": "string",
+  "oauth-public-key": "string",
   "activity-log": "string",
   "push-in": "string",
   "push-out": "string",
@@ -51,6 +57,9 @@ function unknownOption(name: string, where: string): UsageError {
 function checkValue(name: string, value: string, where: string): void {
   if (name === "caller-auth" && !(CALLER_AUTH_MODES as readonly string[]).includes(value)) {
     throw new UsageError(`code-mcp ${name} ${where} must be off, warn or enforce, not "${value}"`, "e.g. caller-auth: warn");
+  }
+  if (name === "hosted-auth" && !["off", "warn", "enforce"].includes(value)) {
+    throw new UsageError(`code-mcp ${name} ${where} must be off, warn or enforce, not "${value}"`, "e.g. hosted-auth: enforce");
   }
 }
 

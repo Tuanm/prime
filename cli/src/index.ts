@@ -137,6 +137,7 @@ const TOOL_FLAGS: FlagSpec[] = [
   ...GATEWAY_FLAGS,
   flag("handshake", "string", "When to send the MCP initialize handshake: auto|always|never", { placeholder: "<mode>" }),
   flag("fleet", "boolean", "The device id is a fleet, reached with its fleet token (calls are signed for the fleet)"),
+  flag("e2ee", "boolean", "Seal calls end-to-end to the device (HPKE); the gateway sees only ciphertext"),
 ];
 
 const CALL_FLAGS: FlagSpec[] = [
@@ -236,6 +237,7 @@ const SERVE_FLAGS: FlagSpec[] = [
   flag("port", "number", "Serve Streamable HTTP on this port instead of stdio", { placeholder: "<n>" }),
   flag("host", "string", "Address for --port (default 127.0.0.1)", { placeholder: "<addr>" }),
   flag("allow-remote", "boolean", "Permit a non-loopback --host (no authentication!)"),
+  flag("e2ee", "boolean", "Seal every call end-to-end to its device (HPKE); the gateway sees only ciphertext"),
   SERVE_PUSH_ROOT_FLAG,
 ];
 

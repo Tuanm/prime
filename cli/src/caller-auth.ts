@@ -35,6 +35,8 @@ import {
   readCallers,
   verifyCallSignature,
 } from "./caller-key.ts";
+import { HostedAuthError, HostedAuthVerifier, type HostedAuthConfig, type HostedClaims } from "./oauth-verify.ts";
+import { loadOrCreateX25519KeyFile, signDeviceIdentity, type DeviceIdentity, type DeviceX25519Key } from "./e2ee.ts";
 
 /** The environment variable a space's entrypoint sets: the process is a space's tool server, which keeps the default rules even though it is given `--push-root`. */
 export const SPACE_ENV = "PRIME_SPACE";
@@ -80,6 +82,10 @@ export function visibleReason(failure: CallerFailure): CallerFailure {
 
 export type CallerFailure =
   | "invalid"
+  | `oauth-${string}`
+  | "hosted-read-only"
+  | "hosted-tool-not-allowed"
+  | "hosted-method-not-allowed"
   | "unsigned"
   | "malformed"
   | "no-raw"
@@ -122,6 +128,10 @@ export interface TunnelFrame {
   request?: unknown;
   raw?: unknown;
   callerSig?: unknown;
+  /** Hosted-app OAuth access token forwarded by the gateway. */
+  auth?: { token?: unknown };
+  /** Local E2EE opaque envelope. */
+  e2ee?: unknown;
 }
 
 export type Admission =
@@ -170,7 +180,22 @@ export interface CallerAuthOptions {
   now?: () => number;
   /** One line per notable event, for the service log. */
   log?: (text: string) => void;
+  /**
+   * Hosted-app OAuth verification. When the gateway forwards an OAuth access
+   * token, the device verifies its ES256 signature, issuer, expiry, device
+   * binding and scope against the gateway's JWKS before running the call.
+   */
+  hostedAuth?: HostedAuthConfig;
+  /** enforce (default): invalid hosted tokens are refused; warn: run and log; off: ignore the token. */
+  hostedMode?: "off" | "warn" | "enforce";
+  /** Hosted calls may only invoke these tools (other methods initialize/ping/tools/list stay open). */
+  hostedTools?: string[];
+  /** Hosted calls may only invoke known read-only tools and metadata methods, never writes/shell/run. */
+  hostedReadOnly?: boolean;
 }
+
+/** Builtin tools that only read: allowed for hosted apps when hostedReadOnly is set. */
+export const HOSTED_READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls", "preview", "guide", "recall"]);
 
 /** Text from outside, made safe to put in a log line: no control characters, no escape sequences, bounded. */
 export function printable(text: string, max = 100): string {
@@ -229,16 +254,172 @@ export class CallerAuth {
   private replyKey: CallerKey | undefined;
   private readonly said = new Set<string>();
   private readonly stateDir: string;
+  private readonly hostedVerifier?: HostedAuthVerifier;
+  private e2eeKey?: DeviceX25519Key;
 
   constructor(opts: CallerAuthOptions) {
     this.opts = opts;
     this.stateDir = opts.stateDir ?? join(dirname(opts.callersFile), "caller-auth");
     this.floorTs = (opts.now ?? Date.now)() - 1;
+    this.hostedVerifier = opts.hostedAuth ? new HostedAuthVerifier(opts.hostedAuth) : undefined;
     if (opts.mode !== "off") this.loadRetired();
+  }
+
+  /** Which hosted policy, if any, refuses this request. Undefined when the request may run. */
+  private hostedPolicyRefusal(request: unknown): string | undefined {
+    if (!this.opts.hostedReadOnly && !this.opts.hostedTools) return undefined;
+    const method = isRecord(request) && typeof request.method === "string" ? request.method : "";
+    if (method === "initialize" || method === "ping" || method === "tools/list" || method.startsWith("notifications/")) return undefined;
+    if (method !== "tools/call") return "hosted-method-not-allowed";
+    const tool = isToolCall(request) ? toolName(request) : "";
+    if (this.opts.hostedTools && !this.opts.hostedTools.includes(tool)) return "hosted-tool-not-allowed";
+    if (this.opts.hostedReadOnly && !HOSTED_READ_ONLY_TOOLS.has(tool)) return "hosted-read-only";
+    return undefined;
+  }
+
+  /**
+   * Admit a hosted-app call carrying an OAuth access token. The token is
+   * verified locally; a valid token is the device's authorization for this
+   * call (hosted clients cannot hold a client signing key).
+   */
+  async admitHosted(frame: TunnelFrame, token: string): Promise<Admission> {
+    const parse = this.opts.parse ?? JSON.parse;
+    const request =
+      Object.hasOwn(frame, "request")
+        ? frame.request
+        : typeof frame.raw === "string"
+          ? parseBody(frame.raw, parse)
+          : undefined;
+    const reject = (reason: CallerFailure, message: string): Admission => {
+      this.counts.refused++;
+      if (request !== undefined) {
+        this.queueLog(JSON.stringify({ ts: new Date(this.now()).toISOString(), mode: "hosted", reason, outcome: "refused", method: isRecord(request) && typeof request.method === "string" ? request.method : "?", key: "oauth" }));
+      }
+      return {
+        action: "refuse",
+        response: {
+          jsonrpc: "2.0",
+          id: requestId(request),
+          error: { code: CALLER_REFUSED_CODE, message, data: { reason } },
+        },
+      };
+    };
+    if (request === undefined) return reject("invalid", "this device refused the gateway's OAuth authorization: invalid request");
+    const mode = this.opts.hostedMode ?? "enforce";
+    if (mode === "off") return { action: "run", request, keyId: "oauth" };
+    let claims: HostedClaims | undefined;
+    try {
+      if (!this.hostedVerifier) throw new HostedAuthError("no-verifier", "no hosted OAuth verifier is configured");
+      claims = await this.hostedVerifier.verify(token);
+    } catch (err) {
+      const reason = err instanceof HostedAuthError ? err.code : "invalid";
+      const detail = err instanceof Error ? err.message : String(err);
+      if (mode === "warn") {
+        if (!this.said.has("hosted:" + reason)) {
+          this.said.add("hosted:" + reason);
+          this.opts.log?.(`hosted-auth (warn): ran a call whose OAuth token was not verified (${reason}: ${detail})`);
+        }
+        return { action: "run", request, keyId: "oauth-unverified" };
+      }
+      return reject(("oauth-" + reason) as CallerFailure, "this device refused the gateway's OAuth authorization (" + reason + ": " + detail + ")");
+    }
+    const policyRefusal = this.hostedPolicyRefusal(request);
+    if (policyRefusal) return reject(policyRefusal as CallerFailure, "this device's hosted policy refused this call (" + policyRefusal + ")");
+    this.queueLog(
+      JSON.stringify({
+        ts: new Date(this.now()).toISOString(),
+        mode: "hosted",
+        reason: "oauth",
+        outcome: "ran",
+        method: isRecord(request) && typeof request.method === "string" ? request.method : "?",
+        ...(claims.sub ? { subject: claims.sub } : {}),
+        key: "oauth",
+      }),
+    );
+    return { action: "run", request, keyId: "oauth:" + claims.sub.slice(0, 80) };
   }
 
   private now(): number {
     return (this.opts.now ?? Date.now)();
+  }
+
+  // ---- E2EE identity and envelopes ---------------------------------------
+
+  private loadE2eeKey(): DeviceX25519Key {
+    this.e2eeKey ??= loadOrCreateX25519KeyFile(join(this.stateDir, "device-x25519.pem"));
+    return this.e2eeKey;
+  }
+
+  /** The X25519 secret used to open local E2EE envelopes (undefined when the key cannot be made). */
+  e2eeSecret(): Buffer | undefined {
+    try {
+      return this.loadE2eeKey().secret;
+    } catch (err) {
+      if (!this.replyFailureSaid) {
+        this.replyFailureSaid = true;
+        this.opts.log?.(`e2ee: the device encryption key cannot be loaded: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return undefined;
+    }
+  }
+
+  /**
+   * The device identity bundle published at gateway `/device/<id>/identity`:
+   * Ed25519 reply key + X25519 encryption key, signed by the Ed25519 key.
+   * Clients pin `ed25519` (existing device pins) and verify this binding before
+   * encrypting to `x25519`.
+   */
+  e2eeIdentity(): DeviceIdentity | undefined {
+    try {
+      this.warmReplyKey();
+      if (!this.replyKey) return undefined;
+      const x = this.loadE2eeKey();
+      return signDeviceIdentity(this.opts.deviceId, this.replyKey.publicKey, Buffer.from(x.publicB64u, "base64url"), this.replyKey.privateKey);
+    } catch (err) {
+      if (!this.replyFailureSaid) {
+        this.replyFailureSaid = true;
+        this.opts.log?.(`e2ee: device identity cannot be made: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return undefined;
+    }
+  }
+
+  /**
+   * Verify and admit an opaque E2EE call. The outer bytes must carry a caller
+   * signature from a key this device trusts; replay/clock/allowlist checks are
+   * the same as for plaintext signed calls.
+   */
+  admitE2ee(frame: TunnelFrame): { ok: true; raw: string; keyId?: string; reply?: ReplyBinding } | { ok: false; admission: Admission } {
+    const raw = typeof frame.e2ee === "string" ? frame.e2ee : "";
+    const fail = (failure: CallerFailure, reply?: ReplyBinding): { ok: false; admission: Admission } => {
+      this.counts.refused++;
+      return {
+        ok: false,
+        admission: {
+          action: "refuse",
+          response: {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: CALLER_REFUSED_CODE,
+              message: refusalMessage(failure, this.opts.deviceId),
+              data: { reason: visibleReason(failure) },
+            },
+          },
+          ...(reply ? { reply } : {}),
+        },
+      };
+    };
+    if (!raw) return fail("invalid");
+    if (this.mode === "off") return { ok: true, raw };
+    if (typeof frame.callerSig !== "string") return fail("unsigned");
+    const verdict = this.verify({ callerSig: frame.callerSig, raw });
+    if (verdict.ok) return { ok: true, raw, keyId: verdict.keyId, reply: { nonce: verdict.nonce, raw } };
+    const parsed = parseCallSig(frame.callerSig);
+    const reply = verdict.verified === true && parsed && verdict.failure !== "replay" && verdict.failure !== "stale"
+      ? { nonce: parsed.nonce, raw }
+      : undefined;
+    return fail(verdict.failure, reply);
   }
 
   /** The callers file, re-read when it changes so `prime devices allow-caller` takes effect without a restart. */
