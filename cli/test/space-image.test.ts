@@ -238,8 +238,10 @@ describe("the release workflow", () => {
     expect(step.run).toContain('--target "$target"');
     expect(step.run).toContain('for pair in amd64:x64 arm64:arm64');
     expect(step.run).toContain('suffix="-slim"');
-    expect(step.run).toContain('-t "$IMAGE:$VERSION$suffix-$arch" --push');
-    expect(step.run).toContain('imagetools create -t "$IMAGE:$VERSION$suffix"');
+    expect(step.run).toContain('IMAGE_TAG="$(printf \'%s\' "$VERSION" | sed \'s/+/_/g\')"');
+    expect(step.run).toContain('-t "$IMAGE:$IMAGE_TAG$suffix-$arch" --push');
+    expect(step.run).toContain('imagetools create -t "$IMAGE:$IMAGE_TAG$suffix"');
+    expect(step.run).toContain('imagetools inspect "$IMAGE:$IMAGE_TAG$suffix"');
     expect(step.run).toContain('--build-arg "VERSION=$VERSION"');
     // the full image stays the one the release names (ref), the slim one has its own outputs
     expect(step.run).toContain('echo "ref=$IMAGE@$DIGEST"');
