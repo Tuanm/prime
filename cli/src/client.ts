@@ -188,7 +188,7 @@ export class GatewayClient {
    * `notice` hears of what is wrong with a reply that is not refused.
    */
   private readonly e2ee: { identity?: DeviceIdentity; requireSignedReply?: boolean } | undefined;
-  private e2eeIdentityCache: (DeviceIdentity & { x25519B64u: string; ed25519B64u: string; keyId: string }) | undefined;
+  private readonly e2eeIdentityCache = new Map<string, { identity: DeviceIdentity & { x25519B64u: string; ed25519B64u: string; keyId: string }; at: number }>();
 
   constructor(
     target: Target,
@@ -201,19 +201,25 @@ export class GatewayClient {
     this.e2ee = options.e2ee;
   }
 
-  /** Resolve and verify the device's E2EE identity once per client (gateway identity endpoint + pinned Ed25519 key). */
-  private async ensureE2eeIdentity(): Promise<{ x25519B64u: string }> {
-    if (this.target.fleet || this.target.fleetBuddy) throw new CliError("E2EE calls are supported for direct devices only");
-    if (this.e2eeIdentityCache) return this.e2eeIdentityCache;
-    if (this.e2ee?.identity) {
+  /** Resolve and verify a device's E2EE identity (cached briefly; fleet members are fetched by member id). */
+  private async ensureE2eeIdentity(deviceId = this.target.deviceId): Promise<{ x25519B64u: string; ed25519B64u: string; keyId: string }> {
+    const cached = this.e2eeIdentityCache.get(deviceId);
+    if (cached && Date.now() - cached.at < 5 * 60_000) return cached.identity;
+    let identity: DeviceIdentity & { x25519B64u: string; ed25519B64u: string; keyId: string };
+    if (this.e2ee?.identity && deviceId === this.target.deviceId) {
       const verified = verifyDeviceIdentity(this.e2ee.identity);
       if (!verified) throw new E2eeError("bad-identity", "the device identity bundle signature does not verify");
-      if (verified.deviceId !== this.target.deviceId) throw new E2eeError("wrong-device", "the device identity names another device");
-      this.e2eeIdentityCache = { ...this.e2ee.identity, x25519B64u: verified.x25519B64u, ed25519B64u: verified.ed25519B64u, keyId: verified.keyId };
+      if (verified.deviceId !== deviceId) throw new E2eeError("wrong-device", "the device identity names another device");
+      identity = { ...this.e2ee.identity, x25519B64u: verified.x25519B64u, ed25519B64u: verified.ed25519B64u, keyId: verified.keyId };
     } else {
-      this.e2eeIdentityCache = await fetchVerifiedDeviceIdentity(this.target.gateway, this.target.deviceId);
+      identity = await fetchVerifiedDeviceIdentity(this.target.gateway, deviceId);
     }
-    return this.e2eeIdentityCache;
+    this.e2eeIdentityCache.set(deviceId, { identity, at: Date.now() });
+    return identity;
+  }
+
+  private invalidateE2eeIdentity(deviceId: string): void {
+    this.e2eeIdentityCache.delete(deviceId);
   }
 
   get lastRoundTripMs(): number {
@@ -292,7 +298,7 @@ export class GatewayClient {
    * "unknown tool", and the call is signed as it was before (it names the fleet only). The answer is kept for FLEET_MEMBER_TTL_MS.
    */
   private async fleetMember(method: string, signal: AbortSignal): Promise<string | undefined> {
-    if (!this.signer || !(this.target.fleet || this.target.fleetBuddy) || !methodNeedsSignature(method)) return undefined;
+    if (!this.signer || !(this.target.fleet || this.target.fleetBuddy) || (!this.e2ee && !methodNeedsSignature(method))) return undefined;
     if (!this.authority().pinned() && this.authority().shouldSayUnpinned()) {
       const fleet = this.target.fleet ?? this.target.deviceId;
       this.once(`the replies of the fleet ${fleet} are not authenticated: a gateway can answer for a member. Pin the fleet's owner on this machine: prime fleets roster pin-caller ${fleet} --owner <fingerprint>`);
@@ -411,10 +417,12 @@ export class GatewayClient {
       if (this.e2ee) {
         const key = this.signer?.callerKey();
         if (!key) throw new CliError("E2EE calls need this machine's caller key", "Run without --no-sign, or repair the caller key file.");
-        if (this.target.fleet || this.target.fleetBuddy) throw new CliError("E2EE calls are supported for direct devices only");
-        const identity = await this.ensureE2eeIdentity();
+        const pool = Boolean(this.target.fleet || this.target.fleetBuddy);
+        if (pool && !member) throw new CliError("E2EE fleet call needs the fleet's current member", "The fleet has no reachable primary; try again once one has the lease.");
+        const targetDeviceId = member ?? this.target.deviceId;
+        const identity = await this.ensureE2eeIdentity(targetDeviceId);
         e2eeState = sealE2eeRequest({
-          deviceId: this.target.deviceId,
+          deviceId: targetDeviceId,
           deviceX25519: identity.x25519B64u,
           clientKeyId: key.keyId,
           requestText: body,
@@ -423,7 +431,7 @@ export class GatewayClient {
         requestBody = e2eeState.envelopeText;
         headers = this.baseHeaders();
         headers["content-type"] = "application/vnd.prime.e2ee+json";
-        headers[CALL_SIG_HEADER] = signCall(key, signTarget(this.target), requestBody);
+        headers[CALL_SIG_HEADER] = signCall(key, signTarget(member !== undefined ? { ...this.target, member } : this.target), requestBody);
       } else {
         headers = this.headers(method, body, member);
       }
@@ -459,20 +467,43 @@ export class GatewayClient {
         await sleep(backoffMs);
         continue;
       }
-      const strictReply = this.e2ee ? true : opts.requireSignedReply === true;
-      const replyKey = this.checkReply(headers[CALL_SIG_HEADER], requestBody, response.headers.get(REPLY_SIG_HEADER), text, strictReply);
+      let replyKey: Buffer | undefined;
+      if (e2eeState && (this.target.fleet || this.target.fleetBuddy)) {
+        // Fleet E2EE: the reply's Ed25519 key must be the primary member's
+        // published E2EE identity, not just any space reply key.
+        const replySig = response.headers.get(REPLY_SIG_HEADER);
+        const nonce = parseCallSig(headers[CALL_SIG_HEADER] ?? "")?.nonce;
+        const pub = replySig && nonce ? verifyReplySig(replySig, nonce, requestBody, text) : undefined;
+        const memberIdentity = await this.ensureE2eeIdentity(member ?? this.target.deviceId);
+        if (!replySig || !pub) throw new DeviceReplyError("unsigned", `${member ?? this.target.deviceId} answered an E2EE fleet call without a valid signature`);
+        if (pub.toString("base64url") !== memberIdentity.ed25519B64u) {
+          this.invalidateE2eeIdentity(member ?? this.target.deviceId);
+          throw new DeviceReplyError("key-changed", `${member ?? this.target.deviceId} answered with a different E2EE identity key`);
+        }
+        replyKey = pub;
+      } else {
+        const strictReply = this.e2ee ? true : opts.requireSignedReply === true;
+        replyKey = this.checkReply(headers[CALL_SIG_HEADER], requestBody, response.headers.get(REPLY_SIG_HEADER), text, strictReply);
+      }
       if (opts.requireCertified) await this.requireCertified(headers[CALL_SIG_HEADER], requestBody, response.headers.get(REPLY_SIG_HEADER), text, member, opts.requireCertified.fresh, opts.requireCertified.readOnly === true);
       let resultText = text;
       if (e2eeState) {
         try {
           resultText = openE2eeResponse(e2eeState, text);
         } catch (err) {
-          // A signed refusal may arrive as plain JSON-RPC (the device refused before
-          // opening the envelope). Keep it when it is valid JSON; otherwise fail.
+          // The device may have rotated its E2EE encryption key; refresh once on
+          // a failed decrypt and let the caller retry, but surface signed refusals.
+          let parsedPlain: unknown;
           try {
-            JSON.parse(text);
-            resultText = text;
+            parsedPlain = JSON.parse(text);
           } catch {
+            this.invalidateE2eeIdentity(member ?? this.target.deviceId);
+            throw err;
+          }
+          if (parsedPlain && typeof parsedPlain === "object" && "error" in (parsedPlain as Record<string, unknown>)) {
+            resultText = text;
+          } else {
+            this.invalidateE2eeIdentity(member ?? this.target.deviceId);
             throw err;
           }
         }

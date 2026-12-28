@@ -89,6 +89,7 @@ const MAX_WORKER_JOB_BYTES = 64 * 1024;
 const GATEWAY_FLAGS: FlagSpec[] = [
   flag("gateway", "string", "Gateway origin, e.g. https://gw.example.dev", { placeholder: "<url>" }),
   flag("gateway-token", "string", "Gateway credential (Authorization: Bearer)", { placeholder: "<token>" }),
+  flag("oauth-token", "string", "OAuth access token (Authorization: Bearer; same as PRIME_OAUTH_TOKEN)", { placeholder: "<token>" }),
   flag("token", "string", "Device token (X-Device-Token)", { placeholder: "<token>" }),
   flag("timeout", "number", "Per-request timeout in milliseconds", { placeholder: "<ms>" }),
 ];

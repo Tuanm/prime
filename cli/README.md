@@ -170,6 +170,12 @@ Use `--hosted-read-only` to let hosted apps call only builtin read-only tools, o
 `--hosted-tools read,grep` to name the allowed tools; `--hosted-auth off|warn|enforce`
 controls verification strictness.
 
+CLI commands can also authenticate to the gateway with an OAuth access token passed
+as `--oauth-token <token>` (or `PRIME_OAUTH_TOKEN`); it is sent as
+`Authorization: Bearer` exactly like `--gateway-token` and is recognized by the
+gateway's OAuth path. E2EE now covers fleet calls too; the reply is checked against
+the primary member's published identity.
+
 Limits are per buddy: 200 MiB each, five files and 500 MiB held, seven days at most. An expired file drops out of the listing. A protected file needs its key to come back; `--show-keys` prints the keys to the owner.
 
 The buddy is the one your service runs as, so these commands need no flags once the service is installed. `--device`, `--token` and `--gateway` override it.

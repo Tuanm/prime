@@ -47,7 +47,9 @@ export function overridesFrom(parsed: ParsedArgs): TargetOverrides {
   const timeout = num(parsed, "timeout");
   if (gateway !== undefined) overrides.gateway = gateway;
   if (token !== undefined) overrides.deviceToken = token;
+  const oauthToken = str(parsed, "oauth-token");
   if (gatewayToken !== undefined) overrides.gatewayToken = gatewayToken;
+  else if (oauthToken !== undefined) overrides.gatewayToken = oauthToken;
   if (timeout !== undefined) overrides.timeoutMs = timeout;
   if (bool(parsed, "fleet")) overrides.fleetBuddy = true;
   return overrides;

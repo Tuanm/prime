@@ -14,7 +14,8 @@ import {
   verifyDeviceIdentity,
   loadOrCreateX25519KeyFile,
 } from "../src/e2ee.ts";
-import { CALL_SIG_HEADER } from "../src/caller-key.ts";
+import { CALL_SIG_HEADER, parseCallSig, verifyCallSignature } from "../src/caller-key.ts";
+import { verifyReplySig } from "../src/caller-auth.ts";
 
 const scratch = () => mkdtempSync(join(tmpdir(), "prime-e2ee-"));
 
@@ -71,6 +72,58 @@ describe("E2EE envelope", () => {
     const state2 = sealE2eeRequest({ deviceId: "dev-1", deviceX25519: auth.e2eeIdentity()!.x25519, clientKeyId: otherKey.keyId, requestText });
     const bad = auth.admitE2ee({ e2ee: state2.envelopeText, callerSig: signCall(otherKey, "device:dev-1", state2.envelopeText) });
     expect(bad.ok).toBe(false);
+  });
+
+  test("GatewayClient E2EE works for a fleet member (primary) through the fleet route", async () => {
+    const dir = scratch();
+    const oldPins = process.env.PRIME_DEVICE_KEYS;
+    process.env.PRIME_DEVICE_KEYS = join(dir, "pins.json");
+    const callers = join(dir, "callers.json");
+    const callerKey = loadOrCreateCallerKey(join(dir, "caller.pem"));
+    addCaller(callers, { pub: callerKey.publicKey, label: "fleet-tester" });
+    const device = new CallerAuth({ deviceId: "member-1", callersFile: callers, stateDir: join(dir, "member-state") });
+    const identity = device.e2eeIdentity()!;
+    let sawCipher = false;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (req.method === "GET" && url.pathname === "/device/member-1/identity") return Response.json({ identity });
+        if (req.method === "POST" && url.pathname === "/device/caller-1" && url.searchParams.get("fleet") === "acme") {
+          const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+          const text = await req.text();
+          if (!ct.startsWith("application/vnd.prime.e2ee")) {
+            // Plain signed probe asking which member is primary.
+            return Response.json({ jsonrpc: "2.0", id: 0, error: { code: -32001, message: "no such tool", data: { reason: "fleet-member", member: "member-1" } } });
+          }
+          sawCipher = true;
+          const sig = req.headers.get(CALL_SIG_HEADER) ?? "";
+          const parsed = parseCallSig(sig)!;
+          expect(verifyCallSignature(parsed, callerKey.publicKey, "fleet:acme@member-1", text)).toBe(true);
+          const opened = openE2eeRequest(text, device.e2eeSecret()!, "member-1");
+          const inner = JSON.parse(opened.requestText) as { id: number; method: string };
+          const sealed = sealE2eeResponse(text, opened.epk, JSON.stringify({ jsonrpc: "2.0", id: inner.id, result: { tools: [{ name: "echo:" + inner.method }] } }));
+          const replySig = device.replySig({ nonce: parsed.nonce, raw: text }, sealed.envelopeText)!;
+          expect(verifyReplySig(replySig, parsed.nonce, text, sealed.envelopeText)?.toString("base64url")).toBe(identity.ed25519);
+          return new Response(sealed.envelopeText, { status: 200, headers: { "content-type": "application/json", "x-prime-reply-sig": replySig } });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const client = new GatewayClient(
+        { deviceId: "caller-1", fleet: "acme", gateway: `http://127.0.0.1:${server.port}`, timeoutMs: 10_000 },
+        { signer: new CallSigner({ path: join(dir, "caller.pem"), warn: () => {} }), notice: () => {}, authority: { pinned: () => true } as any, e2ee: {} },
+      );
+      const result = await client.rpc("tools/list", {});
+      expect(result).toEqual({ tools: [{ name: "echo:tools/list" }] });
+      expect(sawCipher).toBe(true);
+    } finally {
+      server.stop(true);
+      if (oldPins === undefined) delete process.env.PRIME_DEVICE_KEYS;
+      else process.env.PRIME_DEVICE_KEYS = oldPins;
+    }
   });
 
   test("GatewayClient seals requests, verifies the device reply signature and opens the reply", async () => {

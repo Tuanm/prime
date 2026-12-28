@@ -21,6 +21,7 @@ const ANON_ID_RE = /^anon-[a-f0-9]{16}$/;
 export const ENV = {
   gateway: "PRIME_GATEWAY_URL",
   gatewayToken: "PRIME_GATEWAY_TOKEN",
+  oauthToken: "PRIME_OAUTH_TOKEN",
   deviceToken: "PRIME_DEVICE_TOKEN",
   fleetOperatorToken: "PRIME_FLEET_OPERATOR_TOKEN",
   timeoutMs: "PRIME_TIMEOUT_MS",
@@ -149,7 +150,7 @@ export function resolveTarget(config: Config, deviceId: string, overrides: Targe
       deviceId: caller.deviceId,
       fleet,
       gateway,
-      gatewayToken: pick(overrides.gatewayToken, process.env[ENV.gatewayToken], config.defaults.gateway_token),
+      gatewayToken: pick(overrides.gatewayToken, process.env[ENV.gatewayToken], process.env[ENV.oauthToken], config.defaults.gateway_token),
       deviceToken: caller.token,
       timeoutMs,
     };
@@ -171,7 +172,7 @@ export function resolveTarget(config: Config, deviceId: string, overrides: Targe
     gateway,
     ...(localUrl ? { localUrl } : {}),
     ...(overrides.fleetBuddy || entry.fleet_token ? { fleetBuddy: true } : {}),
-    gatewayToken: pick(overrides.gatewayToken, process.env[ENV.gatewayToken], entry.gateway_token, config.defaults.gateway_token),
+    gatewayToken: pick(overrides.gatewayToken, process.env[ENV.gatewayToken], process.env[ENV.oauthToken], entry.gateway_token, config.defaults.gateway_token),
     deviceToken: pick(overrides.deviceToken, process.env[ENV.deviceToken], entry.token, config.defaults.token),
     timeoutMs,
   };

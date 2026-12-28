@@ -414,7 +414,7 @@ export class CallerAuth {
     if (this.mode === "off") return { ok: true, raw };
     if (typeof frame.callerSig !== "string") return fail("unsigned");
     const verdict = this.verify({ callerSig: frame.callerSig, raw });
-    if (verdict.ok) return { ok: true, raw, keyId: verdict.keyId, reply: { nonce: verdict.nonce, raw } };
+    if (verdict.ok) return { ok: true, raw, keyId: verdict.keyId, reply: { nonce: verdict.nonce, raw, ...(verdict.fleet ? { fleet: true } : {}) } };
     const parsed = parseCallSig(frame.callerSig);
     const reply = verdict.verified === true && parsed && verdict.failure !== "replay" && verdict.failure !== "stale"
       ? { nonce: parsed.nonce, raw }

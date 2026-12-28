@@ -82,7 +82,7 @@ CONFIG
   Precedence per field: --flag > environment > device entry > defaults section.
   With no gateway configured anywhere, https://prime.tuanm.workers.dev is used.
   Environment: PRIME_CONFIG, PRIME_GATEWAY_URL, PRIME_GATEWAY_TOKEN,
-  PRIME_DEVICE_TOKEN, PRIME_TIMEOUT_MS.
+  PRIME_OAUTH_TOKEN, PRIME_DEVICE_TOKEN, PRIME_TIMEOUT_MS.
 
 EXIT CODES
   0 success   1 error   2 usage   3 authentication   4 device offline   5 timeout
