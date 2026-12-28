@@ -408,7 +408,8 @@ async function relayToFleet(
   // the tool's name, and how large it is - in the very question that asks who the primary is: no request of its own.
   // (Read before the membership check, which the answer to this question makes: the caller has proved it is a device, and the body
   // is held to the same cap as before, so a non-member costs one bounded read more than it did.)
-  const relayBody = await readBounded(request, cfg.maxBodyBytes);
+  const relayE2ee = (request.headers.get("content-type") || "").toLowerCase().startsWith("application/vnd.prime.e2ee");
+  const relayBody = await readBounded(request, relayE2ee ? cfg.maxE2eeBytes : cfg.maxBodyBytes);
   if (relayBody instanceof Response) return relayBody;
   // A member asks as itself; a fleet's own token has already been proved by
   // the gateway, so the fleet answers the gateway itself.
@@ -483,6 +484,7 @@ async function relayToFleet(
   const sid = request.headers.get("mcp-session-id");
   if (sid && /^[\x21-\x7e]{1,128}$/.test(sid)) relayHeaders.set("mcp-session-id", sid);
   forwardCallerSig(request, relayHeaders);
+  if (relayE2ee) relayHeaders.set("x-prime-e2ee", "1");
   markAnonymous(relayHeaders, request, cfg, env);
   const relayed = await deviceStub.fetch(new Request(doUrl, { method: "POST", headers: relayHeaders, body: relayBody }));
   // A primary that cannot be reached is the fleet's problem, not the
@@ -1705,6 +1707,14 @@ const worker = {
         const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
         return Response.json({ ...body, ok: res.ok });
       }
+      if (request.method === "GET" && url.pathname === "/admin/api/oauth/clients") {
+        return reg.fetch("https://registry/oauth/clients");
+      }
+      if (request.method === "DELETE" && url.pathname.startsWith("/admin/api/oauth/clients/")) {
+        const clientId = url.pathname.slice("/admin/api/oauth/clients/".length);
+        if (!/^[A-Za-z0-9_-]{8,128}$/.test(clientId)) return Response.json({ error: "invalid client id" }, { status: 400 });
+        return reg.fetch("https://registry/oauth/revoke-client?id=" + encodeURIComponent(clientId), { method: "POST" });
+      }
       if (request.method === "GET" && url.pathname === "/admin/api/devices") {
         return reg.fetch("https://registry/full");
       }
@@ -2007,11 +2017,10 @@ const worker = {
       // Local E2EE tiers send an opaque envelope to /device/{id} with the E2EE
       // media type; the gateway relays it without parsing JSON-RPC. The internal
       // marker is set by us and cannot be spoofed by a client.
-      if ((request.headers.get("content-type") || "").toLowerCase().startsWith("application/vnd.prime.e2ee")) {
-        headers.set("x-prime-e2ee", "1");
-      }
+      const e2eeBody = (request.headers.get("content-type") || "").toLowerCase().startsWith("application/vnd.prime.e2ee");
+      if (e2eeBody) headers.set("x-prime-e2ee", "1");
       markAnonymous(headers, request, cfg, env);
-      const body = await readBounded(request, cfg.maxBodyBytes);
+      const body = await readBounded(request, e2eeBody ? cfg.maxE2eeBytes : cfg.maxBodyBytes);
       if (body instanceof Response) return body;
       const upstream = new Request(doUrl, { method: "POST", headers, body });
       return stub.fetch(upstream);

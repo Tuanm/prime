@@ -309,6 +309,34 @@ describe("OAuth 2.1 broker", () => {
     expect(reused.status).toBe(400);
   });
 
+  test("introspection reports active, and revoking an access token stops it immediately", async () => {
+    const { call, relayed } = await world();
+    const { tokens, client } = await authorizeAndToken(call);
+    const introspect = async () =>
+      (await (await call("/oauth/introspect", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: tokens.access_token, client_id: client.client_id }).toString(),
+      })).json()) as Record<string, any>;
+    const first = await introspect();
+    expect(first.active).toBe(true);
+    expect(first.device_id).toBe("dev-1");
+    const revoked = await call("/oauth/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: tokens.access_token, client_id: client.client_id }).toString(),
+    });
+    expect(revoked.status).toBe(200);
+    expect((await introspect()).active).toBe(false);
+    const denied = await call("/device/dev-1", {
+      method: "POST",
+      headers: { authorization: "Bearer " + tokens.access_token, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(denied.status).toBe(401);
+    expect(relayed.length).toBe(0);
+  });
+
   test("with ADMIN_ACCESS=enforce, authorize accepts the device's HTTP Basic credentials when Access is not in front", async () => {
     const { call, env } = await world();
     env.ADMIN_ACCESS = "enforce";

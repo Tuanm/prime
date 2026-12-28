@@ -492,6 +492,62 @@ export class RegistryDO extends DurableObject<Env> {
       return Response.json({ ok: true, revoked: existed });
     }
 
+    if (request.method === "POST" && path === "/oauth/revoke-access") {
+      const body = (await request.json().catch(() => ({}))) as { jti?: unknown; exp?: unknown };
+      const jti = typeof body.jti === "string" ? body.jti : "";
+      const exp = Number(body.exp);
+      if (!/^[A-Za-z0-9_-]{8,128}$/.test(jti) || !Number.isFinite(exp)) return Response.json({ error: "invalid_request" }, { status: 400 });
+      const until = Math.max(Date.now(), exp * 1000) + 60_000;
+      await this.storage.put("oauth_revoked:" + jti, { until });
+      return Response.json({ ok: true, until });
+    }
+
+    if (request.method === "GET" && path === "/oauth/revoked") {
+      const jti = url.searchParams.get("jti") || "";
+      if (!/^[A-Za-z0-9_-]{8,128}$/.test(jti)) return Response.json({ revoked: false });
+      const key = "oauth_revoked:" + jti;
+      const rec = await this.storage.get<{ until?: number }>(key);
+      if (!rec) return Response.json({ revoked: false });
+      if (!(Number(rec.until) > Date.now())) {
+        await this.storage.delete(key);
+        return Response.json({ revoked: false });
+      }
+      return Response.json({ revoked: true });
+    }
+
+    if (request.method === "GET" && path === "/oauth/clients") {
+      const rows = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_client:" });
+      const clients = [...rows.values()]
+        .filter((r) => r && typeof r.client_id === "string")
+        .map((r) => ({
+          client_id: r.client_id,
+          client_name: r.client_name,
+          redirect_uris: r.redirect_uris,
+          token_endpoint_auth_method: r.token_endpoint_auth_method,
+          issued_at: r.issued_at,
+        }));
+      return Response.json({ clients });
+    }
+
+    if (request.method === "POST" && path === "/oauth/revoke-client") {
+      const id = url.searchParams.get("id") || "";
+      if (!/^[A-Za-z0-9_-]{8,128}$/.test(id)) return Response.json({ error: "invalid_client" }, { status: 400 });
+      const clientKey = "oauth_client:" + id;
+      const existed = (await this.storage.get<unknown>(clientKey)) !== undefined;
+      if (existed) await this.storage.delete(clientKey);
+      let revokedRefresh = 0;
+      try {
+        const rows = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_refresh:" });
+        for (const [key, rec] of rows) {
+          if (rec && rec.client_id === id) {
+            await this.storage.delete(key);
+            revokedRefresh++;
+          }
+        }
+      } catch {}
+      return Response.json({ ok: true, removed: existed, revokedRefresh });
+    }
+
     if (request.method === "POST" && path === "/oauth/revoke-device") {
       const id = url.searchParams.get("id") || "";
       if (!validDeviceId(id)) return Response.json({ error: "invalid deviceId" }, { status: 400 });
@@ -1720,6 +1776,9 @@ export class RegistryDO extends DurableObject<Env> {
         } else if (key.startsWith("oauth_code:") || key.startsWith("oauth_refresh:")) {
           const expires = Number(rec && (rec as { expires_at?: unknown }).expires_at);
           if (!Number.isFinite(expires) || expires <= now) remove.push(key);
+        } else if (key.startsWith("oauth_revoked:")) {
+          const until = Number(rec && (rec as { until?: unknown }).until);
+          if (!Number.isFinite(until) || until <= now) remove.push(key);
         }
       }
       clients.sort((a, b) => a.issued - b.issued);

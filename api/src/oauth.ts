@@ -139,8 +139,14 @@ async function signAccessToken(env: Env, claims: OAuthClaims): Promise<string> {
   return head + "." + payload + "." + b64urlFromBytes(new Uint8Array(sig));
 }
 
-/** Verify an access token issued by this gateway. Null for anything malformed, forged, expired, or from another issuer. */
-export async function verifyOAuthAccessToken(env: Env, token: string, origin: string, now = Date.now()): Promise<OAuthClaims | null> {
+/** Verify an access token issued by this gateway. Null for anything malformed, forged, expired, revoked, or from another issuer. */
+export async function verifyOAuthAccessToken(
+  env: Env,
+  token: string,
+  origin: string,
+  now = Date.now(),
+  opts: { checkRevocation?: boolean } = {},
+): Promise<OAuthClaims | null> {
   const parts = token.split(".");
   if (parts.length !== 3 || !parts.every((p) => B64URL.test(p))) return null;
   let header: { alg?: unknown; kid?: unknown };
@@ -178,6 +184,14 @@ export async function verifyOAuthAccessToken(env: Env, token: string, origin: st
   if (typeof claims.nbf === "number" && claims.nbf * 1000 - 60_000 > now) return null;
   if (typeof claims.sub !== "string" || typeof claims.device_id !== "string" || typeof claims.scope !== "string") return null;
   if (!validDeviceId(claims.device_id)) return null;
+  if (opts.checkRevocation !== false && typeof claims.jti === "string" && claims.jti) {
+    try {
+      const check = await registryJson<{ revoked?: boolean }>(env, "/oauth/revoked?jti=" + encodeURIComponent(claims.jti));
+      if (check.status !== 200 || check.body.revoked === true) return null;
+    } catch {
+      return null;
+    }
+  }
   return claims as OAuthClaims;
 }
 
@@ -266,6 +280,8 @@ function authorizationServerMetadata(url: URL): Response {
       authorization_endpoint: origin + "/oauth/authorize",
       token_endpoint: origin + "/oauth/token",
       registration_endpoint: origin + "/oauth/register",
+      revocation_endpoint: origin + "/oauth/revoke",
+      introspection_endpoint: origin + "/oauth/introspect",
       jwks_uri: origin + "/oauth/jwks.json",
       response_types_supported: ["code"],
       response_modes_supported: ["query"],
@@ -630,7 +646,7 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
   });
 }
 
-async function handleRevoke(request: Request, env: Env): Promise<Response> {
+async function handleRevoke(request: Request, env: Env, url: URL): Promise<Response> {
   if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST", ...CORS_HEADERS });
   let body: Record<string, string>;
   try {
@@ -647,8 +663,51 @@ async function handleRevoke(request: Request, env: Env): Promise<Response> {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ token_hash: await sha256Hex(body.token) }),
     });
+  } else if (body.token.split(".").length === 3) {
+    const claims = await verifyOAuthAccessToken(env, body.token, url.origin, Date.now(), { checkRevocation: false });
+    if (claims && typeof claims.jti === "string" && claims.jti) {
+      await registryJson(env, "/oauth/revoke-access", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jti: claims.jti, exp: claims.exp }),
+      });
+    }
   }
   return new Response(null, { status: 200, headers: { "cache-control": "no-store", ...CORS_HEADERS } });
+}
+
+async function handleIntrospect(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST", ...CORS_HEADERS });
+  let body: Record<string, string>;
+  try {
+    body = await readTokenBody(request);
+  } catch {
+    return oauthError("invalid_request", "unreadable body");
+  }
+  if (!body.token) return oauthError("invalid_request", "token is required");
+  const authed = await clientAuthenticated(request, env, body);
+  if (!authed.ok) return authed.response;
+  if (body.token.split(".").length !== 3) return json({ active: false }, 200, CORS_HEADERS);
+  const claims = await verifyOAuthAccessToken(env, body.token, url.origin);
+  if (!claims) return json({ active: false }, 200, CORS_HEADERS);
+  return json(
+    {
+      active: true,
+      scope: claims.scope,
+      client_id: claims.client_id,
+      username: claims.sub,
+      token_type: "Bearer",
+      exp: claims.exp,
+      iat: claims.iat,
+      sub: claims.sub,
+      aud: claims.aud,
+      iss: claims.iss,
+      device_id: claims.device_id,
+      jti: claims.jti,
+    },
+    200,
+    CORS_HEADERS,
+  );
 }
 
 async function handleJwks(env: Env): Promise<Response> {
@@ -710,7 +769,12 @@ export async function handleOAuth(
 
   if (path === "/oauth/revoke") {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
-    return handleRevoke(request, env);
+    return handleRevoke(request, env, url);
+  }
+
+  if (path === "/oauth/introspect") {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
+    return handleIntrospect(request, env, url);
   }
 
   return null;

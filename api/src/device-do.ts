@@ -63,6 +63,7 @@ export class DeviceDO extends DurableObject<Env> {
   private maxPending = 100;
   private timeoutMs = 30_000;
   private maxBodyBytes = 1024 * 1024;
+  private maxE2eeBytes = 8 * 1024 * 1024;
   private sseSessions = new Map<string, SseSession>();
   private sseIdleTimeoutMs = SSE_IDLE_TIMEOUT_MS;
   private maxSseSessions = MAX_SSE_SESSIONS;
@@ -86,6 +87,7 @@ export class DeviceDO extends DurableObject<Env> {
       this.ws.send(JSON.stringify(frame));
     }, this.timeoutMs);
     this.maxBodyBytes = num(env.MAX_BODY_BYTES, 1024 * 1024);
+    this.maxE2eeBytes = num(env.E2EE_MAX_BODY_BYTES, 8 * 1024 * 1024);
     this.sseIdleTimeoutMs = num(env.SSE_IDLE_TIMEOUT_MS, SSE_IDLE_TIMEOUT_MS);
     this.maxSseSessions = num(env.MAX_SSE_SESSIONS, MAX_SSE_SESSIONS);
     this.deviceToken = env.DEVICE_TOKEN || undefined;
@@ -679,8 +681,9 @@ export class DeviceDO extends DurableObject<Env> {
     }
 
     // Body cap: enforce our own limit (Workers default allows 100MB; we cap).
+    const maxBody = e2ee ? this.maxE2eeBytes : this.maxBodyBytes;
     const length = Number(request.headers.get("content-length") || 0);
-    if (length > this.maxBodyBytes) {
+    if (length > maxBody) {
       return Response.json({ error: "payload too large" }, { status: 413 });
     }
     let raw: string;
@@ -688,7 +691,7 @@ export class DeviceDO extends DurableObject<Env> {
     try {
       const bytes = await request.arrayBuffer();
       // the cap is in bytes, as at the entry (a multi-byte body is not shorter for being fewer characters)
-      if (bytes.byteLength > this.maxBodyBytes) return Response.json({ error: "payload too large" }, { status: 413 });
+      if (bytes.byteLength > maxBody) return Response.json({ error: "payload too large" }, { status: 413 });
       ({ text: raw, exact } = decodeBody(bytes));
     } catch {
       return Response.json({ error: "invalid body" }, { status: 400 });

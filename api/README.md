@@ -72,12 +72,14 @@ Hosted MCP clients (ChatGPT web, Claude remote connectors, Gemini Apps/Enterpris
 | `GET /oauth/authorize` | Authorization code + PKCE S256. Authenticated by Cloudflare Access when it fronts the path, or by HTTP Basic with that device's id + token (the browser prompts for them when Access is not configured on `/oauth/authorize`). `ADMIN_ACCESS=off` is only for local development. The code is bound to one device and one resource URL. |
 | `POST /oauth/token` | Authorization code and rotating refresh token grants; returns an ES256 access token and refresh token. |
 | `GET /oauth/jwks.json` | Public signing key set used by devices to verify forwarded tokens. |
-| `POST /oauth/revoke` | RFC 7009-style revocation of a refresh token (client-authenticated; short-lived access tokens expire naturally). |
-| `GET /oauth` internals | DCR is rate-limited per IP (`OAUTH_REGISTER_RATE_MAX`, default 30/min); expired codes/refresh tokens are pruned, DCR clients are capped at 500. Disabling or deleting a device revokes its refresh tokens. |
+| `POST /oauth/revoke` | RFC 7009-style revocation of an access token (jti denylist until expiry) or refresh token (client-authenticated). |
+| `POST /oauth/introspect` | RFC 7662-style access-token introspection (client-authenticated). |
+| `GET/DELETE /admin/api/oauth/clients[/{id}]` | Access-protected admin list/revocation of DCR clients and their refresh tokens. |
+| `GET /oauth` internals | DCR is rate-limited per IP (`OAUTH_REGISTER_RATE_MAX`, default 30/min); expired codes/refresh/revoked-token rows are pruned, DCR clients are capped at 500. Disabling or deleting a device revokes its refresh tokens. |
 
 Legacy callers (`?token=`, `X-Device-Token`, `GATEWAY_TOKEN`) are unchanged. OAuth access tokens are accepted only when the token verifies, is bound to that device and carries `mcp:device:{id}`. The raw token is forwarded in the tunnel frame (`auth.token`) and **not** as an HTTP header; the device verifies the ES256 JWT itself against `/oauth/jwks.json` (issuer, expiry, `device_id`, scope) before running a hosted call.
 
-For the local ZeroTrust tier, a client can send an HPKE-encrypted, Ed25519-signed envelope with `content-type: application/vnd.prime.e2ee+json`. The gateway relays the exact envelope bytes without parsing JSON-RPC; the device verifies the caller signature and replay/clock rules, opens the envelope with its X25519 key, executes the call, and returns a signed, sealed reply. `prime serve --e2ee` and `prime tools call --e2ee` are the client side; devices publish their signed identity at `/device/{id}/identity`.
+For the local ZeroTrust tier, a client can send an HPKE-encrypted, Ed25519-signed envelope with `content-type: application/vnd.prime.e2ee+json`. The gateway relays the exact envelope bytes without parsing JSON-RPC; the device verifies the caller signature and replay/clock rules, opens the envelope with its X25519 key, executes the call, and returns a signed, sealed reply. `prime serve --e2ee` and `prime tools call --e2ee` are the client side; devices publish their signed identity at `/device/{id}/identity`. Fleet calls support E2EE too (signed for `fleet:<id>@<member>` and the reply verified against the primary's published identity). E2EE envelopes use their own body cap `E2EE_MAX_BODY_BYTES` (default 8 MiB) so legacy `MAX_BODY_BYTES` stays unchanged.
 
 ### Pages
 

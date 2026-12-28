@@ -76,7 +76,7 @@ async function world() {
   };
   resetRegistryCache();
   const call = (path: string, init?: RequestInit) => worker.fetch(new Request(ORIGIN + path, init), env as never);
-  return { call, calls };
+  return { call, calls, env };
 }
 
 test("GET /device/{id}/identity passes through to the device object", async () => {
@@ -102,6 +102,17 @@ test("E2EE media type marks the relayed body opaque and preserves the exact byte
   expect(sent.headers.get("x-prime-e2ee")).toBe("1");
   expect(sent.headers.get("x-prime-call-sig")).toBe("v1.k.1.n.s");
   expect(sent.body).toBe(envelope);
+});
+
+test("E2EE bodies use E2EE_MAX_BODY_BYTES while legacy JSON keeps MAX_BODY_BYTES", async () => {
+  const { call, env } = await world();
+  env.MAX_BODY_BYTES = "64";
+  env.E2EE_MAX_BODY_BYTES = "4096";
+  const envelope = JSON.stringify({ v: 1, kind: "req", ct: "x".repeat(200) });
+  const ok = await call("/device/dev-1?token=token-1", { method: "POST", headers: { "content-type": "application/vnd.prime.e2ee+json" }, body: envelope });
+  expect(ok.status).toBe(200);
+  const legacy = await call("/device/dev-1?token=token-1", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "m", params: "x".repeat(200) }) });
+  expect(legacy.status).toBe(413);
 });
 
 test("a client cannot spoof the internal E2EE marker", async () => {

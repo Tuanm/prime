@@ -235,6 +235,7 @@ export interface GatewayConfig {
   timeoutMs: number;
   maxPendingPerDevice: number;
   maxBodyBytes: number;
+  maxE2eeBytes: number;
   allowedOrigins: Set<string> | null; // WS origin whitelist (null = any)
   keepaliveTimeoutMs: number; // drop WS after this long without any frame
   pingIntervalMs: number; // expected keepalive cadence (used for alarms)
@@ -275,6 +276,7 @@ export interface Env {
   TIMEOUT_MS?: string;
   MAX_PENDING_PER_DEVICE?: string;
   MAX_BODY_BYTES?: string;
+  E2EE_MAX_BODY_BYTES?: string; // larger cap for opaque E2EE envelopes (default 8 MiB)
   ALLOWED_ORIGINS?: string;
   KEEPALIVE_TIMEOUT_MS?: string;
   PING_INTERVAL_MS?: string;
@@ -437,6 +439,7 @@ export function loadConfig(env: Env): GatewayConfig {
     timeoutMs: num(env, "TIMEOUT_MS", 300_000),
     maxPendingPerDevice: num(env, "MAX_PENDING_PER_DEVICE", 100),
     maxBodyBytes: num(env, "MAX_BODY_BYTES", 1024 * 1024),
+    maxE2eeBytes: num(env, "E2EE_MAX_BODY_BYTES", 8 * 1024 * 1024),
     allowedOrigins: env.ALLOWED_ORIGINS
       ? new Set(env.ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean))
       : null,
