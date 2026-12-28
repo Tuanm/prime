@@ -102,7 +102,7 @@ before the slim variant are unsigned):
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/Tuanm/prime/\.github/workflows/release-cli\.yml@refs/tags/prime-v' \
-  ghcr.io/tuanm/prime-space:<version>
+  ghcr.io/tuanm/prime-space:<version>  # a "+" in a version is "_" in the tag
 ```
 
 ### Keep a secret

@@ -307,7 +307,7 @@ describe("the space image by digest", () => {
   test("a build with an image names it, whoever owns it; one without names the tag", () => {
     expect(defaultImage("26.12.10", ref)).toBe(ref);
     expect(defaultImage("26.12.10", "")).toBe("ghcr.io/tuanm/prime-space:26.12.10");
-    expect(defaultImage("26.12.10+1", undefined)).toBe("ghcr.io/tuanm/prime-space:26.12.10+1");
+    expect(defaultImage("26.12.10+1", undefined)).toBe("ghcr.io/tuanm/prime-space:26.12.10_1");
   });
 
   test("a development build and a reference that is not by digest use the tag", () => {

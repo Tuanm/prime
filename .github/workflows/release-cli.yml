@@ -181,24 +181,27 @@ jobs:
           set -euo pipefail
           # OCI repository names are lowercase; GitHub logins are not.
           IMAGE="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/prime-space"
+          # Docker tags cannot hold a SemVer "+"; a same-day release 26.10.3+1 is the tag 26.10.3_1, matching
+          # spaces.ts imageVersionTag(). The binary and release version keep the "+".
+          IMAGE_TAG="$(printf '%s' "$VERSION" | sed 's/+/_/g')"
           for target in full slim; do
-            # :<version> is the full image, :<version>-slim the slim one.
+            # :<tag> is the full image, :<tag>-slim the slim one.
             suffix=""
             if [ "$target" = slim ]; then suffix="-slim"; fi
             for pair in amd64:x64 arm64:arm64; do
               arch="${pair%%:*}"
               docker buildx build --platform "linux/$arch" --target "$target" \
                 --build-arg "BIN=prime-$VERSION-linux-${pair#*:}" --build-arg "VERSION=$VERSION" \
-                -f spaces/Dockerfile -t "$IMAGE:$VERSION$suffix-$arch" --push image-bin
+                -f spaces/Dockerfile -t "$IMAGE:$IMAGE_TAG$suffix-$arch" --push image-bin
             done
-            docker buildx imagetools create -t "$IMAGE:$VERSION$suffix" "$IMAGE:$VERSION$suffix-amd64" "$IMAGE:$VERSION$suffix-arm64"
+            docker buildx imagetools create -t "$IMAGE:$IMAGE_TAG$suffix" "$IMAGE:$IMAGE_TAG$suffix-amd64" "$IMAGE:$IMAGE_TAG$suffix-arm64"
             # The digest of the manifest list: what 'prime spaces' will pull, by content.
-            DIGEST="$(docker buildx imagetools inspect "$IMAGE:$VERSION$suffix" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            DIGEST="$(docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG$suffix" --format '{{json .Manifest.Digest}}' | tr -d '"')"
             if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
               echo "unexpected image digest for $target: $DIGEST" >&2
               exit 1
             fi
-            echo "pushed $IMAGE:$VERSION$suffix = $IMAGE@$DIGEST (linux/amd64, linux/arm64)"
+            echo "pushed $IMAGE:$IMAGE_TAG$suffix = $IMAGE@$DIGEST (linux/amd64, linux/arm64)"
             if [ "$target" = full ]; then
               echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
               echo "ref=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
@@ -220,13 +223,14 @@ jobs:
           SLIM_REF: ${{ steps.image.outputs.slim-ref }}
         run: |
           set -euo pipefail
+          IMAGE_TAG="$(printf '%s' "$VERSION" | sed 's/+/_/g')"
           {
             echo "### Space images"
             echo
             echo "| image | platform | variant | version | compressed | bytes | layers |"
             echo "| --- | --- | --- | --- | --- | --- | --- |"
-            sh spaces/image-report.sh "\`:$VERSION\`" registry "$FULL_REF"
-            sh spaces/image-report.sh "\`:$VERSION-slim\`" registry "$SLIM_REF"
+            sh spaces/image-report.sh "\`:$IMAGE_TAG\`" registry "$FULL_REF"
+            sh spaces/image-report.sh "\`:$IMAGE_TAG-slim\`" registry "$SLIM_REF"
             echo
             echo "- full: \`$FULL_REF\`"
             echo "- slim: \`$SLIM_REF\`"

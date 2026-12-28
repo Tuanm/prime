@@ -439,6 +439,11 @@ function imageExists(runtime: RuntimeInfo, image: string): boolean {
 
 const SPACE_IMAGE_RE = /^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$/;
 
+/** The Docker/OCI tag for a build version: the SemVer "+" of build metadata is not allowed in a tag, so it becomes "_". */
+export function imageVersionTag(version: string): string {
+  return version.replace(/-dev$/, "").replace(/\+/g, "_");
+}
+
 /**
  * The space image a release uses. A release build has the image published with it built in, by digest (the release is
  * built after its image is pushed), so the image is named by content and a tag that is moved afterwards cannot change
@@ -446,8 +451,7 @@ const SPACE_IMAGE_RE = /^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$/;
  */
 export function defaultImage(version: string, built: string | undefined = process.env.PRIME_SPACE_IMAGE): string {
   if (built && SPACE_IMAGE_RE.test(built) && !/-dev$/.test(version)) return built;
-  const tag = version.replace(/-dev$/, "");
-  return "ghcr.io/tuanm/prime-space:" + tag;
+  return "ghcr.io/tuanm/prime-space:" + imageVersionTag(version);
 }
 
 /**
@@ -463,7 +467,7 @@ export const DEFAULT_VARIANT: SpaceVariant = "full";
 export function variantImage(version: string, variant: SpaceVariant, built: string | undefined = process.env.PRIME_SPACE_IMAGE, builtSlim: string | undefined = process.env.PRIME_SPACE_IMAGE_SLIM): string {
   if (variant === "full") return defaultImage(version, built);
   if (builtSlim && SPACE_IMAGE_RE.test(builtSlim) && !/-dev$/.test(version)) return builtSlim;
-  return "ghcr.io/tuanm/prime-space:" + version.replace(/-dev$/, "") + "-slim";
+  return "ghcr.io/tuanm/prime-space:" + imageVersionTag(version) + "-slim";
 }
 
 /** What `--image` names: `slim` and `full` are the variants of this build, anything else is an image reference as it is (its variant is whatever its labels say). */
@@ -2786,7 +2790,7 @@ export async function spacesPruneImages(ctx: Ctx, version: string): Promise<void
   for (const runtime of runtimes) {
     const mine = spaces.filter((space) => space.runtime === runtime.kind);
     const rows = listImages(runtime);
-    const tag = version.replace(/-dev$/, "");
+    const tag = imageVersionTag(version);
     const plan = planPrune(rows, {
       spaceImages: mine.map((space) => space.image),
       containerImageIds: containerImageIds(runtime, mine),

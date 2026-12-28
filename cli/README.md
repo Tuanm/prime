@@ -261,7 +261,7 @@ Both images are signed with cosign, keyless, by the release workflow, from the f
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/Tuanm/prime/\.github/workflows/release-cli\.yml@refs/tags/prime-v' \
-  ghcr.io/tuanm/prime-space:<version>        # or :<version>-slim, or an image@sha256:...
+  ghcr.io/tuanm/prime-space:<version>        # or :<version>-slim, or an image@sha256:... (a + in a version is _ in the tag)
 ```
 
 ## Keep secrets
