@@ -109,6 +109,35 @@ export async function viewMessage(ctx: ViewContext, id: number, view: View): Pro
   const bucket = env.MAIL_BUCKET;
   if (!bucket) return jsonError(503, "mail-off");
 
+  // Client-held encrypted content: the gateway has only ciphertext and the metadata needed to list it.
+  if (message.e2ee === true) {
+    if (view.kind === "raw") {
+      const object = await bucket.get(key);
+      if (!object) return jsonError(410, "gone");
+      return new Response(object.body, {
+        headers: {
+          "content-type": "application/vnd.prime.e2ee+json",
+          "content-length": String(object.size),
+          "content-disposition": 'attachment; filename="message.eml.e2ee"',
+          "x-prime-e2ee": "1",
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "sandbox",
+          ...NO_STORE,
+        },
+      });
+    }
+    if (view.kind === "html" || view.kind === "attachment") {
+      return jsonError(409, "e2ee-message", { hint: "This message is end-to-end encrypted; read it with 'prime mails view' where the device's mail key is available." });
+    }
+    return jsonOk({
+      ...message,
+      e2ee: true,
+      text: "",
+      attachments: [],
+      truncated: false,
+      ...(view.kind === "full" ? { headers: [], has_html: false } : {}),
+    });
+  }
   if (view.kind === "raw") {
     const object = await bucket.get(key);
     if (!object) return jsonError(410, "gone");

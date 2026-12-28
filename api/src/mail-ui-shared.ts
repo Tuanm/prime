@@ -573,6 +573,11 @@ export const MAIL_VIEW_SCRIPT = String.raw`
             }
             head.appendChild(mailLine("Size", mailBytes(m.size)));
             d.bodyEl.appendChild(head);
+            if (m.e2ee) {
+              d.bodyEl.appendChild(mailEl("div", "mail-note", "This message is end-to-end encrypted. Read it with 'prime mails view " + cfg.id + "' where this device's mail key is available."));
+              d.bodyEl.appendChild(bar(m, false));
+              return;
+            }
             if (!cfg.out) {
               // One warning, the strongest first, with its reasons and what to do. A verified message carries no note at all, so that a
               // note on a message that is not verified is read.

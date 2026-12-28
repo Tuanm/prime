@@ -2086,8 +2086,10 @@ const worker = {
         const t = extractToken(request, url, "auth");
         if (t) headers.set("x-auth-token", t);
       }
+      const messagesE2ee = (request.headers.get("content-type") || "").toLowerCase().startsWith("application/vnd.prime.e2ee");
+      if (messagesE2ee) headers.set("x-prime-e2ee", "1");
       markAnonymous(headers, request, cfg, env);
-      const body = await readBounded(request, cfg.maxBodyBytes);
+      const body = await readBounded(request, messagesE2ee ? cfg.maxE2eeBytes : cfg.maxBodyBytes);
       if (body instanceof Response) return body;
       return stub.fetch(new Request(doUrl, { method: "POST", headers, body }));
     }

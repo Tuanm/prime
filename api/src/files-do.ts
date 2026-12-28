@@ -32,6 +32,8 @@ export interface FileRecord {
   expiresAt: number;
   /** Optional protection key required to download. */
   key?: string;
+  /** Opaque client-encrypted metadata blob for an end-to-end encrypted file (the gateway never reads it). */
+  e2ee?: string;
   status: "pending" | "ready";
 }
 
@@ -170,6 +172,11 @@ export class FilesDO extends DurableObject<Env> {
     const rawKey = body.key === undefined || body.key === null ? "" : String(body.key);
     if (rawKey.length > 256) return Response.json({ error: "key too long" }, { status: 400 });
 
+    const rawE2ee = body.e2ee === undefined || body.e2ee === null ? "" : String(body.e2ee);
+    if (rawE2ee.length > 8192 || (rawE2ee && !/^[A-Za-z0-9_-]+$/.test(rawE2ee))) {
+      return Response.json({ error: "invalid E2EE metadata" }, { status: 400 });
+    }
+
     const record: FileRecord = {
       id: crypto.randomUUID().replace(/-/g, ""),
       deviceId,
@@ -179,6 +186,7 @@ export class FilesDO extends DurableObject<Env> {
       createdAt: now,
       expiresAt,
       ...(rawKey ? { key: rawKey } : {}),
+      ...(rawE2ee ? { e2ee: rawE2ee } : {}),
       status: "pending",
     };
     this.files.set(record.id, record);

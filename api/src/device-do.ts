@@ -800,9 +800,11 @@ export class DeviceDO extends DurableObject<Env> {
     if (!sessionId || !this.sseSessions.has(sessionId)) {
       return Response.json({ error: "unknown session" }, { status: 400 });
     }
+    const e2ee = request.headers.get("x-prime-e2ee") === "1";
 
+    const maxBody = e2ee ? this.maxE2eeBytes : this.maxBodyBytes;
     const length = Number(request.headers.get("content-length") || 0);
-    if (length > this.maxBodyBytes) {
+    if (length > maxBody) {
       return Response.json({ error: "payload too large" }, { status: 413 });
     }
     let raw: string;
@@ -810,16 +812,21 @@ export class DeviceDO extends DurableObject<Env> {
     try {
       const bytes = await request.arrayBuffer();
       // the cap is in bytes, as at the entry (a multi-byte body is not shorter for being fewer characters)
-      if (bytes.byteLength > this.maxBodyBytes) return Response.json({ error: "payload too large" }, { status: 413 });
+      if (bytes.byteLength > maxBody) return Response.json({ error: "payload too large" }, { status: 413 });
       ({ text: raw, exact } = decodeBody(bytes));
     } catch {
       return Response.json({ error: "invalid body" }, { status: 400 });
     }
     let body: unknown;
-    try {
-      body = JSON.parse(raw);
-    } catch {
-      return Response.json({ error: "invalid json" }, { status: 400 });
+    if (e2ee) {
+      if (!raw) return Response.json({ error: "invalid body" }, { status: 400 });
+      body = undefined;
+    } else {
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return Response.json({ error: "invalid json" }, { status: 400 });
+      }
     }
 
     this.recordClient(request, body);
@@ -838,7 +845,7 @@ export class DeviceDO extends DurableObject<Env> {
       request.headers.get("x-device-token") || url.searchParams.get("token") || undefined;
 
     const id = crypto.randomUUID();
-    const tunnelReq = this.callFrame(id, body, relayToken, await this.clientTag(request, body), request, exact);
+    const tunnelReq = this.callFrame(id, body, relayToken, await this.clientTag(request, body), request, exact, e2ee ? (exact ?? raw) : undefined);
     const frame = JSON.stringify(tunnelReq);
     if (!frameFits(frame)) return frameTooLarge();
     const sess = this.sseSessions.get(sessionId)!;

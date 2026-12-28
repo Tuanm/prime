@@ -283,7 +283,35 @@ export async function handleMail(ctx: MailRouteContext): Promise<Response | null
         send_per_day: limits.sendPerDay,
       },
       send: { enabled: limits.sendEnabled, left_hour: info.body.left_hour ?? null, left_day: info.body.left_day ?? null },
+      ...(info.body.e2ee ? { e2ee: info.body.e2ee } : {}),
     });
+  }
+
+  if (path === "/api/mail/e2ee") {
+    if (method === "GET") {
+      const info = await box("/info");
+      if (info.status !== 200) return jsonError(502, "mail-unavailable");
+      return jsonOk({ enabled: Boolean(info.body.e2ee), key_id: (info.body.e2ee as { key_id?: string } | undefined)?.key_id ?? null });
+    }
+    if (method === "POST") {
+      const contentType = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+      if (contentType !== "application/json") return jsonError(415, "unsupported-media-type");
+      let body: Record<string, unknown>;
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonError(400, "invalid json");
+      }
+      const set = await box("/e2ee", post({ public_key: body.public_key }));
+      if (set.status !== 200) return jsonError(set.status, String(set.body.error ?? "invalid public_key"));
+      return jsonOk(set.body);
+    }
+    if (method === "DELETE") {
+      const cleared = await box("/e2ee", { method: "DELETE" });
+      if (cleared.status !== 200) return jsonError(502, "mail-unavailable");
+      return jsonOk(cleared.body);
+    }
+    return jsonError(405, "method not allowed", { allow: "GET, POST, DELETE" });
   }
 
   if (path === "/api/mail/send") {

@@ -54,7 +54,7 @@ Every endpoint is a URL the gateway answers. The paths below are the ones to use
 | `POST /device/{deviceId}` | gateway token and the buddy's token, **or** OAuth `Authorization: Bearer <access_token>` | Carry one JSON-RPC call and return the answer. With `content-type: application/vnd.prime.e2ee+json` the body is an opaque E2EE envelope relayed without parsing (gateway sees ciphertext only). |
 | `GET /device/{deviceId}/identity` | public | The device's signed E2EE identity bundle (Ed25519 reply key + X25519 encryption key). |
 | `GET /device/sse/{deviceId}` | gateway token and the buddy's token | Open an event stream. The first event names the URL for posting calls. |
-| `POST /device/messages/{deviceId}?session=` | gateway token and the buddy's token | Send one call over that stream. The answer arrives on the stream. |
+| `POST /device/messages/{deviceId}?session=` | gateway token and the buddy's token | Send one call over that stream. The answer arrives on the stream. With `content-type: application/vnd.prime.e2ee+json` the body is an opaque E2EE envelope (same relay and cap as `POST /device/{id}`) and the answer pushed on the SSE stream is the device's sealed envelope (`responseText`) with `x-prime-reply-sig`. |
 | `GET /device/{deviceId}/download/{ticket}` | gateway token and the buddy's token | Download a file the buddy hands out by ticket. |
 | `POST /device/{fleetId}` | the fleet's token | Send a call to whichever member holds the lease. |
 
@@ -79,7 +79,11 @@ Hosted MCP clients (ChatGPT web, Claude remote connectors, Gemini Apps/Enterpris
 
 Legacy callers (`?token=`, `X-Device-Token`, `GATEWAY_TOKEN`) are unchanged. OAuth access tokens are accepted only when the token verifies, is bound to that device and carries `mcp:device:{id}`. The raw token is forwarded in the tunnel frame (`auth.token`) and **not** as an HTTP header; the device verifies the ES256 JWT itself against `/oauth/jwks.json` (issuer, expiry, `device_id`, scope) before running a hosted call.
 
-For the local ZeroTrust tier, a client can send an HPKE-encrypted, Ed25519-signed envelope with `content-type: application/vnd.prime.e2ee+json`. The gateway relays the exact envelope bytes without parsing JSON-RPC; the device verifies the caller signature and replay/clock rules, opens the envelope with its X25519 key, executes the call, and returns a signed, sealed reply. `prime serve --e2ee` and `prime tools call --e2ee` are the client side; devices publish their signed identity at `/device/{id}/identity`. Fleet calls support E2EE too (signed for `fleet:<id>@<member>` and the reply verified against the primary's published identity). E2EE envelopes use their own body cap `E2EE_MAX_BODY_BYTES` (default 8 MiB) so legacy `MAX_BODY_BYTES` stays unchanged.
+For the local ZeroTrust tier, a client can send an HPKE-encrypted, Ed25519-signed envelope with `content-type: application/vnd.prime.e2ee+json`. The gateway relays the exact envelope bytes without parsing JSON-RPC; the device verifies the caller signature and replay/clock rules, opens the envelope with its X25519 key, executes the call, and returns a signed, sealed reply. `prime serve --e2ee` and `prime tools call --e2ee` are the client side; devices publish their signed identity at `/device/{id}/identity`. Fleet calls support E2EE too (signed for `fleet:<id>@<member>` and the reply verified against the primary's published identity), and the same relay works for the legacy SSE transport (`POST /device/messages/{id}` and `/messages/{id}` pushed answers). E2EE envelopes use their own body cap `E2EE_MAX_BODY_BYTES` (default 8 MiB) so legacy `MAX_BODY_BYTES` stays unchanged.
+
+Files and mail have their own client-side E2EE layers:
+- `POST /api/files` accepts `X-Prime-File-E2EE: 1` with an opaque client-encrypted stream and `X-Prime-File-E2EE-Meta: <base64url>` metadata envelope. The gateway stores the bytes and metadata opaquely; list and download return both (`e2ee`, `e2ee_meta`). Legacy files are unchanged.
+- A device can register an X25519 mail key with `POST /api/mail/e2ee` (GET status, DELETE disable). New incoming messages are sealed to that key with HPKE before R2 storage, the mailbox keeps a per-message `e2ee` flag, `GET /api/mail/messages/{id}/raw` returns the encrypted envelope with `x-prime-e2ee: 1`, and `format=text` returns metadata plus `e2ee: true` for the CLI to open locally. The gateway necessarily sees a message in plaintext while Email Routing delivers it and while sending outbound mail; message metadata (sender, subject, tag, size, time, auth) stays listable to the gateway. `prime mails e2ee enable|rotate|disable|status` manages the keyring.
 
 ### Pages
 
@@ -193,7 +197,7 @@ These need Cloudflare Access, unless the row says otherwise. The gateway verifie
 
 **One tunnel, one buddy.** Each buddy has a place of its own. A tunnel can answer only the calls made to its own id, so a call can never land on the wrong machine.
 
-**The gateway carries what it cannot read.** File contents are bytes it never inspects. A fleet's snapshots are sealed for the members' keys, so the gateway stores ciphertext it cannot open. It keeps no request log.
+**The gateway carries what it cannot read.** File contents are bytes it never inspects, and `prime files upload --e2ee` seals both the stream and its metadata on the client so the gateway stores only ciphertext. A fleet's snapshots are sealed for the members' keys, so the gateway stores ciphertext it cannot open. Mail sealed to a device's mail key is ciphertext in the mailbox (the SMTP gateway still sees it at delivery and send). It keeps no request log.
 
 **The operator page has two gates.** Cloudflare Access proves who the person is. The gateway then verifies that assertion itself, so removing or breaking the Access application closes the page instead of exposing it. Listing the online buddies uses a token instead, and when no admin token is set that endpoint does not exist at all.
 

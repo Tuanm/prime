@@ -18,6 +18,7 @@ import type { Env } from "./config";
 import { mailLimits, mailTempLimits, type MailLimits } from "./config";
 import { ALIAS_RE, formatAddress, isTempBox, tempIdOf } from "./mail-address";
 import { oneLine, summarizeHeaders } from "./mail-mime";
+import { parseMailPublicKey, sealMailEnvelope } from "./mail-e2ee";
 import { HitMeter, sendUsage } from "./usage";
 
 /** The part of a message the headers are read from. */
@@ -45,6 +46,7 @@ interface MsgRow extends Record<string, Value> {
   in_reply_to: string;
   auth: string;
   seen: number;
+  e2ee: number;
 }
 
 /** What a list or a view says of one message. */
@@ -63,6 +65,7 @@ export interface MailMeta {
   message_id: string;
   auth: string;
   seen: boolean;
+  e2ee?: boolean;
 }
 
 function meta(row: MsgRow): MailMeta {
@@ -81,6 +84,7 @@ function meta(row: MsgRow): MailMeta {
     message_id: row.message_id,
     auth: row.auth,
     seen: row.seen === 1,
+    ...(row.e2ee === 1 ? { e2ee: true } : {}),
   };
 }
 
@@ -101,7 +105,8 @@ const SCHEMA = [
     message_id  TEXT NOT NULL DEFAULT '',
     in_reply_to TEXT NOT NULL DEFAULT '',
     auth        TEXT NOT NULL DEFAULT '',
-    seen        INTEGER NOT NULL DEFAULT 0
+    seen        INTEGER NOT NULL DEFAULT 0,
+    e2ee        INTEGER NOT NULL DEFAULT 0
   )`,
   "CREATE INDEX IF NOT EXISTS msg_time ON msg(dir, received_at)",
   "CREATE INDEX IF NOT EXISTS msg_tag ON msg(tag, received_at)",
@@ -137,6 +142,10 @@ export class MailboxDO extends DurableObject<Env> {
 
   private init(): void {
     for (const statement of SCHEMA) this.sql.exec(statement);
+    // Existing mailbox databases predate the e2ee column.
+    try {
+      this.sql.exec("ALTER TABLE msg ADD COLUMN e2ee INTEGER NOT NULL DEFAULT 0");
+    } catch {}
   }
 
   private readonly meter = new HitMeter((add) => {
@@ -177,6 +186,15 @@ export class MailboxDO extends DurableObject<Env> {
     if (post && path === "/send-admit") return this.sendAdmit(request);
     if (post && path === "/send-refund") return this.sendRefund(request);
     if (post && path === "/record-out") return this.recordOut(request, alias);
+    if (path === "/e2ee") {
+      if (isTempBox(alias)) return refuse(403, "temp-no-e2ee");
+      if (post) return this.setE2ee(request);
+      if (request.method === "DELETE") {
+        this.sql.exec("DELETE FROM meta WHERE k = ?", "e2ee_pub");
+        return json({ ok: true, enabled: false });
+      }
+      return refuse(405, "method not allowed");
+    }
     if (post && path === "/gc") return json({ ok: true, deleted: await this.gc() });
     if (post && path === "/purge") return json({ ok: true, ...(await this.purge(alias, request)) });
     if (request.method === "GET" && path === "/list") return this.list(url);
@@ -234,9 +252,27 @@ export class MailboxDO extends DurableObject<Env> {
     };
   }
 
-  private info(): { count: number; bytes: number; last_received: number | null; left_hour: number | null; left_day: number | null } {
+  private info(): { count: number; bytes: number; last_received: number | null; left_hour: number | null; left_day: number | null; e2ee?: { enabled: boolean; key_id: string | null } } {
     const last = this.sql.exec<{ t: number | null }>("SELECT MAX(received_at) AS t FROM msg WHERE dir = 'in'").toArray()[0]?.t ?? null;
-    return { ...this.usage(), last_received: last, ...this.sendLeft(mailLimits(this.env)) };
+    const pub = this.getMeta("e2ee_pub");
+    return { ...this.usage(), last_received: last, ...this.sendLeft(mailLimits(this.env)), ...(pub ? { e2ee: { enabled: true, key_id: pub } } : {}) };
+  }
+
+  private mailPublicKey(): { keyId: string; raw: Uint8Array } | undefined {
+    if (isTempBox(this.getAliasForE2ee())) return undefined;
+    return parseMailPublicKey(this.getMeta("e2ee_pub"));
+  }
+
+  private getAliasForE2ee(): string {
+    return this.getMeta("alias") ?? "";
+  }
+
+  private async setE2ee(request: Request): Promise<Response> {
+    const body = (await request.json().catch(() => ({}))) as { public_key?: unknown };
+    const parsed = parseMailPublicKey(body.public_key);
+    if (!parsed) return json({ error: "invalid public_key" }, 400);
+    this.setMeta("e2ee_pub", parsed.keyId);
+    return json({ ok: true, enabled: true, key_id: parsed.keyId });
   }
 
   /**
@@ -297,14 +333,26 @@ export class MailboxDO extends DurableObject<Env> {
     const key = alias + "/" + randomKey();
     let head: Uint8Array = new Uint8Array(0);
     const capture = captureHead(HEAD_BYTES);
+    const mailKey = this.mailPublicKey();
     /** The message did not arrive: the claim on the box and the slot in the hour are given back. */
     const giveBack = (): void => {
       this.pendingCount -= 1;
       this.pendingBytes -= size;
       if (limits.inPerHour > 0) this.window("in_hour", Math.floor(Date.now() / HOUR_MS), -1);
     };
+    let encrypted = false;
     try {
-      if (size === 0) {
+      if (mailKey) {
+        const raw = size === 0 ? new Uint8Array(0) : new Uint8Array(await request.arrayBuffer());
+        if (size > 0 && raw.byteLength !== size) {
+          giveBack();
+          return json({ error: "length-mismatch" }, 502);
+        }
+        head = raw.subarray(0, Math.min(raw.byteLength, HEAD_BYTES));
+        const envelope = await sealMailEnvelope(raw, mailKey.keyId, mailKey.raw);
+        await bucket.put(key, envelope, { httpMetadata: { contentType: "application/json" } });
+        encrypted = true;
+      } else if (size === 0) {
         await bucket.put(key, new Uint8Array(0), { httpMetadata: { contentType: "message/rfc822" } });
       } else {
         const fixed = new FixedLengthStream(size);
@@ -324,7 +372,7 @@ export class MailboxDO extends DurableObject<Env> {
       // The put is told the length up front, so a message whose bytes are not that many fails here. If that were to happen to every
       // message (the declared size not being the size of the stream), nothing would be stored, so it gets a line of its own.
       const seen = capture.total();
-      const mismatch = size > 0 && (seen > size || (capture.ended() && seen !== size));
+      const mismatch = size > 0 && !encrypted && (seen > size || (capture.ended() && seen !== size));
       if (mismatch) console.error("mail ingest length mismatch " + JSON.stringify({ alias, declared: size, seen }));
       return json({ error: mismatch ? "length-mismatch" : "store-failed" }, 502);
     }
@@ -344,10 +392,10 @@ export class MailboxDO extends DurableObject<Env> {
       const q = (v: string | null, max: number): string => oneLine(v ?? "", max).toLowerCase();
       const row = this.sql
         .exec<{ id: number }>(
-          `INSERT INTO msg (dir, received_at, r2_key, size, tag, env_from, hdr_from, from_addr, rcpt, subject, date_hdr, message_id, in_reply_to, auth)
-           VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+          `INSERT INTO msg (dir, received_at, r2_key, size, tag, env_from, hdr_from, from_addr, rcpt, subject, date_hdr, message_id, in_reply_to, auth, e2ee)
+           VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
           now, key, size, q(url.searchParams.get("tag"), 53), q(url.searchParams.get("from"), 320), s.hdrFrom, s.fromAddr,
-          q(url.searchParams.get("rcpt"), 320), s.subject, s.date, s.messageId, s.inReplyTo, s.auth,
+          q(url.searchParams.get("rcpt"), 320), s.subject, s.date, s.messageId, s.inReplyTo, s.auth, encrypted ? 1 : 0,
         )
         .one();
       id = row.id;

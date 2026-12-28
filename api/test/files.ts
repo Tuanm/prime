@@ -238,6 +238,33 @@ async function main(): Promise<void> {
   check("malformed id -> 400", (await fetch(`${BASE}/api/files/nope`, { headers: DEMO })).status === 400);
   check("chunked content round-trips", (await (await fetch(`${BASE}/api/files/${chunkedId}`, { headers: DEMO })).arrayBuffer()).byteLength === 100);
 
+  // ---- end-to-end encrypted files: opaque bytes and metadata, headers round-trip ----
+  {
+    const cipher = bytes(120, 0x5a);
+    const meta = "Z".repeat(48);
+    const encUpload = await fetch(`${BASE}/api/files?name=encrypted-deadbeef&expiry_days=1`, {
+      method: "POST",
+      headers: { ...DEMO, "content-type": "application/vnd.prime.e2ee", "x-prime-file-e2ee": "1", "x-prime-file-e2ee-meta": meta },
+      body: cipher,
+    });
+    const encBody: any = await encUpload.json().catch(() => ({}));
+    const encId: string = encBody.file?.id;
+    check("encrypted upload -> 201", encUpload.status === 201, JSON.stringify(encBody).slice(0, 200));
+    check("the record carries e2ee and the opaque metadata", encBody.file?.e2ee === true && encBody.file?.e2ee_meta === meta, JSON.stringify(encBody.file));
+    const encDown = await fetch(`${BASE}/api/files/${encId}`, { headers: DEMO });
+    check("encrypted download headers round-trip", encDown.headers.get("x-prime-file-e2ee") === "1" && encDown.headers.get("x-prime-file-e2ee-meta") === meta, String(encDown.headers.get("x-prime-file-e2ee-meta")));
+    check("encrypted bytes are stored unchanged", new Uint8Array(await encDown.arrayBuffer()).every((b) => b === 0x5a));
+    const encList: any = await (await fetch(`${BASE}/api/files`, { headers: DEMO })).json();
+    check("the list exposes the opaque metadata", encList.files.some((f: any) => f.id === encId && f.e2ee === true && f.e2ee_meta === meta));
+    const badMeta = await fetch(`${BASE}/api/files?name=encrypted-bad&expiry_days=1`, {
+      method: "POST",
+      headers: { ...DEMO, "content-type": "application/vnd.prime.e2ee", "x-prime-file-e2ee": "1", "x-prime-file-e2ee-meta": "not base64!" },
+      body: cipher,
+    });
+    check("an invalid E2EE metadata header -> 400", badMeta.status === 400, String(badMeta.status));
+    await fetch(`${BASE}/api/files/${encId}`, { method: "DELETE", headers: DEMO });
+  }
+
   // ---- protected files: the key travels in a header, never in the URL ----
   const protectedUpload = await upload(small, "name=secret.txt&expiry_days=1&key=sesame");
   const secretId: string = protectedUpload.body.file?.id;

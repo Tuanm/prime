@@ -125,3 +125,43 @@ test("a client cannot spoof the internal E2EE marker", async () => {
   expect(res.status).toBe(200);
   expect(calls[0]!.headers.get("x-prime-e2ee")).toBeNull();
 });
+
+test("SSE /messages marks the E2EE media type opaque and preserves the exact bytes/signature", async () => {
+  const { call, calls } = await world();
+  const envelope = JSON.stringify({ v: 1, kind: "req", deviceId: "dev-1", clientKeyId: "k", epk: "a", enc: "b", ct: "c", nonce: "n", ts: 1 });
+  const res = await call("/messages/dev-1?session=s1&token=token-1", {
+    method: "POST",
+    headers: { "content-type": "application/vnd.prime.e2ee+json", "x-prime-call-sig": "v1.k.1.n.s" },
+    body: envelope,
+  });
+  expect(res.status).toBe(200);
+  expect(calls.length).toBe(1);
+  const sent = calls[0]!;
+  expect(sent.url).toBe("dev-1 /messages");
+  expect(sent.headers.get("x-prime-e2ee")).toBe("1");
+  expect(sent.headers.get("x-prime-call-sig")).toBe("v1.k.1.n.s");
+  expect(sent.body).toBe(envelope);
+});
+
+test("SSE /messages E2EE uses E2EE_MAX_BODY_BYTES and a spoofed marker is dropped", async () => {
+  const { call, calls, env } = await world();
+  env.MAX_BODY_BYTES = "64";
+  env.E2EE_MAX_BODY_BYTES = "4096";
+  const envelope = JSON.stringify({ v: 1, kind: "req", ct: "x".repeat(200) });
+  const ok = await call("/messages/dev-1?session=s1&token=token-1", { method: "POST", headers: { "content-type": "application/vnd.prime.e2ee+json" }, body: envelope });
+  expect(ok.status).toBe(200);
+  const legacyBig = await call("/messages/dev-1?session=s1&token=token-1", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "m", params: "x".repeat(200) }),
+  });
+  expect(legacyBig.status).toBe(413);
+  const legacy = await call("/messages/dev-1?session=s1&token=token-1", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-prime-e2ee": "1" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "m" }),
+  });
+  expect(legacy.status).toBe(200);
+  expect(calls[0]!.headers.get("x-prime-e2ee")).toBe("1");
+  expect(calls[1]!.headers.get("x-prime-e2ee")).toBeNull();
+});

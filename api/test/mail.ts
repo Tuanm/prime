@@ -8,7 +8,9 @@
 //   bun test/mail.ts
 
 import { spawn } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { rmSync } from "node:fs";
+import { openBase } from "../../cli/src/push/hpke";
 import { port, requireFreePort } from "./ports";
 
 const ROOT = import.meta.dir + "/..";
@@ -200,6 +202,38 @@ async function main(B: string): Promise<void> {
   check("sent mail is listed, with no body kept", sentList.body.messages.length === 2 && sentList.body.messages[0].dir === "out");
   const info = await json("/api/mail", as("demo"));
   check("the send allowance shows what is left", info.body.send.enabled === true && info.body.send.left_hour === 0, JSON.stringify(info.body.send));
+
+  // ---- client-held mailbox encryption through the real Worker ----
+  {
+    const kp = generateKeyPairSync("x25519");
+    const pubDer = kp.publicKey.export({ format: "der", type: "spki" });
+    const secDer = kp.privateKey.export({ format: "der", type: "pkcs8" });
+    const pub = new Uint8Array(pubDer.subarray(pubDer.length - 32));
+    const sec = new Uint8Array(secDer.subarray(secDer.length - 32));
+    const pubB64u = Buffer.from(pub).toString("base64url");
+    const asE = basic("demo");
+    const off = await json("/api/mail/e2ee", { headers: asE });
+    check("mail E2EE status starts off", off.status === 200 && off.body.enabled === false && off.body.key_id === null, JSON.stringify(off.body));
+    const on = await json("/api/mail/e2ee", { method: "POST", headers: { ...asE, "content-type": "application/json" }, body: JSON.stringify({ public_key: pubB64u }) });
+    check("register a mail key", on.status === 200 && on.body.enabled === true && on.body.key_id === pubB64u, JSON.stringify(on.body));
+    const sealedBytes = message("Sealed code", "Secret code: 889900", "sender@example.org");
+    const sealedDeliver = await deliver(addrDemo, sealedBytes);
+    check("mail to an encrypted box is accepted", sealedDeliver.outcome === "ok", JSON.stringify(sealedDeliver));
+    const sealedList = await json("/api/mail/messages", { headers: asE });
+    const sealedMeta = sealedList.body.messages[0];
+    check("the list marks it e2ee", sealedMeta?.e2ee === true && sealedMeta.subject === "Sealed code", JSON.stringify(sealedMeta));
+    const sealedRaw = await fetch(`${B}/api/mail/messages/${sealedMeta.id}/raw`, { headers: asE });
+    const sealedText = await sealedRaw.text();
+    check("the stored raw response is an E2EE envelope", sealedRaw.headers.get("x-prime-e2ee") === "1" && sealedText.includes('"kind":"mail-e2ee"') && !sealedText.includes("889900"), sealedText.slice(0, 120));
+    const env = JSON.parse(sealedText) as { keyId: string; epk: string; ct: string };
+    const info = Buffer.from("prime-mail-e2ee-v1\n" + env.keyId, "utf8");
+    const opened = openBase(Buffer.from(env.epk, "base64url"), sec, info, info, Buffer.from(env.ct, "base64url"));
+    check("the stored envelope opens with the device key", opened.equals(Buffer.from(sealedBytes)));
+    const textView = await json(`/api/mail/messages/${sealedMeta.id}?format=text`, { headers: asE });
+    check("the text view asks the client to decrypt", textView.body.e2ee === true && textView.body.text === "", JSON.stringify(textView.body));
+    const clear = await json("/api/mail/e2ee", { method: "DELETE", headers: asE });
+    check("mail E2EE can be turned off", clear.status === 200 && clear.body.enabled === false);
+  }
 
   // ---- rename keeps the mailbox, removal purges it and retires the address ----
   const renamed = await admin("POST", "/admin/api/devices", { deviceId: "demo-renamed", replaces: "demo" });

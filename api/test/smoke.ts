@@ -919,6 +919,44 @@ async function s30_sse_device_gone_closes_stream(): Promise<void> {
   ok("s30_sse_device_gone_closes_stream");
 }
 
+async function s27_sse_e2ee_opaque(): Promise<void> {
+  await registerDevice(plainBase, "sse-e2ee-dev", "sse-tok");
+  const dev = await connectWs(plainBase + "/device/ws/sse-e2ee-dev?token=sse-tok");
+  await recvJson(dev, (m) => m.type === "registered");
+  let got: any;
+  dev.addEventListener("message", (e) => {
+    let env: any;
+    try { env = JSON.parse(typeof e.data === "string" ? e.data : ""); } catch { return; }
+    if (env?.id && typeof env?.e2ee === "string") {
+      got = env;
+      const sealed = JSON.stringify({ v: 1, kind: "res", enc: "AAAA", ct: "BBBB", echo: env.e2ee.length });
+      dev.send(JSON.stringify({ id: env.id, responseText: sealed, replySig: "v1.AAAA.BBBB" }));
+    }
+  });
+  const sse = await openSse(plainBase + "/sse/sse-e2ee-dev?token=sse-tok");
+  try {
+    const ep = await nextSse(sse);
+    if (!ep || ep.event !== "endpoint") return bad("s27_endpoint", JSON.stringify(ep));
+    const postUrl = new URL(ep.data, plainBase);
+    postUrl.searchParams.set("token", "sse-tok");
+    const envelope = JSON.stringify({ v: 1, kind: "req", deviceId: "sse-e2ee-dev", clientKeyId: "k", epk: "e", enc: "n", ct: "c", nonce: "n1", ts: 1 });
+    const r = await fetch(postUrl, { method: "POST", headers: { "content-type": "application/vnd.prime.e2ee+json", "x-prime-call-sig": "v1.k.1.n.s" }, body: envelope });
+    if (r.status !== 202) return bad("s27_202", "status=" + r.status);
+    const resp = await nextSse(sse);
+    if (!resp || resp.event !== "message") return bad("s27_event", JSON.stringify(resp));
+    const body = JSON.parse(resp.data);
+    if (body.kind !== "res" || body.echo !== envelope.length) return bad("s27_body", resp.data);
+    if (!got || got.e2ee !== envelope || "request" in got || got.callerSig !== "v1.k.1.n.s") return bad("s27_frame", JSON.stringify(got));
+    ok("s27_sse_e2ee_opaque");
+  } catch (e: any) {
+    bad("s27_sse_e2ee_opaque", e?.message || String(e));
+  } finally {
+    await sse.close();
+    dev.close();
+    await Bun.sleep(200);
+  }
+}
+
 async function s26_sse_auth(): Promise<void> {
   // No credentials -> 401
   const r0 = await fetch(authBase + "/sse/anon-dev", { headers: { accept: "text/event-stream" } });
@@ -1142,6 +1180,7 @@ async function main(): Promise<void> {
     ["s28", s28_sse_unknown_session],
     ["s29", s29_sse_relay_token_forwarded],
     ["s30", s30_sse_device_gone_closes_stream],
+    ["s27", s27_sse_e2ee_opaque],
   ];
   const authScenarios: Array<[string, () => Promise<void>]> = [
     ["a1", a1_devices_token_gated],

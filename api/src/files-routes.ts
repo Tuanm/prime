@@ -191,6 +191,10 @@ export function parseExpiry(
  * API as this header rather than putting it back in a URL.
  */
 export const FILE_KEY_HEADER = "X-File-Key";
+/** Signals that the stored bytes are an end-to-end encrypted stream the gateway never opens. */
+export const FILE_E2EE_HEADER = "X-Prime-File-E2EE";
+/** Opaque client-encrypted metadata (name, content type, plaintext size), base64url of a compact envelope. */
+export const FILE_E2EE_META_HEADER = "X-Prime-File-E2EE-Meta";
 
 /**
  * The same view with the raw key stripped.
@@ -219,6 +223,7 @@ function fileView(record: FileRecord, origin: string): FileView {
     status: record.status,
     protected: Boolean(record.key),
     ...(record.key ? { key: record.key, key_header: FILE_KEY_HEADER } : {}),
+    ...(record.e2ee ? { e2ee: true, e2ee_meta: record.e2ee } : {}),
     // Neither URL ever carries the key. The API one takes it as FILE_KEY_HEADER;
     // the page one takes it in the prompt. A link is for sharing - the key is
     // meant to travel separately, by whatever private channel the owner chooses.
@@ -430,6 +435,12 @@ async function uploadFile(
   const expiry = parseExpiry(url, limits, now);
   if (typeof expiry !== "number") return jsonError(400, expiry.error, expiry);
 
+  const e2ee = request.headers.get(FILE_E2EE_HEADER.toLowerCase()) === "1";
+  const e2eeMeta = e2ee ? (request.headers.get(FILE_E2EE_META_HEADER.toLowerCase()) ?? "") : "";
+  if (e2ee && (!/^[A-Za-z0-9_-]{1,8192}$/.test(e2eeMeta))) {
+    return jsonError(400, "missing or invalid E2EE metadata", { hint: "send the encrypted metadata in " + FILE_E2EE_META_HEADER });
+  }
+
   const declaredRaw = request.headers.get("content-length");
   const declared = declaredRaw === null ? Number.NaN : Number(declaredRaw);
   if (Number.isFinite(declared) && declared > limits.maxUploadBytes) {
@@ -457,9 +468,10 @@ async function uploadFile(
       deviceId,
       name,
       size: Number.isFinite(declared) ? declared : 0,
-      contentType: request.headers.get("content-type") ?? "application/octet-stream",
+      contentType: e2ee ? "application/vnd.prime.e2ee" : (request.headers.get("content-type") ?? "application/octet-stream"),
       expiresAt: expiry,
       key,
+      ...(e2eeMeta ? { e2ee: e2eeMeta } : {}),
     }),
   });
   if (reserved.status !== 201) {
@@ -681,6 +693,10 @@ async function downloadFile(
     "content-disposition",
     `attachment; filename="${record.name.replace(/[\r\n"\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(record.name)}`,
   );
+  if (record.e2ee) {
+    headers.set(FILE_E2EE_HEADER, "1");
+    headers.set(FILE_E2EE_META_HEADER, record.e2ee);
+  }
   headers.set("accept-ranges", "bytes");
   headers.set("etag", object.httpEtag);
   if (rangeHeader && object.range) {
