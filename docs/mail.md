@@ -294,7 +294,8 @@ A send that Cloudflare surely did not accept (a suppressed recipient, a domain n
 ## Client-held encryption
 
 A device can register a local X25519 mail key and have new incoming mail sealed
-to it before the gateway stores the raw message in R2:
+to it before the gateway stores the raw message in R2 (full mechanism and
+envelope details: [e2ee.md](e2ee.md)):
 
 ```bash
 prime mails e2ee enable     # creates mail-keys.json beside the config (0600) and registers its public key

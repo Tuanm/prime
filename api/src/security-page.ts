@@ -72,6 +72,10 @@ __CSS__
       <div class="sealed-key"><span class="k">the key</span> stays with the space, on your machine</div>
     </div>
 
+    <h2>Sealed on the way too</h2>
+    <p class="desc">Local MCP clients can add <code>--e2ee</code>: requests are HPKE-sealed to the device and signed with the client's Ed25519 caller key, the gateway relays only ciphertext, and the device signs and seals its reply. The same envelope works over the legacy SSE transport and for device push calls. Hosted OAuth connectors use a Bearer access token; the gateway relays the plaintext call and the device verifies the ES256 token itself.</p>
+    <p class="desc">Files uploaded with <code>--e2ee</code> are encrypted on the client, metadata included. A device can register a mail key so new mail is sealed before the gateway stores it, unlocking locally with the device's keyring. Mail still crosses the gateway in plaintext when Email Routing delivers it and when sending outbound mail, and listing metadata stays visible. Keys stay on the machine: if they are lost, that encrypted data cannot be recovered.</p>
+
     <h2>A space is contained</h2>
     <p class="desc">A space runs rootless, in its own network, with no folder of yours mounted into it, no docker socket shared with it, and cpu and memory limits it cannot lift. Root inside a space is not root on the machine it runs on.</p>
 

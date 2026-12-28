@@ -79,6 +79,8 @@ Hosted MCP clients (ChatGPT web, Claude remote connectors, Gemini Apps/Enterpris
 
 Legacy callers (`?token=`, `X-Device-Token`, `GATEWAY_TOKEN`) are unchanged. OAuth access tokens are accepted only when the token verifies, is bound to that device and carries `mcp:device:{id}`. The raw token is forwarded in the tunnel frame (`auth.token`) and **not** as an HTTP header; the device verifies the ES256 JWT itself against `/oauth/jwks.json` (issuer, expiry, `device_id`, scope) before running a hosted call.
 
+The full E2EE mechanisms and wire formats are in [docs/e2ee.md](../docs/e2ee.md).
+
 For the local ZeroTrust tier, a client can send an HPKE-encrypted, Ed25519-signed envelope with `content-type: application/vnd.prime.e2ee+json`. The gateway relays the exact envelope bytes without parsing JSON-RPC; the device verifies the caller signature and replay/clock rules, opens the envelope with its X25519 key, executes the call, and returns a signed, sealed reply. `prime serve --e2ee` and `prime tools call --e2ee` are the client side; devices publish their signed identity at `/device/{id}/identity`. Fleet calls support E2EE too (signed for `fleet:<id>@<member>` and the reply verified against the primary's published identity), and the same relay works for the legacy SSE transport (`POST /device/messages/{id}` and `/messages/{id}` pushed answers). E2EE envelopes use their own body cap `E2EE_MAX_BODY_BYTES` (default 8 MiB) so legacy `MAX_BODY_BYTES` stays unchanged.
 
 Files and mail have their own client-side E2EE layers:

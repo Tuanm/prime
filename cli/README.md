@@ -186,7 +186,8 @@ the primary member's published identity. Device push is sealed in its own protoc
 `prime serve --e2ee` additionally wraps those outer relay calls in E2EE envelopes.
 The gateway's legacy SSE transport (`/sse`, `/messages`) relays the same opaque
 E2EE envelope when its POST uses `application/vnd.prime.e2ee+json` and pushes the
-sealed answer back over the event stream.
+sealed answer back over the event stream. The exact keys, envelope fields and
+wire formats are documented in [docs/e2ee.md](../docs/e2ee.md).
 
 Limits are per buddy: 200 MiB each, five files and 500 MiB held, seven days at most. An expired file drops out of the listing. A protected file needs its key to come back; `--show-keys` prints the keys to the owner.
 

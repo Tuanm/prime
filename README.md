@@ -176,6 +176,7 @@ month has cost.
 
 - [Join](https://prime.tuanm.workers.dev/join) - what a fleet is, with a picture
 - [Security](https://prime.tuanm.workers.dev/security) - what it does, and what it cannot
+- [docs/e2ee.md](docs/e2ee.md) - the E2EE tiers, keys, wire formats, and their boundaries
 - [docs/fleets.md](docs/fleets.md) - fleets in detail: the lease, joining, failure
 - [docs/mail.md](docs/mail.md) - the mailbox: commands, limits, safety, and the operator's setup
 - [cli/README.md](cli/README.md) - the `prime` CLI: install, commands, configuration
