@@ -447,15 +447,37 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && path === "/oauth/code/consume") {
-      const body = (await request.json().catch(() => ({}))) as { code_hash?: unknown };
+      const body = (await request.json().catch(() => ({}))) as {
+        code_hash?: unknown;
+        client_id?: unknown;
+        redirect_uri?: unknown;
+        code_verifier_hash?: unknown;
+        iss?: unknown;
+      };
       const hash = typeof body.code_hash === "string" ? body.code_hash : "";
-      if (!/^[a-f0-9]{64}$/.test(hash)) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      if (!/^[a-f0-9]{64}$/.test(hash) || typeof body.client_id !== "string" || typeof body.redirect_uri !== "string" || typeof body.code_verifier_hash !== "string" || typeof body.iss !== "string") {
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
+      }
       const key = "oauth_code:" + hash;
       const record = await this.storage.get<Record<string, unknown>>(key);
       if (!record) return Response.json({ error: "invalid_grant" }, { status: 400 });
-      await this.storage.delete(key);
       const expires = Number((record as { expires_at?: unknown }).expires_at);
-      if (!Number.isFinite(expires) || expires <= Date.now()) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      if (!Number.isFinite(expires) || expires <= Date.now()) {
+        await this.storage.delete(key);
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
+      }
+      // Validate before consuming: a wrong client, redirect or verifier must not burn a code that is still usable by its owner.
+      const challenge = typeof record.code_challenge === "string" ? record.code_challenge : "";
+      if (
+        record.client_id !== body.client_id ||
+        record.redirect_uri !== body.redirect_uri ||
+        record.iss !== body.iss ||
+        !challenge ||
+        !timingSafeEq(body.code_verifier_hash, challenge)
+      ) {
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
+      }
+      await this.storage.delete(key);
       return Response.json({ record });
     }
 
@@ -470,26 +492,34 @@ export class RegistryDO extends DurableObject<Env> {
 
     if (request.method === "POST" && path === "/oauth/refresh/consume") {
       await this.pruneOAuth();
-      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown };
+      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; client_id?: unknown };
       const hash = typeof body.token_hash === "string" ? body.token_hash : "";
-      if (!/^[a-f0-9]{64}$/.test(hash)) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      if (!/^[a-f0-9]{64}$/.test(hash) || typeof body.client_id !== "string") return Response.json({ error: "invalid_grant" }, { status: 400 });
       const key = "oauth_refresh:" + hash;
       const record = await this.storage.get<Record<string, unknown>>(key);
       if (!record) return Response.json({ error: "invalid_grant" }, { status: 400 });
-      await this.storage.delete(key);
       const expires = Number((record as { expires_at?: unknown }).expires_at);
-      if (!Number.isFinite(expires) || expires <= Date.now()) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      if (!Number.isFinite(expires) || expires <= Date.now()) {
+        await this.storage.delete(key);
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
+      }
+      // Only the client that owns the refresh token may consume it; a mismatch leaves it untouched for its owner.
+      if (record.client_id !== body.client_id) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      await this.storage.delete(key);
       return Response.json({ record });
     }
 
     if (request.method === "POST" && path === "/oauth/refresh/revoke") {
-      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown };
+      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; client_id?: unknown };
       const hash = typeof body.token_hash === "string" ? body.token_hash : "";
-      if (!/^[a-f0-9]{64}$/.test(hash)) return Response.json({ ok: true, revoked: false });
+      const clientId = typeof body.client_id === "string" ? body.client_id : "";
+      if (!/^[a-f0-9]{64}$/.test(hash) || !clientId) return Response.json({ ok: true, revoked: false });
       const key = "oauth_refresh:" + hash;
-      const existed = (await this.storage.get<unknown>(key)) !== undefined;
-      if (existed) await this.storage.delete(key);
-      return Response.json({ ok: true, revoked: existed });
+      const record = await this.storage.get<Record<string, unknown>>(key);
+      const owner = record && typeof record.client_id === "string" ? record.client_id : "";
+      if (!record || owner !== clientId) return Response.json({ ok: true, revoked: false });
+      await this.storage.delete(key);
+      return Response.json({ ok: true, revoked: true });
     }
 
     if (request.method === "POST" && path === "/oauth/revoke-access") {

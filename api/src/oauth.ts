@@ -14,6 +14,7 @@
 import type { Env } from "./config";
 import { timingSafeEq, validDeviceId } from "./config";
 import { actorOf, emailAllowed, verifyAccessJwt } from "./access";
+import { readBoundedText } from "./body";
 import { RateLimiter, clientIp } from "./rate-limit";
 import { pepperFrom, tokenVerifies } from "./token-hash";
 
@@ -117,6 +118,7 @@ async function registryJson<T>(env: Env, path: string, init?: RequestInit): Prom
 
 /** The signing key, cached per Worker environment object for this isolate. */
 const keyCache = new WeakMap<object, { key: OAuthSigningKey; at: number }>();
+const verifyKeyCache = new WeakMap<object, { kid: string; key: CryptoKey }>();
 const KEY_CACHE_TTL_MS = 5 * 60_000;
 
 async function oauthSigningKey(env: Env): Promise<OAuthSigningKey> {
@@ -167,10 +169,15 @@ export async function verifyOAuthAccessToken(
   }
   if (typeof header.kid === "string" && header.kid !== key.kid) return null;
   try {
-    const cryptoKey = await crypto.subtle.importKey("jwk", key.publicJwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    let cached = verifyKeyCache.get(env);
+    if (!cached || cached.kid !== key.kid) {
+      const cryptoKey = await crypto.subtle.importKey("jwk", key.publicJwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+      cached = { kid: key.kid, key: cryptoKey };
+      verifyKeyCache.set(env, cached);
+    }
     const ok = await crypto.subtle.verify(
       { name: "ECDSA", hash: "SHA-256" },
-      cryptoKey,
+      cached.key,
       bytesFromB64url(parts[2]!),
       new TextEncoder().encode(parts[0] + "." + parts[1]),
     );
@@ -455,7 +462,8 @@ function parseClientBasic(request: Request): { clientId?: string; secret?: strin
 }
 
 async function readTokenBody(request: Request): Promise<Record<string, string>> {
-  const text = await request.text();
+  const text = await readBoundedText(request, 32 * 1024);
+  if (text instanceof Response) throw new Error("token request body too large");
   const type = (request.headers.get("content-type") ?? "").toLowerCase();
   if (type.includes("application/json")) {
     try {
@@ -568,10 +576,17 @@ async function handleToken(request: Request, env: Env, url: URL): Promise<Respon
     if (!code) return oauthError("invalid_request", "code is required");
     if (!redirectUri) return oauthError("invalid_request", "redirect_uri is required");
     if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return oauthError("invalid_request", "PKCE code_verifier is required");
+    const verifierHash = await sha256B64url(verifier);
     const consumed = await registryJson<{ record?: Record<string, unknown>; error?: string }>(env, "/oauth/code/consume", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ code_hash: await sha256Hex(code) }),
+      body: JSON.stringify({
+        code_hash: await sha256Hex(code),
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code_verifier_hash: verifierHash,
+        iss: url.origin,
+      }),
     });
     if (consumed.status !== 200 || !consumed.body.record) return oauthError("invalid_grant", "authorization code is invalid or expired");
     const rec = consumed.body.record;
@@ -579,7 +594,7 @@ async function handleToken(request: Request, env: Env, url: URL): Promise<Respon
     if (rec.redirect_uri !== redirectUri) return oauthError("invalid_grant", "redirect_uri does not match");
     if (rec.iss !== url.origin) return oauthError("invalid_grant", "code was issued by another issuer");
     const expectedChallenge = typeof rec.code_challenge === "string" ? rec.code_challenge : "";
-    if (!expectedChallenge || !timingSafeEq(await sha256B64url(verifier), expectedChallenge)) return oauthError("invalid_grant", "PKCE verification failed");
+    if (!expectedChallenge || !timingSafeEq(verifierHash, expectedChallenge)) return oauthError("invalid_grant", "PKCE verification failed");
     const deviceId = typeof rec.device_id === "string" ? rec.device_id : "";
     if (!validDeviceId(deviceId)) return oauthError("invalid_grant", "invalid device binding");
     const fields = {
@@ -598,7 +613,7 @@ async function handleToken(request: Request, env: Env, url: URL): Promise<Respon
     const consumed = await registryJson<{ record?: Record<string, unknown>; error?: string }>(env, "/oauth/refresh/consume", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token_hash: await sha256Hex(refresh) }),
+      body: JSON.stringify({ token_hash: await sha256Hex(refresh), client_id: client.client_id }),
     });
     if (consumed.status !== 200 || !consumed.body.record) return oauthError("invalid_grant", "refresh token is invalid or expired");
     const rec = consumed.body.record;
@@ -632,9 +647,11 @@ function registerLimited(env: Env, request: Request): boolean {
 async function handleRegister(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST", ...CORS_HEADERS });
   if (registerLimited(env, request)) return oauthError("temporarily_unavailable", "too many client registrations from this address", 429);
+  const rawBody = await readBoundedText(request, 32 * 1024);
+  if (rawBody instanceof Response) return oauthError("invalid_request", "registration body too large", 413);
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(rawBody);
   } catch {
     return oauthError("invalid_request", "invalid JSON");
   }
@@ -665,7 +682,7 @@ async function handleRevoke(request: Request, env: Env, url: URL): Promise<Respo
     await registryJson(env, "/oauth/refresh/revoke", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token_hash: await sha256Hex(body.token) }),
+      body: JSON.stringify({ token_hash: await sha256Hex(body.token), client_id: authed.client.client_id }),
     });
   } else if (body.token.split(".").length === 3) {
     const claims = await verifyOAuthAccessToken(env, body.token, url.origin, Date.now(), { checkRevocation: false });

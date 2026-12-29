@@ -286,6 +286,58 @@ describe("OAuth 2.1 broker", () => {
     expect(replay.status).toBe(400);
   });
 
+  test("a refresh token is consumed or revoked only by the client that owns it", async () => {
+    const { call } = await world();
+    const a = await authorizeAndToken(call);
+    const b = await authorizeAndToken(call);
+    const wrongConsume = await call("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: a.tokens.refresh_token, client_id: b.client.client_id }).toString(),
+    });
+    expect(wrongConsume.status).toBe(400);
+    const wrongRevoke = await call("/oauth/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: a.tokens.refresh_token, client_id: b.client.client_id }).toString(),
+    });
+    expect(wrongRevoke.status).toBe(200);
+    const ok = await call("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: a.tokens.refresh_token, client_id: a.client.client_id }).toString(),
+    });
+    expect(ok.status).toBe(200);
+  });
+
+  test("an authorization code is not burned by another client or a wrong redirect or verifier", async () => {
+    const { call } = await world();
+    const register = async () =>
+      (await (await call("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [REDIRECT] }) })).json()) as { client_id: string };
+    const client = await register();
+    const other = await register();
+    const verifier = "r".repeat(48);
+    const authUrl = new URL(ORIGIN + "/oauth/authorize");
+    Object.entries({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: REDIRECT,
+      code_challenge: await pkce(verifier),
+      code_challenge_method: "S256",
+      scope: "mcp:device:dev-1",
+      state: "s",
+    }).forEach(([k, v]) => authUrl.searchParams.set(k, v));
+    const auth = await call(authUrl.pathname + authUrl.search);
+    expect(auth.status).toBe(302);
+    const code = new URL(auth.headers.get("location")!).searchParams.get("code")!;
+    const exchange = (values: Record<string, string>) =>
+      call("/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(values).toString() });
+    expect((await exchange({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: other.client_id, code_verifier: verifier })).status).toBe(400);
+    expect((await exchange({ grant_type: "authorization_code", code, redirect_uri: "https://evil.example/cb", client_id: client.client_id, code_verifier: verifier })).status).toBe(400);
+    expect((await exchange({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: client.client_id, code_verifier: "q".repeat(48) })).status).toBe(400);
+    expect((await exchange({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: client.client_id, code_verifier: verifier })).status).toBe(200);
+  });
+
   test("DCR registration is rate limited and revoke ends a refresh token", async () => {
     const { call, env } = await world();
     env.OAUTH_REGISTER_RATE_MAX = "2";
