@@ -301,7 +301,9 @@ export async function handleMail(ctx: MailRouteContext): Promise<Response | null
       if (raw instanceof Response) return jsonError(413, "payload too large");
       let body: Record<string, unknown>;
       try {
-        body = JSON.parse(raw) as Record<string, unknown>;
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return jsonError(400, "invalid json");
+        body = parsed as Record<string, unknown>;
       } catch {
         return jsonError(400, "invalid json");
       }

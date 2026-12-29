@@ -271,7 +271,8 @@ export class MailboxDO extends DurableObject<Env> {
   }
 
   private async setE2ee(request: Request): Promise<Response> {
-    const body = (await request.json().catch(() => ({}))) as { public_key?: unknown };
+    const body = (await request.json().catch(() => ({}))) as { public_key?: unknown } | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "invalid public_key" }, 400);
     const parsed = parseMailPublicKey(body.public_key);
     if (!parsed) return json({ error: "invalid public_key" }, 400);
     try {

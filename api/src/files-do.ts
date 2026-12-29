@@ -47,7 +47,8 @@ const STORAGE_KEY = "files";
 /** Strip anything that could confuse a header or a path. */
 export function sanitizeFileName(raw: string): string {
   const base = raw.split(/[\\/]/).pop() ?? "";
-  const cleaned = base.replace(/[\u0000-\u001f\u007f]/g, "").replace(/^\s+|\s+$/g, "");
+  // eslint-disable-next-line no-control-regex
+  const cleaned = base.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/^\s+|\s+$/g, "");
   return cleaned.slice(0, FILE_NAME_MAX);
 }
 

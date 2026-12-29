@@ -655,6 +655,7 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
   } catch {
     return oauthError("invalid_request", "invalid JSON");
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return oauthError("invalid_request", "invalid JSON");
   const forwarded = await registry(env).fetch("https://registry/oauth/register", {
     method: "POST",
     headers: { "content-type": "application/json" },

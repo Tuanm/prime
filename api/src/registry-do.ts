@@ -391,6 +391,9 @@ export class RegistryDO extends DurableObject<Env> {
       } catch {
         return Response.json({ error: "invalid_request", error_description: "invalid JSON" }, { status: 400 });
       }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return Response.json({ error: "invalid_request", error_description: "invalid JSON" }, { status: 400 });
+      }
       const redirects = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
       if (redirects.length === 0 || redirects.length > 10 || !redirects.every(isOAuthRedirectUri)) {
         return Response.json({ error: "invalid_redirect_uri", error_description: "redirect_uris must be 1 to 10 absolute https or loopback URLs" }, { status: 400 });
@@ -439,6 +442,7 @@ export class RegistryDO extends DurableObject<Env> {
       } catch {
         return Response.json({ error: "invalid_request" }, { status: 400 });
       }
+      if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "invalid_request" }, { status: 400 });
       const hash = typeof body.code_hash === "string" ? body.code_hash : "";
       const record = body.record;
       if (!/^[a-f0-9]{64}$/.test(hash) || !record || typeof record !== "object") return Response.json({ error: "invalid_request" }, { status: 400 });
@@ -453,7 +457,8 @@ export class RegistryDO extends DurableObject<Env> {
         redirect_uri?: unknown;
         code_verifier_hash?: unknown;
         iss?: unknown;
-      };
+      } | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "invalid_grant" }, { status: 400 });
       const hash = typeof body.code_hash === "string" ? body.code_hash : "";
       if (!/^[a-f0-9]{64}$/.test(hash) || typeof body.client_id !== "string" || typeof body.redirect_uri !== "string" || typeof body.code_verifier_hash !== "string" || typeof body.iss !== "string") {
         return Response.json({ error: "invalid_grant" }, { status: 400 });
@@ -483,7 +488,8 @@ export class RegistryDO extends DurableObject<Env> {
 
     if (request.method === "POST" && path === "/oauth/refresh") {
       await this.pruneOAuth();
-      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; record?: unknown };
+      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; record?: unknown } | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "invalid_request" }, { status: 400 });
       const hash = typeof body.token_hash === "string" ? body.token_hash : "";
       if (!/^[a-f0-9]{64}$/.test(hash) || !body.record || typeof body.record !== "object") return Response.json({ error: "invalid_request" }, { status: 400 });
       await this.storage.put("oauth_refresh:" + hash, body.record);
@@ -492,7 +498,8 @@ export class RegistryDO extends DurableObject<Env> {
 
     if (request.method === "POST" && path === "/oauth/refresh/consume") {
       await this.pruneOAuth();
-      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; client_id?: unknown };
+      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; client_id?: unknown } | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "invalid_grant" }, { status: 400 });
       const hash = typeof body.token_hash === "string" ? body.token_hash : "";
       if (!/^[a-f0-9]{64}$/.test(hash) || typeof body.client_id !== "string") return Response.json({ error: "invalid_grant" }, { status: 400 });
       const key = "oauth_refresh:" + hash;
@@ -510,7 +517,8 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && path === "/oauth/refresh/revoke") {
-      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; client_id?: unknown };
+      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; client_id?: unknown } | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ ok: true, revoked: false });
       const hash = typeof body.token_hash === "string" ? body.token_hash : "";
       const clientId = typeof body.client_id === "string" ? body.client_id : "";
       if (!/^[a-f0-9]{64}$/.test(hash) || !clientId) return Response.json({ ok: true, revoked: false });
@@ -523,7 +531,8 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && path === "/oauth/revoke-access") {
-      const body = (await request.json().catch(() => ({}))) as { jti?: unknown; exp?: unknown };
+      const body = (await request.json().catch(() => ({}))) as { jti?: unknown; exp?: unknown } | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "invalid_request" }, { status: 400 });
       const jti = typeof body.jti === "string" ? body.jti : "";
       const exp = Number(body.exp);
       if (!/^[A-Za-z0-9_-]{8,128}$/.test(jti) || !Number.isFinite(exp)) return Response.json({ error: "invalid_request" }, { status: 400 });
@@ -565,7 +574,7 @@ export class RegistryDO extends DurableObject<Env> {
           token_endpoint_auth_method: r.token_endpoint_auth_method,
           issued_at: r.issued_at,
         }));
-      return Response.json({ clients });
+      return Response.json({ clients }, { headers: { "cache-control": "no-store" } });
     }
 
     if (request.method === "POST" && path === "/oauth/revoke-client") {
@@ -575,9 +584,9 @@ export class RegistryDO extends DurableObject<Env> {
       const existed = (await this.storage.get<unknown>(clientKey)) !== undefined;
       if (existed) {
         await this.storage.delete(clientKey);
-        // A revoked client's access tokens are stateless JWTs: keep the client id denied for as long as one could live.
-        const accessTtl = Math.max(60, Number(this.env.OAUTH_ACCESS_TTL_S ?? 3600) || 3600);
-        await this.storage.put("oauth_revoked:client:" + id, { until: Date.now() + accessTtl * 1000 + 60_000 });
+        // A revoked client's access tokens are stateless JWTs, and its id is never reused: deny it permanently rather than
+        // guessing how long an access token issued under an earlier configuration could still live.
+        await this.storage.put("oauth_revoked:client:" + id, { until: Number.MAX_SAFE_INTEGER });
       }
       let revokedRefresh = 0;
       try {
@@ -589,7 +598,7 @@ export class RegistryDO extends DurableObject<Env> {
           }
         }
       } catch {}
-      return Response.json({ ok: true, removed: existed, revokedRefresh });
+      return Response.json({ ok: true, removed: existed, revokedRefresh }, { headers: { "cache-control": "no-store" } });
     }
 
     if (request.method === "POST" && path === "/oauth/revoke-device") {

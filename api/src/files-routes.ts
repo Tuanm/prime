@@ -275,7 +275,9 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
     if (!limiter.allow(clientIp(request))) return jsonError(429, "rate limited");
     let body: { device?: unknown; token?: unknown };
     try {
-      body = (await request.json()) as { device?: unknown; token?: unknown };
+      const parsed: unknown = await request.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return jsonError(400, "invalid json");
+      body = parsed as { device?: unknown; token?: unknown };
     } catch {
       return jsonError(400, "invalid json");
     }
@@ -368,7 +370,9 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
       if (auth instanceof Response) return auth;
       let body: Record<string, unknown>;
       try {
-        body = (await request.json()) as Record<string, unknown>;
+        const parsed: unknown = await request.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return jsonError(400, "invalid json");
+        body = parsed as Record<string, unknown>;
       } catch {
         return jsonError(400, "invalid json");
       }
