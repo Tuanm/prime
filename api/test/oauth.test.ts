@@ -337,6 +337,51 @@ describe("OAuth 2.1 broker", () => {
     expect(relayed.length).toBe(0);
   });
 
+  test("a client cannot revoke another client's token or use tokens after an admin revocation", async () => {
+    const { call, relayed } = await world();
+    const a = await authorizeAndToken(call);
+    const b = await authorizeAndToken(call);
+    const wrong = await call("/oauth/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: a.tokens.access_token, client_id: b.client.client_id }).toString(),
+    });
+    expect(wrong.status).toBe(200);
+    const stillWorks = await call("/device/dev-1", {
+      method: "POST",
+      headers: { authorization: "Bearer " + a.tokens.access_token, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(stillWorks.status).toBe(200);
+
+    const list = await call("/admin/api/oauth/clients");
+    expect(list.status).toBe(200);
+    expect(((await list.json()) as { clients: { client_id: string }[] }).clients.some((c) => c.client_id === a.client.client_id)).toBe(true);
+    const revoked = await call("/admin/api/oauth/clients/" + a.client.client_id, { method: "DELETE" });
+    expect(revoked.status).toBe(200);
+    expect(relayed.length).toBe(1);
+    const denied = await call("/device/dev-1", {
+      method: "POST",
+      headers: { authorization: "Bearer " + a.tokens.access_token, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(denied.status).toBe(401);
+    expect(relayed.length).toBe(1);
+    const refresh = await call("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: a.tokens.refresh_token, client_id: a.client.client_id }).toString(),
+    });
+    expect(refresh.status).toBe(401);
+    // The other client's token is untouched.
+    const bWorks = await call("/device/dev-1", {
+      method: "POST",
+      headers: { authorization: "Bearer " + b.tokens.access_token, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(bWorks.status).toBe(200);
+  });
+
   test("with ADMIN_ACCESS=enforce, authorize accepts the device's HTTP Basic credentials when Access is not in front", async () => {
     const { call, env } = await world();
     env.ADMIN_ACCESS = "enforce";

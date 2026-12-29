@@ -503,16 +503,25 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "GET" && path === "/oauth/revoked") {
+      const now = Date.now();
+      const check = async (key: string): Promise<boolean> => {
+        const rec = await this.storage.get<{ until?: number }>(key);
+        if (!rec) return false;
+        if (!(Number(rec.until) > now)) {
+          await this.storage.delete(key);
+          return false;
+        }
+        return true;
+      };
       const jti = url.searchParams.get("jti") || "";
-      if (!/^[A-Za-z0-9_-]{8,128}$/.test(jti)) return Response.json({ revoked: false });
-      const key = "oauth_revoked:" + jti;
-      const rec = await this.storage.get<{ until?: number }>(key);
-      if (!rec) return Response.json({ revoked: false });
-      if (!(Number(rec.until) > Date.now())) {
-        await this.storage.delete(key);
-        return Response.json({ revoked: false });
+      if (/^[A-Za-z0-9_-]{8,128}$/.test(jti) && (await check("oauth_revoked:" + jti))) {
+        return Response.json({ revoked: true });
       }
-      return Response.json({ revoked: true });
+      const clientId = url.searchParams.get("cid") || "";
+      if (/^[A-Za-z0-9_-]{8,128}$/.test(clientId) && (await check("oauth_revoked:client:" + clientId))) {
+        return Response.json({ revoked: true });
+      }
+      return Response.json({ revoked: false });
     }
 
     if (request.method === "GET" && path === "/oauth/clients") {
@@ -534,7 +543,12 @@ export class RegistryDO extends DurableObject<Env> {
       if (!/^[A-Za-z0-9_-]{8,128}$/.test(id)) return Response.json({ error: "invalid_client" }, { status: 400 });
       const clientKey = "oauth_client:" + id;
       const existed = (await this.storage.get<unknown>(clientKey)) !== undefined;
-      if (existed) await this.storage.delete(clientKey);
+      if (existed) {
+        await this.storage.delete(clientKey);
+        // A revoked client's access tokens are stateless JWTs: keep the client id denied for as long as one could live.
+        const accessTtl = Math.max(60, Number(this.env.OAUTH_ACCESS_TTL_S ?? 3600) || 3600);
+        await this.storage.put("oauth_revoked:client:" + id, { until: Date.now() + accessTtl * 1000 + 60_000 });
+      }
       let revokedRefresh = 0;
       try {
         const rows = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_refresh:" });

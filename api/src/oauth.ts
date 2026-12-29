@@ -182,11 +182,15 @@ export async function verifyOAuthAccessToken(
   if (claims.iss !== origin) return null;
   if (typeof claims.exp !== "number" || claims.exp * 1000 + 60_000 < now) return null;
   if (typeof claims.nbf === "number" && claims.nbf * 1000 - 60_000 > now) return null;
-  if (typeof claims.sub !== "string" || typeof claims.device_id !== "string" || typeof claims.scope !== "string") return null;
+  if (typeof claims.sub !== "string" || typeof claims.device_id !== "string" || typeof claims.scope !== "string" || typeof claims.client_id !== "string") return null;
   if (!validDeviceId(claims.device_id)) return null;
-  if (opts.checkRevocation !== false && typeof claims.jti === "string" && claims.jti) {
+  const jti = typeof claims.jti === "string" ? claims.jti : "";
+  if (opts.checkRevocation !== false && (jti || claims.client_id)) {
+    const params = new URLSearchParams();
+    if (jti) params.set("jti", jti);
+    params.set("cid", claims.client_id);
     try {
-      const check = await registryJson<{ revoked?: boolean }>(env, "/oauth/revoked?jti=" + encodeURIComponent(claims.jti));
+      const check = await registryJson<{ revoked?: boolean }>(env, "/oauth/revoked?" + params.toString());
       if (check.status !== 200 || check.body.revoked === true) return null;
     } catch {
       return null;
@@ -665,7 +669,8 @@ async function handleRevoke(request: Request, env: Env, url: URL): Promise<Respo
     });
   } else if (body.token.split(".").length === 3) {
     const claims = await verifyOAuthAccessToken(env, body.token, url.origin, Date.now(), { checkRevocation: false });
-    if (claims && typeof claims.jti === "string" && claims.jti) {
+    // Only the client a token belongs to may revoke it (public clients have no secret, but the id is still bound to the token).
+    if (claims && claims.client_id === authed.client.client_id && typeof claims.jti === "string" && claims.jti) {
       await registryJson(env, "/oauth/revoke-access", {
         method: "POST",
         headers: { "content-type": "application/json" },
