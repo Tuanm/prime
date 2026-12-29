@@ -1912,6 +1912,8 @@ const worker = {
 
     // Public device identity bundle for E2EE clients: GET /device/{id}/identity.
     if (request.method === "GET" && /^\/device\/[^/]+\/identity$/.test(url.pathname)) {
+      const rateLimited = generalLimit(cfg, request);
+      if (rateLimited) return rateLimited;
       const deviceId = url.pathname.slice("/device/".length, -"/identity".length);
       if (!validDeviceId(deviceId)) return Response.json({ error: "invalid deviceId" }, { status: 400 });
       return env.DEVICES.get(env.DEVICES.idFromName(deviceId)).fetch(new Request("https://device/identity"));

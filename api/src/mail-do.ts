@@ -258,9 +258,12 @@ export class MailboxDO extends DurableObject<Env> {
     return { ...this.usage(), last_received: last, ...this.sendLeft(mailLimits(this.env)), ...(pub ? { e2ee: { enabled: true, key_id: pub } } : {}) };
   }
 
-  private mailPublicKey(): { keyId: string; raw: Uint8Array } | undefined {
+  private mailPublicKey(): { keyId: string; raw: Uint8Array } | "invalid" | undefined {
     if (isTempBox(this.getAliasForE2ee())) return undefined;
-    return parseMailPublicKey(this.getMeta("e2ee_pub"));
+    const stored = this.getMeta("e2ee_pub");
+    if (stored === undefined) return undefined;
+    // A stored key that no longer parses must refuse new mail, never silently fall back to plaintext storage.
+    return parseMailPublicKey(stored) ?? "invalid";
   }
 
   private getAliasForE2ee(): string {
@@ -271,6 +274,12 @@ export class MailboxDO extends DurableObject<Env> {
     const body = (await request.json().catch(() => ({}))) as { public_key?: unknown };
     const parsed = parseMailPublicKey(body.public_key);
     if (!parsed) return json({ error: "invalid public_key" }, 400);
+    try {
+      // A low-order or otherwise unusable X25519 point would make every later ingest fail; refuse it at registration.
+      await sealMailEnvelope(new Uint8Array(0), parsed.keyId, parsed.raw);
+    } catch {
+      return json({ error: "invalid public_key" }, 400);
+    }
     this.setMeta("e2ee_pub", parsed.keyId);
     return json({ ok: true, enabled: true, key_id: parsed.keyId });
   }
@@ -315,6 +324,8 @@ export class MailboxDO extends DurableObject<Env> {
     if (size > 0 && !request.body) return this.refuseBody(request, 400, "missing body");
     // The device is gone: this alias is never held again.
     if (this.isRetired()) return this.refuseBody(request, 410, "retired");
+    const mailKey = this.mailPublicKey();
+    if (mailKey === "invalid") return this.refuseBody(request, 503, "mail-key-invalid");
 
     const now = Date.now();
     // Reserve before the first byte moves. Nothing here awaits, so no other request sees the box between the check and the claim.
@@ -333,7 +344,6 @@ export class MailboxDO extends DurableObject<Env> {
     const key = alias + "/" + randomKey();
     let head: Uint8Array = new Uint8Array(0);
     const capture = captureHead(HEAD_BYTES);
-    const mailKey = this.mailPublicKey();
     /** The message did not arrive: the claim on the box and the slot in the hour are given back. */
     const giveBack = (): void => {
       this.pendingCount -= 1;

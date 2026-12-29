@@ -77,8 +77,10 @@ export function parseMailEnvelope(text: string): MailE2eeEnvelope | undefined {
   const e = parsed as Partial<MailE2eeEnvelope> | null;
   if (!e || e.v !== 1 || e.kind !== "mail-e2ee" || typeof e.keyId !== "string" || typeof e.epk !== "string" || typeof e.ct !== "string") return undefined;
   if (!B64URL.test(e.epk) || !B64URL.test(e.ct) || !B64URL.test(e.keyId)) return undefined;
+  const keyId = base64urlToBytes(e.keyId);
   const epk = base64urlToBytes(e.epk);
   const ct = base64urlToBytes(e.ct);
+  if (!keyId || keyId.byteLength !== 32 || base64urlOf(keyId) !== e.keyId) return undefined;
   if (!epk || epk.byteLength !== 32 || !ct || ct.byteLength < 16) return undefined;
   return e as MailE2eeEnvelope;
 }

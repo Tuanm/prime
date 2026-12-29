@@ -17,6 +17,7 @@ import { MAILS_CSP, renderMailsOffPage, renderMailsPage } from "./mails-ui";
 import { onDevicesChanged } from "./device-state";
 import { clientIp } from "./rate-limit";
 import { jsonError, jsonOk, viewMessage, type View } from "./mail-view";
+import { readBoundedText } from "./body";
 import { admitTemp, resetTempCache, sweepTemp, tempAvailable } from "./mail-temp";
 
 export { VIEW_MAX_BYTES } from "./mail-view";
@@ -296,9 +297,11 @@ export async function handleMail(ctx: MailRouteContext): Promise<Response | null
     if (method === "POST") {
       const contentType = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
       if (contentType !== "application/json") return jsonError(415, "unsupported-media-type");
+      const raw = await readBoundedText(request, 4096);
+      if (raw instanceof Response) return jsonError(413, "payload too large");
       let body: Record<string, unknown>;
       try {
-        body = (await request.json()) as Record<string, unknown>;
+        body = JSON.parse(raw) as Record<string, unknown>;
       } catch {
         return jsonError(400, "invalid json");
       }

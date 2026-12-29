@@ -28,7 +28,9 @@ describe("mail E2EE routes", () => {
     expect((await w.api("GET", "/api/mail/e2ee")).status).toBe(401);
     expect((await w.api("POST", "/api/mail/e2ee", { body: { public_key: "x" } })).status).toBe(401);
     expect((await w.api("POST", "/api/mail/e2ee", { as: a, body: { public_key: "short" } })).status).toBe(400);
+    expect((await w.api("POST", "/api/mail/e2ee", { as: a, body: { public_key: Buffer.alloc(32).toString("base64url") } })).status).toBe(400);
     expect((await w.api("POST", "/api/mail/e2ee", { as: a, body: {} })).status).toBe(400);
+    expect((await w.api("POST", "/api/mail/e2ee", { as: a, rawBody: "{" + " ".repeat(5000) + "}", contentType: "application/json" })).status).toBe(413);
     expect((await w.api("POST", "/api/mail/e2ee", { as: a, rawBody: "{}", contentType: "text/plain" })).status).toBe(415);
     expect((await w.api("PUT", "/api/mail/e2ee", { as: a })).status).toBe(405);
   });

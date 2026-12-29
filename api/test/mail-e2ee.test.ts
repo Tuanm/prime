@@ -148,6 +148,28 @@ describe("mail E2EE", () => {
   });
 
 
+  test("unusable or corrupt stored mail keys refuse new mail instead of falling back to plaintext", async () => {
+    const k = keypair();
+    const b = await box();
+    expect((await b.call("POST", "/e2ee", { public_key: Buffer.alloc(32).toString("base64url") })).status).toBe(400);
+    expect((await b.call("GET", "/info")).json.e2ee).toBeUndefined();
+    expect((await b.call("POST", "/e2ee", { public_key: k.pubB64u })).status).toBe(200);
+
+    // A stored value that no longer parses must not silently downgrade new messages to plaintext.
+    const fake = fakeCtx();
+    const bucket = fakeBucket();
+    const env = { MAIL_BUCKET: bucket, REGISTRY: { idFromName: () => "g", get: () => ({ fetch: async () => new Response("{}") }) } };
+    const dobj = new MailboxDO(fake.ctx as never, env as never);
+    fake.state.db.exec("INSERT INTO meta (k, v) VALUES ('e2ee_pub', 'not-a-key') ON CONFLICT(k) DO UPDATE SET v = excluded.v");
+    const raw = message("secret", "body");
+    const q = new URLSearchParams({ size: String(raw.byteLength), from: "sender@example.com", rcpt: `${ALIAS}@mail.example.com`, tag: "" });
+    const refused = await dobj.fetch(
+      new Request("https://mailbox/ingest?" + q, { method: "POST", headers: { "x-mail-alias": ALIAS }, body: streamOf(raw, 11), duplex: "half" } as RequestInit),
+    );
+    expect(refused.status).toBe(503);
+    expect(bucket.objects.size).toBe(0);
+  });
+
   test("an existing mailbox database migrates to the e2ee column without losing its mail table", async () => {
     const fake = fakeCtx();
     fake.state.db.exec(`CREATE TABLE msg (
