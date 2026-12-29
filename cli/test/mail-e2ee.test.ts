@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { emptyConfig, saveConfig } from "../src/config";
-import { ensureMailKeyring, loadMailKeyring, openMailEnvelope, rotateMailKeyring } from "../src/mail-e2ee";
+import { ensureMailKeyring, loadMailKeyring, MailE2eeError, openMailEnvelope, rotateMailKeyring } from "../src/mail-e2ee";
 import { sealBase } from "../src/push/hpke";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "prime-mail-e2ee-test-"));
@@ -154,6 +154,15 @@ describe("mail E2EE keyring", () => {
     const envOld = envelopeFor(oldId, raw);
     expect(openMailEnvelope(envOld, loadMailKeyring(path)).bytes.equals(Buffer.from(raw))).toBe(true);
     expect(() => openMailEnvelope(envelopeFor(a.current, raw), { v: 1, current: "x", keys: { x: Buffer.alloc(32, 1).toString("base64url") } })).toThrow();
+    // A hostile key id (for example "__proto__") is a malformed envelope, never a lookup on the keyring's prototype.
+    const hostile = JSON.stringify({
+      v: 1,
+      kind: "mail-e2ee",
+      keyId: "__proto__",
+      epk: Buffer.alloc(32, 2).toString("base64url"),
+      ct: Buffer.alloc(16, 3).toString("base64url"),
+    });
+    expect(() => openMailEnvelope(hostile, loadMailKeyring(path))).toThrow(MailE2eeError);
   });
 });
 

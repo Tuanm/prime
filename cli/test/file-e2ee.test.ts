@@ -1,10 +1,11 @@
 // Client-side files E2EE: key/content format unit tests and the CLI against a mock files gateway.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { safeDownloadName } from "../src/files";
 import {
   decryptFileMeta,
   encryptFileMetaWithKey,
@@ -41,6 +42,15 @@ async function readAll(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
 }
 
 describe("files E2EE format", () => {
+  test("download names are reduced to one plain file name", () => {
+    expect(safeDownloadName("report.pdf", "id")).toBe("report.pdf");
+    expect(safeDownloadName("../../etc/passwd", "id")).toBe("passwd");
+    expect(safeDownloadName("a\\b\\c.txt", "id")).toBe("c.txt");
+    expect(safeDownloadName("..", "id")).toBe("id");
+    expect(safeDownloadName("", "id")).toBe("id");
+    expect(safeDownloadName("bad\r\nname.txt", "id")).toBe("badname.txt");
+  });
+
   test("the local key is created 0600, reloaded, and metadata round-trips only for its device and key", () => {
     const path = join(SCRATCH, "files.key");
     const key = loadOrCreateFileStorageKey(path);
@@ -70,6 +80,21 @@ describe("files E2EE format", () => {
       const wrong = new FileE2eeDecryptor(randomBytes(32), size);
       expect(() => wrong.feed(cipher)).toThrow(FileE2eeError);
     }
+  });
+
+  test("streams that arrive in small pieces still open, and a changed source fails closed", async () => {
+    const key = randomBytes(32);
+    const size = FILE_E2EE_CHUNK_SIZE + 333;
+    const plain = randomBytes(size);
+    const cipher = await readAll(encryptFileStream(streamOf(plain, 150_000), size, key));
+    const decryptor = new FileE2eeDecryptor(key, size);
+    const got: Buffer[] = [];
+    for (let at = 0; at < cipher.length; at += 4099) got.push(...decryptor.feed(cipher.subarray(at, at + 4099)));
+    decryptor.finish();
+    expect(Buffer.concat(got).equals(plain)).toBe(true);
+
+    await expect(readAll(encryptFileStream(streamOf(plain.subarray(0, size - 5)), size, key))).rejects.toThrow(FileE2eeError);
+    await expect(readAll(encryptFileStream(streamOf(Buffer.concat([plain, Buffer.from("extra")])), size, key))).rejects.toThrow(FileE2eeError);
   });
 
   test("tampering, truncation and corrupt metadata fail closed; a chunk-boundary resume opens the rest", async () => {
@@ -267,5 +292,32 @@ describe("prime files --e2ee through a gateway", () => {
     const missing = await prime(["files", "download", rec.id, "-o", join(SCRATCH, "nope.bin"), "--e2ee-key-file", join(SCRATCH, "no.key"), ...base]);
     expect(missing.code).toBe(1);
     expect(missing.err).toContain("no files E2EE key");
+  });
+
+  test("stored and encrypted names never choose a path outside the output directory", async () => {
+    const keyPath = join(SCRATCH, "traversal.key");
+    const src = join(SCRATCH, "traversal-src.txt");
+    writeFileSync(src, "traversal-check");
+    const base = ["--gateway", "http://127.0.0.1:" + gw.server.port, "--device", "dev-1", "--token", "tok-1"];
+    const suffix = process.pid + "-" + Date.now();
+    const legacyLeaf = "escaped-legacy-" + suffix + ".txt";
+    const legacyUp = await prime(["files", "upload", src, "--name", "../" + legacyLeaf, ...base]);
+    expect(legacyUp.code).toBe(0);
+    const legacyRec = [...gw.records.values()].find((r) => r.name === "../" + legacyLeaf)!;
+    const legacyDown = await prime(["files", "download", legacyRec.id, ...base]);
+    expect(legacyDown.code).toBe(0);
+    expect(existsSync(join(SCRATCH, legacyLeaf))).toBe(true);
+    expect(existsSync(join(SCRATCH, "..", legacyLeaf))).toBe(false);
+
+    const e2eeLeaf = "escaped-e2ee-" + suffix + ".txt";
+    const before = gw.records.size;
+    const e2eeUp = await prime(["files", "upload", src, "--e2ee", "--name", "../" + e2eeLeaf, "--e2ee-key-file", keyPath, ...base]);
+    expect(e2eeUp.code).toBe(0);
+    expect(gw.records.size).toBe(before + 1);
+    const e2eeRec = [...gw.records.values()].at(-1)!;
+    const e2eeDown = await prime(["files", "download", e2eeRec.id, "--e2ee-key-file", keyPath, ...base]);
+    expect(e2eeDown.code).toBe(0);
+    expect(readFileSync(join(SCRATCH, e2eeLeaf), "utf8")).toBe("traversal-check");
+    expect(existsSync(join(SCRATCH, "..", e2eeLeaf))).toBe(false);
   });
 });

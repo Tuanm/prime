@@ -116,14 +116,17 @@ export function parseMailEnvelope(text: string): MailEnvelope {
     throw new MailE2eeError("bad-envelope", "not a prime encrypted message");
   }
   if (!B64URL.test(e.keyId) || !B64URL.test(e.epk) || !B64URL.test(e.ct)) throw new MailE2eeError("bad-envelope", "invalid fields in the encrypted message");
+  const keyIdBytes = Buffer.from(e.keyId, "base64url");
+  if (keyIdBytes.length !== 32 || keyIdBytes.toString("base64url") !== e.keyId) throw new MailE2eeError("bad-envelope", "invalid mail key id in the encrypted message");
   if (Buffer.from(e.epk, "base64url").length !== 32) throw new MailE2eeError("bad-envelope", "invalid ephemeral key in the encrypted message");
+  if (Buffer.from(e.ct, "base64url").length < 16) throw new MailE2eeError("bad-envelope", "invalid ciphertext in the encrypted message");
   return e as MailEnvelope;
 }
 
 /** Open a mail envelope with the matching key from the keyring. Returns the raw RFC 822 bytes. */
 export function openMailEnvelope(text: string, keyring: MailKeyring): { bytes: Buffer; keyId: string } {
   const envelope = parseMailEnvelope(text);
-  const secretText = keyring.keys[envelope.keyId];
+  const secretText = Object.hasOwn(keyring.keys, envelope.keyId) ? keyring.keys[envelope.keyId] : undefined;
   if (!secretText) {
     throw new MailE2eeError("no-key", `the message is sealed to mail key ${envelope.keyId}, which is not in this keyring`);
   }

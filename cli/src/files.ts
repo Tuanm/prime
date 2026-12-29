@@ -113,11 +113,27 @@ function e2eeCliError(err: unknown): unknown {
   return new CliError("files E2EE: " + err.message, err.code === "bad-meta" || err.code === "bad-envelope" ? "Make sure --e2ee-key-file / PRIME_FILE_E2EE_KEY names the key used to upload." : undefined);
 }
 
+/** Load the files key at most once for a list request; absent or unreadable means every E2EE file stays locked. */
+function fileKeyLoader(keyPath: string): () => Buffer | undefined {
+  let loaded = false;
+  let master: Buffer | undefined;
+  return () => {
+    if (!loaded) {
+      loaded = true;
+      try {
+        master = loadFileStorageKey(keyPath);
+      } catch {}
+    }
+    return master;
+  };
+}
+
 /** Fill an encrypted file's decrypted metadata into its view when the local key is available. */
-function decorateFileView(file: FileView, deviceId: string, keyPath: string): FileView & { decrypted?: boolean } {
+function decorateFileView(file: FileView, deviceId: string, key: () => Buffer | undefined): FileView & { decrypted?: boolean } {
   if (!file.e2ee || !file.e2ee_meta) return file;
+  const master = key();
+  if (!master) return { ...file, decrypted: false };
   try {
-    const master = loadFileStorageKey(keyPath);
     const meta = decryptFileMeta(master, deviceId, file.e2ee_meta);
     return { ...file, name: meta.name, content_type: meta.content_type, cipher_size: file.size, size: meta.size, decrypted: true };
   } catch {
@@ -274,6 +290,19 @@ export function parseContentDispositionName(header: string | null): string | und
   return plain ? plain[1]!.trim() : undefined;
 }
 
+/**
+ * A stored or encrypted name as a file directly in the chosen directory: never a path.
+ * Metadata and Content-Disposition are written by the gateway or another uploader, so a
+ * name like "../x" or "a/b" must not choose where the download lands.
+ */
+export function safeDownloadName(name: string | undefined, fallback: string): string {
+  const leaf = (name ?? "").split(/[\\/]/).pop() ?? "";
+  // eslint-disable-next-line no-control-regex
+  const cleaned = leaf.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") return fallback;
+  return cleaned;
+}
+
 /** --expires-in / --expiry-days as the API's query parameters. */
 export function expiryParams(parsed: ParsedArgs): URLSearchParams {
   const seconds = num(parsed, "expires-in");
@@ -298,7 +327,8 @@ export async function filesList(ctx: Ctx): Promise<void> {
   const response = await apiFetch(target, "/api/files");
   const data = (await response.json()) as FilesListResponse;
   const keyPath = e2eeKeyPath(ctx);
-  const files = (data.files ?? []).map((file) => decorateFileView(file, target.device, keyPath));
+  const key = fileKeyLoader(keyPath);
+  const files = (data.files ?? []).map((file) => decorateFileView(file, target.device, key));
   const showKeys = bool(ctx.parsed, "show-keys");
   const lockedE2ee = files.filter((file) => file.e2ee && file.decrypted === false).length;
 
@@ -444,7 +474,8 @@ function contentRangeTotal(header: string | null): number | undefined {
 async function idForName(target: FilesTarget, name: string, deviceId: string, keyPath: string): Promise<string> {
   const response = await apiFetch(target, "/api/files");
   const data = (await response.json()) as FilesListResponse;
-  const matches = (data.files ?? []).map((file) => decorateFileView(file, deviceId, keyPath)).filter((file) => file.name === name);
+  const key = fileKeyLoader(keyPath);
+  const matches = (data.files ?? []).map((file) => decorateFileView(file, deviceId, key)).filter((file) => file.name === name);
   if (matches.length === 0) {
     throw new CliError('no file named "' + name + '" for device ' + target.device, "Run 'prime files list' to see the stored names, or pass the file id.");
   }
@@ -527,7 +558,7 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
   if (!response.ok) throw await apiError(response);
 
   if (response.headers.get(FILE_E2EE_HEADER) !== "1") {
-    const fileName = parseContentDispositionName(response.headers.get("content-disposition")) ?? id;
+    const fileName = safeDownloadName(parseContentDispositionName(response.headers.get("content-disposition")) ?? id, id);
 
     if (toStdout) {
       const total = Number(response.headers.get("content-length") ?? "0");
@@ -607,7 +638,7 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
     void response.body?.cancel().catch(() => {});
     throw e2eeCliError(err);
   }
-  const fileName = meta.name;
+  const fileName = safeDownloadName(meta.name, id);
 
   if (toStdout) {
     const decryptor = new FileE2eeDecryptor(master, meta.size);

@@ -215,6 +215,10 @@ export function encryptFileStream(source: ReadableStream<Uint8Array>, totalSize:
         }
         if (sourceDone) {
           if (filled > 0) {
+            if (read !== totalSize) {
+              controller.error(new FileE2eeError("size-mismatch", `file changed while encrypting: read ${read} of ${totalSize} bytes`));
+              return;
+            }
             const frame = sealChunk(buffer.subarray(0, filled));
             filled = 0;
             buffer = Buffer.alloc(0);
@@ -262,7 +266,10 @@ export function encryptFileStream(source: ReadableStream<Uint8Array>, totalSize:
 /** Streaming decryptor for a downloaded ciphertext file. */
 export class FileE2eeDecryptor {
   private readonly key: Buffer;
-  private buffer = Buffer.alloc(0);
+  private chunks: (Buffer | undefined)[] = [];
+  private readIndex = 0;
+  private headOffset = 0;
+  private bufferedBytes = 0;
   private headerChecked = false;
   private chunkIndex: number;
   private readonly totalChunks: number;
@@ -288,24 +295,73 @@ export class FileE2eeDecryptor {
     return this.chunkIndex >= this.totalChunks;
   }
 
+  private append(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    const copy = Buffer.from(chunk);
+    this.chunks.push(copy);
+    this.bufferedBytes += copy.length;
+  }
+
+  private dropChunk(): void {
+    this.chunks[this.readIndex] = undefined;
+    this.readIndex++;
+    this.headOffset = 0;
+    if (this.readIndex >= 64 && this.readIndex * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.readIndex);
+      this.readIndex = 0;
+    }
+  }
+
+  /**
+   * Consume exactly `length` buffered bytes. A frame that sits inside one incoming chunk is returned as a
+   * view (no copy); only a frame split over chunks is copied once, so a file streamed in small pieces
+   * stays linear instead of re-copying its buffer on every chunk.
+   */
+  private take(length: number): Buffer | null {
+    if (this.bufferedBytes < length) return null;
+    if (length === 0) return Buffer.alloc(0);
+    const first = this.chunks[this.readIndex]!;
+    const available = first.length - this.headOffset;
+    if (available >= length) {
+      const out = first.subarray(this.headOffset, this.headOffset + length);
+      this.headOffset += length;
+      this.bufferedBytes -= length;
+      if (this.headOffset === first.length) this.dropChunk();
+      return out;
+    }
+    const out = Buffer.allocUnsafe(length);
+    let written = 0;
+    while (written < length) {
+      const chunk = this.chunks[this.readIndex]!;
+      const take = Math.min(chunk.length - this.headOffset, length - written);
+      chunk.copy(out, written, this.headOffset, this.headOffset + take);
+      written += take;
+      this.headOffset += take;
+      if (this.headOffset === chunk.length) this.dropChunk();
+    }
+    this.bufferedBytes -= length;
+    return out;
+  }
+
   feed(chunk: Uint8Array): Buffer[] {
-    if (chunk.byteLength > 0) this.buffer = this.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, Buffer.from(chunk)]);
+    this.append(chunk);
     const out: Buffer[] = [];
     if (!this.headerChecked) {
-      if (this.buffer.length < FILE_E2EE_HEADER_LEN) return out;
-      const observed = this.buffer.subarray(0, FILE_E2EE_MAGIC.length);
+      if (this.bufferedBytes < FILE_E2EE_HEADER_LEN) return out;
+      const header = this.take(FILE_E2EE_HEADER_LEN)!;
+      const observed = header.subarray(0, FILE_E2EE_MAGIC.length);
       if (!observed.equals(FILE_E2EE_MAGIC)) throw new FileE2eeError("bad-envelope", "not a prime files E2EE stream");
-      const declared = Number(this.buffer.readBigUInt64BE(FILE_E2EE_MAGIC.length));
+      const declared = Number(header.readBigUInt64BE(FILE_E2EE_MAGIC.length));
       if (declared !== this.totalSize) throw new FileE2eeError("bad-envelope", "the files E2EE stream length does not match its metadata");
-      this.buffer = this.buffer.subarray(FILE_E2EE_HEADER_LEN);
       this.headerChecked = true;
     }
     while (this.chunkIndex < this.totalChunks) {
       const plainLen = chunkPlainLength(this.totalSize, this.chunkIndex);
       const frameLen = 12 + plainLen + 16;
-      if (this.buffer.length < frameLen) break;
-      const nonce = this.buffer.subarray(0, 12);
-      const ct = this.buffer.subarray(12, frameLen);
+      if (this.bufferedBytes < frameLen) break;
+      const frame = this.take(frameLen)!;
+      const nonce = frame.subarray(0, 12);
+      const ct = frame.subarray(12, frameLen);
       try {
         const decipher = createDecipheriv("aes-256-gcm", this.key, nonce, { authTagLength: 16 });
         decipher.setAAD(chunkAad(this.chunkIndex, this.totalSize));
@@ -318,10 +374,9 @@ export class FileE2eeDecryptor {
         if (err instanceof FileE2eeError) throw err;
         throw new FileE2eeError("bad-envelope", "the files E2EE stream does not open with this key");
       }
-      this.buffer = this.buffer.subarray(frameLen);
       this.chunkIndex++;
     }
-    if (this.complete && this.buffer.length > 0) throw new FileE2eeError("bad-envelope", "unexpected trailing bytes in the files E2EE stream");
+    if (this.complete && this.bufferedBytes > 0) throw new FileE2eeError("bad-envelope", "unexpected trailing bytes in the files E2EE stream");
     return out;
   }
 
