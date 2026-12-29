@@ -149,8 +149,8 @@ prime files download 1a2b3c -o ./part.pdf --resume
 
 `prime upload` and `prime download` are the same commands with less typing.
 `--e2ee` encrypts the file contents (streamed AES-256-GCM in chunks) and its
-metadata with a local 32-byte key (`file-e2ee.key` beside the config, or
-`PRIME_FILE_E2EE_KEY` / `--e2ee-key-file`). The gateway sees only ciphertext and
+metadata with a local 32-byte key (`file-e2ee.key` beside the config; override
+the key file with `--e2ee-key-file <path>` or `PRIME_FILE_E2EE_KEY=<path>`). The gateway sees only ciphertext and
 an opaque metadata blob; `files list` and `download` open them locally, and
 `download --resume` works at 1 MiB chunk boundaries. Keep or copy that key to
 read the files from another machine; legacy files remain plaintext and readable.
@@ -212,7 +212,7 @@ The commands act as the same buddy as `prime files`, so they need no flags once 
 
 Mail can be sealed to a key held on this machine:
 `prime mails e2ee enable` registers the local X25519 key (keyring
-`mail-keys.json` beside the config, or `PRIME_MAIL_KEYS`); new incoming messages
+`mail-keys.json` beside the config; `PRIME_MAIL_KEYS=<path>` selects another keyring file). New incoming messages
 are then HPKE-encrypted before the gateway stores them, and `list`, `view`
 (`--text`, `--json`, `--raw`, `--headers`) and `wait` decrypt them locally.
 `prime mails e2ee rotate` adds a new key and keeps old keys for existing mail;

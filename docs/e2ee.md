@@ -56,7 +56,9 @@ JSON envelope:
   AES-256-GCM (`0x0020` / `0x0001` / `0x0002`).
 - The plaintext is the original JSON-RPC request bytes.
 - `info = utf8("prime-e2ee-v1\nreq\n<deviceId>\n<clientKeyId>\n<nonce>\n<ts>")`.
-- `aad = utf8("prime-e2ee-v1\nreq\n<deviceId>\n<clientKeyId>\n<nonce>\n<ts>\n<sha256(request envelope text)>")`.
+- Request AAD uses the same fields with an empty trailing text
+  (`sha256("")`), because the envelope text does not exist until after
+  sealing; the response AAD binds `sha256(request envelope text)`.
 - The outer envelope bytes are signed with the caller Ed25519 key in
   `x-prime-call-sig`; the signature target is `device:<id>` for a device call,
   or `fleet:<fleet>@<member>` for a fleet call. The gateway relays the exact
@@ -119,9 +121,9 @@ Device push already has its own sealed protocol (`prime devices push`, see
 `prime files upload --e2ee` is client-side encryption; the gateway stores only
 ciphertext and an opaque metadata envelope.
 
-- Local key: a 32-byte key stored in `file-e2ee.key` beside the config (0600),
-  or `PRIME_FILE_E2EE_KEY` / `--e2ee-key-file`. Backup/copy it to decrypt on
-  another machine.
+- Local key: a 32-byte key stored in `file-e2ee.key` beside the config (0600).
+  `--e2ee-key-file <path>` or `PRIME_FILE_E2EE_KEY=<path>` selects another
+  key file. Backup/copy it to decrypt on another machine.
 - Content key and metadata key are domain-separated with HMAC-SHA256:
   `HMAC(key, "prime-file-content-v1")` and `HMAC(key, "prime-file-meta-v1")`.
 - Stream format:
@@ -149,8 +151,8 @@ ciphertext and an opaque metadata envelope.
 Mailboxes can register a client-held X25519 key; new incoming message bodies are
 sealed to it before the gateway writes R2.
 
-- Keyring: `mail-keys.json` beside the config (0600), override with
-  `PRIME_MAIL_KEYS`. Shape:
+- Keyring: `mail-keys.json` beside the config (0600); `PRIME_MAIL_KEYS=<path>`
+  selects another keyring file. Shape:
   `{"v":1,"current":"<b64url public key>","keys":{"<b64url public key>":"<b64url raw secret>"}}`.
   `prime mails e2ee enable` creates the first key and registers it; `rotate`
   adds a new current key and keeps old keys for existing messages; `disable`
