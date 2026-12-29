@@ -132,7 +132,8 @@ ciphertext and an opaque metadata envelope.
   - chunks: 1 MiB plaintext chunks (last chunk may be shorter), each frame is
     12-byte random nonce followed by AES-256-GCM ciphertext+tag;
   - per-chunk AAD:
-    `utf8("prime-file-e2ee-v1\n<chunk index>\n<plaintext length>")`.
+    `utf8("prime-file-e2ee-v1\n<chunk index>\n<total plaintext length>")`
+    (the last field is the whole file's length, not that chunk's).
 - Metadata envelope (base64url JSON, sent in
   `X-Prime-File-E2EE-Meta`): AES-256-GCM over
   `{"name", "content_type", "size"}` with AAD
@@ -191,6 +192,14 @@ sealed to it before the gateway writes R2.
   ZeroTrust tier.
 - Gateway metadata remains visible: device id, request size/timing, operation
   names for unencrypted push, file sizes/expiry and mail listing metadata.
+- Files and mail protect content/name from disclosure, not availability or
+  association: a malicious gateway can withhold objects, swap whole encrypted
+  objects or their visible list metadata, and because the file format derives its
+  content key from the local key (not from a server-assigned id), chunks from
+  two files of the same size encrypted with the same local key can be spliced.
+  Mail is sealed by the gateway after SMTP delivery, so a compromised ingest can
+  retain plaintext. Ciphertext tampering and truncation within an object are
+  rejected by the chunk AADs and AES-GCM/HPKE authentication.
 - E2EE MCP currently covers unary device/fleet calls and the legacy SSE
   transport; it does not add a streaming protocol beyond SSE and does not wrap
   the sandbox download relay.
