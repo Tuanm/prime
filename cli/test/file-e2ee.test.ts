@@ -48,6 +48,8 @@ describe("files E2EE format", () => {
     expect(safeDownloadName("a\\b\\c.txt", "id")).toBe("c.txt");
     expect(safeDownloadName("..", "id")).toBe("id");
     expect(safeDownloadName("", "id")).toBe("id");
+    expect(safeDownloadName("..", "../evil")).toBe("evil");
+    expect(safeDownloadName("", "..")).toBe("download");
     expect(safeDownloadName("bad\r\nname.txt", "id")).toBe("badname.txt");
   });
 

@@ -302,11 +302,13 @@ export function parseContentDispositionName(header: string | null): string | und
  * name like "../x" or "a/b" must not choose where the download lands.
  */
 export function safeDownloadName(name: string | undefined, fallback: string): string {
-  const leaf = (name ?? "").split(/[\\/]/).pop() ?? "";
-  // eslint-disable-next-line no-control-regex
-  const cleaned = leaf.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim();
-  if (!cleaned || cleaned === "." || cleaned === "..") return fallback;
-  return cleaned;
+  for (const candidate of [name, fallback]) {
+    const leaf = (candidate ?? "").split(/[\\/]/).pop() ?? "";
+    // eslint-disable-next-line no-control-regex
+    const cleaned = leaf.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim();
+    if (cleaned && cleaned !== "." && cleaned !== "..") return cleaned;
+  }
+  return "download";
 }
 
 /** --expires-in / --expiry-days as the API's query parameters. */
@@ -499,6 +501,7 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
   const target = targetFromCtx(ctx);
   const keyPath = e2eeKeyPath(ctx);
   const id = FILE_ID_RE.test(wanted) ? wanted : await idForName(target, wanted, target.device, keyPath);
+  if (!FILE_ID_RE.test(id)) throw new CliError("files API: invalid file id");
   const key = str(ctx.parsed, "key");
   const output = str(ctx.parsed, "output");
   const force = bool(ctx.parsed, "force");

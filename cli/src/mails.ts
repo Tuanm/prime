@@ -998,6 +998,7 @@ export async function mailsE2ee(ctx: Ctx): Promise<void> {
   }
   if (action === "disable") {
     const data = await mailJson(target, "/api/mail/e2ee", { method: "DELETE" });
+    if (data.enabled === true) throw new CliError("mail E2EE: the gateway still reports encryption enabled");
     if (ctx.json) printJson({ enabled: data.enabled === true });
     else ctx.out(green("\u2713") + " mailbox encryption off (new mail is stored as before; old encrypted mail still needs its key)");
     return;
@@ -1014,7 +1015,13 @@ export async function mailsE2ee(ctx: Ctx): Promise<void> {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ public_key: rotated.keyring.current }),
     });
-    const reported = typeof data.key_id === "string" ? untrustedText(data.key_id, { max: 200 }) : rotated.keyring.current;
+    if (data.enabled !== true || data.key_id !== rotated.keyring.current) {
+      throw new CliError(
+        "mail E2EE: the gateway did not confirm this machine's key",
+        "The local keyring already has the new key, but the mailbox did not report it as current. Run 'prime mails e2ee status' and 'prime mails e2ee enable'.",
+      );
+    }
+    const reported = untrustedText(data.key_id, { max: 200 });
     if (ctx.json) printJson({ enabled: data.enabled === true, key_id: reported, previous_key_id: rotated.previous || null, keys_path: keyPath });
     else {
       ctx.out(green("\u2713") + " rotated mail key to " + bold(reported));
@@ -1033,7 +1040,13 @@ export async function mailsE2ee(ctx: Ctx): Promise<void> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ public_key: keyring.current }),
   });
-  const reported = typeof data.key_id === "string" ? untrustedText(data.key_id, { max: 200 }) : keyring.current;
+  if (data.enabled !== true || data.key_id !== keyring.current) {
+    throw new CliError(
+      "mail E2EE: the gateway did not confirm this machine's key",
+      "Run 'prime mails e2ee status'. The local keyring is unchanged; retry enable once the gateway is reachable.",
+    );
+  }
+  const reported = untrustedText(data.key_id, { max: 200 });
   if (ctx.json) {
     printJson({ enabled: data.enabled === true, key_id: reported, keys_path: keyPath });
     return;

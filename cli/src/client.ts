@@ -491,19 +491,18 @@ export class GatewayClient {
         try {
           resultText = openE2eeResponse(e2eeState, text);
         } catch (err) {
-          // The device may have rotated its E2EE encryption key; refresh once on
-          // a failed decrypt and let the caller retry, but surface signed refusals.
+          // The device may have rotated its E2EE encryption key (its answer is then a signed refusal that does not
+          // open). Always refresh the cached identity for the next call; still surface a signed refusal if one came.
+          this.invalidateE2eeIdentity(member ?? this.target.deviceId);
           let parsedPlain: unknown;
           try {
             parsedPlain = JSON.parse(text);
           } catch {
-            this.invalidateE2eeIdentity(member ?? this.target.deviceId);
             throw err;
           }
           if (parsedPlain && typeof parsedPlain === "object" && "error" in (parsedPlain as Record<string, unknown>)) {
             resultText = text;
           } else {
-            this.invalidateE2eeIdentity(member ?? this.target.deviceId);
             throw err;
           }
         }
