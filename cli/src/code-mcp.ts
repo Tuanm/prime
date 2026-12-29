@@ -23,7 +23,7 @@ import { withoutSecretEnv } from "./secret-env.ts";
 import { isPushCall, runPushCall, type PushChannelDirs } from "./push-inbox-writer.ts";
 import { DevicePush, isDevicePushCall } from "./device-push-serve.ts";
 import { CALL_RAW_ONLY, CallerAuth, type ReplyBinding, SPACE_ENV, enforcesFromStart, parseCallerAuthMode } from "./caller-auth.ts";
-import { callersPath } from "./caller-key.ts";
+import { CALLER_REFUSED_CODE, callersPath } from "./caller-key.ts";
 import { E2eeError, openE2eeRequest, sealE2eeResponse } from "./e2ee.ts";
 import { spawn, spawnSync, file, write } from "bun";
 import { pickPowerShell, probeExits, type ProbeSpawn } from "./probe.ts";
@@ -6476,6 +6476,27 @@ if (gatewayDomain) {
             const sig = admitted.reply ? callerAuth.replySig(admitted.reply, sealed.envelopeText) : undefined;
             ws.send(JSON.stringify({ id: msg.id, responseText: sealed.envelopeText, ...(sig ? { replySig: sig } : {}) }));
           };
+          const innerId = inner && typeof inner === "object" && !Array.isArray(inner) && "id" in inner ? (inner as { id?: unknown }).id : null;
+          if (admitted.keyId !== undefined && opened.envelope.clientKeyId !== admitted.keyId) {
+            sendSealed({
+              jsonrpc: "2.0",
+              id: innerId,
+              error: { code: -32600, message: "the E2EE envelope names another caller", data: { reason: "invalid" } },
+            });
+            return;
+          }
+          if (!callerAuth.e2eeRequestAllowed(admitted.tools, inner)) {
+            sendSealed({
+              jsonrpc: "2.0",
+              id: innerId,
+              error: {
+                code: CALLER_REFUSED_CODE,
+                message: "this device refused the call: the key that signed it is not allowed to run this tool",
+                data: { reason: "tool-not-allowed" },
+              },
+            });
+            return;
+          }
           // Hidden device-push tool: its payload and answers are already sealed, and inside an E2EE envelope the caller key check is the one
           // admitE2ee just made. Fleet push keeps its signed-frame channel (the host verifies the inner frame itself).
           if (isDevicePushCall(inner)) {

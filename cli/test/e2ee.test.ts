@@ -74,6 +74,37 @@ describe("E2EE envelope", () => {
     expect(bad.ok).toBe(false);
   });
 
+  test("CallerAuth.admitE2ee in off mode still binds a signed caller's reply", () => {
+    const dir = scratch();
+    const key = loadOrCreateCallerKey(join(dir, "caller.pem"));
+    const auth = new CallerAuth({ mode: "off", deviceId: "dev-1", callersFile: join(dir, "callers.json"), stateDir: join(dir, "state") });
+    const requestText = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+    const state = sealE2eeRequest({ deviceId: "dev-1", deviceX25519: auth.e2eeIdentity()!.x25519, clientKeyId: key.keyId, requestText });
+    const sig = signCall(key, "device:dev-1", state.envelopeText);
+    const admitted = auth.admitE2ee({ e2ee: state.envelopeText, callerSig: sig });
+    expect(admitted.ok).toBe(true);
+    if (!admitted.ok) return;
+    expect(admitted.reply?.nonce).toBe(parseCallSig(sig)?.nonce);
+    expect(admitted.reply?.raw).toBe(state.envelopeText);
+  });
+
+  test("CallerAuth.admitE2ee carries the caller's tool restriction to the opened request", () => {
+    const dir = scratch();
+    const callers = join(dir, "callers.json");
+    const key = loadOrCreateCallerKey(join(dir, "caller.pem"));
+    addCaller(callers, { pub: key.publicKey, tools: ["read"] });
+    const auth = new CallerAuth({ mode: "enforce", deviceId: "dev-1", callersFile: callers, stateDir: join(dir, "state") });
+    const requestText = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bash", arguments: {} } });
+    const state = sealE2eeRequest({ deviceId: "dev-1", deviceX25519: auth.e2eeIdentity()!.x25519, clientKeyId: key.keyId, requestText });
+    const admitted = auth.admitE2ee({ e2ee: state.envelopeText, callerSig: signCall(key, "device:dev-1", state.envelopeText) });
+    expect(admitted.ok).toBe(true);
+    if (!admitted.ok) return;
+    expect(admitted.tools).toEqual(["read"]);
+    expect(auth.e2eeRequestAllowed(admitted.tools, JSON.parse(requestText))).toBe(false);
+    expect(auth.e2eeRequestAllowed(admitted.tools, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "read" } })).toBe(true);
+    expect(auth.e2eeRequestAllowed(undefined, JSON.parse(requestText))).toBe(true);
+  });
+
   test("GatewayClient E2EE works for a fleet member (primary) through the fleet route", async () => {
     const dir = scratch();
     const oldPins = process.env.PRIME_DEVICE_KEYS;

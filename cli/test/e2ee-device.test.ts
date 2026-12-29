@@ -132,6 +132,25 @@ describe("real code-mcp behind a gateway: local E2EE tier", () => {
       })();
       expect(replayJson.error?.code).toBe(-32001);
       expect(replayJson.error?.data?.reason).toBe("replay");
+
+      // A key restricted to `ls` cannot open an E2EE envelope that asks for another tool.
+      addCaller(callers, { pub: key.publicKey, tools: ["ls"] });
+      const deniedInner = JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "read", arguments: { path: join(dir, "nope.txt") } } });
+      const deniedSealed = sealE2eeRequest({ deviceId: "laptop", deviceX25519: identity!.x25519, clientKeyId: key.keyId, requestText: deniedInner });
+      const deniedReply = await send({ e2ee: deniedSealed.envelopeText, callerSig: signCall(key, "device:laptop", deniedSealed.envelopeText) });
+      expect(typeof deniedReply.responseText).toBe("string");
+      const deniedJson = JSON.parse(openE2eeResponse(deniedSealed, deniedReply.responseText)) as { error?: { code?: number; data?: { reason?: string } } };
+      expect(deniedJson.error?.code).toBe(-32001);
+      expect(deniedJson.error?.data?.reason).toBe("tool-not-allowed");
+
+      // The envelope's clientKeyId must name the caller whose key signed the outer envelope.
+      const otherKey = loadOrCreateCallerKey(join(dir, "other.pem"));
+      const spoofInner = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ls", arguments: { path: dir } } });
+      const spoofSealed = sealE2eeRequest({ deviceId: "laptop", deviceX25519: identity!.x25519, clientKeyId: otherKey.keyId, requestText: spoofInner });
+      const spoofReply = await send({ e2ee: spoofSealed.envelopeText, callerSig: signCall(key, "device:laptop", spoofSealed.envelopeText) });
+      expect(typeof spoofReply.responseText).toBe("string");
+      const spoofJson = JSON.parse(openE2eeResponse(spoofSealed, spoofReply.responseText)) as { error?: { code?: number } };
+      expect(spoofJson.error?.code).toBe(-32600);
       proc.kill();
     } finally {
       gw.stop(true);

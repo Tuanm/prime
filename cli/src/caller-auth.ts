@@ -389,7 +389,7 @@ export class CallerAuth {
    * signature from a key this device trusts; replay/clock/allowlist checks are
    * the same as for plaintext signed calls.
    */
-  admitE2ee(frame: TunnelFrame): { ok: true; raw: string; keyId?: string; reply?: ReplyBinding } | { ok: false; admission: Admission } {
+  admitE2ee(frame: TunnelFrame): { ok: true; raw: string; keyId?: string; tools?: string[]; reply?: ReplyBinding } | { ok: false; admission: Admission } {
     const raw = typeof frame.e2ee === "string" ? frame.e2ee : "";
     const fail = (failure: CallerFailure, reply?: ReplyBinding): { ok: false; admission: Admission } => {
       this.counts.refused++;
@@ -411,15 +411,33 @@ export class CallerAuth {
       };
     };
     if (!raw) return fail("invalid");
-    if (this.mode === "off") return { ok: true, raw };
+    if (this.mode === "off") {
+      // Still bind (and later sign) the reply when a caller sent a signature: clients that verify
+      // signed replies (including every E2EE client) otherwise refuse an otherwise-accepted answer.
+      const sig = typeof frame.callerSig === "string" ? parseCallSig(frame.callerSig) : undefined;
+      return { ok: true, raw, ...(sig ? { reply: { nonce: sig.nonce, raw } } : {}) };
+    }
     if (typeof frame.callerSig !== "string") return fail("unsigned");
-    const verdict = this.verify({ callerSig: frame.callerSig, raw });
-    if (verdict.ok) return { ok: true, raw, keyId: verdict.keyId, reply: { nonce: verdict.nonce, raw, ...(verdict.fleet ? { fleet: true } : {}) } };
+    const verdict = this.verify({ callerSig: frame.callerSig, raw }, false);
+    if (verdict.ok) {
+      return {
+        ok: true,
+        raw,
+        keyId: verdict.keyId,
+        ...(verdict.tools ? { tools: verdict.tools } : {}),
+        reply: { nonce: verdict.nonce, raw, ...(verdict.fleet ? { fleet: true } : {}) },
+      };
+    }
     const parsed = parseCallSig(frame.callerSig);
     const reply = verdict.verified === true && parsed && verdict.failure !== "replay" && verdict.failure !== "stale"
       ? { nonce: parsed.nonce, raw }
       : undefined;
     return fail(verdict.failure, reply);
+  }
+
+  /** Check a key's tool restriction against the plaintext request opened from an E2EE envelope. */
+  e2eeRequestAllowed(tools: readonly string[] | undefined, request: unknown): boolean {
+    return !tools || !isToolCall(request) || tools.includes(toolName(request));
   }
 
   /** The callers file, re-read when it changes so `prime devices allow-caller` takes effect without a restart. */
@@ -688,7 +706,8 @@ export class CallerAuth {
     return { action: "refuse", response: { jsonrpc: "2.0", id: null, error: { code: -32700, message: "the request could not be read", data: { reason: "invalid" } } } };
   }
 
-  private verify(frame: TunnelFrame): { ok: true; request: unknown; nonce: string; keyId: string; fleet?: boolean } | { ok: false; failure: CallerFailure; fleet?: boolean; verified?: boolean } {
+  /** Verify the outer E2EE envelope without parsing its (possibly large) ciphertext as the JSON-RPC body; the device opens it next. */
+  private verify(frame: TunnelFrame, parseRequest = true): { ok: true; request: unknown; nonce: string; keyId: string; fleet?: boolean; tools?: string[] } | { ok: false; failure: CallerFailure; fleet?: boolean; verified?: boolean } {
     const parsed = parseCallSig(frame.callerSig as string);
     if (!parsed) return { ok: false, failure: "malformed" };
     if (typeof frame.raw !== "string") return { ok: false, failure: "no-raw" };
@@ -736,17 +755,19 @@ export class CallerAuth {
     // Signed before this process started, or before a nonce that was forgotten: it may be a call that was run.
     if (parsed.ts <= this.floorTs) return { ok: false, failure: "replay", verified: true };
     let request: unknown;
-    try {
-      // The signature covers the bytes as they came, a leading byte-order mark included; JSON.parse does not take one.
-      request = (this.opts.parse ?? JSON.parse)(frame.raw.charCodeAt(0) === 0xfeff ? frame.raw.slice(1) : frame.raw);
-    } catch {
-      return { ok: false, failure: "bad-body", verified: true };
+    if (parseRequest) {
+      try {
+        // The signature covers the bytes as they came, a leading byte-order mark included; JSON.parse does not take one.
+        request = (this.opts.parse ?? JSON.parse)(frame.raw.charCodeAt(0) === 0xfeff ? frame.raw.slice(1) : frame.raw);
+      } catch {
+        return { ok: false, failure: "bad-body", verified: true };
+      }
     }
     // A nonce is spent only by a call whose signature is good, so nobody else can fill the table.
     const nonceKey = `${parsed.keyId}.${parsed.nonce}`;
     this.forgetOldNonces(now);
     if (this.seen.has(nonceKey)) return { ok: false, failure: "replay", verified: true };
-    if (signer.tools && isToolCall(request) && !signer.tools.includes(toolName(request))) {
+    if (parseRequest && signer.tools && isToolCall(request) && !signer.tools.includes(toolName(request))) {
       return { ok: false, failure: "tool-not-allowed", verified: true };
     }
     this.seen.set(nonceKey, { ts: parsed.ts });
@@ -760,7 +781,7 @@ export class CallerAuth {
         this.floorTs = Math.max(this.floorTs, oldest[1].ts);
       }
     }
-    return { ok: true, request, nonce: parsed.nonce, keyId: parsed.keyId, ...(forFleet ? { fleet: true } : {}) };
+    return { ok: true, request, nonce: parsed.nonce, keyId: parsed.keyId, ...(forFleet ? { fleet: true } : {}), ...(signer.tools ? { tools: signer.tools } : {}) };
   }
 
   private forgetOldNonces(now: number): void {
