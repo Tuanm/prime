@@ -1,6 +1,6 @@
 // Client-held mail E2EE: CLI keyring/register flow and reading encrypted mail from a mock gateway.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -163,6 +163,11 @@ describe("mail E2EE keyring", () => {
       ct: Buffer.alloc(16, 3).toString("base64url"),
     });
     expect(() => openMailEnvelope(hostile, loadMailKeyring(path))).toThrow(MailE2eeError);
+    if (process.platform !== "win32") {
+      chmodSync(path, 0o644);
+      expect(() => loadMailKeyring(path)).toThrow(/readable by others/);
+      chmodSync(path, 0o600);
+    }
   });
 });
 

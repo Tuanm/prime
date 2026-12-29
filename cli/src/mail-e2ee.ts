@@ -9,6 +9,7 @@ import { dirname, resolve } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { besideConfig } from "./config.ts";
 import { openBase, x25519PublicOf } from "./push/hpke.ts";
+import { openKeyMode } from "./private-file.ts";
 
 const B64URL = /^[A-Za-z0-9_-]+$/;
 const INFO_PREFIX = "prime-mail-e2ee-v1\n";
@@ -41,6 +42,8 @@ function emptyKeyring(): MailKeyring {
 
 export function loadMailKeyring(path: string): MailKeyring {
   if (!existsSync(path)) return emptyKeyring();
+  const mode = openKeyMode(path);
+  if (mode) throw new MailE2eeError("bad-keyring", `${path}: the keyring is readable by others (mode ${mode}); run: chmod 600 ${path}`);
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, "utf8"));
@@ -51,7 +54,7 @@ export function loadMailKeyring(path: string): MailKeyring {
   if (!r || r.v !== 1 || typeof r.current !== "string" || !r.keys || typeof r.keys !== "object" || Array.isArray(r.keys)) {
     throw new MailE2eeError("bad-keyring", `${path}: not a mail keyring`);
   }
-  const keys: Record<string, string> = {};
+  const keys: Record<string, string> = Object.create(null);
   for (const [id, secret] of Object.entries(r.keys)) {
     if (!B64URL.test(id) || typeof secret !== "string" || !B64URL.test(secret)) throw new MailE2eeError("bad-keyring", `${path}: malformed key`);
     const secretBytes = Buffer.from(secret, "base64url");

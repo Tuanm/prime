@@ -1,7 +1,7 @@
 // Client-side files E2EE: key/content format unit tests and the CLI against a mock files gateway.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -63,6 +63,11 @@ describe("files E2EE format", () => {
     const other = randomBytes(32);
     expect(() => decryptFileMeta(other, "dev-1", token)).toThrow(FileE2eeError);
     expect(() => loadFileStorageKey(join(SCRATCH, "absent.key"))).toThrow(FileE2eeError);
+    if (process.platform !== "win32") {
+      chmodSync(path, 0o644);
+      expect(() => loadFileStorageKey(path)).toThrow(/readable by others/);
+      chmodSync(path, 0o600);
+    }
   });
 
   test("stream encryption round-trips at exact and partial chunk boundaries, and opens only with the right key", async () => {
@@ -92,6 +97,9 @@ describe("files E2EE format", () => {
     for (let at = 0; at < cipher.length; at += 4099) got.push(...decryptor.feed(cipher.subarray(at, at + 4099)));
     decryptor.finish();
     expect(Buffer.concat(got).equals(plain)).toBe(true);
+
+    const empty = new FileE2eeDecryptor(key, 0);
+    expect(() => empty.finish()).toThrow(FileE2eeError); // even a zero-length file still needs its authenticated header
 
     await expect(readAll(encryptFileStream(streamOf(plain.subarray(0, size - 5)), size, key))).rejects.toThrow(FileE2eeError);
     await expect(readAll(encryptFileStream(streamOf(Buffer.concat([plain, Buffer.from("extra")])), size, key))).rejects.toThrow(FileE2eeError);

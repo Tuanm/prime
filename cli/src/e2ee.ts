@@ -18,6 +18,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, ran
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, linkSync } from "node:fs";
 import { dirname } from "node:path";
 import { generateX25519Pair, openBase, sealBase, x25519PublicOf } from "./push/hpke.ts";
+import { openKeyMode } from "./private-file.ts";
 import { keyIdOf, parsePublicKey, publicKeyFromRaw, rawPublicKey } from "./caller-key.ts";
 import { checkDeviceKey, pinnedDeviceKey } from "./device-pins.ts";
 
@@ -84,6 +85,8 @@ export interface DeviceX25519Key {
 }
 
 function readX25519File(file: string): DeviceX25519Key {
+  const mode = openKeyMode(file);
+  if (mode) throw new E2eeError("bad-key", `${file}: the key file is readable by others (mode ${mode}); run: chmod 600 ${file}`);
   const pem = readFileSync(file, "utf8");
   const key = createPrivateKey(pem);
   if (key.asymmetricKeyType !== "x25519") throw new E2eeError("bad-key", `${file}: not an X25519 key`);

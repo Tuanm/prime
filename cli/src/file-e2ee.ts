@@ -8,7 +8,7 @@
 //   header = utf8("prime-file-e2ee-v1\n") ‖ u64(plaintext length)
 //   frame  = nonce(12 bytes) ‖ AES-256-GCM(contentKey, nonce, plaintext chunk, AD)
 //   chunks are FILE_CHUNK_SIZE bytes, except the last (1..FILE_CHUNK_SIZE)
-//   AD     = utf8("prime-file-e2ee-v1\n<chunk index>\n<plaintext length>")
+//   AD     = utf8("prime-file-e2ee-v1\n<chunk index>\n<total plaintext length>")
 //
 // Metadata envelope (base64url JSON in X-Prime-File-E2EE-Meta):
 //   {"v":1,"nonce":b64u,"ct":b64u} where ct is AES-256-GCM(metaKey, nonce,
@@ -19,6 +19,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, write
 import { dirname, resolve } from "node:path";
 import { besideConfig } from "./config.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
+import { openKeyMode } from "./private-file.ts";
 
 export const FILE_E2EE_HEADER = "x-prime-file-e2ee";
 export const FILE_E2EE_META_HEADER = "x-prime-file-e2ee-meta";
@@ -59,6 +60,8 @@ function decodeKey(text: string, path: string): Buffer {
 
 export function loadFileStorageKey(path: string): Buffer {
   if (!existsSync(path)) throw new FileE2eeError("no-key", `no files E2EE key at ${path}`);
+  const mode = openKeyMode(path);
+  if (mode) throw new FileE2eeError("bad-key", `${path}: the key file is readable by others (mode ${mode}); run: chmod 600 ${path}`);
   return decodeKey(readFileSync(path, "utf8"), path);
 }
 
@@ -292,7 +295,7 @@ export class FileE2eeDecryptor {
   }
 
   get complete(): boolean {
-    return this.chunkIndex >= this.totalChunks;
+    return this.headerChecked && this.chunkIndex >= this.totalChunks;
   }
 
   private append(chunk: Uint8Array): void {

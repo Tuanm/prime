@@ -983,7 +983,7 @@ export async function mailsE2ee(ctx: Ctx): Promise<void> {
       throw mailE2eeCliError(err, keyPath);
     }
     const local = keyring.current || null;
-    const remote = typeof data.key_id === "string" ? data.key_id : null;
+    const remote = typeof data.key_id === "string" ? untrustedText(data.key_id, { max: 200 }) : null;
     const enabled = data.enabled === true;
     if (ctx.json) {
       printJson({ enabled, key_id: remote, local_key_id: local, keys_path: keyPath, keys: Object.keys(keyring.keys) });
@@ -1014,9 +1014,10 @@ export async function mailsE2ee(ctx: Ctx): Promise<void> {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ public_key: rotated.keyring.current }),
     });
-    if (ctx.json) printJson({ enabled: data.enabled === true, key_id: data.key_id ?? rotated.keyring.current, previous_key_id: rotated.previous || null, keys_path: keyPath });
+    const reported = typeof data.key_id === "string" ? untrustedText(data.key_id, { max: 200 }) : rotated.keyring.current;
+    if (ctx.json) printJson({ enabled: data.enabled === true, key_id: reported, previous_key_id: rotated.previous || null, keys_path: keyPath });
     else {
-      ctx.out(green("\u2713") + " rotated mail key to " + rotated.keyring.current);
+      ctx.out(green("\u2713") + " rotated mail key to " + bold(reported));
       ctx.out("  previous  " + (rotated.previous || "(none)") + dim(" (kept in " + keyPath + ")"));
     }
     return;
@@ -1032,11 +1033,12 @@ export async function mailsE2ee(ctx: Ctx): Promise<void> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ public_key: keyring.current }),
   });
+  const reported = typeof data.key_id === "string" ? untrustedText(data.key_id, { max: 200 }) : keyring.current;
   if (ctx.json) {
-    printJson({ enabled: data.enabled === true, key_id: data.key_id ?? keyring.current, keys_path: keyPath });
+    printJson({ enabled: data.enabled === true, key_id: reported, keys_path: keyPath });
     return;
   }
-  ctx.out(green("\u2713") + " mailbox encryption on (key " + (data.key_id ?? keyring.current) + ")");
+  ctx.out(green("\u2713") + " mailbox encryption on (key " + reported + ")");
   ctx.out("  keyring   " + keyPath);
   ctx.note(dim("New received mail is stored sealed to this key and read with 'prime mails view'. External senders and recipients still exchange plain mail with the gateway."));
 }

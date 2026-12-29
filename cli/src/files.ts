@@ -24,6 +24,7 @@ import { bool, num, str, type ParsedArgs } from "./args.ts";
 import type { Config } from "./config.ts";
 import type { Ctx } from "./context.ts";
 import { AuthError, CliError, UsageError } from "./errors.ts";
+import { untrustedText } from "./mail-render.ts";
 import { bold, dim, green, printJson, table, yellow } from "./output.ts";
 import { resolveDeviceTarget, type DeviceTarget, type DeviceTargetFlags } from "./target.ts";
 import {
@@ -45,6 +46,11 @@ import {
 
 const FILE_ID_RE = /^[a-f0-9]{32}$/;
 const PROGRESS_INTERVAL_MS = 150;
+
+/** Stored names and types are written by the gateway (or another holder of the E2EE key): keep them safe to print. */
+function displayName(value: string, max = 200): string {
+  return untrustedText(value, { max });
+}
 
 /** Where a files command talks to, and as whom (the shared device target of target.ts). */
 export type FilesTarget = DeviceTarget;
@@ -298,7 +304,7 @@ export function parseContentDispositionName(header: string | null): string | und
 export function safeDownloadName(name: string | undefined, fallback: string): string {
   const leaf = (name ?? "").split(/[\\/]/).pop() ?? "";
   // eslint-disable-next-line no-control-regex
-  const cleaned = leaf.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  const cleaned = leaf.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim();
   if (!cleaned || cleaned === "." || cleaned === "..") return fallback;
   return cleaned;
 }
@@ -352,10 +358,10 @@ export async function filesList(ctx: Ctx): Promise<void> {
   }
 
   const rows = files.map((file) => [
-    bold(file.name),
+    bold(displayName(file.name)),
     file.id,
     formatBytes(file.size),
-    file.content_type,
+    displayName(file.content_type, 100),
     formatTimestamp(file.created_at),
     formatExpiry(file.expires_at),
     file.e2ee ? (file.decrypted ? "e2ee" : "e2ee (locked)") : file.protected ? (showKeys && file.key ? "key " + file.key : "yes") : dim("no"),
@@ -445,7 +451,7 @@ export async function filesUpload(ctx: Ctx): Promise<void> {
     printJson({ config_path: ctx.configPath, gateway: target.gateway, device: target.device, file: shown });
     return;
   }
-  ctx.out(green("\u2713") + " uploaded " + bold(name) + " (" + formatBytes(stat.size) + (e2ee ? ", end-to-end encrypted" : "") + ")");
+  ctx.out(green("\u2713") + " uploaded " + bold(displayName(name)) + " (" + formatBytes(stat.size) + (e2ee ? ", end-to-end encrypted" : "") + ")");
   ctx.out("  id        " + file.id);
   ctx.out("  expires   " + formatTimestamp(file.expires_at) + " (" + formatExpiry(file.expires_at) + ")");
   if (file.protected) ctx.out("  key       " + yellow("set - downloads need --key"));
@@ -538,8 +544,9 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
         const master = loadFileStorageKey(keyPath);
         const meta = decryptFileMeta(master, target.device, record.e2ee_meta);
         if (existing === meta.size) {
-          if (ctx.json) printJson({ downloaded: true, path: outPath, size: existing, resumed: true, file: { id, name: meta.name, size: existing } });
-          else ctx.out(green("\u2713") + " downloaded " + bold(meta.name) + " (" + formatBytes(existing) + ")" + dim(" (resumed)") + "\n  saved to  " + outPath);
+          const name = safeDownloadName(meta.name, id);
+          if (ctx.json) printJson({ downloaded: true, path: outPath, size: existing, resumed: true, file: { id, name, size: existing } });
+          else ctx.out(green("\u2713") + " downloaded " + bold(displayName(name, 300)) + " (" + formatBytes(existing) + ")" + dim(" (resumed)") + "\n  saved to  " + outPath);
           return;
         }
         if (existing > meta.size) throw new FileE2eeError("bad-resume", "the partial file is larger than the encrypted download");
@@ -556,9 +563,14 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
     signal: AbortSignal.timeout(target.timeoutMs),
   });
   if (!response.ok) throw await apiError(response);
+  if (existing > 0 && response.status !== 206) {
+    void response.body?.cancel().catch(() => {});
+    throw new CliError("the gateway did not resume the download", "Try again without --resume, or with a fresh -o <path>.");
+  }
 
   if (response.headers.get(FILE_E2EE_HEADER) !== "1") {
     const fileName = safeDownloadName(parseContentDispositionName(response.headers.get("content-disposition")) ?? id, id);
+    const shownName = displayName(fileName, 300);
 
     if (toStdout) {
       const total = Number(response.headers.get("content-length") ?? "0");
@@ -621,7 +633,7 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
       printJson({ downloaded: true, path: outPath, size: written, resumed: append, file: { id, name: fileName, size: written } });
       return;
     }
-    ctx.out(green("\u2713") + " downloaded " + bold(fileName) + " (" + formatBytes(written) + ")" + (append ? dim(" (resumed)") : ""));
+    ctx.out(green("\u2713") + " downloaded " + bold(shownName) + " (" + formatBytes(written) + ")" + (append ? dim(" (resumed)") : ""));
     ctx.out("  saved to  " + outPath);
     return;
   }
@@ -639,6 +651,7 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
     throw e2eeCliError(err);
   }
   const fileName = safeDownloadName(meta.name, id);
+  const shownName = displayName(fileName, 300);
 
   if (toStdout) {
     const decryptor = new FileE2eeDecryptor(master, meta.size);
@@ -671,10 +684,6 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
   }
 
   const append = existing > 0;
-  if (append && response.status !== 206) {
-    void response.body?.cancel().catch(() => {});
-    throw new CliError("the gateway did not resume the encrypted download", "Try again without --resume, or with a fresh -o <path>.");
-  }
   if (append && existing % FILE_E2EE_CHUNK_SIZE !== 0) {
     void response.body?.cancel().catch(() => {});
     throw new UsageError(`an encrypted download can resume only at a ${FILE_E2EE_CHUNK_SIZE}-byte chunk boundary`, "Download it again without --resume.");
@@ -716,6 +725,6 @@ export async function filesDownload(ctx: Ctx): Promise<void> {
     printJson({ downloaded: true, path: outPath, size: written, resumed: append, file: { id, name: fileName, size: written } });
     return;
   }
-  ctx.out(green("\u2713") + " downloaded " + bold(fileName) + " (" + formatBytes(written) + ")" + (append ? dim(" (resumed)") : ""));
+  ctx.out(green("\u2713") + " downloaded " + bold(shownName) + " (" + formatBytes(written) + ")" + (append ? dim(" (resumed)") : ""));
   ctx.out("  saved to  " + outPath);
 }
