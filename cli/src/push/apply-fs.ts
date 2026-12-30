@@ -9,12 +9,13 @@
 //   <gitDir>/push/<pushId>/b/<n>        what a write moved out of the way
 
 import { createHash } from "node:crypto";
-import { constants, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, statfsSync, symlinkSync, unlinkSync, writeSync } from "node:fs";
-import { dirname, join, sep } from "node:path";
+import { constants, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, statfsSync, symlinkSync, unlinkSync, writeSync } from "node:fs";
+import { basename, dirname, join, sep } from "node:path";
 
 import { writeFileAtomic } from "../atomic-write.ts";
-import { sha256Hex, type ManifestEntry } from "./format.ts";
-import { PathError, ensureDirChain, inspectDirChain, verifyDirChain, type DirIdentity } from "./paths.ts";
+import { LIMITS, sha256Hex, type ManifestEntry } from "./format.ts";
+import { PathError, assertRealDirInside, checkLinkTarget, checkRelPath, ensureDirChain, inspectDirChain, verifyDirChain, type DirIdentity } from "./paths.ts";
+import { readRegularFileSync } from "./safe-fs.ts";
 
 /**
  * `rolling-back` is written before the first undo: a journal in it is one whose rollback was started and may not have ended, so recovery runs the
@@ -68,6 +69,90 @@ export const pushRoot = (gitDir: string): string => join(gitDir, "push");
 export const pushDir = (gitDir: string, pushId: string): string => join(pushRoot(gitDir), pushId);
 export const journalPath = (gitDir: string, pushId: string): string => join(pushRoot(gitDir), pushId + ".journal");
 
+/** Make (if needed) and verify a real directory under the staging tree, never following a symlink in the chain. */
+export function ensureStagingDir(gitDir: string, pushId?: string): string {
+  const root = dirname(gitDir);
+  const made = (path: string): void => {
+    try {
+      lstatSync(path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      mkdirSync(path, { mode: 0o700 });
+    }
+    assertRealDirInside(root, path, "staging directory");
+  };
+  made(gitDir);
+  const push = pushRoot(gitDir);
+  made(push);
+  if (pushId === undefined) return push;
+  const pd = pushDir(gitDir, pushId);
+  made(pd);
+  return pd;
+}
+
+/** The real push directory if the whole staging chain is real, else null (never deletes or writes through a symlink). */
+export function stagingDirIfReal(gitDir: string, pushId: string): string | null {
+  const root = dirname(gitDir);
+  try {
+    assertRealDirInside(root, gitDir, "staging directory");
+    assertRealDirInside(root, pushRoot(gitDir), "staging directory");
+    const pd = pushDir(gitDir, pushId);
+    const st = lstatSync(pd);
+    if (!st.isDirectory() || st.isSymbolicLink()) return null;
+    assertRealDirInside(root, pd, "staging directory");
+    return pd;
+  } catch {
+    return null;
+  }
+}
+
+/** Remove a root file of a push (state/result/plan-answer/journal...) only if its staging directory chain is real. */
+export function removeStagingFile(file: string): void {
+  const pushIdDir = dirname(file);
+  const gitDir = dirname(dirname(pushIdDir));
+  const dir = stagingDirIfReal(gitDir, basename(pushIdDir));
+  if (!dir) return;
+  rmSync(join(dir, basename(file)), { force: true });
+}
+
+/** Remove a push's journal only if push/ is real, never through a symlink. */
+export function removeJournalFile(gitDir: string, pushId: string): void {
+  const root = dirname(gitDir);
+  try {
+    assertRealDirInside(root, gitDir, "staging directory");
+    assertRealDirInside(root, pushRoot(gitDir), "staging directory");
+  } catch {
+    return;
+  }
+  rmSync(journalPath(gitDir, pushId), { force: true });
+}
+
+/** Verify that gitDir, push/ and push/<id> are real directories (do not create any of them). */
+export function assertPushStagingDir(gitDir: string, pushId: string): string {
+  const root = dirname(gitDir);
+  assertRealDirInside(root, gitDir, "staging directory");
+  const push = pushRoot(gitDir);
+  assertRealDirInside(root, push, "staging directory");
+  const pd = pushDir(gitDir, pushId);
+  assertRealDirInside(root, pd, "staging directory");
+  return pd;
+}
+
+/** Verify the push directory chain (creating missing real directories), then make/verify a subdirectory inside it. */
+export function stagingSubdir(gitDir: string, pushId: string, sub: string): string {
+  const pd = ensureStagingDir(gitDir, pushId);
+  const root = dirname(gitDir);
+  const dir = join(pd, sub);
+  try {
+    lstatSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    mkdirSync(dir, { mode: 0o700 });
+  }
+  assertRealDirInside(root, dir, "staging directory");
+  return dir;
+}
+
 export class HostWriteAnomaly extends Error {
   constructor(message: string) {
     super(message);
@@ -87,11 +172,98 @@ export class PushConflict extends Error {
   }
 }
 
+const JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
+const JOURNAL_PHASES = new Set<Phase>(["writing", "written", "rolling-back", "published", "rolled-back", "anomaly"]);
+const HEX64 = /^[0-9a-f]{64}$/;
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const isUid = (v: unknown): v is { dev: number; ino: number } =>
+  isRecord(v) && typeof v.dev === "number" && Number.isInteger(v.dev) && v.dev >= 0 && typeof v.ino === "number" && Number.isInteger(v.ino) && v.ino >= 0;
+
+function parseJournalItem(raw: unknown): JournalItem | undefined {
+  if (!isRecord(raw)) return undefined;
+  const rel = raw.rel;
+  // Kept as a non-empty bounded string here: recovery's oddJournalPath judges whether it is a path a push may
+  // write (invalid ones are held as anomalies, as before). The write/rollback paths check it again before use.
+  if (typeof rel !== "string" || rel.length === 0 || rel.length > 4096) return undefined;
+  const kind = raw.kind;
+  if (kind !== "f" && kind !== "l" && kind !== "x") return undefined;
+  const newSha256 = raw.newSha256;
+  if (kind === "x" ? newSha256 !== null : typeof newSha256 !== "string" || !HEX64.test(newSha256)) return undefined;
+  const target = raw.target;
+  if (kind === "l" ? typeof target !== "string" || !checkLinkTarget(rel, target).ok : target !== null) return undefined;
+  const mode = raw.mode;
+  if (mode !== null && (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o777)) return undefined;
+  const backup = raw.backup;
+  if (backup !== null && (typeof backup !== "string" || !/^b\d{1,9}$/.test(backup))) return undefined;
+  const staged = raw.staged;
+  if (staged !== null && (typeof staged !== "string" || !/^\d{1,9}$/.test(staged))) return undefined;
+  const old = raw.old;
+  if (old !== null && !isUid(old)) return undefined;
+  const stagedId = raw.stagedId;
+  if (stagedId !== null && !isUid(stagedId)) return undefined;
+  const oldSha256 = raw.oldSha256;
+  if (oldSha256 !== undefined && (typeof oldSha256 !== "string" || !HEX64.test(oldSha256))) return undefined;
+  const oldWasDir = raw.oldWasDir;
+  if (oldWasDir !== undefined && typeof oldWasDir !== "boolean") return undefined;
+  return {
+    rel,
+    kind,
+    newSha256: newSha256 as string | null,
+    target: target as string | null,
+    mode: mode as number | null,
+    backup: backup as string | null,
+    staged: staged as string | null,
+    old: old === null ? null : { dev: (old as { dev: number }).dev, ino: (old as { ino: number }).ino },
+    ...(oldSha256 !== undefined ? { oldSha256: oldSha256 as string } : {}),
+    ...(oldWasDir !== undefined ? { oldWasDir: oldWasDir as boolean } : {}),
+    stagedId: stagedId === null ? null : { dev: (stagedId as { dev: number }).dev, ino: (stagedId as { ino: number }).ino },
+  };
+}
+
+/** Parse a journal on disk with every field checked: recovery acts on it, and the space can write in the staging tree. */
 export function readJournal(gitDir: string, pushId: string): Journal | undefined {
   try {
-    const j = JSON.parse(readFileSync(journalPath(gitDir, pushId), "utf8")) as Journal;
-    if (j.v !== 1 || j.pushId !== pushId || !Array.isArray(j.items)) return undefined;
-    return j;
+    const root = dirname(gitDir);
+    assertRealDirInside(root, gitDir, "staging directory");
+    assertRealDirInside(root, pushRoot(gitDir), "staging directory");
+    const text = readRegularFileSync(journalPath(gitDir, pushId), JOURNAL_MAX_BYTES).toString("utf8");
+    const raw: unknown = JSON.parse(text);
+    if (!isRecord(raw) || raw.v !== 1 || raw.pushId !== pushId) return undefined;
+    if (typeof raw.phase !== "string" || !JOURNAL_PHASES.has(raw.phase as Phase)) return undefined;
+    if (typeof raw.exp !== "number" || !Number.isFinite(raw.exp)) return undefined;
+    if (typeof raw.root !== "string" || !/^[0-9a-f]{32}$/.test(raw.root)) return undefined;
+    if (typeof raw.publisher !== "string" || raw.publisher.length > 256) return undefined;
+    if (typeof raw.builtOn !== "number" || !Number.isInteger(raw.builtOn) || raw.builtOn < 0) return undefined;
+    if (typeof raw.startedAt !== "number" || !Number.isFinite(raw.startedAt)) return undefined;
+    if (!Array.isArray(raw.docs) || raw.docs.length > 10_000 || !raw.docs.every((d) => typeof d === "string" && d.length <= 256)) return undefined;
+    if (!Array.isArray(raw.items) || raw.items.length > 2 * LIMITS.entries) return undefined;
+    const items: JournalItem[] = [];
+    for (const rawItem of raw.items) {
+      const item = parseJournalItem(rawItem);
+      if (!item) return undefined;
+      items.push(item);
+    }
+    const dest = raw.dest;
+    if (dest !== undefined && typeof dest !== "string") return undefined;
+    const seq = raw.seq;
+    if (seq !== undefined && (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0)) return undefined;
+    const note = raw.note;
+    if (note !== undefined && (typeof note !== "string" || note.length > 4096)) return undefined;
+    return {
+      v: 1,
+      pushId,
+      phase: raw.phase as Phase,
+      exp: raw.exp,
+      root: raw.root,
+      publisher: raw.publisher,
+      builtOn: raw.builtOn,
+      docs: raw.docs as string[],
+      items,
+      startedAt: raw.startedAt,
+      ...(dest !== undefined ? { dest } : {}),
+      ...(seq !== undefined ? { seq } : {}),
+      ...(note !== undefined ? { note } : {}),
+    };
   } catch {
     return undefined;
   }
@@ -99,7 +271,7 @@ export function readJournal(gitDir: string, pushId: string): Journal | undefined
 
 /** The journal is written whole, atomically and durably: a reader sees the old phase or the new one. */
 export function writeJournal(gitDir: string, journal: Journal): void {
-  mkdirSync(pushRoot(gitDir), { recursive: true, mode: 0o700 });
+  ensureStagingDir(gitDir);
   writeFileAtomic(journalPath(gitDir, journal.pushId), JSON.stringify(journal), 0o600, { durable: true });
 }
 
@@ -142,7 +314,19 @@ export function listJournals(gitDir: string): { journals: Journal[]; unreadable:
 
 /** Remove a push's staging and backups (and its journal when `journal`). */
 export function purgePush(gitDir: string, pushId: string, options: { journal?: boolean } = {}): void {
-  rmSync(pushDir(gitDir, pushId), { recursive: true, force: true });
+  try {
+    const root = dirname(gitDir);
+    assertRealDirInside(root, gitDir, "staging directory");
+    assertRealDirInside(root, pushRoot(gitDir), "staging directory");
+  } catch {
+    return;
+  }
+  try {
+    assertPushStagingDir(gitDir, pushId);
+    rmSync(pushDir(gitDir, pushId), { recursive: true, force: true });
+  } catch {
+    // Missing is nothing to remove; a symlinked chain is refusal to delete through it.
+  }
   if (options.journal) rmSync(journalPath(gitDir, pushId), { force: true });
 }
 
@@ -177,8 +361,7 @@ export interface StagedEntry {
  * result's size and sha256 are checked against the manifest. The file is made `O_EXCL` in a directory that only the host can write.
  */
 export function stageFile(gitDir: string, pushId: string, n: number, entry: ManifestEntry, chunk: (index: number) => Buffer): StagedEntry {
-  const dir = join(pushDir(gitDir, pushId), "s");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dir = stagingSubdir(gitDir, pushId, "s");
   const file = join(dir, String(n));
   const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   const hash = createHash("sha256");
@@ -204,8 +387,7 @@ export function stageFile(gitDir: string, pushId: string, n: number, entry: Mani
 
 /** Make a link ready in `s/<n>`. */
 export function stageLink(gitDir: string, pushId: string, n: number, target: string): StagedEntry {
-  const dir = join(pushDir(gitDir, pushId), "s");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dir = stagingSubdir(gitDir, pushId, "s");
   const file = join(dir, String(n));
   symlinkSync(target, file);
   const st = lstatSync(file);
@@ -294,6 +476,7 @@ function sameId(a: { dev: number; ino: number } | undefined, b: { dev: number; i
 }
 
 function backupPath(gitDir: string, pushId: string, name: string): string {
+  if (!/^b\d{1,9}$/.test(name)) throw new HostWriteAnomaly("the journal names a backup that is not a backup name");
   return join(pushDir(gitDir, pushId), "b", name);
 }
 
@@ -310,8 +493,9 @@ function requireInside(real: string, work: string, what: string): void {
  */
 export function writeItems(ctx: WriteContext): void {
   const { work, gitDir, journal } = ctx;
-  mkdirSync(join(pushDir(gitDir, journal.pushId), "b"), { recursive: true, mode: 0o700 });
+  stagingSubdir(gitDir, journal.pushId, "b");
   for (const item of journal.items) {
+    if (!checkRelPath(item.rel).ok) throw new HostWriteAnomaly(`${item.rel}: the journal names a path no push may write`);
     ctx.beforeItem?.(item);
     const target = abs(work, item.rel);
     if (item.kind === "x") {
@@ -323,7 +507,8 @@ export function writeItems(ctx: WriteContext): void {
       continue;
     }
     const chain = ensureDirChain(work, item.rel);
-    const staged = join(pushDir(gitDir, journal.pushId), "s", item.staged!);
+    if (item.staged === null || !/^\d{1,9}$/.test(item.staged)) throw new HostWriteAnomaly(`${item.rel}: the journal names no staged file`);
+    const staged = join(pushDir(gitDir, journal.pushId), "s", item.staged);
     if (item.kind === "f") chmodSync(staged, item.mode ?? 0o644);
     // Immediately before the rename: the whole chain again, identity included.
     ctx.beforeRename?.(item);
@@ -419,6 +604,7 @@ export function rollbackItems(gitDir: string, work: string, journal: Journal, op
   let restored = 0;
   const kept: string[] = [];
   for (const item of [...journal.items].reverse()) {
+    if (!checkRelPath(item.rel).ok) throw new HostWriteAnomaly(`${item.rel}: the journal names a path no push may write`);
     const target = abs(work, item.rel);
     const backup = item.backup !== null ? backupPath(gitDir, journal.pushId, item.backup) : undefined;
     const hasBackup = backup !== undefined && existsSync(backup);

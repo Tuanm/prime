@@ -261,8 +261,14 @@ export function parseOtpAuth(uri: string): VaultCode {
   if (![6, 8].includes(digits)) throw new UsageError("unsupported TOTP digits", "Use 6 or 8 digits.");
   if (!Number.isFinite(period) || period < 10 || period > 120) throw new UsageError("unsupported TOTP period", "Use a period between 10 and 120 seconds.");
   if (algorithm !== "SHA1" && algorithm !== "SHA256" && algorithm !== "SHA512") throw new UsageError("unsupported TOTP algorithm", "Use SHA1, SHA256 or SHA512.");
-  let label = decodeURIComponent(url.pathname.replace(/^\/+/, ""));
+  let label: string;
+  try {
+    label = decodeURIComponent(url.pathname.replace(/^\/+/, ""));
+  } catch {
+    throw new UsageError("invalid label encoding in otpauth URI", "Encode the label with percent-encoding, or leave it empty.");
+  }
   if (!label) label = undefined as unknown as string;
+  encodeBase32(secret);
   return {
     secret,
     digits,

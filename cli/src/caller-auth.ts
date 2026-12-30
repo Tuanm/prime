@@ -194,8 +194,13 @@ export interface CallerAuthOptions {
   hostedReadOnly?: boolean;
 }
 
-/** Builtin tools that only read: allowed for hosted apps when hostedReadOnly is set. */
-export const HOSTED_READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls", "preview", "guide", "recall"]);
+/**
+ * Builtin tools that only read: allowed for hosted apps when hostedReadOnly is set.
+ * `preview` is deliberately not here: it starts a background process and exposes a URL publicly, so a hosted
+ * read-only client must not be able to tunnel arbitrary local services out (an explicit hostedTools allow list
+ * can still opt in).
+ */
+export const HOSTED_READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls", "guide", "recall"]);
 
 /** Text from outside, made safe to put in a log line: no control characters, no escape sequences, bounded. */
 export function printable(text: string, max = 100): string {
@@ -305,6 +310,8 @@ export class CallerAuth {
       };
     };
     if (request === undefined) return reject("invalid", "this device refused the gateway's OAuth authorization: invalid request");
+    const policyRefusal = this.hostedPolicyRefusal(request);
+    if (policyRefusal) return reject(policyRefusal as CallerFailure, "this device's hosted policy refused this call (" + policyRefusal + ")");
     const mode = this.opts.hostedMode ?? "enforce";
     if (mode === "off") return { action: "run", request, keyId: "oauth" };
     let claims: HostedClaims | undefined;
@@ -325,8 +332,6 @@ export class CallerAuth {
       }
       return reject(("oauth-" + reason) as CallerFailure, "this device refused the gateway's OAuth authorization (" + reason + ": " + detail + ")");
     }
-    const policyRefusal = this.hostedPolicyRefusal(request);
-    if (policyRefusal) return reject(policyRefusal as CallerFailure, "this device's hosted policy refused this call (" + policyRefusal + ")");
     this.queueLog(
       JSON.stringify({
         ts: new Date(this.now()).toISOString(),
@@ -339,6 +344,22 @@ export class CallerAuth {
       }),
     );
     return { action: "run", request, keyId: "oauth:" + claims.sub.slice(0, 80) };
+  }
+
+  private refuseHostedPolicy(request: unknown, failure: CallerFailure): Admission {
+    this.counts.refused++;
+    return {
+      action: "refuse",
+      response: {
+        jsonrpc: "2.0",
+        id: requestId(request),
+        error: {
+          code: CALLER_REFUSED_CODE,
+          message: "this device's hosted policy refused this call (" + failure + ")",
+          data: { reason: failure },
+        },
+      },
+    };
   }
 
   private now(): number {
@@ -550,8 +571,14 @@ export class CallerAuth {
     const request = fromRaw !== undefined ? fromRaw : Object.hasOwn(frame, "request") ? frame.request : parseBody(frame.raw, parse);
 
     const mode = this.mode;
+    const hostedRefusal = request === undefined ? undefined : this.hostedPolicyRefusal(request);
     if (mode === "off") {
       if (request === undefined) return this.unreadable(frame);
+      if (hostedRefusal) {
+        // A signed local caller-key call is still governed by the key's own tool list; an unsigned call cannot bypass the hosted policy.
+        const signed = typeof frame.callerSig === "string" && this.verify(frame).ok;
+        if (!signed) return this.refuseHostedPolicy(request, hostedRefusal as CallerFailure);
+      }
       return { action: "run", request, ...(binding && fromRaw !== undefined ? { reply: binding } : {}) };
     }
 
@@ -571,6 +598,7 @@ export class CallerAuth {
     }
 
     if (request === undefined) return this.unreadable(frame);
+    if (hostedRefusal) return this.refuseHostedPolicy(request, hostedRefusal as CallerFailure);
     const bound = binding && fromRaw !== undefined ? (fleetCall ? { ...binding, fleet: true } : binding) : undefined;
     if (!requiresSignature(request)) return { action: "run", request, ...(bound ? { reply: bound } : {}) };
 

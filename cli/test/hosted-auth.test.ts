@@ -129,6 +129,30 @@ describe("HostedAuthVerifier", () => {
     if (refused.action === "refuse") expect(refused.response.error.data?.reason).toBe("hosted-read-only");
   });
 
+  test("hosted policy applies even when hostedMode is off, and to unsigned tunnel calls", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "prime-hosted-bypass-"));
+    writeFileSync(join(dir, "callers.json"), JSON.stringify({ callers: [] }));
+    const call = (tool: string) => ({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: tool, arguments: {} } });
+    const off = new CallerAuth({ deviceId: "laptop", callersFile: join(dir, "callers.json"), stateDir: join(dir, "s1"), hostedMode: "off", hostedReadOnly: true });
+    expect((await off.admitHosted({ request: call("bash") }, "bad")).action).toBe("refuse");
+    expect((await off.admitHosted({ request: call("preview") }, "bad")).action).toBe("refuse");
+    expect((await off.admitHosted({ request: call("read") }, "bad")).action).toBe("run");
+    // A gateway frame with the auth token stripped is still subject to the hosted policy when it is configured.
+    const auth = new CallerAuth({ deviceId: "laptop", callersFile: join(dir, "callers.json"), stateDir: join(dir, "s2"), mode: "warn", hostedReadOnly: true, log: () => {} });
+    expect(auth.admit({ request: call("bash") }).action).toBe("refuse");
+    expect(auth.admit({ request: call("read") }).action).toBe("run");
+  });
+
+  test("oversized tokens and JWKS key lists are refused", async () => {
+    const { pair, publicJwk } = await keyPair();
+    const big = "x".repeat(9_000);
+    const many = new HostedAuthVerifier({ deviceId: "laptop", issuer: "https://prime.example", fetchJwks: async () => ({ keys: Array.from({ length: 40 }, (_, i) => ({ ...publicJwk, kid: "k" + i })) }) });
+    const token = await signJwt(pair.privateKey, baseClaims());
+    await expect(many.verify(token)).rejects.toMatchObject({ code: "jwks-unavailable" });
+    const verifier = new HostedAuthVerifier({ deviceId: "laptop", issuer: "https://prime.example", publicJwk });
+    await expect(verifier.verify(big)).rejects.toMatchObject({ code: "malformed" });
+  });
+
   test("repeated invalid tokens do not force a JWKS fetch per call", async () => {
     const { publicJwk } = await keyPair();
     const other = await keyPair();

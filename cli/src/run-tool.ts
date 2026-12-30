@@ -204,6 +204,7 @@ export async function runCodeInChild(
     env,
   });
   const decoder = new TextDecoder();
+  const MAX_LINE_CHARS = 16 * 1024 * 1024;
   let buffer = "";
   const reader = proc.stdout.getReader();
   const readLine = async (): Promise<string | undefined> => {
@@ -217,9 +218,14 @@ export async function runCodeInChild(
       const chunk = await reader.read();
       if (chunk.done) return buffer.length > 0 ? buffer : undefined;
       buffer += decoder.decode(chunk.value, { stream: true });
+      if (buffer.length > MAX_LINE_CHARS) {
+        try {
+          await reader.cancel();
+        } catch {}
+        throw new Error("the code sandbox sent a line larger than " + MAX_LINE_CHARS + " characters");
+      }
     }
   };
-  const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("run timed out after " + timeoutMs + "ms")), timeoutMs));
   const sanitize = (value: unknown) => redact(value, Object.values(vault.secrets), [...mapping.keys()]);
   let stderr = "";
   if (proc.stderr) {
@@ -239,6 +245,10 @@ export async function runCodeInChild(
     proc.kill();
     return { ok: false, error: "cannot start the code sandbox: " + (err instanceof Error ? err.message : String(err)) };
   }
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutTimer = setTimeout(() => reject(new Error("run timed out after " + timeoutMs + "ms")), timeoutMs);
+  });
   try {
     for (;;) {
       const line = await Promise.race([readLine(), timeout]);
@@ -288,6 +298,7 @@ export async function runCodeInChild(
     proc.kill();
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   } finally {
+    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
     try {
       await proc.exited;
     } catch {}

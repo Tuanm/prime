@@ -222,3 +222,51 @@ describe("what a written push deletes on purpose", () => {
     expect(ownDeletesOf([])).toEqual([]);
   });
 });
+
+describe("staging directory chain", () => {
+  test("a symlinked push directory is refused instead of followed", () => {
+    const w = world();
+    const outside = join(w.root, "outside");
+    mkdirSync(outside);
+    symlinkSync(outside, join(w.gitDir, "push"));
+    const entry = fileEntry("a.txt", "right");
+    expect(() => stageFile(w.gitDir, PID, 0, entry, () => Buffer.from("right"))).toThrow(/not a real directory/);
+    expect(existsSync(join(outside, PID))).toBe(false);
+  });
+
+  test("a symlinked subdirectory of a push is refused instead of followed", () => {
+    const w = world();
+    const outside = join(w.root, "outside");
+    mkdirSync(outside);
+    mkdirSync(join(w.gitDir, "push", PID), { recursive: true });
+    symlinkSync(outside, join(w.gitDir, "push", PID, "s"));
+    expect(() => stageLink(w.gitDir, PID, 0, "x")).toThrow(/not a real directory/);
+    expect(existsSync(join(outside, "0"))).toBe(false);
+  });
+});
+
+describe("journal and purge safety", () => {
+  test("a forged journal with a traversal backup name is unreadable and moves nothing", () => {
+    const w = world();
+    mkdirSync(join(w.gitDir, "push", PID), { recursive: true });
+    const outside = join(w.root, "secret.txt");
+    writeFileSync(outside, "host-secret");
+    const forged = {
+      v: 1, pushId: PID, phase: "rolling-back", exp: Date.now() + 3_600_000, root: "0".repeat(32), publisher: "", builtOn: 0, docs: [], startedAt: Date.now(),
+      items: [{ rel: "leak.txt", kind: "f", newSha256: null, target: null, mode: 0o644, backup: "../../secret.txt", staged: "0", old: { dev: 1, ino: 1 }, stagedId: { dev: 1, ino: 1 } }],
+    };
+    writeFileSync(join(w.gitDir, "push", PID + ".journal"), JSON.stringify(forged));
+    expect(readJournal(w.gitDir, PID)).toBeUndefined();
+    expect(readFileSync(outside, "utf8")).toBe("host-secret");
+  });
+
+  test("purgePush refuses a symlinked push directory and leaves the target alone", () => {
+    const w = world();
+    const outside = join(w.root, "outside");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "keep.txt"), "keep");
+    symlinkSync(outside, join(w.gitDir, "push"));
+    purgePush(w.gitDir, PID, { journal: true });
+    expect(existsSync(join(outside, "keep.txt"))).toBe(true);
+  });
+});

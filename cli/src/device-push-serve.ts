@@ -11,8 +11,8 @@
 
 import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, type KeyObject } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { open as openFile, readFile } from "node:fs/promises";
+import { chmodSync, closeSync, constants as fsConstants, existsSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
@@ -21,12 +21,13 @@ import { fleetCallersPathFor } from "./fleet-callers.ts";
 import { keyIdOf } from "./fleet-crypto.ts";
 import { agentIsFresh } from "./push-inbox-writer.ts";
 import { AnswerError, sealAnswer, type AnswerBinding, type PushOp } from "./push/answer.ts";
-import { freeBytes, listJournals, readJournal, type Journal } from "./push/apply-fs.ts";
+import { assertPushStagingDir, ensureStagingDir, freeBytes, listJournals, readJournal, removeStagingFile, stagingDirIfReal, stagingSubdir, type Journal } from "./push/apply-fs.ts";
 import { EnvelopeError, openEnvelope } from "./push/envelope.ts";
 import { FormatError, LIMITS, decodePlan, isHex64, isPushId, openManifestDoc, sha256Hex, type Plan } from "./push/format.ts";
 import { MAX_OBJECT_BYTES, type DeviceScope } from "./push/chunk.ts";
 import { x25519PublicOf } from "./push/hpke.ts";
-import { defaultRootAllowed, isInside } from "./push/paths.ts";
+import { assertRealDirInside, defaultRootAllowed, isInside } from "./push/paths.ts";
+import { readRegularFileAsync } from "./push/safe-fs.ts";
 import { defaultConfigPath } from "./config.ts";
 import {
   PARENT_KILL_MS,
@@ -39,7 +40,6 @@ import {
   objectsDirOf,
   planAnswerOf,
   planBinOf,
-  pushDirOf,
   readJson,
   resultFileOf,
   stateFileOf,
@@ -759,7 +759,7 @@ export class DevicePush {
         st.phase = "planned";
         const r = eff.result;
         st.lastRefusal = { op: "apply", code: r.code ?? "internal", ...(r.missing ? { missing: r.missing } : {}), ...(r.names ? { names: r.names } : {}), ...(r.paths ? { paths: r.paths } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {}) };
-        rmSync(resultFileOf(root, st.pushId), { force: true });
+        removeStagingFile(resultFileOf(root, st.pushId));
         // The worker deleted a damaged object: what is held is what is on disk.
         this.rescan(s);
       } else if (eff.phase === "done" || eff.phase === "rolled-back" || eff.phase === "anomaly") {
@@ -980,7 +980,8 @@ export class DevicePush {
       if (TERMINAL.has(eff.phase) || eff.phase === "anomaly") continue;
       const idle = this.now() - other.state.lastAt;
       if ((eff.phase === "open" || eff.phase === "planned") && idle > TAKEOVER_IDLE_MS && !eff.journal && !other.job) {
-        rmSync(pushDirOf(root, id), { recursive: true, force: true });
+        const real = stagingDirIfReal(gitDirOf(root), id);
+        if (real) rmSync(real, { recursive: true, force: true });
         this.sessions.delete(id);
         continue;
       }
@@ -990,7 +991,7 @@ export class DevicePush {
     }
     const now = this.now();
     const state: PushState = { v: 1, pushId: args.pushId, keyId: call.keyId, epk: args.epk, pushKeyId: key.keyId, phase: "open", budget: BUDGET_BASE, objects: {}, lastAt: now, createdAt: now };
-    mkdirSync(pushDirOf(root, args.pushId), { recursive: true, mode: 0o700 });
+    ensureStagingDir(gitDirOf(root), args.pushId);
     writeJson(stateFileOf(root, args.pushId), state);
     this.sessions.set(args.pushId, { state, mu: new Mutex(), parts: new Map(), used: 0, progress: { phase: "scanning", done: 0, total: 0 }, flushedAt: now, dirty: false });
     return this.sealed(call, args, this.helloBody(key));
@@ -1038,12 +1039,12 @@ export class DevicePush {
       // The budget is for everything held: a slice past it is refused (`limits`), the first slice of an object that could never fit too.
       const first = part === undefined;
       if (s.used + data.length > s.state.budget || (first && total > s.state.budget - s.used)) return this.clear(call, { status: "refused", code: "limits", have });
-      const dir = objectsDirOf(this.root!, s.state.pushId);
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const dir = stagingSubdir(gitDirOf(this.root!), s.state.pushId, "o");
       const file = join(dir, name + ".part");
-      const fh = await openFile(file, "a", 0o600);
+      const fh = await openFile(file, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0), 0o600);
       try {
         const st = await fh.stat();
+        if (!st.isFile()) return this.clear(call, { status: "refused", code: "bad-doc", have });
         if (st.size !== have) return this.clear(call, { status: "gap", code: null, have: st.size });
         await fh.write(data, 0, data.length);
       } finally {
@@ -1057,7 +1058,10 @@ export class DevicePush {
       if (part.have === total) {
         // A `d-` object must hash to its own name; an object that does not is deleted.
         if (name.startsWith("d-") && (await hashFileAsync(file)) !== name.slice(2)) {
-          rmSync(file, { force: true });
+          try {
+            assertRealDirInside(gitDirOf(this.root!), dir, "staging directory");
+            rmSync(file, { force: true });
+          } catch {}
           s.used -= part.have;
           s.parts.delete(name);
           this.writeState(s);
@@ -1077,7 +1081,11 @@ export class DevicePush {
     if ("inline" in doc) return Buffer.from(doc.inline, "base64url");
     const part = s.parts.get(doc.ref);
     if (!part || part.have !== part.total || part.total !== doc.bytes || doc.ref.slice(2) !== doc.sha256) throw new FormatError("bad-doc", "the document is not held");
-    const body = await readFile(join(objectsDirOf(this.root!, s.state.pushId), doc.ref));
+    const gitDir = gitDirOf(this.root!);
+    assertPushStagingDir(gitDir, s.state.pushId);
+    const objects = objectsDirOf(this.root!, s.state.pushId);
+    assertRealDirInside(this.root!, objects, "staging directory");
+    const body = await readRegularFileAsync(join(objects, doc.ref), DOC_MAX_BYTES);
     if (body.length !== doc.bytes || sha256Hex(body) !== doc.sha256) throw new FormatError("bad-doc", "the document is not the one that was named");
     return body;
   }
@@ -1135,7 +1143,7 @@ export class DevicePush {
       if (plan.dest !== "" && isReservedPath(plan.dest)) return this.sealed(call, args, { status: "refused", code: "invalid-path" });
       // The plaintext plan is kept for the worker, 0600, and purged with the objects.
       writeFileSyncAtomic(planBinOf(root, args.pushId), planBytes);
-      rmSync(planAnswerOf(root, args.pushId), { force: true });
+      removeStagingFile(planAnswerOf(root, args.pushId));
       s.state.phase = "planning";
       s.state.planSha = docSha;
       s.state.plan = { dest: plan.dest, delete: plan.delete, force: plan.force };
@@ -1233,7 +1241,7 @@ export class DevicePush {
       const plan = s.state.plan;
       if (!plan || m.dest !== plan.dest || m.delete !== plan.delete || m.force !== plan.force) return this.sealed(call, args, { status: "refused", code: "bad-doc", reason: "the manifest is not for the plan" });
       writeFileSyncAtomic(manifestBinOf(root, args.pushId), opened.manifestBytes);
-      rmSync(resultFileOf(root, args.pushId), { force: true });
+      removeStagingFile(resultFileOf(root, args.pushId));
       s.state.phase = "applying";
       s.state.jobAt = now;
       delete s.state.lastRefusal;
@@ -1280,9 +1288,11 @@ export class DevicePush {
         case "planning": {
           s.job?.kill();
           s.job = undefined;
-          const dir = pushDirOf(root, s.state.pushId);
-          for (const n of ["o", "s", "b"]) rmSync(join(dir, n), { recursive: true, force: true });
-          for (const n of ["plan.bin", "manifest.bin", "plan-answer.json", "result.json"]) rmSync(join(dir, n), { force: true });
+          const dir = stagingDirIfReal(gitDirOf(root), s.state.pushId);
+          if (dir) {
+            for (const n of ["o", "s", "b"]) rmSync(join(dir, n), { recursive: true, force: true });
+            for (const n of ["plan.bin", "manifest.bin", "plan-answer.json", "result.json"]) rmSync(join(dir, n), { force: true });
+          }
           s.parts.clear();
           s.used = 0;
           s.state.phase = "aborted";
@@ -1404,9 +1414,18 @@ export class DevicePush {
 
 function writeFileSyncAtomic(file: string, bytes: Buffer): void {
   // plan.bin and manifest.bin hold the decrypted documents (paths and chunk keys): 0600, whole or not at all.
+  // Re-verify the staging directory chain right before writing, and open the scratch file no-follow/exclusive.
+  const pushIdDir = dirname(file);
+  assertPushStagingDir(dirname(dirname(pushIdDir)), basename(pushIdDir));
   const scratch = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    writeFileSync(scratch, bytes, { mode: 0o600 });
+    const fd = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+    const handle = openSync(scratch, fd, 0o600);
+    try {
+      writeSync(handle, bytes);
+    } finally {
+      closeSync(handle);
+    }
     renameSync(scratch, file);
   } catch (err) {
     rmSync(scratch, { force: true });
@@ -1416,12 +1435,17 @@ function writeFileSyncAtomic(file: string, bytes: Buffer): void {
 
 async function hashFileAsync(file: string): Promise<string> {
   const hash = createHash("sha256");
-  const fh = await openFile(file, "r");
+  const fh = await openFile(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > DOC_MAX_BYTES) throw new Error("not a regular document file");
     const buf = Buffer.alloc(1024 * 1024);
+    let total = 0;
     for (;;) {
       const { bytesRead } = await fh.read(buf, 0, buf.length, null);
       if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > DOC_MAX_BYTES) throw new Error("document file too large");
       hash.update(buf.subarray(0, bytesRead));
     }
   } finally {

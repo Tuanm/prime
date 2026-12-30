@@ -261,6 +261,31 @@ export function sensitiveDirectories(home: string): string[] {
 }
 
 /** Whether a real (symlink-free) path is at or under a sensitive directory. */
+/**
+ * Check that `path` is an existing real directory (not a symlink) whose real path lies at/under `base`.
+ * Used for the host-only staging tree (`.prime-push/...`), which sits inside a directory the space can write.
+ */
+export function assertRealDirInside(base: string, path: string, what = "staging directory"): void {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(path);
+  } catch {
+    throw new PathError("escape", `ENOENT: ${what} is missing (${path})`);
+  }
+  if (!st.isDirectory() || st.isSymbolicLink()) throw new PathError("escape", `${what} is not a real directory (${path})`);
+  let real: string;
+  let root: string;
+  try {
+    real = realpathSync(path);
+    root = realpathSync(base);
+  } catch {
+    throw new PathError("escape", `${what} cannot be resolved (${path})`);
+  }
+  if (real !== root && !real.startsWith(root.endsWith(sep) ? root : root + sep)) {
+    throw new PathError("escape", `${what} resolves outside its root (${path})`);
+  }
+}
+
 export function isSensitive(realPath: string, home: string): boolean {
   return sensitiveDirectories(home).some((d) => isInside(d, realPath));
 }

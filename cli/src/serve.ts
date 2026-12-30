@@ -415,6 +415,7 @@ export function startHttp(server: AggregateServer, host: string, port: number): 
     hostname: host,
     port,
     idleTimeout: 0, // tool calls may run for minutes
+    maxRequestBodySize: 8 * 1024 * 1024, // MCP documents are small; keep one request from buffering unbounded text
     async fetch(request) {
       const url = new URL(request.url);
       if (url.pathname !== "/mcp") return Response.json({ error: "not found", hint: "POST JSON-RPC to /mcp" }, { status: 404 });

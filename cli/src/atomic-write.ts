@@ -3,7 +3,7 @@
 // each other: each writes its own temp file, and the last rename wins.
 
 import { randomBytes } from "node:crypto";
-import { closeSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, fsyncSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 
 export interface AtomicWriteOptions {
   /**
@@ -32,7 +32,7 @@ export function writeFileAtomic(file: string, content: string, mode = 0o600, opt
   const scratch = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   const rename = options.rename ?? renameSync;
   try {
-    const fd = openSync(scratch, "w", mode);
+    const fd = openSync(scratch, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), mode);
     try {
       writeSync(fd, content);
       if (options.durable) fsyncSync(fd);

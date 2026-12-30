@@ -34,6 +34,8 @@ import { tmpdir } from "node:os";
 import { createHash, createHmac, randomBytes, timingSafeEqual, randomUUID } from "node:crypto";
 import { parseArgs } from "util";
 import { isIP } from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isLoopbackAddress } from "./private-address.ts";
 
 type Json = any;
 type Tool = {
@@ -173,7 +175,7 @@ Options:
                          checked: enforce (default: verify ES256 JWT + device scope
                          before running), warn (run and log if invalid), off (ignore)
   --hosted-read-only     Hosted OAuth calls may only use builtin read-only tools
-                         (read, grep, find, ls, preview, guide, recall) and metadata
+                         (read, grep, find, ls, guide, recall) and metadata
   --hosted-tools <list>  Hosted OAuth calls may only invoke these tools (comma list)
   --oauth-jwks <url>     JWKS used to verify hosted OAuth tokens (default:
                          <gateway>/oauth/jwks.json)
@@ -5086,10 +5088,32 @@ const tools: Record<string, Tool> = {
       try { parsed = new URL(url); } catch { throw new Error("invalid url"); }
       const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
       if (!host) throw new Error("invalid host");
-      // Protect known host names/literals. This is not a DNS-rebinding boundary.
-      if (host === "169.254.169.254" || host === "[::ffff:a9fe:a9fe]"
-          || host === "metadata.google.internal" || host === "metadata" || host.endsWith(".internal"))
+      // This tool exposes a local dev server publicly: only loopback destinations are accepted, and every DNS answer
+      // must still be loopback (a public name or a metadata alias such as 169.254.169.254.nip.io is refused, and a
+      // name that can change its answer later cannot be used to reach anything else).
+      if (host === "metadata.google.internal" || host === "metadata" || host.endsWith(".internal"))
         throw new Error("url targets a protected host");
+      const literalHost = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+      const loopbackName = host === "localhost" || host.endsWith(".localhost") || isLoopbackAddress(literalHost);
+      if (!loopbackName) throw new Error("preview only tunnels loopback addresses (localhost, 127.0.0.1 or ::1)");
+      let resolved: Array<{ address: string }>;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        resolved = await Promise.race([
+          dnsLookup(literalHost, { all: true, verbatim: true }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("dns timeout")), 3000);
+          }),
+        ]);
+      } catch {
+        throw new Error("url host cannot be resolved");
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      if (resolved.length === 0) throw new Error("url host cannot be resolved");
+      if (resolved.some((entry) => !isLoopbackAddress(entry.address))) {
+        throw new Error("url host does not resolve only to loopback");
+      }
       const j = await startJobArgv(["cloudflared", "tunnel", "--url", url, "--no-autoupdate"],
         `cloudflared tunnel --url ${url} --no-autoupdate`, process.cwd());
       const deadline = performance.now() + 20_000;

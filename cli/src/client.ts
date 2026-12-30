@@ -650,6 +650,9 @@ export class GatewayClient {
       );
     }
 
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new CliError(`gateway returned an unexpected JSON response (HTTP ${status})`, "Expected a JSON-RPC object; nothing was acted on.");
+    }
     const envelope = parsed as { result?: unknown; error?: { code?: number; message?: string; data?: unknown } };
     if (envelope.error) {
       throw new McpError(

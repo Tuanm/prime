@@ -486,8 +486,8 @@ OPTIONS FROM THE CONFIG
   including issuer, expiry, device binding and mcp:device:<id> scope. warn runs
   and logs an unverified token; off ignores it. --oauth-public-key pins the
   gateway public JWK instead of fetching it. --hosted-read-only allows hosted
-  calls only to builtin read-only tools (read, grep, find, ls, preview, guide,
-  recall); --hosted-tools names the only tools hosted calls may invoke.
+  calls only to builtin read-only tools (read, grep, find, ls, guide, recall);
+  --hosted-tools names the only tools hosted calls may invoke.
 
   --activity-log <file> keeps a journal of the tool calls: one JSON line with
   the time, the tool and who signed the call (the signer's key id, "unsigned",

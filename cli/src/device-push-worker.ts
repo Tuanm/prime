@@ -13,8 +13,8 @@
 // stdin carries one job as JSON; stdout carries JSON lines, `{"progress":…}` and finally `{"result":…}`; stderr is the device's log.
 
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 import { LockBusyError, withDirLock } from "./dir-lock.ts";
@@ -23,6 +23,10 @@ import { secretPathReason } from "./fleet-secrets.ts";
 import {
   HostWriteAnomaly,
   PushConflict,
+  ensureStagingDir,
+  assertPushStagingDir,
+  stagingDirIfReal,
+  removeJournalFile,
   freeBytes,
   fsyncDirsOf,
   joinDest,
@@ -41,9 +45,10 @@ import {
   type Journal,
   type JournalItem,
 } from "./push/apply-fs.ts";
-import { ChunkError, decodeChunk, type DeviceScope } from "./push/chunk.ts";
+import { ChunkError, MAX_OBJECT_BYTES, decodeChunk, type DeviceScope } from "./push/chunk.ts";
+import { readRegularFileSync } from "./push/safe-fs.ts";
 import { FormatError, LIMITS, decodeManifest, decodePlan, sha256Hex, type DeviceVerdict, type Manifest, type Plan } from "./push/format.ts";
-import { PathError, checkRelPath, fileModeFor, findFoldCollisions, inspectDirChain, isDotGitAlias } from "./push/paths.ts";
+import { PathError, assertRealDirInside, checkRelPath, fileModeFor, findFoldCollisions, inspectDirChain, isDotGitAlias } from "./push/paths.ts";
 
 // ---- layout and constants (shared with device-push-serve.ts) ----------------------------------------------------------------------
 
@@ -78,26 +83,54 @@ export const objectsDirOf = (root: string, pushId: string): string => join(pushD
 export const isReservedSegment = (segment: string): boolean => segment.normalize("NFKC").toLowerCase() === PUSH_DIR;
 export const isReservedPath = (rel: string): boolean => isReservedSegment(rel.split("/")[0] ?? "");
 
+function ensureRealDir(root: string, path: string): void {
+  try {
+    lstatSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    mkdirSync(path, { mode: 0o700 });
+  }
+  assertRealDirInside(root, path, "staging directory");
+}
+
 /** Make `.prime-push` (0700, with a `.gitignore` of `*` so that no enclosing repo takes the staging) and `push/` in it. */
 export function ensureGitDir(root: string): string {
   const dir = gitDirOf(root);
-  mkdirSync(join(dir, "push"), { recursive: true, mode: 0o700 });
-  try {
-    writeFileSync(join(dir, ".gitignore"), "*\n", { flag: "wx", mode: 0o600 });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  ensureRealDir(root, dir);
+  ensureRealDir(root, join(dir, "push"));
+  const ignore = join(dir, ".gitignore");
+  const st = (() => {
+    try {
+      return lstatSync(ignore);
+    } catch {
+      return null;
+    }
+  })();
+  if (!st) {
+    try {
+      writeFileSync(ignore, "*\n", { flag: "wx", mode: 0o600 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
   }
   return dir;
 }
 
-/** Write a small JSON file atomically, 0600. */
+/** Write a small JSON file atomically, 0600, after re-verifying the staging chain it sits in. */
 export function writeJson(file: string, value: unknown): void {
+  const pushIdDir = dirname(file);
+  const pushRoot = dirname(pushIdDir);
+  const gitDir = dirname(pushRoot);
+  assertPushStagingDir(gitDir, basename(pushIdDir));
   writeFileAtomic(file, JSON.stringify(value), 0o600);
 }
 
 export function readJson<T>(file: string): T | undefined {
   try {
-    return JSON.parse(readFileSync(file, "utf8")) as T;
+    const pushIdDir = dirname(file);
+    const dir = stagingDirIfReal(dirname(dirname(pushIdDir)), basename(pushIdDir));
+    if (!dir) return undefined;
+    return JSON.parse(readRegularFileSync(join(dir, basename(file)), 16 * 1024 * 1024).toString("utf8")) as T;
   } catch {
     return undefined;
   }
@@ -447,7 +480,8 @@ export async function runPlanJob(job: WorkerJob, o: WorkerOptions = {}): Promise
   };
   let plan: Plan;
   try {
-    plan = decodePlan(readFileSync(planBinOf(job.root, pushId)), scopeOf(job));
+    assertPushStagingDir(gitDirOf(job.root), pushId);
+    plan = decodePlan(readRegularFileSync(planBinOf(job.root, pushId), LIMITS.planBytes), scopeOf(job));
   } catch (err) {
     return finish({ ok: false, code: "bad-doc", reason: err instanceof FormatError ? err.message : "the plan cannot be read" });
   }
@@ -492,19 +526,22 @@ class Refusal extends Error {
 function hashFile(file: string): { size: number; sha256: string } | undefined {
   let fd: number;
   try {
-    fd = openSync(file, "r");
+    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   } catch {
     return undefined;
   }
   try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_OBJECT_BYTES) return undefined;
     const hash = createHash("sha256");
     const buf = Buffer.alloc(1024 * 1024);
     let size = 0;
     for (;;) {
       const n = readSync(fd, buf, 0, buf.length, null);
       if (n === 0) break;
-      hash.update(buf.subarray(0, n));
       size += n;
+      if (size > MAX_OBJECT_BYTES) return undefined;
+      hash.update(buf.subarray(0, n));
     }
     return { size, sha256: hash.digest("hex") };
   } finally {
@@ -542,7 +579,8 @@ function removeEmptiedDirs(root: string, dest: string, journal: Journal): number
 
 /** Remove what a push staged: its objects, staging, backups and the plaintext documents. State, result and the journal stay until the prune. */
 function purgeStaging(root: string, pushId: string, keepBackups = false): void {
-  const dir = pushDirOf(root, pushId);
+  const dir = stagingDirIfReal(gitDirOf(root), pushId);
+  if (!dir) return;
   for (const name of keepBackups ? ["o", "s"] : ["o", "s", "b"]) rmSync(join(dir, name), { recursive: true, force: true });
   for (const name of ["plan.bin", "manifest.bin"]) rmSync(join(dir, name), { force: true });
 }
@@ -637,7 +675,8 @@ function applyLocked(job: WorkerJob, o: WorkerOptions, log: (text: string) => vo
   const scope = scopeOf(job);
   let manifest: Manifest;
   try {
-    manifest = decodeManifest(readFileSync(manifestBinOf(root, pushId)), scope);
+    assertPushStagingDir(gitDir, pushId);
+    manifest = decodeManifest(readRegularFileSync(manifestBinOf(root, pushId), LIMITS.manifestBytes), scope);
   } catch (err) {
     throw new Refusal({ code: "bad-doc", reason: err instanceof FormatError ? err.message : "the manifest cannot be read" });
   }
@@ -649,21 +688,33 @@ function applyLocked(job: WorkerJob, o: WorkerOptions, log: (text: string) => vo
   const missing: string[] = [];
   const corrupt: string[] = [];
   const objects = objectsDirOf(root, pushId);
+  const objectsOk = (() => {
+    try {
+      assertPushStagingDir(gitDir, pushId);
+      assertRealDirInside(root, objects, "staging directory");
+      return true;
+    } catch {
+      return false;
+    }
+  })();
   for (const c of manifest.chunks) {
     const name = "c-" + c.objectId;
     const file = join(objects, name);
     let size: number | undefined;
-    try {
-      size = statSync(file).size;
-    } catch {
-      size = undefined;
+    if (objectsOk) {
+      try {
+        const st = lstatSync(file);
+        size = st.isFile() ? st.size : undefined;
+      } catch {
+        size = undefined;
+      }
     }
     if (size === undefined) {
       if (missing.length < 1000) missing.push(name);
       continue;
     }
     if (size !== c.cipherLen || hashFile(file)?.sha256 !== c.cipherSha256) {
-      rmSync(file, { force: true });
+      if (objectsOk) rmSync(file, { force: true });
       corrupt.push(name);
     }
   }
@@ -724,8 +775,9 @@ function applyLocked(job: WorkerJob, o: WorkerOptions, log: (text: string) => vo
     if (hit) return hit;
     checkDeadline();
     const row = manifest.chunks[index]!;
+    if (!objectsOk) throw new Refusal({ code: "bad-doc", reason: "the staging objects directory is not available" });
     const plain = decodeChunk({
-      object: readFileSync(join(objects, "c-" + row.objectId)),
+      object: readRegularFileSync(join(objects, "c-" + row.objectId), MAX_OBJECT_BYTES),
       objectId: row.objectId,
       codec: row.codec,
       chunkKey: Buffer.from(row.chunkKey, "base64url"),
@@ -850,7 +902,8 @@ function anomalyResult(pushId: string): ResultFile {
 }
 
 function clearStaged(root: string, pushId: string): void {
-  const dir = pushDirOf(root, pushId);
+  const dir = stagingDirIfReal(gitDirOf(root), pushId);
+  if (!dir) return;
   rmSync(join(dir, "s"), { recursive: true, force: true });
 }
 
@@ -873,7 +926,7 @@ function recoverOne(root: string, journal: DeviceJournal, log: (text: string) =>
   const pushId = journal.pushId;
   const write = (r: ResultFile): void => {
     try {
-      mkdirSync(pushDirOf(root, pushId), { recursive: true, mode: 0o700 });
+      ensureStagingDir(gitDirOf(root), pushId);
       writeJson(resultFileOf(root, pushId), r);
     } catch (err) {
       log(`device push ${pushId}: the result could not be written (${errText(err)})`);
@@ -995,7 +1048,8 @@ export async function runRecoverJob(job: WorkerJob, o: WorkerOptions = {}, log: 
         if (journal === undefined) {
           const idle = mtimeOf(join(dir, "state.json")) ?? mtimeOf(dir);
           if (idle !== undefined && now - idle > KEEP_MS) {
-            rmSync(dir, { recursive: true, force: true });
+            const real = stagingDirIfReal(gitDir, pushId);
+            if (real) rmSync(real, { recursive: true, force: true });
             report.pruned.push(pushId);
           }
           continue;
@@ -1004,14 +1058,16 @@ export async function runRecoverJob(job: WorkerJob, o: WorkerOptions = {}, log: 
         const kept = journal.phase === "anomaly" || (journal.phase === "rolled-back" && keptOf(root, pushId));
         const acked = kept ? readJson<{ acknowledgedAt?: unknown }>(stateFileOf(root, pushId))?.acknowledgedAt : undefined;
         if (typeof acked === "number" && now - acked > ACK_KEEP_MS) {
-          rmSync(dir, { recursive: true, force: true });
-          rmSync(join(gitDir, "push", pushId + ".journal"), { force: true });
+          const real = stagingDirIfReal(gitDir, pushId);
+          if (real) rmSync(real, { recursive: true, force: true });
+          removeJournalFile(gitDir, pushId);
           report.pruned.push(pushId);
           continue;
         }
         if ((journal.phase === "published" || (journal.phase === "rolled-back" && !kept)) && journalAt !== undefined && now - journalAt > KEEP_MS) {
-          rmSync(dir, { recursive: true, force: true });
-          rmSync(join(gitDir, "push", pushId + ".journal"), { force: true });
+          const real = stagingDirIfReal(gitDir, pushId);
+          if (real) rmSync(real, { recursive: true, force: true });
+          removeJournalFile(gitDir, pushId);
           report.pruned.push(pushId);
         }
       }

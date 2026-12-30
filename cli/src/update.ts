@@ -191,6 +191,53 @@ function requestHeaders(): Record<string, string> {
   return headers;
 }
 
+const MAX_METADATA_BYTES = 1024 * 1024;
+const MAX_INDEX_BYTES = 2 * 1024 * 1024;
+const MAX_ASSET_BYTES = 512 * 1024 * 1024;
+
+/** Read a response body while capping its size, so a stalled or endless mirror cannot exhaust memory. */
+async function readResponseBytes(response: Response, maxBytes: number, what: string): Promise<Uint8Array> {
+  const declared = Number(response.headers.get("content-length") || 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new CliError(`${what} is larger than this client accepts (${declared} bytes)`);
+  }
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  // When the length is known a single buffer is filled in place (no second full-size copy for a large asset).
+  let direct = Number.isFinite(declared) && declared > 0 && declared <= maxBytes ? new Uint8Array(declared) : null;
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    if (total + value.byteLength > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new CliError(`${what} is larger than this client accepts`);
+    }
+    if (direct && total + value.byteLength <= direct.length) {
+      direct.set(value, total);
+      total += value.byteLength;
+    } else {
+      if (direct) {
+        chunks.push(direct.subarray(0, total));
+        direct = null;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  }
+  if (direct) return total === direct.length ? direct : direct.slice(0, total);
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
 export async function fetchReleases(): Promise<Release[]> {
   const url = `${apiBase()}/repos/${repoSlug()}/releases?per_page=50`;
   let response: Response;
@@ -212,12 +259,19 @@ export async function fetchReleases(): Promise<Release[]> {
     throw new CliError(`release index returned HTTP ${response.status}`, `${apiBase()}/repos/${repoSlug()}/releases`);
   }
 
-  const body = (await response.json()) as unknown;
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder().decode(await readResponseBytes(response, MAX_INDEX_BYTES, "release index"))) as unknown;
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    throw new CliError("unexpected response from the release index");
+  }
   if (!Array.isArray(body)) throw new CliError("unexpected response from the release index");
 
   const releases: Release[] = [];
   for (const item of body as Record<string, unknown>[]) {
-    if (item && typeof item === "object" && item.draft === true) continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (item.draft === true) continue;
     const tag = typeof item.tag_name === "string" ? item.tag_name : undefined;
     if (!tag) continue;
     const version = versionFromTag(tag);
@@ -238,7 +292,7 @@ export async function fetchReleases(): Promise<Release[]> {
   return releases;
 }
 
-async function download(url: string, what: string): Promise<Uint8Array> {
+async function download(url: string, what: string, maxBytes = MAX_ASSET_BYTES): Promise<Uint8Array> {
   let response: Response;
   try {
     response = await fetch(url, { headers: requestHeaders(), redirect: "follow", signal: AbortSignal.timeout(300_000) });
@@ -246,7 +300,12 @@ async function download(url: string, what: string): Promise<Uint8Array> {
     throw new CliError(`cannot download ${what}: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (!response.ok) throw new CliError(`cannot download ${what}: HTTP ${response.status}`, url);
-  return new Uint8Array(await response.arrayBuffer());
+  try {
+    return await readResponseBytes(response, maxBytes, what);
+  } catch (err) {
+    if (err instanceof CliError) throw new CliError(`cannot download ${what}: ${err.message}`);
+    throw new CliError(`cannot download ${what}: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 // ---- install --------------------------------------------------------------
@@ -367,8 +426,8 @@ export async function verifySignedRelease(
   if (!releaseAsset || !signatureAsset) throw refuse(`it has ${releaseAsset ? "RELEASE" : "RELEASE.sig"} but not ${releaseAsset ? "RELEASE.sig" : "RELEASE"}`);
 
   say("verifying the release signature");
-  const releaseBytes = await download(releaseAsset.url, "RELEASE");
-  const signature = await download(signatureAsset.url, "RELEASE.sig");
+  const releaseBytes = await download(releaseAsset.url, "RELEASE", MAX_METADATA_BYTES);
+  const signature = await download(signatureAsset.url, "RELEASE.sig", MAX_METADATA_BYTES);
   if (!verifyReleaseSignature(releaseBytes, signature)) throw refuse("the signature does not match any release key");
   const info = parseReleaseFile(new TextDecoder().decode(releaseBytes));
   if (!info) throw refuse("RELEASE is malformed");
@@ -458,7 +517,7 @@ export async function runUpdate(current: string, options: UpdateOptions): Promis
       "Refusing to install a download that cannot be verified.",
     );
   }
-  const sumsBytes = await download(checksums.url, "SHA256SUMS");
+  const sumsBytes = await download(checksums.url, "SHA256SUMS", MAX_METADATA_BYTES);
   outcome.signature = await verifySignedRelease(chosen, sumsBytes, current, say);
   const expected = parseChecksums(new TextDecoder().decode(sumsBytes)).get(assetName);
   if (!expected) {

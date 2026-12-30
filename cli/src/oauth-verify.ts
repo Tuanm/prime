@@ -44,6 +44,42 @@ export class HostedAuthError extends Error {
   }
 }
 
+const MAX_TOKEN_CHARS = 8 * 1024;
+const MAX_JWKS_BYTES = 256 * 1024;
+const MAX_JWKS_KEYS = 32;
+const MAX_JWK_CHARS = 8 * 1024;
+
+/** Read a JSON response body with a hard byte cap (the timeout covers the body too). */
+async function readJsonCapped(res: Response, maxBytes: number): Promise<unknown> {
+  const declared = Number(res.headers.get("content-length") || 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new HostedAuthError("jwks-unavailable", "the gateway's JWKS is too large");
+  }
+  if (!res.body) return {};
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new HostedAuthError("jwks-unavailable", "the gateway's JWKS is too large");
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+}
+
 function b64urlBytes(value: string): Uint8Array<ArrayBuffer> {
   const padded = value.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((value.length + 3) % 4);
   const raw = atob(padded);
@@ -57,6 +93,7 @@ function b64urlText(value: string): string {
 }
 
 export function hostedClaimsOf(token: string): HostedClaims | undefined {
+  if (typeof token !== "string" || token.length === 0 || token.length > MAX_TOKEN_CHARS) return undefined;
   const parts = token.split(".");
   if (parts.length !== 3) return undefined;
   try {
@@ -108,10 +145,17 @@ export class HostedAuthVerifier {
         if (!this.config.jwksUrl) throw new HostedAuthError("no-jwks", "no JWKS URL is configured for hosted OAuth verification");
         const res = await (globalThis.fetch)(this.config.jwksUrl, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
         if (!res.ok) throw new HostedAuthError("jwks-unavailable", "the gateway's JWKS answered HTTP " + res.status);
-        body = (await res.json()) as { keys?: Jwk[] };
+        body = (await readJsonCapped(res, MAX_JWKS_BYTES)) as { keys?: Jwk[] };
       }
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new HostedAuthError("jwks-unavailable", "the gateway's JWKS is malformed");
       const list = Array.isArray(body.keys) ? body.keys : [];
       if (list.length === 0) throw new HostedAuthError("jwks-empty", "the gateway's JWKS lists no keys");
+      if (list.length > MAX_JWKS_KEYS) throw new HostedAuthError("jwks-unavailable", "the gateway's JWKS lists too many keys");
+      for (const jwk of list) {
+        if (!jwk || typeof jwk !== "object" || Array.isArray(jwk) || JSON.stringify(jwk).length > MAX_JWK_CHARS) {
+          throw new HostedAuthError("jwks-unavailable", "the gateway's JWKS holds an invalid key");
+        }
+      }
       this.keys = { at: now, list };
       this.failure = null;
       return list;
@@ -124,6 +168,7 @@ export class HostedAuthVerifier {
   }
 
   private async verifySignature(token: string): Promise<void> {
+    if (typeof token !== "string" || token.length === 0 || token.length > MAX_TOKEN_CHARS) throw new HostedAuthError("malformed", "the token is too large or empty");
     const parts = token.split(".");
     if (parts.length !== 3) throw new HostedAuthError("malformed", "not a JWT");
     let header: { alg?: unknown; kid?: unknown };
@@ -154,6 +199,7 @@ export class HostedAuthVerifier {
   }
 
   async verify(token: string): Promise<HostedClaims> {
+    if (typeof token !== "string" || token.length === 0 || token.length > MAX_TOKEN_CHARS) throw new HostedAuthError("malformed", "the token is too large or empty");
     await this.verifySignature(token);
     const claims = hostedClaimsOf(token);
     if (!claims) throw new HostedAuthError("malformed", "token payload is not JSON");

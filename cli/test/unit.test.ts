@@ -761,6 +761,8 @@ describe("spaces", () => {
     expect(parsed.digits).toBe(6);
     expect(parsed.issuer).toBe("Acme");
     expect(() => parseOtpAuth("https://example.com")).toThrow(/TOTP/);
+    expect(() => parseOtpAuth("otpauth://totp/Acme%ZZ?secret=JBSWY3DPEHPK3PXP")).toThrow(/label encoding/);
+    expect(() => parseOtpAuth("otpauth://totp/Acme?secret=not-base32!")).toThrow(/TOTP secret/);
   });
 
   test("podman cgroup failures are recognised for the WSL fallbacks", () => {

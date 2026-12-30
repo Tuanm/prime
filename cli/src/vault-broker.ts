@@ -9,6 +9,8 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { lookup } from "node:dns/promises";
+import { request as httpsRequest } from "node:https";
+import { isNonPublicAddress as isPrivateAddress } from "./private-address.ts";
 import { createHmac, randomBytes } from "node:crypto";
 
 export interface BrokerScope {
@@ -90,19 +92,6 @@ function totpNow(entry: { secret: string; digits: number; period: number; algori
   const binary = digest.readUInt32BE(offset) & 0x7fffffff;
   const digits = entry.digits || 6;
   return String(binary % 10 ** digits).padStart(digits, "0");
-}
-
-function isPrivateAddress(address: string): boolean {
-  if (address === "::1" || address.startsWith("fc") || address.startsWith("fd") || address.startsWith("fe80")) return true;
-  const parts = address.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part))) return false;
-  return (
-    parts[0] === 10 ||
-    parts[0] === 127 ||
-    (parts[0] === 169 && parts[1] === 254) ||
-    (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
-    (parts[0] === 192 && parts[1] === 168)
-  );
 }
 
 function hostAllowed(host: string, allowed: string[]): boolean {
@@ -355,6 +344,85 @@ async function readJsonBody(req: Request): Promise<{ ok: true; body: any } | { o
   return { ok: true, body };
 }
 
+interface PinnedAddress {
+  address: string;
+  family: number;
+}
+
+/**
+ * One HTTPS request whose DNS answer is the one already validated: the socket connects to the pinned address and
+ * still sends the real hostname for SNI and certificate verification. Response bytes are capped as they arrive.
+ */
+function pinnedHttps(
+  target: URL,
+  hostname: string,
+  method: string,
+  headers: Record<string, string>,
+  body: string | undefined,
+  addresses: PinnedAddress[],
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
+): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const succeed = (value: { status: number; headers: Record<string, string>; body: Buffer }) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const req = httpsRequest(
+      {
+        hostname,
+        port: target.port || 443,
+        path: target.pathname + target.search,
+        method,
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+        lookup: ((_host: string, options: unknown, callback: (...args: unknown[]) => void) => {
+          const all = options && typeof options === "object" && (options as { all?: boolean }).all === true;
+          if (all) callback(null, addresses.map((a) => ({ address: a.address, family: a.family })));
+          else callback(null, addresses[0]!.address, addresses[0]!.family);
+        }) as never,
+      },
+      (res) => {
+        const status = res.statusCode ?? 502;
+        const responseHeaders: Record<string, string> = {};
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (value === undefined) continue;
+          responseHeaders[key] = Array.isArray(value) ? value.join(", ") : String(value);
+        }
+        if (status >= 300 && status < 400) {
+          res.resume();
+          succeed({ status, headers: responseHeaders, body: Buffer.alloc(0) });
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.length;
+          if (total > MAX_BODY) {
+            fail(new Error("response too large"));
+            req.destroy();
+            res.destroy();
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("end", () => succeed({ status, headers: responseHeaders, body: Buffer.concat(chunks, total) }));
+        res.on("error", fail);
+      },
+    );
+    req.on("error", fail);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
 async function httpTool(req: Request, scope: BrokerScope): Promise<Response> {
   const parsed = await readJsonBody(req);
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: parsed.status });
@@ -403,11 +471,27 @@ async function httpTool(req: Request, scope: BrokerScope): Promise<Response> {
       return Response.json({ error: "host is not allowed for the used secret/code" }, { status: 403 });
     }
   }
+  const startedAt = Date.now();
+  const hostname = target.hostname.replace(/^\[|\]$/g, "");
+  let resolved: PinnedAddress[];
+  let dnsTimer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const resolved = await lookup(target.hostname);
-    if (isPrivateAddress(resolved.address)) return Response.json({ error: "private addresses are not allowed" }, { status: 403 });
+    resolved = await Promise.race([
+      lookup(hostname, { all: true, verbatim: true }),
+      new Promise<never>((_, reject) => {
+        dnsTimer = setTimeout(() => reject(new Error("dns timeout")), Math.min(5000, REQUEST_TIMEOUT_MS));
+      }),
+    ]);
   } catch {
     return Response.json({ error: "cannot resolve host" }, { status: 502 });
+  } finally {
+    if (dnsTimer !== undefined) clearTimeout(dnsTimer);
+  }
+  // Every answer must be public, and the request is pinned to the validated answers below so a second
+  // lookup cannot swap in a private address (DNS rebinding).
+  if (resolved.length === 0) return Response.json({ error: "cannot resolve host" }, { status: 502 });
+  if (resolved.some((entry) => isPrivateAddress(entry.address))) {
+    return Response.json({ error: "private addresses are not allowed" }, { status: 403 });
   }
   const headers: Record<string, string> = {};
   if (substituted.headers && typeof substituted.headers === "object") {
@@ -415,26 +499,25 @@ async function httpTool(req: Request, scope: BrokerScope): Promise<Response> {
       if (typeof value === "string" && !/^(host|content-length|transfer-encoding)$/i.test(key)) headers[key] = value;
     }
   }
-  let response: Response;
+  let result: { status: number; headers: Record<string, string>; body: Buffer };
   try {
-    response = await fetch(target, {
+    result = await pinnedHttps(
+      target,
+      hostname,
       method,
       headers,
-      body: method === "GET" || method === "HEAD" ? undefined : typeof substituted.body === "string" ? substituted.body : JSON.stringify(substituted.body ?? ""),
-      redirect: "manual",
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-  } catch {
+      method === "GET" || method === "HEAD" ? undefined : typeof substituted.body === "string" ? substituted.body : JSON.stringify(substituted.body ?? ""),
+      resolved,
+      Math.max(1000, REQUEST_TIMEOUT_MS - (Date.now() - startedAt)),
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message === "response too large") return Response.json({ error: "response too large" }, { status: 502 });
     return Response.json({ error: "upstream request failed" }, { status: 502 });
   }
-  if (response.status >= 300 && response.status < 400) return Response.json({ error: "redirects are not followed" }, { status: 502 });
-  const buffer = await response.arrayBuffer();
-  if (buffer.byteLength > MAX_BODY) return Response.json({ error: "response too large" }, { status: 502 });
-  const text = Buffer.from(buffer).toString("utf8");
+  if (result.status >= 300 && result.status < 400) return Response.json({ error: "redirects are not followed" }, { status: 502 });
+  const text = result.body.toString("utf8");
   const secretValues = [...usedSecrets].map((placeholder) => scope.secrets[placeholder]!.value);
-  const responseHeaders: Record<string, string> = {};
-  for (const [key, value] of response.headers.entries()) responseHeaders[key] = value;
-  const redacted = redact({ status: response.status, headers: responseHeaders, body: text }, [...secretValues, ...currentCodes], [...usedSecrets, ...usedCodes]);
+  const redacted = redact({ status: result.status, headers: result.headers, body: text }, [...secretValues, ...currentCodes], [...usedSecrets, ...usedCodes]);
   return Response.json(redacted);
 }
 

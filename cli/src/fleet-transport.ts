@@ -291,6 +291,16 @@ function headers(creds: FleetCredentials, extra: Record<string, string> = {}): R
   return out;
 }
 
+/** How big a small JSON reply may be before it is refused, and the caps for a stored manifest or pack. */
+const REPLY_MAX_BYTES = 4 * 1024 * 1024;
+const MANIFEST_MAX_BYTES = 2 * 1024 * 1024;
+const PACK_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * One request to the gateway, headers AND body, under one timeout and one size cap. The body is read into memory
+ * while the signal is still armed, so a gateway that sends headers and then stalls (or streams without end) cannot
+ * hang or exhaust the member; callers receive an already-buffered Response.
+ */
 async function request(
   creds: FleetCredentials,
   method: string,
@@ -299,18 +309,46 @@ async function request(
   contentType?: string,
   /** More request headers (the hash a pack says it has: see `putPayload`). */
   moreHeaders: Record<string, string> = {},
+  maxBytes = REPLY_MAX_BYTES,
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), creds.timeoutMs ?? 120_000);
   try {
     const extra: Record<string, string> = { ...moreHeaders };
     if (contentType) extra["content-type"] = contentType;
-    return await fetch(creds.gateway + path, {
+    const res = await fetch(creds.gateway + path, {
       method,
       headers: headers(creds, extra),
       body,
       signal: controller.signal,
     });
+    const declared = Number(res.headers.get("content-length") || 0);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new FleetTransportError("the gateway's reply is larger than this client accepts (" + declared + " bytes)");
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    if (res.body) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new FleetTransportError("the gateway's reply is larger than this client accepts");
+        }
+        chunks.push(value);
+      }
+    }
+    const bytes = Buffer.concat(chunks, total);
+    const outHeaders = new Headers(res.headers);
+    outHeaders.delete("content-encoding");
+    outHeaders.delete("content-length");
+    outHeaders.set("content-length", String(bytes.length));
+    return new Response(bytes.length ? bytes : null, { status: res.status, statusText: res.statusText, headers: outHeaders });
   } finally {
     clearTimeout(timer);
   }
@@ -326,7 +364,10 @@ export async function fetchHead(creds: FleetCredentials, fleet: string): Promise
   const res = await request(creds, "GET", "/fleets/" + encodeURIComponent(fleet) + "/head");
   if (res.status === 404) throw new FleetTransportError("this fleet has no head yet");
   if (!res.ok) throw new FleetTransportError("could not read the head: " + res.status);
-  const body = (await res.json()) as { head: FleetHead };
+  const body = (await res.json().catch(() => null)) as { head?: FleetHead } | null;
+  if (!body || !body.head || typeof body.head !== "object" || typeof body.head.seq !== "number") {
+    throw new FleetTransportError("the gateway returned a malformed head");
+  }
   return body.head;
 }
 
@@ -400,7 +441,16 @@ export async function fetchManifest(creds: FleetCredentials, fleet: string, id: 
   if (payloadHash(bytes) !== id) {
     throw new HashMismatchError("the manifest the gateway returned is not the one that was asked for");
   }
-  const manifest = JSON.parse(bytes.toString("utf8")) as FleetManifest;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new FleetTransportError("the manifest the gateway returned is not JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new FleetTransportError("the manifest the gateway returned is not a manifest object");
+  }
+  const manifest = parsed as FleetManifest;
   // The hash it was stored under: of the bytes that came back, which is what the id says when it is a hash.
   fetchedAs.set(manifest, payloadHash(bytes));
   return manifest;
@@ -555,7 +605,15 @@ export async function getChunks(creds: FleetCredentials, fleet: string, chunks: 
 export async function getPayload(creds: FleetCredentials, fleet: string, kind: "packs" | "manifests", id: string): Promise<Buffer> {
   const brought = inlineFor(fleet, kind, id);
   if (brought !== undefined) return brought;
-  const res = await request(creds, "GET", "/fleets/" + encodeURIComponent(fleet) + "/" + kind + "/" + encodeURIComponent(id));
+  const res = await request(
+    creds,
+    "GET",
+    "/fleets/" + encodeURIComponent(fleet) + "/" + kind + "/" + encodeURIComponent(id),
+    undefined,
+    undefined,
+    {},
+    kind === "packs" ? PACK_MAX_BYTES : MANIFEST_MAX_BYTES,
+  );
   if (res.status === 404) throw new PayloadGoneError();
   if (!res.ok) throw new FleetStatusError("could not read the payload: " + res.status, res.status);
   return Buffer.from(await res.arrayBuffer());
@@ -672,7 +730,9 @@ export async function fetchRole(
   // A gateway that is busy or asks to slow down has not said who this member is: that is not "not a member".
   if (res.status >= 500 || res.status === 429) throw new FleetStatusError("could not ask for the role: " + res.status, res.status);
   if (!res.ok) return { member: false, primary: false, epoch: 0 };
-  const body = (await res.json()) as { member?: boolean; primary?: boolean; epoch?: number; role?: unknown; incarnation?: unknown; sealGate?: unknown; snapshotLimit?: unknown; chunkLimit?: unknown; chunkedLimit?: unknown; keyProofKey?: unknown; fleetCaps?: unknown };
+  const parsed: unknown = await res.json().catch(() => null);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new FleetTransportError("the gateway returned a malformed role");
+  const body = parsed as { member?: boolean; primary?: boolean; epoch?: number; role?: unknown; incarnation?: unknown; sealGate?: unknown; snapshotLimit?: unknown; chunkLimit?: unknown; chunkedLimit?: unknown; keyProofKey?: unknown; fleetCaps?: unknown };
   // The gateway's clock, from the answer's Date header: a proof is only good for a few minutes of its own, so a
   // machine whose clock is off must not make every proof fail.
   const dated = Date.parse(res.headers.get("date") ?? "");
