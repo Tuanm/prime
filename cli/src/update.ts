@@ -16,6 +16,7 @@
 // warning; a release that is not older must be signed.
 
 import { accessSync, chmodSync, constants, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { CliError, UsageError } from "./errors.ts";
 import { bold, dim, green, yellow } from "./output.ts";
@@ -194,7 +195,7 @@ export async function fetchReleases(): Promise<Release[]> {
   const url = `${apiBase()}/repos/${repoSlug()}/releases?per_page=50`;
   let response: Response;
   try {
-    response = await fetch(url, { headers: requestHeaders() });
+    response = await fetch(url, { headers: requestHeaders(), signal: AbortSignal.timeout(30_000) });
   } catch (err) {
     throw new CliError(
       `cannot reach the release index: ${err instanceof Error ? err.message : String(err)}`,
@@ -240,7 +241,7 @@ export async function fetchReleases(): Promise<Release[]> {
 async function download(url: string, what: string): Promise<Uint8Array> {
   let response: Response;
   try {
-    response = await fetch(url, { headers: requestHeaders(), redirect: "follow" });
+    response = await fetch(url, { headers: requestHeaders(), redirect: "follow", signal: AbortSignal.timeout(300_000) });
   } catch (err) {
     throw new CliError(`cannot download ${what}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -303,9 +304,9 @@ function installBytes(target: string, bytes: Uint8Array, mode: number): void {
     );
   }
 
-  const tmp = `${target}.tmp-${process.pid}`;
+  const tmp = `${target}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   try {
-    writeFileSync(tmp, bytes, { mode });
+    writeFileSync(tmp, bytes, { mode, flag: "wx" });
     chmodSync(tmp, mode);
     // Windows will not overwrite or delete a running .exe, but it will rename
     // one: move the running file aside and put the new build in its place. The
