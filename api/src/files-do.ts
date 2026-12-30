@@ -49,7 +49,10 @@ export function sanitizeFileName(raw: string): string {
   const base = raw.split(/[\\/]/).pop() ?? "";
   // eslint-disable-next-line no-control-regex
   const cleaned = base.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/^\s+|\s+$/g, "");
-  return cleaned.slice(0, FILE_NAME_MAX);
+  // A lone surrogate (sent that way, or left by a cut) is not a character: replace it before counting, so a
+  // name can always be encoded for Content-Disposition and never turns a download into a 500.
+  const whole = cleaned.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "_");
+  return Array.from(whole).slice(0, FILE_NAME_MAX).join("");
 }
 
 export class FilesDO extends DurableObject<Env> {
@@ -117,7 +120,11 @@ export class FilesDO extends DurableObject<Env> {
   private async reserve(request: Request): Promise<Response> {
     let body: Record<string, unknown>;
     try {
-      body = (await request.json()) as Record<string, unknown>;
+      const parsed: unknown = await request.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return Response.json({ error: "invalid json" }, { status: 400 });
+      }
+      body = parsed as Record<string, unknown>;
     } catch {
       return Response.json({ error: "invalid json" }, { status: 400 });
     }
@@ -200,7 +207,11 @@ export class FilesDO extends DurableObject<Env> {
   private async complete(request: Request): Promise<Response> {
     let body: Record<string, unknown>;
     try {
-      body = (await request.json()) as Record<string, unknown>;
+      const parsed: unknown = await request.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return Response.json({ error: "invalid json" }, { status: 400 });
+      }
+      body = parsed as Record<string, unknown>;
     } catch {
       return Response.json({ error: "invalid json" }, { status: 400 });
     }
@@ -234,7 +245,11 @@ export class FilesDO extends DurableObject<Env> {
   private async abort(request: Request): Promise<Response> {
     let body: Record<string, unknown>;
     try {
-      body = (await request.json()) as Record<string, unknown>;
+      const parsed: unknown = await request.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return Response.json({ error: "invalid json" }, { status: 400 });
+      }
+      body = parsed as Record<string, unknown>;
     } catch {
       return Response.json({ error: "invalid json" }, { status: 400 });
     }
@@ -262,7 +277,11 @@ export class FilesDO extends DurableObject<Env> {
   private async setKey(request: Request): Promise<Response> {
     let body: Record<string, unknown>;
     try {
-      body = (await request.json()) as Record<string, unknown>;
+      const parsed: unknown = await request.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return Response.json({ error: "invalid json" }, { status: 400 });
+      }
+      body = parsed as Record<string, unknown>;
     } catch {
       return Response.json({ error: "invalid json" }, { status: 400 });
     }

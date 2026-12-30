@@ -15,6 +15,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./config";
+import { readJsonObject } from "./do-body";
 import { mailLimits, mailTempLimits, type MailLimits } from "./config";
 import { ALIAS_RE, formatAddress, isTempBox, tempIdOf } from "./mail-address";
 import { oneLine, summarizeHeaders } from "./mail-mime";
@@ -271,7 +272,7 @@ export class MailboxDO extends DurableObject<Env> {
   }
 
   private async setE2ee(request: Request): Promise<Response> {
-    const body = (await request.json().catch(() => ({}))) as { public_key?: unknown } | null;
+    const body = (await readJsonObject(request)) as { public_key?: unknown } | null;
     if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "invalid public_key" }, 400);
     const parsed = parseMailPublicKey(body.public_key);
     if (!parsed) return json({ error: "invalid public_key" }, 400);
@@ -514,7 +515,7 @@ export class MailboxDO extends DurableObject<Env> {
   }
 
   private async deleteOne(request: Request): Promise<Response> {
-    const body = (await request.json().catch(() => ({}))) as { id?: unknown };
+    const body = (await readJsonObject(request)) as { id?: unknown };
     const id = Number(body.id);
     if (!Number.isSafeInteger(id) || id <= 0) return json({ error: "invalid id" }, 400);
     const deleted = await this.deleteWhere("id = ?", [id]);
@@ -525,7 +526,7 @@ export class MailboxDO extends DurableObject<Env> {
   }
 
   private async deleteMany(request: Request): Promise<Response> {
-    const body = (await request.json().catch(() => ({}))) as { all?: unknown; before?: unknown; older_than?: unknown; dir?: unknown; ids?: unknown };
+    const body = (await readJsonObject(request)) as { all?: unknown; before?: unknown; older_than?: unknown; dir?: unknown; ids?: unknown };
     const where: string[] = [];
     const params: Value[] = [];
     if (body.dir === "in" || body.dir === "out") (where.push("dir = ?"), params.push(body.dir));
@@ -583,7 +584,7 @@ export class MailboxDO extends DurableObject<Env> {
    * but not retired, so the same address can take mail again; a device's box never is.
    */
   private async purge(alias: string, request: Request): Promise<{ deleted: number; skipped?: true; count?: number; bytes?: number; last_received?: number | null }> {
-    const body = (await request.json().catch(() => ({}))) as { reuse?: unknown; if_empty?: unknown; before?: unknown };
+    const body = (await readJsonObject(request)) as { reuse?: unknown; if_empty?: unknown; before?: unknown };
     const reuse = body.reuse === true && isTempBox(alias);
     const started = Date.now();
     // Only what was received up to a moment: a name that was pushed out is emptied of what it held then, not of mail that came in
@@ -643,7 +644,7 @@ export class MailboxDO extends DurableObject<Env> {
 
   /** Take `n` recipients from the device's hour and day allowances, or say when it may try again. */
   private async sendAdmit(request: Request): Promise<Response> {
-    const body = (await request.json().catch(() => ({}))) as { n?: unknown; reply_id?: unknown };
+    const body = (await readJsonObject(request)) as { n?: unknown; reply_id?: unknown };
     const n = Number(body.n);
     if (!Number.isSafeInteger(n) || n < 1 || n > 100) return json({ error: "invalid n" }, 400);
     const limits = mailLimits(this.env);
@@ -672,7 +673,7 @@ export class MailboxDO extends DurableObject<Env> {
 
   /** Give recipients back: the message was not accepted for sending. */
   private async sendRefund(request: Request): Promise<Response> {
-    const body = (await request.json().catch(() => ({}))) as { n?: unknown };
+    const body = (await readJsonObject(request)) as { n?: unknown };
     const n = Number(body.n);
     if (!Number.isSafeInteger(n) || n < 1 || n > 100) return json({ error: "invalid n" }, 400);
     const now = Date.now();
@@ -683,7 +684,7 @@ export class MailboxDO extends DurableObject<Env> {
 
   /** Note a message that was sent: metadata only, no body, so that `list --sent` and the device's own audit have it for the retention. */
   private async recordOut(request: Request, alias: string): Promise<Response> {
-    const body = (await request.json().catch(() => ({}))) as {
+    const body = (await readJsonObject(request)) as {
       to?: unknown; subject?: unknown; message_id?: unknown; size?: unknown; tag?: unknown; in_reply_to?: unknown; domain?: unknown;
     };
     const to = Array.isArray(body.to) ? body.to.filter((x): x is string => typeof x === "string").join(",").slice(0, 1000) : "";

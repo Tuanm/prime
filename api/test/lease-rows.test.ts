@@ -354,3 +354,14 @@ describe("the lease and the epoch mean what they did", () => {
     expect(w.writes).toEqual([]);
   });
 });
+
+describe("malformed JSON bodies in the fleet object", () => {
+  test("a null body is treated as an empty object instead of crashing the handler", async () => {
+    const w = world({ socket: false });
+    const headers = new Headers({ "content-type": "application/json", "x-prime-caller": "device", "x-prime-device": "dev", "x-prime-fleet": "acme" });
+    for (const path of ["/join", "/bootstrap", "/claim", "/meta"]) {
+      const res = await w.fleet.fetch(new Request("https://fleet" + path, { method: "POST", headers, body: "null" }));
+      expect(res.status).toBeLessThan(500);
+    }
+  });
+});

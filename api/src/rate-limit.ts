@@ -10,6 +10,9 @@ import { ipBlockKey } from "./config";
 export class RateLimiter {
   private buckets = new Map<string, { count: number; resetAt: number }>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  /** Bound the per-key map: distinct IPv6 /64s must not grow one bucket per address without limit. */
+  private static readonly MAX_BUCKETS = 10_000;
+  private static readonly OVERFLOW_KEY = "\u0000overflow";
 
   constructor(
     private windowMs: number,
@@ -25,6 +28,20 @@ export class RateLimiter {
     const now = Date.now();
     const entry = this.buckets.get(key);
     if (!entry || now > entry.resetAt) {
+      if (this.buckets.size >= RateLimiter.MAX_BUCKETS && !this.buckets.has(key)) {
+        // Full: keys that are not already counted share one overflow budget instead of evicting live entries
+        // (evicting would reset a legitimate caller's count when a flood arrives from new addresses).
+        const overflowKey = RateLimiter.OVERFLOW_KEY;
+        const overflow = this.buckets.get(overflowKey);
+        if (!overflow || now > overflow.resetAt) {
+          this.buckets.set(overflowKey, { count: 1, resetAt: now + this.windowMs });
+          return true;
+        }
+        if (overflow.count >= this.max) return false;
+        overflow.count++;
+        return true;
+      }
+      if (entry) this.buckets.delete(key);
       this.buckets.set(key, { count: 1, resetAt: now + this.windowMs });
       return true;
     }

@@ -53,3 +53,16 @@ test("a 429 after the bucket is full says the seconds left of the window, at lea
   // the window is over: let through again, and a new window starts
   expect((await guarded(t0 + 60_001)).status).not.toBe(429);
 });
+
+test("anonymous buckets aggregate IPv6 to /64 and are bounded", async () => {
+  const obj = deviceObject();
+  const t0 = 1_800_000_100_000;
+  const guarded = (ip: string) => {
+    Date.now = () => t0;
+    return obj.fetch(new Request("https://device/mcp", { method: "POST", headers: { "x-anon-rate-max": "2", "x-anon-rate-window-ms": "60000", "x-client-ip": ip }, body: "{}" }));
+  };
+  expect((await guarded("2001:db8:1:2::1")).status).not.toBe(429);
+  expect((await guarded("2001:db8:1:2:ffff::9")).status).not.toBe(429);
+  expect((await guarded("2001:db8:1:2:aaaa::1")).status).toBe(429);
+  expect((await guarded("2001:db8:1:3::1")).status).not.toBe(429);
+});

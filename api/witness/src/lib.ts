@@ -311,7 +311,10 @@ export async function checkRemoval(raw: unknown, fleetKey: string): Promise<{ ok
 /** The body, or null when it is longer than `max` bytes. Stops reading at the cap. */
 export async function readCapped(req: Request, max: number): Promise<string | null> {
   const declared = Number(req.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > max) return null;
+  if (Number.isFinite(declared) && declared > max) {
+    void req.body?.cancel().catch(() => {});
+    return null;
+  }
   if (!req.body) return "";
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];

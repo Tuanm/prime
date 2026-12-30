@@ -17,7 +17,7 @@
 import { DownloadRelay } from "./download-relay";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./config";
-import { validDeviceId, timingSafeEq, extractToken } from "./config";
+import { ipBlockKey, validDeviceId, timingSafeEq, extractToken } from "./config";
 import { HitMeter, meterStorage, sendUsage } from "./usage";
 import type { TunnelRequest, TunnelMessage } from "./protocol";
 import { CALL_RAW_ONLY, REPLY_SIG_HEADER, callerSigOf, decodeBody, replySigOf } from "./call-sig";
@@ -50,6 +50,9 @@ const CLIENT_TTL_MS = 600_000; // relay clients shown for the last 10 min
 const MAX_TRACKED_CLIENTS = 2_000; // cap distinct relay-client IPs (memory guard)
 const SSE_IDLE_TIMEOUT_MS = 120_000; // close an SSE session with no activity (stream-spam guard)
 const MAX_SSE_SESSIONS = 32; // cap concurrent SSE streams per device (memory guard)
+const MAX_IDENTITY_BYTES = 16 * 1024; // a signed E2EE identity is a few hundred bytes; keep a frame from storing megabytes
+const MAX_SESSIONS = 500; // stored client session names per device; older alerts are evicted with their row
+const SESSION_INDEX_KEY = "session-index";
 
 export class DeviceDO extends DurableObject<Env> {
   private ws: WebSocket | null = null;
@@ -74,6 +77,8 @@ export class DeviceDO extends DurableObject<Env> {
   // relay request for a device reaches this one instance, so the count is
   // global - a per-isolate limiter in the entry is spread across isolates.
   private anonBuckets = new Map<string, { count: number; resetAt: number }>();
+  private anonSweepAt = 0;
+  private static readonly MAX_ANON_BUCKETS = 1_000;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -116,12 +121,19 @@ export class DeviceDO extends DurableObject<Env> {
   /** Whether a request of an anonymous device's client may go on; when not, the time left of the window (ms), so Retry-After is the wait that is needed, not the whole window. */
   private allowAnon(ip: string, max: number, windowMs: number): { ok: true } | { ok: false; retryAfterMs: number } {
     const now = Date.now();
-    if (this.anonBuckets.size > 1_000) {
+    if (this.anonBuckets.size >= DeviceDO.MAX_ANON_BUCKETS && now - this.anonSweepAt > 10_000) {
+      this.anonSweepAt = now;
       for (const [k, v] of this.anonBuckets) if (now > v.resetAt) this.anonBuckets.delete(k);
     }
-    const bucket = this.anonBuckets.get(ip);
+    // IPv6 is counted by /64 (one subscriber rotates addresses at will); IPv4-mapped addresses by their IPv4.
+    let key = ipBlockKey(ip) ?? ip;
+    if (this.anonBuckets.size >= DeviceDO.MAX_ANON_BUCKETS && !this.anonBuckets.has(key)) {
+      // Never evict a live key on insertion (that would reset another caller's count); new keys share one overflow budget.
+      key = "\u0000overflow";
+    }
+    const bucket = this.anonBuckets.get(key);
     if (!bucket || now > bucket.resetAt) {
-      this.anonBuckets.set(ip, { count: 1, resetAt: now + windowMs });
+      this.anonBuckets.set(key, { count: 1, resetAt: now + windowMs });
       return { ok: true };
     }
     if (bucket.count >= max) return { ok: false, retryAfterMs: bucket.resetAt - now };
@@ -453,10 +465,16 @@ export class DeviceDO extends DurableObject<Env> {
       this.deviceCaps = capabilitiesOf((msg as { capabilities?: unknown }).capabilities);
       const identity = (msg as { identity?: unknown }).identity;
       if (identity && typeof identity === "object" && !Array.isArray(identity)) {
-        this.deviceIdentity = identity;
+        let size = Number.POSITIVE_INFINITY;
         try {
-          await this.storage.put("device-identity", identity);
+          size = JSON.stringify(identity).length;
         } catch {}
+        if (size <= MAX_IDENTITY_BYTES) {
+          this.deviceIdentity = identity;
+          try {
+            await this.storage.put("device-identity", identity);
+          } catch {}
+        }
       }
       try {
         ws.serializeAttachment({ deviceId: this.deviceId, lastSeen: this.lastSeen, origin: this.tunnelOrigin, caps: [...this.deviceCaps], acc: this.acceptedAt });
@@ -545,6 +563,36 @@ export class DeviceDO extends DurableObject<Env> {
   private acceptedAt = 0; // when the current tunnel was accepted
   private issuedSessions = new WeakMap<Request, string>();
   private sessionNames = new Map<string, string>();
+  private sessionIndex: string[] | null = null;
+  private sessionIndexLoading: Promise<string[]> | null = null;
+
+  /** The persisted order of stored `sess:` ids (oldest first), loaded once and kept bounded. */
+  private loadSessionIndex(): Promise<string[]> {
+    if (this.sessionIndex) return Promise.resolve(this.sessionIndex);
+    this.sessionIndexLoading ??= (async () => {
+      const stored = await this.storage.get<unknown>(SESSION_INDEX_KEY);
+      let index: string[] = Array.isArray(stored) ? stored.filter((s): s is string => typeof s === "string") : [];
+      let fromRows = false;
+      if (!Array.isArray(stored)) {
+        // Seed once from rows written before the index existed, oldest first, keeping the newest MAX_SESSIONS.
+        const all = await this.storage.list<{ at?: number }>({ prefix: "sess:" });
+        const entries = [...all]
+          .map(([key, value]) => ({ sid: key.slice("sess:".length), at: value && typeof value.at === "number" ? value.at : 0 }))
+          .sort((a, b) => a.at - b.at);
+        const drop = entries.slice(0, Math.max(0, entries.length - MAX_SESSIONS));
+        if (drop.length) await this.storage.delete(drop.map((e) => "sess:" + e.sid));
+        index = entries.slice(-MAX_SESSIONS).map((e) => e.sid);
+        fromRows = true;
+      } else if (index.length > MAX_SESSIONS) {
+        index = index.slice(-MAX_SESSIONS);
+        fromRows = true;
+      }
+      if (fromRows) await this.storage.put(SESSION_INDEX_KEY, index);
+      this.sessionIndex = index;
+      return index;
+    })();
+    return this.sessionIndexLoading;
+  }
 
   /** The calling MCP client, for the device: a stable id and its name. Session
    *  names live in storage as well as memory - they must survive hibernation. */
@@ -558,9 +606,21 @@ export class DeviceDO extends DurableObject<Env> {
       this.issuedSessions.set(request, sid);
     }
     if (sid && given) {
-      if (this.sessionNames.size >= 2_000) this.sessionNames.delete(this.sessionNames.keys().next().value!);
+      const index = await this.loadSessionIndex();
+      const existing = index.indexOf(sid);
+      if (existing >= 0) index.splice(existing, 1);
+      index.push(sid);
+      while (index.length > MAX_SESSIONS) {
+        const old = index.shift()!;
+        this.sessionNames.delete(old);
+        await this.storage.delete("sess:" + old);
+      }
+      if (this.sessionNames.size >= MAX_SESSIONS && !this.sessionNames.has(sid)) {
+        this.sessionNames.delete(this.sessionNames.keys().next().value!);
+      }
       this.sessionNames.set(sid, given);
       await this.storage.put("sess:" + sid, { name: given, at: Date.now() });
+      await this.storage.put(SESSION_INDEX_KEY, index);
       if (Math.random() < 0.05) await this.pruneSessions();
     } else if (sid && !this.sessionNames.has(sid)) {
       const stored = await this.storage.get<{ name: string; at: number }>("sess:" + sid);
@@ -579,9 +639,17 @@ export class DeviceDO extends DurableObject<Env> {
 
   /** Forget session names unused for a week (sessions come and go with clients). */
   private async pruneSessions(): Promise<void> {
-    const all = await this.storage.list<{ at: number }>({ prefix: "sess:", limit: 2000 });
+    const all = await this.storage.list<{ at: number }>({ prefix: "sess:", limit: MAX_SESSIONS + 100 });
     const old = [...all].filter(([, v]) => !v || Date.now() - (v.at || 0) > 7 * 86_400_000).map(([k]) => k);
-    if (old.length) await this.storage.delete(old.slice(0, 128));
+    if (old.length) {
+      const drop = old.slice(0, 128);
+      await this.storage.delete(drop);
+      if (this.sessionIndex) {
+        const dead = new Set(drop.map((k) => k.slice("sess:".length)));
+        this.sessionIndex = this.sessionIndex.filter((sid) => !dead.has(sid));
+        await this.storage.put(SESSION_INDEX_KEY, this.sessionIndex);
+      }
+    }
   }
 
   private recordClient(request: Request, body: unknown): void {

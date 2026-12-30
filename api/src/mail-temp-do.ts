@@ -16,6 +16,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./config";
+import { readJsonObject } from "./do-body";
 import { mailLimits, mailTempLimits } from "./config";
 import { TEMP_BOX_RE } from "./mail-address";
 import { SWEEP_BATCH } from "./mail-temp";
@@ -136,7 +137,7 @@ export class MailTempIndexDO extends DurableObject<Env> {
       return row ? json({ ok: true, created_at: row.created_at, last_at: row.last_at }) : json({ error: "not-found" }, 404);
     }
     if (request.method !== "POST") return json({ error: "not found" }, 404);
-    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = (await readJsonObject(request)) as Record<string, unknown>;
     if (path === "/sweep") return json({ ok: true, ...(await this.sweep()) });
     const id = typeof body.id === "string" ? body.id : "";
     // The same shape as the box's name, so that nothing else can be listed, or later passed on to a box.

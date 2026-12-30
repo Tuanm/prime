@@ -11,7 +11,7 @@ mock.module("cloudflare:workers", () => ({
     }
   },
 }));
-const { FilesDO } = await import("../src/files-do");
+const { FilesDO, sanitizeFileName } = await import("../src/files-do");
 
 test("a reservation is a request served, and the rows it wrote and read are counted", async () => {
   const data = new Map<string, unknown>();
@@ -112,4 +112,16 @@ test("an object that only wakes for its alarm sends the request and the rows of 
   expect(usage).toHaveLength(1);
   expect(usage[0]!.doRequests).toBe(1);
   expect(usage[0]!.doRowsRead).toBeGreaterThanOrEqual(1);
+});
+
+test("a filename cut at 200 characters never leaves a lone surrogate or fails to encode", () => {
+  const name = sanitizeFileName("x".repeat(199) + "\u{1F600}");
+  expect(Array.from(name).length).toBe(200);
+  expect(() => encodeURIComponent(name)).not.toThrow();
+  const cut = sanitizeFileName("x".repeat(200) + "\u{1F600}");
+  expect(cut).toBe("x".repeat(200));
+  expect(() => encodeURIComponent(cut)).not.toThrow();
+  const lone = sanitizeFileName("bad\ud83dname");
+  expect(() => encodeURIComponent(lone)).not.toThrow();
+  expect(lone).toContain("_");
 });

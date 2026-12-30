@@ -13,11 +13,11 @@ import type { Env, GatewayConfig } from "./config";
 import { fileLimits, validDeviceId, validFileId } from "./config";
 import type { FileRecord, FileUsage } from "./files-do";
 import { renderDownloadPage, renderFilesPage, type FileView } from "./files-ui";
-import { clientKey, type RateLimiter } from "./rate-limit";
+import { RateLimiter, clientKey } from "./rate-limit";
 import { timingSafeEq } from "./config";
 import { readBoundedText } from "./body";
 import { pepperFrom, pepperMissingResponse, tokenVerifies } from "./token-hash";
-import { effectiveDisabledSet, onDevicesChanged } from "./device-state";
+import { deviceDisabled, onDevicesChanged } from "./device-state";
 import { gateResponse } from "./gate-ui";
 import { clearSessionCookie, sessionCookie, sessionFrom } from "./session";
 
@@ -137,7 +137,9 @@ export async function authorizeDevice(env: Env, request: Request): Promise<Devic
   if (!(await tokenVerifies(env, "device", token, expected))) return unauthorized();
   // Deactivated devices are cut off everywhere, not just at the MCP relay: the
   // pages, the files API and WebSocket tickets all use this credential.
-  if ((await effectiveDisabledSet(env)).has(deviceId)) {
+  const disabled = await deviceDisabled(env, deviceId);
+  if (disabled instanceof Response) return disabled;
+  if (disabled) {
     return new Response(JSON.stringify({ error: "device disabled" }), {
       status: 403,
       headers: { "content-type": "application/json; charset=utf-8", ...NO_STORE },
@@ -290,7 +292,9 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
       if (pepperFrom(env) === null) return pepperMissingResponse();
       const expected = (await deviceMap(env)).get(session.deviceId);
       if (!(await tokenVerifies(env, "device", session.token, expected))) return jsonError(401, "no session");
-      if ((await effectiveDisabledSet(env)).has(session.deviceId)) return jsonError(403, "device disabled");
+      const disabled = await deviceDisabled(env, session.deviceId);
+      if (disabled instanceof Response) return disabled;
+      if (disabled) return jsonError(403, "device disabled");
       return new Response(JSON.stringify({ ok: true, device: session.deviceId }), {
         headers: { "content-type": "application/json; charset=utf-8", ...NO_STORE },
       });
@@ -323,7 +327,9 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
     if (pepperFrom(env) === null) return pepperMissingResponse();
     const expected = (await deviceMap(env)).get(deviceId);
     if (!(await tokenVerifies(env, "device", token, expected))) return jsonError(401, "unauthorized");
-    if ((await effectiveDisabledSet(env)).has(deviceId)) return jsonError(403, "device disabled");
+    const disabled = await deviceDisabled(env, deviceId);
+    if (disabled instanceof Response) return disabled;
+    if (disabled) return jsonError(403, "device disabled");
     return new Response(JSON.stringify({ ok: true, device: deviceId }), {
       headers: { "content-type": "application/json; charset=utf-8", "set-cookie": sessionCookie(deviceId, token, secure), ...NO_STORE },
     });
@@ -462,22 +468,17 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
 }
 
 /** A separate per-IP budget for the HTML pages: unlike the API, they are rendered from a FilesDO lookup. */
-const pageLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+let pageLimiter: RateLimiter | null = null;
+let pageLimiterWindow = 0;
+let pageLimiterMax = 0;
 function pageAllowed(cfg: GatewayConfig, request: Request): boolean {
-  const now = Date.now();
-  if (pageLimitBuckets.size > 10_000) {
-    for (const [key, bucket] of pageLimitBuckets) if (now > bucket.resetAt) pageLimitBuckets.delete(key);
-    if (pageLimitBuckets.size > 20_000) pageLimitBuckets.clear();
+  if (!pageLimiter || pageLimiterWindow !== cfg.rateWindowMs || pageLimiterMax !== cfg.rateMax) {
+    pageLimiter?.stop();
+    pageLimiter = new RateLimiter(cfg.rateWindowMs, cfg.rateMax);
+    pageLimiterWindow = cfg.rateWindowMs;
+    pageLimiterMax = cfg.rateMax;
   }
-  const key = clientKey(request);
-  const bucket = pageLimitBuckets.get(key);
-  if (!bucket || now > bucket.resetAt) {
-    pageLimitBuckets.set(key, { count: 1, resetAt: now + cfg.rateWindowMs });
-    return true;
-  }
-  if (bucket.count >= cfg.rateMax) return false;
-  bucket.count++;
-  return true;
+  return pageLimiter.allow(clientKey(request));
 }
 
 // ---- upload ---------------------------------------------------------------
@@ -786,10 +787,14 @@ async function downloadFile(
   // into something renderable, and never leak the page URL onward.
   headers.set("x-content-type-options", "nosniff");
   headers.set("referrer-policy", "no-referrer");
-  headers.set(
-    "content-disposition",
-    `attachment; filename="${record.name.replace(/[\r\n"\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(record.name)}`,
-  );
+  const asciiName = record.name.replace(/[\r\n"\\]/g, "_").replace(/[^\x20-\x7e]/g, "_");
+  let disposition = `attachment; filename="${asciiName}"`;
+  try {
+    disposition += `; filename*=UTF-8''${encodeURIComponent(record.name)}`;
+  } catch {
+    // A name that still cannot be encoded (old rows, or a lone surrogate) keeps its ASCII form.
+  }
+  headers.set("content-disposition", disposition);
   if (record.e2ee) {
     headers.set(FILE_E2EE_HEADER, "1");
     headers.set(FILE_E2EE_META_HEADER, record.e2ee);

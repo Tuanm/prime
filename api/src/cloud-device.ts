@@ -219,9 +219,9 @@ export async function handleCloudMcp(env: Env, request: Request): Promise<Respon
     return jsonRpc(msg?.id ?? null, { error: { code: -32600, message: "invalid request" } });
   }
 
-  // Notifications (no id) are acknowledged 204 like the tunnel relay path.
+  // Notifications (no id) are acknowledged 204. They run no tool or other background work: an unawaited
+  // tools/call could spawn unbounded container jobs/fetches without any response to time out.
   if (msg.id === null || msg.id === undefined) {
-    void dispatch(env, msg.method, msg.params).catch(() => {});
     return new Response(null, { status: 204 });
   }
 

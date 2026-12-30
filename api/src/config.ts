@@ -519,16 +519,24 @@ export function ipBlockKey(raw: string): string | null {
     return "ipv4:" + parts.join(".");
   }
   if (!ip.includes(":")) return null;
-  // Expand "::" so the first four hextets can be read.
-  const [head, tail] = ip.split("::");
+  // Expand "::" to all eight hextets. An IPv4-mapped address written in hex
+  // (::ffff:cb00:7107) is the same machine as ::ffff:203.0.113.7.
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+  const [head, tail] = halves;
   const headParts = head ? head.split(":").filter(Boolean) : [];
   const tailParts = tail !== undefined ? tail.split(":").filter(Boolean) : [];
   const missing = 8 - headParts.length - tailParts.length;
-  const groups = [...headParts, ...Array(tail !== undefined ? Math.max(0, missing) : 0).fill("0"), ...tailParts];
-  if (groups.length < 4) return null;
-  const hextets = groups.slice(0, 4).map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? g.replace(/^0+(?=[0-9a-f])/, "") || "0" : null));
-  if (hextets.some((h) => h === null)) return null;
-  return "ipv6:" + hextets.join(":") + "::/64";
+  if (tail === undefined && missing !== 0) return null;
+  if (tail !== undefined && missing < 0) return null;
+  const groups = [...headParts, ...Array(tail !== undefined ? missing : 0).fill("0"), ...tailParts];
+  if (groups.length !== 8) return null;
+  const nums = groups.map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : Number.NaN));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  if (nums.slice(0, 5).every((n) => n === 0) && nums[5] === 0xffff) {
+    return `ipv4:${nums[6]! >> 8}.${nums[6]! & 255}.${nums[7]! >> 8}.${nums[7]! & 255}`;
+  }
+  return "ipv6:" + nums.slice(0, 4).map((n) => n.toString(16)).join(":") + "::/64";
 }
 /** The device code: digits and upper-case letters. */
 export const ANON_TOKEN_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";

@@ -31,7 +31,7 @@ function deviceObject(initial: Record<string, unknown>) {
     },
     async setAlarm() {},
   };
-  const ctx = { storage, getWebSockets: () => [] };
+  const ctx = { storage, getWebSockets: () => [], waitUntil: () => {} };
   const env = { REGISTRY: { idFromName: () => "global", get: () => ({ fetch: async () => new Response("{}") }) } };
   return { obj: new DeviceDO(ctx as never, env as never), writes };
 }
@@ -69,4 +69,17 @@ test("/sessions answers only GET", async () => {
   const res = await obj.fetch(new Request("https://device/sessions", { method: "POST", headers: { "x-device-id": "dev-1" } }));
   expect(res.status).not.toBe(200);
   expect(writes).toEqual([]);
+});
+
+test("a register frame with an oversized identity is ignored", async () => {
+  const { obj, writes } = deviceObject({});
+  (obj as any).deviceId = "dev-1";
+  const sent: string[] = [];
+  const ws = { readyState: 1, send: (m: string) => sent.push(m), serializeAttachment() {} };
+  (obj as any).ws = ws;
+  await obj.webSocketMessage(ws as any, JSON.stringify({ type: "register", deviceId: "dev-1", identity: { big: "x".repeat(20_000) } }));
+  expect(writes).not.toContain("put device-identity");
+  expect((obj as any).deviceIdentity == null).toBe(true);
+  await obj.webSocketMessage(ws as any, JSON.stringify({ type: "register", deviceId: "dev-1", identity: { v: 1, deviceId: "dev-1" } }));
+  expect(writes).toContain("put device-identity");
 });

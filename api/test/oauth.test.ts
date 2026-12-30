@@ -404,6 +404,40 @@ describe("OAuth 2.1 broker", () => {
     expect(relayed.length).toBe(0);
   });
 
+  test("a client keeps at most the capped number of refresh tokens; older ones are retired", async () => {
+    const { reg, storage } = await world();
+    const cid = "pc_captestclient01";
+    const hashes = Array.from({ length: 25 }, (_, i) => (i + 1).toString(16).padStart(64, "0"));
+    for (const token_hash of hashes) {
+      const res = await reg.fetch(new Request("https://registry/oauth/refresh", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token_hash, record: { client_id: cid, expires_at: Date.now() + 3_600_000 } }),
+      }));
+      expect(res.status).toBe(200);
+    }
+    const stored = [...storage.data.keys()].filter((k) => k.startsWith("oauth_refresh:"));
+    expect(stored).toHaveLength(20);
+    expect(storage.data.has("oauth_refresh:" + hashes[0])).toBe(false);
+    expect(storage.data.has("oauth_refresh:" + hashes[24])).toBe(true);
+  });
+
+  test("dynamic client registration refuses at the cap instead of evicting existing clients", async () => {
+    const { call } = await world({ OAUTH_REGISTER_RATE_MAX: "1000" });
+    let firstId = "";
+    for (let i = 0; i < 500; i++) {
+      const res = await call("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [REDIRECT] }) });
+      expect(res.status).toBe(201);
+      if (i === 0) firstId = ((await res.json()) as { client_id: string }).client_id;
+    }
+    const over = await call("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [REDIRECT] }) });
+    expect(over.status).toBe(503);
+    expect(await over.json()).toMatchObject({ error: "temporarily_unavailable" });
+    const list = await call("/admin/api/oauth/clients");
+    expect(list.status).toBe(200);
+    expect(((await list.json()) as { clients: { client_id: string }[] }).clients.some((c) => c.client_id === firstId)).toBe(true);
+  });
+
   test("a client cannot revoke another client's token or use tokens after an admin revocation", async () => {
     const { call, relayed } = await world();
     const a = await authorizeAndToken(call);

@@ -182,6 +182,11 @@ export function forwardableHeaders(headers: Headers, opts: { keepDeviceCredentia
       name.startsWith("cf-access-") ||
       name.startsWith("x-anon-rate-") ||
       name === "x-client-ip" ||
+      name === "x-device-id" ||
+      name === "x-auth-token" ||
+      name === "x-expected-token" ||
+      name === "x-ticket-nonce" ||
+      name === "x-tunnel-origin" ||
       name === "cookie" ||
       (!opts.keepDeviceCredential && (name === "authorization" || name === "x-device-token"))
     ) {

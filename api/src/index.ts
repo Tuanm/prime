@@ -43,12 +43,13 @@ import { keyFingerprintLong, LAST_GOOD_MAX_MS, LEASE_LINK_GRACE_MS, MAP_FAIL_CAC
 import { sweepFleets } from "./fleet-sweep";
 import { sendUsage, takeFleetR2 } from "./usage";
 import { handleSandbox, handleSandboxDevicePage, verifyTicket } from "./sandbox";
-import { effectiveDisabledSet, invalidateDisabledCache } from "./device-state";
+import { deviceDisabled, invalidateDisabledCache } from "./device-state";
 import { forwardCallerSig } from "./call-sig";
 import { ipBlockKey } from "./config";
 import { actorOf, emailAllowed, verifyAccessJwt, forwardableHeaders } from "./access";
 import {
   handleOAuth,
+  invalidateOAuthRevocationCache,
   oauthClaimsAllowDevice,
   oauthWwwAuthenticate,
   verifyOAuthAccessToken,
@@ -629,6 +630,7 @@ async function revokeAnonymousDevice(
   mapCache = null;
   invalidateDisabledCache();
   await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(deviceId), { method: "POST" }).catch(() => null);
+  invalidateOAuthRevocationCache();
   return { ok: true, tunnelDropped: await kickDeviceTunnel(env, deviceId) };
 }
 
@@ -1080,6 +1082,7 @@ async function rotateAnonymous(
   mapCache = null;
   if (ask.revoke_previous === true) {
     await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(deviceId), { method: "POST" }).catch(() => null);
+    invalidateOAuthRevocationCache();
   }
   const wsScheme = url.protocol === "https:" ? "wss:" : "ws:";
   return Response.json(
@@ -1128,6 +1131,10 @@ async function authorizeRelay(
   cfg: GatewayConfig,
   env: Env,
 ): Promise<Response | null> {
+  // Count before checking an OAuth bearer: verifying a JWT (and asking the registry about revocation)
+  // is work a caller that proved nothing must not be able to repeat uncounted.
+  const rateLimited = generalLimit(cfg, request);
+  if (rateLimited) return rateLimited;
   const oauthCall = validDeviceId(deviceId) ? await oauthCaller(request, env, url) : null;
   const oauth = oauthForDevice(oauthCall, deviceId, url.origin);
   if (oauthCall && !oauth) return unauthorizedForDevice(url, deviceId);
@@ -1135,8 +1142,6 @@ async function authorizeRelay(
     const t = extractToken(request, url, "auth");
     if (!t || !timingSafeEq(t, cfg.gatewayToken)) return unauthorizedForDevice(url, validDeviceId(deviceId) ? deviceId : undefined);
   }
-  const rateLimited = generalLimit(cfg, request);
-  if (rateLimited) return rateLimited;
   if (!validDeviceId(deviceId)) {
     return Response.json({ error: "invalid deviceId" }, { status: 400 });
   }
@@ -1363,6 +1368,9 @@ const worker = {
     // and the relays keep the requests coming. The budget is a monthly ceiling
     // the operator sets, and the fleets stop at it.
     if (url.pathname.startsWith("/fleets/") || url.pathname.startsWith("/api/fleets/") || url.pathname === "/fleets") {
+      // Count every fleet request before Access/credential verification and the registry cache read.
+      const fleetLimited = generalLimit(cfg, request);
+      if (fleetLimited) return fleetLimited;
       const budget = await fleetBudgetSpent(env);
       if (budget.over && !url.pathname.startsWith("/admin/")) {
         return Response.json(
@@ -1454,6 +1462,12 @@ const worker = {
     }
     let adminActor: string | undefined; // who Access says is acting, for the fleet's record
     if (url.pathname === "/admin" || url.pathname.startsWith("/admin/api/")) {
+      // Count before verifying an Access assertion (RSA verification is not free for forged tokens).
+      const adminLimited = generalLimit(cfg, request);
+      if (adminLimited) return adminLimited;
+      // Admin calls may rotate, disable, delete or revoke OAuth clients/devices: do not let a cached
+      // "not revoked" answer from this isolate outlive the change the next admin call makes.
+      invalidateOAuthRevocationCache();
       const mode = (env.ADMIN_ACCESS ?? "enforce").trim().toLowerCase();
       if (mode !== "off") {
         const team = (env.ACCESS_TEAM_DOMAIN ?? "").trim();
@@ -1600,7 +1614,9 @@ const worker = {
           // Same answer the registered-device Tools dialog gets, relayed by the
           // gateway itself: the operator is proved by Access, and the gateway
           // has no code to hand on.
-          if ((await effectiveDisabledSet(env)).has(deviceId)) {
+          const disabled = await deviceDisabled(env, deviceId);
+          if (disabled instanceof Response) return disabled;
+          if (disabled) {
             return Response.json({ error: "device disabled" }, { status: 403 });
           }
           const headers = new Headers({ "content-type": "application/json", "x-device-id": deviceId });
@@ -1782,10 +1798,11 @@ const worker = {
         const res = await reg.fetch(upstream);
         // A new token must invalidate a tunnel opened with the old one. The
         // registry is the one that can tell: it compares the verifiers.
-        const answer = (await res.json().catch(() => ({}))) as { rotated?: unknown };
+        const answer = (await res.json().catch(() => ({}))) as { rotated?: unknown; renamed?: unknown };
         if (res.ok) {
           const oldId = typeof peek.replaces === "string" ? peek.replaces.trim() : "";
-          if (oldId && oldId !== wanted && validDeviceId(oldId)) {
+          // Only an actual rename takes the old id away; a `replaces` naming an anonymous or unknown device is ignored.
+          if (answer.renamed === true && oldId && oldId !== wanted && validDeviceId(oldId)) {
             // A rename removes the old device id; drop its tunnel and any OAuth
             // grants tied to it so they cannot reach a later device of that id.
             await kickDeviceTunnel(env, oldId);
@@ -1827,7 +1844,9 @@ const worker = {
         // the same way.
         const deviceId = url.pathname.slice("/admin/api/devices/".length, -"/tools".length);
         if (!validDeviceId(deviceId)) return Response.json({ error: "invalid deviceId" }, { status: 400 });
-        if ((await effectiveDisabledSet(env)).has(deviceId)) {
+        const disabled = await deviceDisabled(env, deviceId);
+        if (disabled instanceof Response) return disabled;
+        if (disabled) {
           return Response.json({ error: "device disabled" }, { status: 403 });
         }
         const map = await reg.fetch("https://registry/map");
@@ -1986,6 +2005,11 @@ const worker = {
         return Response.json({ error: "invalid deviceId" }, { status: 400 });
       }
 
+      // Cheap per-isolate rate limit (global enforcement via CF edge rules), before verifying a bearer token
+      // or asking the registry about it: a forged three-part token must still count.
+      const rateLimited = generalLimit(cfg, request);
+      if (rateLimited) return rateLimited;
+
       // Hosted MCP connectors authorize with OAuth 2.1 (Authorization: Bearer
       // <access token>). Legacy clients keep using GATEWAY_TOKEN and the device
       // token exactly as before: only a token that verifies as our ES256 JWT
@@ -1997,10 +2021,6 @@ const worker = {
         const t = extractToken(request, url, "auth");
         if (!t || !timingSafeEq(t, cfg.gatewayToken)) return unauthorizedForDevice(url, deviceId, alias);
       }
-
-      // Cheap per-isolate rate limit (global enforcement via CF edge rules).
-      const rateLimited = generalLimit(cfg, request);
-      if (rateLimited) return rateLimited;
 
       // A client may address a fleet instead of a device. The call goes to
       // the member that holds the lease, so a client talks to the fleet and

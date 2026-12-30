@@ -40,11 +40,20 @@ export function validateSend(raw: unknown, limits: MailLimits): SendRequest | { 
   const list = (value: unknown, name: string): string[] | { error: string; hint?: string } => {
     if (value === undefined || value === null) return [];
     if (!Array.isArray(value)) return { error: "invalid-recipient", hint: name + " must be a list of addresses" };
+    // Refuse an oversized list before validating or de-duplicating any of it: the work is linear in what was sent,
+    // and a body cap alone still allows tens of thousands of short strings.
+    if (value.length > limits.sendMaxRecipients) {
+      return { error: "too-many-recipients", hint: "at most " + limits.sendMaxRecipients + " recipients" };
+    }
     const out: string[] = [];
+    const seen = new Set<string>();
     for (const item of value) {
       const address = validSendAddress(item);
       if (address === null) return { error: "invalid-recipient", hint: "not an address a message can be sent to" };
-      if (!out.includes(address)) out.push(address);
+      if (!seen.has(address)) {
+        seen.add(address);
+        out.push(address);
+      }
     }
     return out;
   };
@@ -53,7 +62,8 @@ export function validateSend(raw: unknown, limits: MailLimits): SendRequest | { 
   const cc = list(body.cc, "cc");
   if (!Array.isArray(cc)) return cc;
   // A recipient on both lines is counted, and sent to, once.
-  const copies = cc.filter((a) => !to.includes(a));
+  const toSet = new Set(to);
+  const copies = cc.filter((a) => !toSet.has(a));
   if (to.length === 0) return { error: "no-recipient", hint: "to is required" };
   if (to.length + copies.length > limits.sendMaxRecipients) {
     return { error: "too-many-recipients", hint: "at most " + limits.sendMaxRecipients + " recipients" };

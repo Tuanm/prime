@@ -23,7 +23,7 @@ import type { FleetDeps } from "./fleets-routes";
 import { markSeen } from "./fleets-routes";
 import { budgetAdmit, budgetRelease } from "./files-routes";
 import { readBounded } from "./body";
-import { RateLimiter } from "./rate-limit";
+import { RateLimiter, clientKey } from "./rate-limit";
 import { countFleetR2 } from "./usage";
 import { verifyBytes } from "./fleet-roster";
 import { presignUrl, sha256Hex } from "./s3-presign";
@@ -198,20 +198,21 @@ export function pushSigMessage(fleetId: string, route: PushRoute, ts: string, no
 }
 
 const limiters = new Map<string, RateLimiter>();
-function limiterFor(max: number): RateLimiter {
+function limiterFor(max: number, table: Map<string, RateLimiter> = limiters): RateLimiter {
   const key = String(max);
-  let limiter = limiters.get(key);
+  let limiter = table.get(key);
   if (!limiter) {
     // A changed limit is a new window; the old one is let go.
-    for (const [k, l] of limiters) {
+    for (const [k, l] of table) {
       l.stop();
-      limiters.delete(k);
+      table.delete(k);
     }
     limiter = new RateLimiter(RATE_WINDOW_MS, max);
-    limiters.set(key, limiter);
+    table.set(key, limiter);
   }
   return limiter;
 }
+const preLimiters = new Map<string, RateLimiter>();
 
 interface Proved {
   signer: Signer;
@@ -228,6 +229,19 @@ async function proveSignature(deps: FleetDeps, fleetId: string, route: PushRoute
   const parsed = parsePushSig(deps.request.headers.get(PUSH_SIG_HEADER));
   if (!parsed) return fail(403, "bad-push-sig", "the request carries no valid " + PUSH_SIG_HEADER);
   if (Math.abs(Date.now() - parsed.ts) > SKEW_MS) return fail(403, "bad-push-sig", "the signature is more than five minutes from the gateway's clock");
+  // Cheap limiter before the fleet's object is woken: a syntactically valid header with a made-up key id must not
+  // make every attempt cost a Durable Object round trip (the per-key limit below runs only after the lookup).
+  const pushCfg = configOf(deps.env);
+  if (pushCfg.rateMax > 0) {
+    // A coarser budget than the per-key one: several keys from one address are normal, but a flood of made-up
+    // key ids must not reach the object at all.
+    const preMax = Math.max(pushCfg.rateMax * 4, pushCfg.rateMax + 10);
+    const pre = limiterFor(preMax, preLimiters).check("pre:" + clientKey(deps.request) + ":" + fleetId);
+    if (!pre.ok) {
+      const seconds = Math.max(1, Math.ceil(pre.retryAfterMs / 1000));
+      return fail(429, "rate-limited", "too many push requests from this address", { retryAfterMs: seconds * 1000 }, { "retry-after": String(seconds) });
+    }
+  }
   const namespace = deps.env.FLEET;
   if (!namespace) return fail(503, "fleet-unreachable", "fleets are not enabled on this gateway");
   const headers = new Headers({ "content-type": "application/json", "x-prime-caller": "device", "x-prime-device": t.device, "x-prime-fleet": fleetId });

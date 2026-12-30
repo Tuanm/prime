@@ -428,7 +428,15 @@ export class WitnessDO implements DurableObject {
     }
     if (path === "/list") return this.list();
     if (req.method === "POST" && path === "/store") {
-      const { checkpoint, proof, via: hint } = JSON.parse(await req.text()) as { checkpoint: Checkpoint; proof: ProofResult | null; via?: unknown };
+      let raw: unknown;
+      try {
+        raw = JSON.parse(await req.text());
+      } catch {
+        return json({ error: "body is not JSON" }, 400);
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return json({ error: "body must be an object" }, 400);
+      const { checkpoint, proof, via: hint } = raw as { checkpoint: Checkpoint; proof: ProofResult | null; via?: unknown };
+      if (!checkpoint || typeof checkpoint !== "object" || Array.isArray(checkpoint)) return json({ error: "checkpoint is required" }, 400);
       this.init();
       this.migrate();
       // Asked of the registry (if at all) before the decisions below, which must not await.
@@ -447,7 +455,16 @@ export class WitnessDO implements DurableObject {
       }
       return this.store(checkpoint, proof, via);
     }
-    if (req.method === "POST" && path === "/remove") return this.remove(JSON.parse(await req.text()) as Removal);
+    if (req.method === "POST" && path === "/remove") {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(await req.text());
+      } catch {
+        return json({ error: "body is not JSON" }, 400);
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return json({ error: "body must be an object" }, 400);
+      return this.remove(raw as Removal);
+    }
     return json({ error: "not found" }, 404);
   }
 

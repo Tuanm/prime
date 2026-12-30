@@ -11,6 +11,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./config";
+import { readJsonObject } from "./do-body";
 import { FleetCreationAllowance, ROLL_CALL_MS, validFleetId } from "./fleets";
 import {
   ANON_ID_RE,
@@ -398,6 +399,15 @@ export class RegistryDO extends DurableObject<Env> {
       if (redirects.length === 0 || redirects.length > 10 || !redirects.every(isOAuthRedirectUri)) {
         return Response.json({ error: "invalid_redirect_uri", error_description: "redirect_uris must be 1 to 10 absolute https or loopback URLs" }, { status: 400 });
       }
+      const clientCount = await this.storage.list({ prefix: "oauth_client:", limit: RegistryDO.MAX_OAUTH_CLIENTS + 1 });
+      if (clientCount.size >= RegistryDO.MAX_OAUTH_CLIENTS) {
+        // Never push out a working connector to make room for a new registration: the public endpoint could
+        // otherwise be used to evict every real client at will.
+        return Response.json(
+          { error: "temporarily_unavailable", error_description: "the registration limit is reached; ask the operator to remove unused clients" },
+          { status: 503, headers: { "retry-after": "3600", "cache-control": "no-store" } },
+        );
+      }
       const name = typeof body.client_name === "string" ? body.client_name.trim().slice(0, 120) : "OAuth client";
       const requestedAuth = typeof body.token_endpoint_auth_method === "string" ? body.token_endpoint_auth_method : "none";
       const authMethod = requestedAuth === "client_secret_basic" || requestedAuth === "client_secret_post" ? requestedAuth : "none";
@@ -451,7 +461,7 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && path === "/oauth/code/consume") {
-      const body = (await request.json().catch(() => ({}))) as {
+      const body = (await readJsonObject(request)) as {
         code_hash?: unknown;
         client_id?: unknown;
         redirect_uri?: unknown;
@@ -488,17 +498,19 @@ export class RegistryDO extends DurableObject<Env> {
 
     if (request.method === "POST" && path === "/oauth/refresh") {
       await this.pruneOAuth();
-      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; record?: unknown } | null;
+      const body = (await readJsonObject(request)) as { token_hash?: unknown; record?: unknown } | null;
       if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "invalid_request" }, { status: 400 });
       const hash = typeof body.token_hash === "string" ? body.token_hash : "";
       if (!/^[a-f0-9]{64}$/.test(hash) || !body.record || typeof body.record !== "object") return Response.json({ error: "invalid_request" }, { status: 400 });
       await this.storage.put("oauth_refresh:" + hash, body.record);
+      const clientId = (body.record as { client_id?: unknown }).client_id;
+      if (typeof clientId === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(clientId)) await this.indexRefreshToken(clientId, hash);
       return Response.json({ ok: true });
     }
 
     if (request.method === "POST" && path === "/oauth/refresh/consume") {
       await this.pruneOAuth();
-      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; client_id?: unknown } | null;
+      const body = (await readJsonObject(request)) as { token_hash?: unknown; client_id?: unknown } | null;
       if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "invalid_grant" }, { status: 400 });
       const hash = typeof body.token_hash === "string" ? body.token_hash : "";
       if (!/^[a-f0-9]{64}$/.test(hash) || typeof body.client_id !== "string") return Response.json({ error: "invalid_grant" }, { status: 400 });
@@ -517,7 +529,7 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && path === "/oauth/refresh/revoke") {
-      const body = (await request.json().catch(() => ({}))) as { token_hash?: unknown; client_id?: unknown } | null;
+      const body = (await readJsonObject(request)) as { token_hash?: unknown; client_id?: unknown } | null;
       if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ ok: true, revoked: false });
       const hash = typeof body.token_hash === "string" ? body.token_hash : "";
       const clientId = typeof body.client_id === "string" ? body.client_id : "";
@@ -531,7 +543,7 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && path === "/oauth/revoke-access") {
-      const body = (await request.json().catch(() => ({}))) as { jti?: unknown; exp?: unknown } | null;
+      const body = (await readJsonObject(request)) as { jti?: unknown; exp?: unknown } | null;
       if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "invalid_request" }, { status: 400 });
       const jti = typeof body.jti === "string" ? body.jti : "";
       const exp = Number(body.exp);
@@ -599,13 +611,8 @@ export class RegistryDO extends DurableObject<Env> {
       }
       let revokedRefresh = 0;
       try {
-        const rows = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_refresh:" });
-        for (const [key, rec] of rows) {
-          if (rec && rec.client_id === id) {
-            await this.storage.delete(key);
-            revokedRefresh++;
-          }
-        }
+        revokedRefresh = await this.deleteRefreshTokens((rec) => rec.client_id === id);
+        await this.storage.delete("oauth_refresh_index:" + id);
       } catch {}
       return Response.json({ ok: true, removed: existed, revokedRefresh }, { headers: { "cache-control": "no-store" } });
     }
@@ -618,13 +625,7 @@ export class RegistryDO extends DurableObject<Env> {
       await this.storage.put("oauth_revoked:device:" + id, { at: now, until: now + accessTtlMs + 60_000 });
       let removed = 0;
       try {
-        const all = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_refresh:" });
-        for (const [key, rec] of all) {
-          if (rec && rec.device_id === id) {
-            await this.storage.delete(key);
-            removed++;
-          }
-        }
+        removed = await this.deleteRefreshTokens((rec) => rec.device_id === id);
       } catch {}
       return Response.json({ ok: true, removed });
     }
@@ -662,7 +663,7 @@ export class RegistryDO extends DurableObject<Env> {
     // They are added in batches, because a write per request would itself cost
     // more than it measures.
     if (request.method === "POST" && path === "/usage-add") {
-      const body = (await request.json().catch(() => ({}))) as Partial<UsageCounts>;
+      const body = (await readJsonObject(request)) as Partial<UsageCounts>;
       const add: Partial<UsageCounts> = {};
       for (const key of ["gatewayRequests", "doRequests", "doActiveMs", "r2Writes", "r2Reads", "doRowsWritten", "doRowsRead"] as const) {
         const value = Number((body as Record<string, unknown>)[key] ?? 0);
@@ -803,7 +804,7 @@ export class RegistryDO extends DurableObject<Env> {
     if (request.method === "POST" && path === "/fleet-buddy") {
       const id = url.searchParams.get("id") || "";
       if (!validFleetId(id)) return Response.json({ error: "invalid fleet id" }, { status: 400 });
-      const body = (await request.json().catch(() => ({}))) as { token?: unknown };
+      const body = (await readJsonObject(request)) as { token?: unknown };
       const token = typeof body.token === "string" ? body.token.trim() : "";
       if (token === "") {
         this.fleetBuddies.delete(id);
@@ -885,7 +886,7 @@ export class RegistryDO extends DurableObject<Env> {
     // ---- mail (src/mail-routes.ts). Reached only through the REGISTRY binding, never from outside. ----
 
     if (request.method === "POST" && path === "/mail/provision") {
-      const body = (await request.json().catch(() => ({}))) as { deviceId?: unknown };
+      const body = (await readJsonObject(request)) as { deviceId?: unknown };
       const id = String(body.deviceId ?? "");
       if (!validDeviceId(id) || !this.tokens.has(id)) return Response.json({ error: "unknown device" }, { status: 404 });
       // A box is for a device someone registered: an anonymous one costs nothing to make, and a virtual one has no owner.
@@ -919,7 +920,7 @@ export class RegistryDO extends DurableObject<Env> {
 
     // Every device's sends in a day, against MAIL_SEND_GLOBAL_PER_DAY. A negative n gives recipients back.
     if (request.method === "POST" && path === "/mail/send-admit") {
-      const body = (await request.json().catch(() => ({}))) as { n?: unknown };
+      const body = (await readJsonObject(request)) as { n?: unknown };
       const n = Number(body.n);
       if (!Number.isSafeInteger(n) || n === 0 || Math.abs(n) > 100) return Response.json({ error: "invalid n" }, { status: 400 });
       const now = Date.now();
@@ -965,7 +966,7 @@ export class RegistryDO extends DurableObject<Env> {
     if (request.method === "POST" && path === "/anon/create") {
       const policy = anonConfig(this.env);
       if (!policy.enabled) return Response.json({ error: "anonymous devices are disabled" }, { status: 403 });
-      const body = (await request.json().catch(() => ({}))) as { ip?: unknown; exempt?: unknown };
+      const body = (await readJsonObject(request)) as { ip?: unknown; exempt?: unknown };
       const ip = String(body.ip || "unknown").slice(0, 64);
       const now = Date.now();
       await this.gcAnon();
@@ -1097,7 +1098,7 @@ export class RegistryDO extends DurableObject<Env> {
       const id = url.searchParams.get("id") || "";
       if (!this.anon.has(id) || !this.tokens.has(id)) return Response.json({ error: "not an anonymous device" }, { status: 404 });
       if (pepperFrom(this.env) === null) return pepperMissingResponse();
-      const body = (await request.json().catch(() => ({}))) as { proposed?: unknown; presented?: unknown; operator?: unknown; revoke_previous?: unknown };
+      const body = (await readJsonObject(request)) as { proposed?: unknown; presented?: unknown; operator?: unknown; revoke_previous?: unknown };
       const operator = body.operator === true;
       // For the operator only: the code the device had stops working now, not in a day. For a device whose code
       // has leaked or been taken, a day of grace is a day for whoever holds it. (A migration keeps the day.)
@@ -1253,7 +1254,7 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && path === "/budget/admit") {
-      const body = (await request.json().catch(() => ({}))) as { bytes?: unknown; classA?: unknown };
+      const body = (await readJsonObject(request)) as { bytes?: unknown; classA?: unknown };
       const wantBytes = Math.max(0, Number(body.bytes) || 0);
       const wantOps = Math.max(0, Number(body.classA) || 0);
       this.rollBudgetMonth();
@@ -1279,7 +1280,7 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && path === "/budget/release") {
-      const body = (await request.json().catch(() => ({}))) as { bytes?: unknown; classA?: unknown };
+      const body = (await readJsonObject(request)) as { bytes?: unknown; classA?: unknown };
       const freed = Math.max(0, Number(body.bytes) || 0);
       this.budget.bytes = Math.max(0, this.budget.bytes - freed);
       this.budget.classA += Math.max(0, Number(body.classA) || 0);
@@ -1288,7 +1289,7 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && path === "/budget/ops") {
-      const body = (await request.json().catch(() => ({}))) as { classA?: unknown; classB?: unknown };
+      const body = (await readJsonObject(request)) as { classA?: unknown; classB?: unknown };
       this.rollBudgetMonth();
       this.budget.classA += Math.max(0, Number(body.classA) || 0);
       this.budget.classB += Math.max(0, Number(body.classB) || 0);
@@ -1382,7 +1383,7 @@ export class RegistryDO extends DurableObject<Env> {
       // Whether a device that was here now answers to another token: the
       // entry drops a tunnel the old token opened.
       const rotated = before !== undefined && before !== stored;
-      return Response.json({ ok: true, rotated, devices: await this.deviceList() });
+      return Response.json({ ok: true, rotated, renamed: renaming, devices: await this.deviceList() });
     }
 
     if (request.method === "POST" && path === "/remove") {
@@ -1828,31 +1829,71 @@ export class RegistryDO extends DurableObject<Env> {
     await this.storage.put("r2_budget", this.budget);
   }
 
-  /** Remove expired OAuth codes/refresh tokens and cap long-lived DCR client records. Run lazily at most every five minutes. */
+  /** Maximum dynamic client registrations kept. At the cap a new registration is refused; existing clients are never evicted. */
+  private static readonly MAX_OAUTH_CLIENTS = 500;
+  /** Active refresh tokens kept per client; issuing another retires the oldest. */
+  private static readonly MAX_REFRESH_PER_CLIENT = 20;
   private lastOAuthPruneAt = 0;
+  private oauthPruneCursor: Record<string, string | undefined> = {};
+
+  /** Remember a newly issued refresh hash for its client and retire the oldest beyond the per-client cap. */
+  private async indexRefreshToken(clientId: string, hash: string): Promise<void> {
+    const key = "oauth_refresh_index:" + clientId;
+    const raw = await this.storage.get<{ hashes?: unknown }>(key);
+    const hashes = Array.isArray(raw?.hashes)
+      ? raw!.hashes.filter((h): h is string => typeof h === "string" && /^[a-f0-9]{64}$/.test(h) && h !== hash)
+      : [];
+    hashes.push(hash);
+    while (hashes.length > RegistryDO.MAX_REFRESH_PER_CLIENT) {
+      const old = hashes.shift()!;
+      const rec = await this.storage.get<Record<string, unknown>>("oauth_refresh:" + old);
+      if (rec && rec.client_id === clientId) await this.storage.delete("oauth_refresh:" + old);
+    }
+    await this.storage.put(key, { hashes });
+  }
+
+  /** Delete matching refresh rows in bounded pages (never one unbounded list of every token). */
+  private async deleteRefreshTokens(match: (rec: Record<string, unknown>) => boolean): Promise<number> {
+    let removed = 0;
+    let start: string | undefined;
+    for (let page = 0; page < 100; page++) {
+      const rows = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_refresh:", limit: 400, ...(start ? { startAfter: start } : {}) });
+      if (rows.size === 0) break;
+      const keys = [...rows.keys()];
+      for (const [key, rec] of rows) {
+        if (rec && match(rec)) {
+          await this.storage.delete(key);
+          removed++;
+        }
+      }
+      start = keys[keys.length - 1];
+      if (keys.length < 400 || !start) break;
+    }
+    return removed;
+  }
+
+  /** Remove expired OAuth codes/refresh tokens/revocations in bounded pages. Runs at most every five minutes per object. */
   private async pruneOAuth(now = Date.now()): Promise<void> {
     if (now - this.lastOAuthPruneAt < 5 * 60_000) return;
     this.lastOAuthPruneAt = now;
     try {
-      const rows = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_" });
-      const remove: string[] = [];
-      const clients: { key: string; issued: number }[] = [];
-      for (const [key, rec] of rows) {
-        if (key === "oauth_signing_key") continue;
-        if (key.startsWith("oauth_client:")) {
-          const issued = Number(rec && (rec as { issued_at?: unknown }).issued_at);
-          clients.push({ key, issued: Number.isFinite(issued) ? issued : 0 });
-        } else if (key.startsWith("oauth_code:") || key.startsWith("oauth_refresh:")) {
-          const expires = Number(rec && (rec as { expires_at?: unknown }).expires_at);
-          if (!Number.isFinite(expires) || expires <= now) remove.push(key);
-        } else if (key.startsWith("oauth_revoked:")) {
-          const until = Number(rec && (rec as { until?: unknown }).until);
-          if (!Number.isFinite(until) || until <= now) remove.push(key);
+      for (const prefix of ["oauth_code:", "oauth_refresh:", "oauth_revoked:"]) {
+        const start = this.oauthPruneCursor[prefix];
+        const rows = await this.storage.list<Record<string, unknown>>({ prefix, limit: 500, ...(start ? { startAfter: start } : {}) });
+        const remove: string[] = [];
+        for (const [key, rec] of rows) {
+          if (key.startsWith("oauth_code:") || key.startsWith("oauth_refresh:")) {
+            const expires = Number(rec && (rec as { expires_at?: unknown }).expires_at);
+            if (!Number.isFinite(expires) || expires <= now) remove.push(key);
+          } else if (key.startsWith("oauth_revoked:")) {
+            const until = Number(rec && (rec as { until?: unknown }).until);
+            if (!Number.isFinite(until) || until <= now) remove.push(key);
+          }
         }
+        for (const key of remove) await this.storage.delete(key);
+        const keys = [...rows.keys()];
+        this.oauthPruneCursor[prefix] = keys.length >= 500 ? keys[keys.length - 1] : undefined;
       }
-      clients.sort((a, b) => a.issued - b.issued);
-      while (clients.length > 500) remove.push(clients.shift()!.key);
-      for (const key of remove) await this.storage.delete(key);
     } catch {}
   }
 

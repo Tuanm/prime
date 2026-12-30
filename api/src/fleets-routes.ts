@@ -245,7 +245,11 @@ async function publishSnapshot(deps: FleetDeps, fleetId: string): Promise<Respon
     chunks?: unknown;
   };
   try {
-    manifest = JSON.parse(manifestBytes.toString("utf8")) as typeof manifest;
+    const parsed: unknown = JSON.parse(manifestBytes.toString("utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return Response.json({ error: "malformed manifest" }, { status: 400 });
+    }
+    manifest = parsed as typeof manifest;
   } catch {
     return Response.json({ error: "malformed manifest" }, { status: 400 });
   }

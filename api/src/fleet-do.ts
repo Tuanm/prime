@@ -13,6 +13,7 @@
 //    the whole fleet behind one round-trip. Storage in a SQLite-backed Durable
 //    Object is local, so the lock is microseconds.
 
+import { readJsonObject } from "./do-body";
 import {
   type HeldInviteRecord,
   type Invite,
@@ -245,6 +246,8 @@ const HELD_USED_MAX = 200;
 const CALLER_KEYS_PER_DEVICE = 8;
 const LEFT_KEYS_KEPT = 256;
 const EMPTY_HEAD: Head = { seq: 0, manifestKey: "", manifestHash: "", epoch: 0 };
+const MAX_PROOF_NONCES = 500;
+const LEGACY_INVITE_MAX = 100;
 
 /** The code of a refusal because the snapshot names a different snapshot than the head as the one it follows. */
 export const PARENT_MISMATCH = "parent-mismatch";
@@ -1330,7 +1333,7 @@ export class FleetDO implements DurableObject {
   private async serve(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
-    const body = request.method === "POST" ? ((await request.json().catch(() => ({}))) as Record<string, unknown>) : {};
+    const body = request.method === "POST" ? await readJsonObject(request) : {};
 
     // The Worker has already proved the caller; these headers are internal.
     const kind = request.headers.get("x-prime-caller") === "admin" ? "admin" : "device";
@@ -1518,8 +1521,11 @@ export class FleetDO implements DurableObject {
       );
     }
     const fleetId = request.headers.get("x-prime-fleet") ?? "";
+    // Read the registry before taking the lock: no network call inside it.
+    const taken = await this.nameTaken(fleetId);
 
     let out: Response = Response.json({ error: "unreachable" }, { status: 500 });
+    let created = false;
     await this.state.blockConcurrencyWhile(async () => {
       if (await this.exists()) {
         out = Response.json({ error: "fleet already exists" }, { status: 409 });
@@ -1527,7 +1533,7 @@ export class FleetDO implements DurableObject {
       }
       // The fleet is reached as a device under its own name, so a name a
       // device already has belongs to that device.
-      if (await this.nameTaken(fleetId)) {
+      if (taken) {
         out = Response.json(
           { error: "a device already has that id", hint: "give the fleet another name" },
           { status: 409 },
@@ -1551,9 +1557,14 @@ export class FleetDO implements DurableObject {
       const carried = await this.auditLog().held();
       await this.audit(caller, carried > 0 ? "fleet-recreated" : "fleet-created", undefined, caller.deviceId ? { for: caller.deviceId } : undefined);
       out = Response.json({ ok: true, fleet: fleetId });
-      // The registry keeps the list of fleets, so the operator can see them.
-      await this.registerWithRegistry(fleetId, true);
+      created = true;
     });
+    if (created) {
+      // The registry keeps the list of fleets, so the operator can see them. Done outside the lock; if the fleet
+      // was already deleted again by the time the registry answered, reconcile the list to that.
+      await this.registerWithRegistry(fleetId, true);
+      if (!(await this.exists())) await this.registerWithRegistry(fleetId, false);
+    }
     return out;
   }
 
@@ -1598,6 +1609,10 @@ export class FleetDO implements DurableObject {
       const invites = (await this.storage.get<Record<string, Invite>>("invites")) ?? {};
       // Drop expired invites while we are here, so storage does not accumulate.
       for (const [hash, inv] of Object.entries(invites)) if (inv.expiresAt <= now) delete invites[hash];
+      if (Object.keys(invites).length >= LEGACY_INVITE_MAX) {
+        out = Response.json({ error: "the fleet has " + LEGACY_INVITE_MAX + " open invites: let some end, or revoke them first", code: "too-many-invites" }, { status: 409 });
+        return;
+      }
       const invite: Invite = { codeHash, expiresAt: now + ttlMs, createdBy: caller.deviceId, createdAt: now };
       invites[codeHash] = invite;
       await this.storage.put("invites", invites);
@@ -1822,7 +1837,7 @@ export class FleetDO implements DurableObject {
         // holds does not replace it on the strength of the device's credential: see `changeKey`.
         const changed = pubkey ? await this.changeKey(caller, members, caller.deviceId, pubkey, cleanKeyProof(body.keyProof), request.headers.get("x-prime-fleet") ?? "", spub) : "same";
         if (changed === "same" && (await this.noteSpub(members, caller.deviceId, spub))) await this.storage.put("members", members);
-        out = changed === "pending" ? this.keyPending() : changed === "full" ? this.tooManyPending() : Response.json({ ok: true, status: "member", member: members[caller.deviceId] });
+        out = changed === "pending" ? this.keyPending() : changed === "full" ? this.tooManyPending() : changed === "limited" ? this.tooManyPosts() : Response.json({ ok: true, status: "member", member: members[caller.deviceId] });
         return;
       }
 
@@ -2465,6 +2480,7 @@ export class FleetDO implements DurableObject {
         const changed = await this.changeKey(caller, roster, caller.deviceId, pubkey, cleanKeyProof(body.keyProof), fleetId, spub);
         if (changed === "pending") refused = this.keyPending();
         if (changed === "full") refused = this.tooManyPending();
+        if (changed === "limited") refused = this.tooManyPosts();
         if (refused) return;
       }
       // A space that is renamed, or an identity that was taken over by another space, says what it is called
@@ -4345,6 +4361,7 @@ export class FleetDO implements DurableObject {
       const seen = (await this.storage.get<Record<string, number>>("proofNonces")) ?? {};
       for (const [n, at] of Object.entries(seen)) if (now - at > 2 * KEY_PROOF_WINDOW_MS) delete seen[n];
       if (seen[proof.nonce] !== undefined) return false;
+      if (Object.keys(seen).length >= MAX_PROOF_NONCES) return false;
       const mine = await this.proofKey();
       if (!mine) return false;
       const unb64 = (t: string): ArrayBuffer => Uint8Array.from(atob(t.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)).buffer as ArrayBuffer;
@@ -4400,7 +4417,7 @@ export class FleetDO implements DurableObject {
    * member without one) or the proof was missing, stale or wrong: the key waits as a request for the
    * operator or the owner to approve, and the roster is as it was.
    */
-  private async changeKey(caller: Caller, members: Members, deviceId: string, pubkey: string, proof: KeyProof | undefined, fleetId: string, spub?: string): Promise<"same" | "changed" | "pending" | "full"> {
+  private async changeKey(caller: Caller, members: Members, deviceId: string, pubkey: string, proof: KeyProof | undefined, fleetId: string, spub?: string): Promise<"same" | "changed" | "pending" | "full" | "limited"> {
     const member = members[deviceId]!;
     const pending = await this.joinRequests();
     if (member.pubkey === pubkey) {
@@ -4411,6 +4428,8 @@ export class FleetDO implements DurableObject {
       }
       return "same";
     }
+    // A member cannot churn its key (each change writes members, proof nonces, the left key and the audit log).
+    if (!this.takePost("keychange:" + deviceId)) return "limited";
     // A fleet whose roster is signed changes a key only by an entry the owner key signs: the old key's proof is not enough.
     if (member.pubkey && proof && !(await this.rosterSigned()) && (await this.keyProofHolds(member.pubkey, pubkey, fleetId, deviceId, proof))) {
       await this.replaceKey(members, deviceId, pubkey, fleetId, caller, "proof", { spub });

@@ -123,6 +123,28 @@ const keyCache = new WeakMap<object, { key: OAuthSigningKey; at: number }>();
 const verifyKeyCache = new WeakMap<object, { kid: string; key: CryptoKey }>();
 const KEY_CACHE_TTL_MS = 5 * 60_000;
 
+// The revocation check is one global Durable Object read per access token otherwise, on every MCP call.
+// A short per-isolate cache keeps the hot path local; a revocation through this isolate clears it at once,
+// and another isolate sees it within the short negative TTL.
+const revocationCache = new Map<string, { revoked: boolean; until: number }>();
+const REVOCATION_CACHE_MAX = 2_000;
+const REVOCATION_NEGATIVE_TTL_DEFAULT_MS = 2_000;
+const REVOCATION_POSITIVE_TTL_MS = 30_000;
+
+/** Forget cached revocation answers (after this isolate revokes a client, device or token). */
+export function invalidateOAuthRevocationCache(): void {
+  revocationCache.clear();
+}
+
+function cacheRevocation(key: string, revoked: boolean, ttlMs: number): void {
+  if (ttlMs <= 0) return;
+  if (!revocationCache.has(key) && revocationCache.size >= REVOCATION_CACHE_MAX) {
+    const oldest = revocationCache.keys().next().value;
+    if (oldest !== undefined) revocationCache.delete(oldest);
+  }
+  revocationCache.set(key, { revoked, until: Date.now() + ttlMs });
+}
+
 async function oauthSigningKey(env: Env): Promise<OAuthSigningKey> {
   const now = Date.now();
   const cached = keyCache.get(env);
@@ -203,11 +225,24 @@ export async function verifyOAuthAccessToken(
       params.set("did", claims.device_id);
       params.set("iat_ms", String(issuedMs));
     }
-    try {
-      const check = await registryJson<{ revoked?: boolean }>(env, "/oauth/revoked?" + params.toString());
-      if (check.status !== 200 || check.body.revoked === true) return null;
-    } catch {
-      return null;
+    const query = params.toString();
+    const rawTtl = (env as unknown as { OAUTH_REVOCATION_CACHE_MS?: string }).OAUTH_REVOCATION_CACHE_MS;
+    const negativeTtl = rawTtl === undefined ? REVOCATION_NEGATIVE_TTL_DEFAULT_MS : Math.max(0, Math.min(30_000, Number(rawTtl) || 0));
+    const cached = negativeTtl > 0 ? revocationCache.get(query) : undefined;
+    if (cached && cached.until > now) {
+      if (cached.revoked) return null;
+    } else {
+      if (cached) revocationCache.delete(query);
+      try {
+        const check = await registryJson<{ revoked?: boolean }>(env, "/oauth/revoked?" + query);
+        if (check.status !== 200 || check.body.revoked === true) {
+          if (check.status === 200 && check.body.revoked === true) cacheRevocation(query, true, REVOCATION_POSITIVE_TTL_MS);
+          return null;
+        }
+        cacheRevocation(query, false, negativeTtl);
+      } catch {
+        return null;
+      }
     }
   }
   return claims as OAuthClaims;
@@ -861,6 +896,7 @@ async function handleRevoke(request: Request, env: Env, url: URL): Promise<Respo
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jti: claims.jti, exp: claims.exp }),
       });
+      invalidateOAuthRevocationCache();
     }
   }
   return new Response(null, { status: 200, headers: { "cache-control": "no-store", ...CORS_HEADERS } });

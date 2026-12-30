@@ -48,6 +48,13 @@ describe("a send", () => {
     expect(w.sent[0]!.to).toEqual(["a@example.org", "b@example.org"]);
     expect(w.sent[0]!.cc).toEqual(["c@example.org"]);
   });
+  test("refuses an oversized recipient list before validating every element", async () => {
+    const { w, a } = await world();
+    const many = Array.from({ length: 2000 }, (_, i) => "u" + i + "@example.org");
+    const res = await send(w, a, { to: many, subject: "s", text: "t" });
+    expect(res.status).toBe(400);
+    expect(res.json).toMatchObject({ error: "too-many-recipients" });
+  });
   test("is kept as metadata in the sent list, with no body", async () => {
     const { w, a, alias } = await world();
     await send(w, a, { ...ok, tag: "x" });
