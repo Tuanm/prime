@@ -90,6 +90,10 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Security guardrails
+        working-directory: .
+        run: bun scripts/check-security.ts
+
       # The admin View dialog test drives the page in Chromium, so the browser
       # binary is needed here too (the sandbox suite lives in its own job below).
       - name: Cache Chromium
@@ -304,6 +308,10 @@ jobs:
       - name: Validate workflow files
         if: runner.os == 'Linux'
         run: bun scripts/check-workflows.ts
+
+      - name: Security guardrails
+        if: runner.os == 'Linux'
+        run: bun scripts/check-security.ts
 
       - name: Typecheck
         working-directory: cli

@@ -421,9 +421,9 @@ async function toolFetch(args: Record<string, unknown>): Promise<Record<string, 
       if (typeof v === "string") headers[k] = v;
     }
   }
-  const init: RequestInit = { method, headers, redirect: "follow", signal: AbortSignal.timeout(30_000) };
+  const init: RequestInit = { method, headers, redirect: "follow" };
   if (method === "POST" && typeof args.body === "string") init.body = args.body;
-  const res = await fetch(url, init);
+  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(30_000) });
   const bodyText = truncate(await readTextLimited(res, 256 * 1024));
   return {
     status: res.status,
