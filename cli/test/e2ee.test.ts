@@ -27,9 +27,9 @@ describe("E2EE envelope", () => {
     expect(state.envelopeText.includes("secret")).toBe(false);
     const opened = openE2eeRequest(state.envelopeText, deviceKey.secret, "dev-1");
     expect(opened.requestText).toBe(requestText);
-    const responseText = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } });
+    const responseText = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "response-secret-7f3a9c" }] } });
     const sealed = sealE2eeResponse(state.envelopeText, opened.epk, responseText);
-    expect(sealed.envelopeText.includes("ok")).toBe(false);
+    expect(sealed.envelopeText.includes("response-secret-7f3a9c")).toBe(false);
     expect(openE2eeResponse(state, sealed.envelopeText)).toBe(responseText);
     // Tampered ciphertext / wrong key fails closed.
     const tampered = JSON.stringify({ ...sealed.envelope, ct: sealed.envelope.ct.slice(0, -4) + "AAAA" });
