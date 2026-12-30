@@ -274,6 +274,8 @@ export interface Env {
   OAUTH_RATE_MAX?: string; // authorize/token/revoke/introspect requests per IP per minute (default 120)
   RATE_LIMIT_WINDOW_MS?: string;
   RATE_LIMIT_MAX?: string;
+  ADMIN_RATE_MAX?: string; // admin requests per IP per window (default 600), counted before Access verification
+  FLEET_RATE_MAX?: string; // fleet requests per IP per window (default 600), counted before credentials/registry work
   TIMEOUT_MS?: string;
   MAX_PENDING_PER_DEVICE?: string;
   MAX_BODY_BYTES?: string;

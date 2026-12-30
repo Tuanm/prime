@@ -290,6 +290,10 @@ export function resetRegistryCache(): void {
   failedAt = null;
   usageCache = null;
   offlineAt.clear();
+  for (const key of Object.keys(scopedLimiters)) {
+    scopedLimiters[key]?.limiter.stop();
+    delete scopedLimiters[key];
+  }
 }
 
 export async function effectiveSnapshot(env: Env): Promise<RegistrySnapshot> {
@@ -1119,6 +1123,25 @@ function getLimiter(cfg: ReturnType<typeof loadConfig>): RateLimiter {
   return rateLimiter;
 }
 
+/** Admin and fleet calls have their own budget, so slow or refused credential checks cannot drain the relay budget. */
+const scopedLimiters: Record<string, { limiter: RateLimiter; max: number; windowMs: number }> = {};
+function scopedLimit(kind: "admin" | "fleet", cfg: ReturnType<typeof loadConfig>, env: Env, request: Request): Response | null {
+  const max = Math.max(1, Number(kind === "admin" ? env.ADMIN_RATE_MAX : env.FLEET_RATE_MAX) || 600);
+  const windowMs = cfg.rateWindowMs;
+  let slot = scopedLimiters[kind];
+  if (!slot || slot.max !== max || slot.windowMs !== windowMs) {
+    slot?.limiter.stop();
+    slot = { limiter: new RateLimiter(windowMs, max), max, windowMs };
+    scopedLimiters[kind] = slot;
+  }
+  const verdict = slot.limiter.check(clientKey(request));
+  if (verdict.ok) return null;
+  return Response.json(
+    { error: "rate limited" },
+    { status: 429, headers: { "retry-after": String(Math.max(1, Math.ceil(verdict.retryAfterMs / 1000))) } },
+  );
+}
+
 // Shared authorization for the relay endpoints (POST /mcp, GET /sse, POST
 // /messages). Every relay request must pass the same gates: gateway token,
 // rate limit, valid deviceId, device credential, disabled + virtual checks.
@@ -1369,7 +1392,7 @@ const worker = {
     // the operator sets, and the fleets stop at it.
     if (url.pathname.startsWith("/fleets/") || url.pathname.startsWith("/api/fleets/") || url.pathname === "/fleets") {
       // Count every fleet request before Access/credential verification and the registry cache read.
-      const fleetLimited = generalLimit(cfg, request);
+      const fleetLimited = scopedLimit("fleet", cfg, env, request);
       if (fleetLimited) return fleetLimited;
       const budget = await fleetBudgetSpent(env);
       if (budget.over && !url.pathname.startsWith("/admin/")) {
@@ -1463,7 +1486,7 @@ const worker = {
     let adminActor: string | undefined; // who Access says is acting, for the fleet's record
     if (url.pathname === "/admin" || url.pathname.startsWith("/admin/api/")) {
       // Count before verifying an Access assertion (RSA verification is not free for forged tokens).
-      const adminLimited = generalLimit(cfg, request);
+      const adminLimited = scopedLimit("admin", cfg, env, request);
       if (adminLimited) return adminLimited;
       // Admin calls may rotate, disable, delete or revoke OAuth clients/devices: do not let a cached
       // "not revoked" answer from this isolate outlive the change the next admin call makes.
