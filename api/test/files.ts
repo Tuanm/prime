@@ -386,6 +386,7 @@ async function main(): Promise<void> {
       (await fetch(BASE + "/api/session", { method: "POST", headers: { "content-type": "application/json", "sec-fetch-site": "cross-site" }, body: JSON.stringify({ device: "demo", token: "demo" }) })).status === 403,
   );
   check("a wrong pair -> 401", (await fetch(BASE + "/api/session", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ device: "demo", token: "nope" }) })).status === 401);
+  check("a form-shaped sign-in is refused -> 415", (await fetch(BASE + "/api/session", { method: "POST", headers: { "content-type": "text/plain" }, body: JSON.stringify({ device: "demo", token: "demo" }) })).status === 415);
   check("an unknown device -> 401", (await fetch(BASE + "/api/session", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ device: "ghost", token: "x" }) })).status === 401);
   check("a disabled device -> 403", (await (async () => {
     await fetch(BASE + "/admin/api/devices/other/state", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ disabled: true }) });

@@ -25,7 +25,7 @@
 import { anonConfig, anonDeviceLockKey, anonLockKey, loadConfig, timingSafeEq, extractToken, extractDeviceToken, validDeviceId, virtualDeviceIds } from "./config";
 import { fingerprint, isVerifier, pepperFrom, pepperMissingResponse, tokenVerifies } from "./token-hash";
 import type { Env, GatewayConfig } from "./config";
-import { RateLimiter, clientIp } from "./rate-limit";
+import { RateLimiter, clientIp, clientKey } from "./rate-limit";
 import { readBounded, readBoundedText } from "./body";
 import { describeCall } from "./fleet-audit";
 import { INVITE_CHECK_BODY_MAX, limitAsk } from "./fleet-limits";
@@ -1098,7 +1098,7 @@ async function rotateAnonymous(
 
 /** The per-isolate limit on everything else: null when the request may go on, else the 429 that says when to come back. */
 function generalLimit(cfg: ReturnType<typeof loadConfig>, request: Request): Response | null {
-  const verdict = getLimiter(cfg).check(clientIp(request));
+  const verdict = getLimiter(cfg).check(clientKey(request));
   if (verdict.ok) return null;
   return Response.json(
     { error: "rate limited" },
@@ -1150,6 +1150,19 @@ async function authorizeRelay(
     return Response.json({ error: "virtual device has no tunnel" }, { status: 400 });
   }
   return null;
+}
+
+/** Read a small JSON object for an admin action, without letting the body grow past the cap. */
+async function readAdminJson(request: Request, max = 64 * 1024): Promise<Record<string, unknown> | Response> {
+  const text = await readBoundedText(request, max);
+  if (text instanceof Response) return text;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return Response.json({ error: "invalid json" }, { status: 400 });
+    return parsed as Record<string, unknown>;
+  } catch {
+    return Response.json({ error: "invalid json" }, { status: 400 });
+  }
 }
 
 /** A 302 to another path on this host, keeping the query string. */
@@ -1323,7 +1336,7 @@ const worker = {
       const created = await reg.fetch("https://registry/anon/create", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ip: clientIp(request), exempt }),
+        body: JSON.stringify({ ip: clientKey(request), exempt }),
       });
       if (created.status !== 201) return created;
       const { deviceId, token } = (await created.json()) as { deviceId: string; token: string };
@@ -1502,14 +1515,10 @@ const worker = {
       // ---- blocked addresses ----
       if (url.pathname === "/admin/api/blocked") {
         if (request.method === "GET") return reg.fetch("https://registry/blocked");
-        let blockBody: unknown;
-        try {
-          blockBody = await request.json();
-        } catch {
-          return Response.json({ error: "invalid json" }, { status: 400 });
-        }
-        const ip = typeof (blockBody as { ip?: unknown })?.ip === "string" ? String((blockBody as { ip: string }).ip) : "";
-        const blockIt = (blockBody as { blocked?: unknown })?.blocked !== false;
+        const blockBody = await readAdminJson(request, 8192);
+        if (blockBody instanceof Response) return blockBody;
+        const ip = typeof blockBody.ip === "string" ? blockBody.ip : "";
+        const blockIt = blockBody.blocked !== false;
         invalidateBlockedCache();
         return reg.fetch(new Request("https://registry/blocked", {
           method: blockIt ? "POST" : "DELETE",
@@ -1577,8 +1586,9 @@ const worker = {
           // The operator, proved by Access: a new code for the device, answered to the operator once.
           // The page never holds a device's id: it is given the code and when the old one ends, and no URL.
           // `revoke_previous`: the code it had stops now (the page's checkbox).
-          const asked = (await request.json().catch(() => ({}))) as { revoke_previous?: unknown };
-          const made = await rotateAnonymous(env, url, deviceId, { operator: true, revoke_previous: asked?.revoke_previous === true, ...(adminActor ? { actor: adminActor } : {}) });
+          const asked = await readAdminJson(request, 8192);
+          if (asked instanceof Response) return asked;
+          const made = await rotateAnonymous(env, url, deviceId, { operator: true, revoke_previous: asked.revoke_previous === true, ...(adminActor ? { actor: adminActor } : {}) });
           if (!made.ok) return made;
           const j = (await made.json()) as { token: string; previous_valid_ms: number };
           return Response.json({ ok: true, token: j.token, previous_valid_ms: j.previous_valid_ms }, { headers: { "cache-control": "no-store" } });
@@ -1664,11 +1674,13 @@ const worker = {
           return await adminFleetAction(env, fleetId, "invite", {}, adminActor);
         }
         if (request.method === "POST" && step === "approve") {
-          const body = (await request.json().catch(() => ({}))) as { deviceId?: unknown; key?: unknown; role?: unknown };
+          const body = await readAdminJson(request, 32 * 1024);
+          if (body instanceof Response) return body;
           return await adminFleetAction(env, fleetId, "approve", { deviceId: String(body.deviceId ?? ""), ...(typeof body.key === "string" ? { key: body.key } : {}), ...(body.role !== undefined ? { role: body.role } : {}) }, adminActor);
         }
         if (request.method === "POST" && step === "remove") {
-          const body = (await request.json().catch(() => ({}))) as { deviceId?: unknown; keyChange?: unknown };
+          const body = await readAdminJson(request, 32 * 1024);
+          if (body instanceof Response) return body;
           return await adminFleetAction(env, fleetId, "remove", { deviceId: String(body.deviceId ?? ""), ...(body.keyChange === true ? { keyChange: true } : {}) }, adminActor);
         }
         if (request.method === "POST" && step === "reap") {
@@ -1676,7 +1688,8 @@ const worker = {
         }
         if (request.method === "POST" && step === "buddy") {
           // The token a client presents to reach the fleet as a device.
-          const body = (await request.json().catch(() => ({}))) as { token?: unknown };
+          const body = await readAdminJson(request, 32 * 1024);
+          if (body instanceof Response) return body;
           const token = typeof body.token === "string" ? body.token.trim() : "";
           mapCache = null;
           if (!env.REGISTRY) return Response.json({ error: "fleets are not enabled" }, { status: 503 });
@@ -1700,7 +1713,8 @@ const worker = {
           return new Response(res.body, { status: res.status, headers: res.headers });
         }
         if (request.method === "POST" && step === "meta") {
-          const body = (await request.json().catch(() => ({}))) as { label?: unknown; disabled?: unknown; leaseMs?: unknown };
+          const body = await readAdminJson(request, 32 * 1024);
+          if (body instanceof Response) return body;
           const patch: Record<string, unknown> = {};
           if (typeof body.label === "string") patch.label = body.label;
           if (typeof body.disabled === "boolean") patch.disabled = body.disabled;

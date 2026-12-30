@@ -190,6 +190,7 @@ ENVIRONMENT = "production"
 OAUTH_ACCESS_TTL_S = "3600"
 OAUTH_REFRESH_TTL_S = "2592000"
 OAUTH_REGISTER_RATE_MAX = "30"
+OAUTH_RATE_MAX = "120"
 # Temporary file limits (src/files-do.ts). Defaults shown; raise deliberately.
 FILES_MAX_UPLOAD_BYTES = "209715200" # 200 MiB per file
 FILES_MAX_EXPIRY_MS = "604800000" # 7 days

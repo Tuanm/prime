@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ipBlockKey } from "../src/config";
+import { clientKey } from "../src/rate-limit";
 
 describe("ipBlockKey", () => {
   test("IPv4 is exact, IPv6 is its /64, mapped IPv4 collapses", () => {
@@ -19,5 +20,12 @@ describe("ipBlockKey", () => {
     expect(ipBlockKey("999.1.1.1")).toBeNull();
     expect(ipBlockKey("not-an-ip")).toBeNull();
     expect(ipBlockKey("2001:xyz::1")).toBeNull();
+  });
+
+  test("clientKey aggregates an IPv6 /64 for rate limits", () => {
+    const req = (ip: string) => new Request("https://gw.example/", { headers: { "cf-connecting-ip": ip } });
+    expect(clientKey(req("2001:db8:1:2:1::1"))).toBe(clientKey(req("2001:db8:1:2:ffff::9")));
+    expect(clientKey(req("2001:db8:1:2::1"))).not.toBe(clientKey(req("2001:db8:1:3::1")));
+    expect(clientKey(req("203.0.113.7"))).toBe("ipv4:203.0.113.7");
   });
 });

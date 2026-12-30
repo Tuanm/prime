@@ -271,6 +271,7 @@ export interface Env {
   OAUTH_ACCESS_TTL_S?: string;
   OAUTH_REFRESH_TTL_S?: string;
   OAUTH_REGISTER_RATE_MAX?: string; // dynamic client registrations per IP per minute (default 30)
+  OAUTH_RATE_MAX?: string; // authorize/token/revoke/introspect requests per IP per minute (default 120)
   RATE_LIMIT_WINDOW_MS?: string;
   RATE_LIMIT_MAX?: string;
   TIMEOUT_MS?: string;

@@ -128,7 +128,7 @@ function isOAuthRedirectUri(value: unknown): boolean {
   } catch {
     return false;
   }
-  if (url.hash) return false;
+  if (url.hash || url.username || url.password) return false;
   if (url.protocol === "https:") return true;
   if (url.protocol === "http:") return url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
   return false;
@@ -1209,6 +1209,10 @@ export class RegistryDO extends DurableObject<Env> {
       if (!validDeviceId(owner)) return Response.json({ error: "invalid deviceId" }, { status: 400 });
       if (!Number.isFinite(expires)) return Response.json({ error: "invalid expiresAt" }, { status: 400 });
       this.fileIndex.set(id, { deviceId: owner, expiresAt: expires });
+      if (this.fileIndex.size > 1000) {
+        const now = Date.now();
+        for (const [key, entry] of this.fileIndex) if (entry.expiresAt <= now) this.fileIndex.delete(key);
+      }
       await this.persistFileIndex();
       return Response.json({ ok: true });
     }

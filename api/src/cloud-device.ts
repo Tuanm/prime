@@ -505,7 +505,7 @@ async function toolSearch(args: Record<string, unknown>): Promise<Record<string,
       "https://api.duckduckgo.com/?q=" + encodeURIComponent(q) + "&format=json&no_html=1&skip_disambig=1",
       { headers: { "user-agent": "code-mcp-cloud/1.0" }, signal: AbortSignal.timeout(15_000) },
     );
-    const j = (await res.json()) as {
+    const j = JSON.parse(await readTextLimited(res, 512 * 1024)) as {
       AbstractText?: string;
       Answer?: string;
       AbstractURL?: string;
@@ -525,7 +525,7 @@ async function toolSearch(args: Record<string, unknown>): Promise<Record<string,
         "&origin=*",
       { headers: { "user-agent": "code-mcp-cloud/1.0" }, signal: AbortSignal.timeout(15_000) },
     );
-    const j = (await res.json()) as { query?: { search?: Array<{ title: string; snippet: string }> } };
+    const j = JSON.parse(await readTextLimited(res, 512 * 1024)) as { query?: { search?: Array<{ title: string; snippet: string }> } };
     const results = (j.query?.search || []).map((r) => ({
       title: r.title,
       url: "https://en.wikipedia.org/wiki/" + encodeURIComponent(r.title.replace(/ /g, "_")),

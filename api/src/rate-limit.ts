@@ -1,3 +1,5 @@
+import { ipBlockKey } from "./config";
+
 // In-memory sliding-window limiter, keyed by client IP.
 // NOTE: Cloudflare runs many isolates; this limiter is per-isolate. For global
 // enforcement add a Cloudflare Rate Limiting rule in the dashboard
@@ -70,4 +72,10 @@ export function clientIp(req: Request): string {
     if (first) return first;
   }
   return "unknown";
+}
+
+/** The key a per-address limiter uses: IPv4 exact, IPv6 by /64 so rotating the address in one prefix does not get a fresh budget. */
+export function clientKey(req: Request): string {
+  const ip = clientIp(req);
+  return ipBlockKey(ip) ?? ip;
 }

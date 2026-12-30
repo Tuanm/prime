@@ -75,7 +75,7 @@ Hosted MCP clients (ChatGPT web, Claude remote connectors, Gemini Apps/Enterpris
 | `POST /oauth/revoke` | RFC 7009-style revocation of an access token (jti denylist until expiry) or refresh token (client-authenticated). |
 | `POST /oauth/introspect` | RFC 7662-style access-token introspection (client-authenticated; only the token's own client sees it active). |
 | `GET/DELETE /admin/api/oauth/clients[/{id}]` | Access-protected admin list/revocation of DCR clients; revocation removes the client, its refresh tokens, and blocks its outstanding access tokens until they expire. |
-| `GET /oauth` internals | DCR is rate-limited per IP (`OAUTH_REGISTER_RATE_MAX`, default 30/min); expired codes/refresh/revoked-token rows are pruned, DCR clients are capped at 500. Disabling, deleting or rotating the credential of a device revokes its refresh tokens and cuts off access tokens issued before the change. |
+| `GET /oauth` internals | DCR is rate-limited per IP (`OAUTH_REGISTER_RATE_MAX`, default 30/min), and authorize/token/revoke/introspect share a per-address budget (`OAUTH_RATE_MAX`, default 120/min); expired codes/refresh/revoked-token rows are pruned, DCR clients are capped at 500. Disabling, deleting or rotating the credential of a device revokes its refresh tokens and cuts off access tokens issued before the change. |
 
 Legacy callers (`?token=`, `X-Device-Token`, `GATEWAY_TOKEN`) are unchanged. OAuth access tokens are accepted only when the token verifies, is bound to that device and carries `mcp:device:{id}`. The raw token is forwarded in the tunnel frame (`auth.token`) and **not** as an HTTP header; the device verifies the ES256 JWT itself against `/oauth/jwks.json` (issuer, expiry, `device_id`, scope) before running a hosted call.
 

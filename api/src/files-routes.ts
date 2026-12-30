@@ -13,11 +13,11 @@ import type { Env, GatewayConfig } from "./config";
 import { fileLimits, validDeviceId, validFileId } from "./config";
 import type { FileRecord, FileUsage } from "./files-do";
 import { renderDownloadPage, renderFilesPage, type FileView } from "./files-ui";
-import { clientIp, type RateLimiter } from "./rate-limit";
+import { clientKey, type RateLimiter } from "./rate-limit";
 import { timingSafeEq } from "./config";
 import { readBoundedText } from "./body";
 import { pepperFrom, pepperMissingResponse, tokenVerifies } from "./token-hash";
-import { effectiveDisabledSet } from "./device-state";
+import { effectiveDisabledSet, onDevicesChanged } from "./device-state";
 import { gateResponse } from "./gate-ui";
 import { clearSessionCookie, sessionCookie, sessionFrom } from "./session";
 
@@ -80,6 +80,10 @@ export interface DeviceAuth {
 // action), so cache it briefly per isolate - the same 2s TTL the MCP relay uses.
 let mapCache: { at: number; map: Map<string, string> } | null = null;
 const MAP_CACHE_TTL_MS = 2_000;
+
+onDevicesChanged(() => {
+  mapCache = null;
+});
 
 async function deviceMap(env: Env): Promise<Map<string, string>> {
   // An age below zero means the clock went back (or the cache is another world's): not a fresh entry.
@@ -297,7 +301,12 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
       });
     }
     if (request.method !== "POST") return jsonError(405, "method not allowed", { allow: "POST, DELETE" });
-    if (!limiter.allow(clientIp(request))) return jsonError(429, "rate limited");
+    if (!limiter.allow(clientKey(request))) return jsonError(429, "rate limited");
+    const contentType = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    if (contentType !== "application/json") {
+      request.body?.cancel().catch(() => {});
+      return jsonError(415, "unsupported-media-type");
+    }
     const raw = await readBoundedText(request, 8192);
     if (raw instanceof Response) return jsonError(413, "payload too large");
     let body: { device?: unknown; token?: unknown };
@@ -335,8 +344,9 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
         });
   }
 
-  if (isApi && !limiter.allow(clientIp(request))) {
-    return jsonError(429, "rate limited");
+  if (isApi && !limiter.allow(clientKey(request))) return jsonError(429, "rate limited");
+  if (isPage && !pageAllowed(cfg, request)) {
+    return new Response("rate limited", { status: 429, headers: { "content-type": "text/plain; charset=utf-8", ...NO_STORE } });
   }
 
   const limits = fileLimits(env);
@@ -449,6 +459,25 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
   }
 
   return null;
+}
+
+/** A separate per-IP budget for the HTML pages: unlike the API, they are rendered from a FilesDO lookup. */
+const pageLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+function pageAllowed(cfg: GatewayConfig, request: Request): boolean {
+  const now = Date.now();
+  if (pageLimitBuckets.size > 10_000) {
+    for (const [key, bucket] of pageLimitBuckets) if (now > bucket.resetAt) pageLimitBuckets.delete(key);
+    if (pageLimitBuckets.size > 20_000) pageLimitBuckets.clear();
+  }
+  const key = clientKey(request);
+  const bucket = pageLimitBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    pageLimitBuckets.set(key, { count: 1, resetAt: now + cfg.rateWindowMs });
+    return true;
+  }
+  if (bucket.count >= cfg.rateMax) return false;
+  bucket.count++;
+  return true;
 }
 
 // ---- upload ---------------------------------------------------------------

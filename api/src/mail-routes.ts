@@ -15,7 +15,7 @@ import { sessionFrom } from "./session";
 import { gateResponse } from "./gate-ui";
 import { MAILS_CSP, renderMailsOffPage, renderMailsPage } from "./mails-ui";
 import { onDevicesChanged } from "./device-state";
-import { clientIp } from "./rate-limit";
+import { clientKey } from "./rate-limit";
 import { jsonError, jsonOk, viewMessage, type View } from "./mail-view";
 import { readBoundedText } from "./body";
 import { admitTemp, resetTempCache, sweepTemp, tempAvailable } from "./mail-temp";
@@ -204,7 +204,7 @@ async function handleMailsPage(ctx: MailRouteContext): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("method not allowed", { status: 405, headers: { allow: "GET, HEAD", ...NO_STORE_HEADER } });
   }
-  if (!limiter.allow(clientIp(request))) return new Response("rate limited", { status: 429, headers: NO_STORE_HEADER });
+  if (!limiter.allow(clientKey(request))) return new Response("rate limited", { status: 429, headers: NO_STORE_HEADER });
   const auth = await authorizeDevice(env, request);
   if (auth instanceof Response) {
     // Nothing of the page is sent before the pair checks out: just the form.
@@ -230,7 +230,7 @@ export async function handleMail(ctx: MailRouteContext): Promise<Response | null
   if (url.pathname !== "/api/mail" && !url.pathname.startsWith("/api/mail/")) return null;
   const path = url.pathname.replace(/\/+$/, "");
 
-  if (!limiter.allow(clientIp(request))) return jsonError(429, "rate limited");
+  if (!limiter.allow(clientKey(request))) return jsonError(429, "rate limited");
 
   // A browser says when a request was started by a page of another site; nothing here is for such a page, and a change (a send, a delete)
   // must never be made on a credential the browser attached by itself.

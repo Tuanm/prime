@@ -40,7 +40,7 @@ function fakeStorage(initial: Record<string, unknown> = {}) {
   };
 }
 
-async function world() {
+async function world(overrides: Record<string, unknown> = {}) {
   const storage = fakeStorage();
   let ready: Promise<unknown> = Promise.resolve();
   const ctx = {
@@ -54,6 +54,7 @@ async function world() {
     TOKEN_PEPPER: PEPPER,
     ADMIN_ACCESS: "off",
     DEVICE_TOKENS: JSON.stringify({ "dev-1": "device-token-1", "dev-2": "device-token-2" }),
+    ...overrides,
   };
   const reg = new RegistryDO(ctx as never, env as never);
   await ready;
@@ -130,6 +131,17 @@ async function authorizeAndToken(call: (path: string, init?: RequestInit) => Pro
 afterEach(() => resetRegistryCache());
 
 describe("OAuth 2.1 broker", () => {
+  test("the OAuth broker endpoints are rate limited by address", async () => {
+    const { call } = await world({ OAUTH_RATE_MAX: "2" });
+    expect((await call("/oauth/authorize?response_type=code")).status).toBe(400);
+    expect((await call("/oauth/authorize?response_type=code")).status).toBe(400);
+    const limited = await call("/oauth/authorize?response_type=code");
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("60");
+    // Metadata stays available after the broker limiter is hit.
+    expect((await call("/.well-known/oauth-authorization-server")).status).toBe(200);
+  });
+
   test("serves protected resource, authorization server metadata and JWKS", async () => {
     const { call } = await world();
     const pr = await call("/.well-known/oauth-protected-resource/device/dev-1");

@@ -160,6 +160,9 @@ export const LANDING_HTML = String.raw`<!doctype html>
           })
           .catch(function () { render(); });
 
+        function escHtml(v) {
+          return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; });
+        }
         function assetName(p) {
           if (!release) return "";
           return p.id === "bundle" ? "prime-" + release.version + ".js" : "prime-" + release.version + "-" + p.id + (p.ext || "");
@@ -194,7 +197,7 @@ export const LANDING_HTML = String.raw`<!doctype html>
           else targetEl.textContent = "For " + name(current);
           var metaEl = document.getElementById("meta");
           if (metaEl) metaEl.innerHTML = release
-            ? '<a href="' + release.url + '">prime ' + release.version + '</a> \u00b7 <a href="' + RELEASES + '">all releases</a>'
+            ? '<a href="' + escHtml(release.url) + '">prime ' + escHtml(release.version) + '</a> \u00b7 <a href="' + RELEASES + '">all releases</a>'
             : '<a href="' + RELEASES + '">All releases</a>';
           if (guide.classList.contains("show")) showGuide();
         }

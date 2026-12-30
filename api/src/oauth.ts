@@ -15,7 +15,7 @@ import type { Env } from "./config";
 import { timingSafeEq, validDeviceId } from "./config";
 import { actorOf, emailAllowed, verifyAccessJwt } from "./access";
 import { readBoundedText } from "./body";
-import { RateLimiter, clientIp } from "./rate-limit";
+import { RateLimiter, clientKey } from "./rate-limit";
 import { pepperFrom, tokenVerifies } from "./token-hash";
 
 const ACCESS_TTL_DEFAULT_S = 60 * 60;
@@ -384,22 +384,21 @@ async function authorizeOwner(
   };
 }
 
-/** Hosted MCP connectors the operator already expects: their redirects go straight through after login. Any other redirect origin asks for an explicit approval. */
-const TRUSTED_REDIRECT_SUFFIXES = [
-  "chatgpt.com", "chat.openai.com", "openai.com",
-  "claude.ai", "claude.com", "anthropic.com",
-  "gemini.google.com", "aistudio.google.com", "google.com", "googleusercontent.com", "g.co",
-  "copilot.microsoft.com", "microsoft.com",
+/** Hosted MCP connector callback hosts the operator already expects: their redirects go through after login. Every other redirect origin asks for explicit approval. */
+const TRUSTED_REDIRECT_HOSTS = new Set([
+  "chatgpt.com", "chat.openai.com",
+  "claude.ai", "claude.com",
+  "gemini.google.com", "aistudio.google.com",
+  "copilot.microsoft.com",
   "cursor.com", "cursor.sh", "perplexity.ai", "deepseek.com", "grok.com", "x.ai",
-];
+]);
 
 function oauthRedirectTrusted(redirectUri: string): boolean {
   try {
     const u = new URL(redirectUri);
     if (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]") return true;
     if (u.protocol !== "https:") return false;
-    const host = u.hostname.toLowerCase();
-    return TRUSTED_REDIRECT_SUFFIXES.some((suffix) => host === suffix || host.endsWith("." + suffix));
+    return TRUSTED_REDIRECT_HOSTS.has(u.hostname.toLowerCase());
   } catch {
     return false;
   }
@@ -557,8 +556,11 @@ async function handleAuthorize(request: Request, env: Env, url: URL, cfg: { flee
     cancel.searchParams.set("error_description", "the user declined");
     if (state !== null) cancel.searchParams.set("state", state);
     cancel.searchParams.set("iss", url.origin);
+    const shownName = typeof record.client_name === "string"
+      ? record.client_name.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ").trim().slice(0, 120)
+      : "";
     return consentPage({
-      clientName: typeof record.client_name === "string" && record.client_name.trim() ? record.client_name.trim().slice(0, 120) : "OAuth application",
+      clientName: shownName || "OAuth application",
       clientId,
       redirectUri,
       deviceId,
@@ -794,7 +796,19 @@ function registerLimited(env: Env, request: Request): boolean {
     limiter = new RateLimiter(60_000, max);
     registerLimiters.set(env, limiter);
   }
-  return !limiter.allow(clientIp(request));
+  return !limiter.allow(clientKey(request));
+}
+
+const oauthLimiters = new WeakMap<object, RateLimiter>();
+
+function oauthLimited(env: Env, request: Request): boolean {
+  let limiter = oauthLimiters.get(env);
+  if (!limiter) {
+    const max = Math.max(1, Number(env.OAUTH_RATE_MAX ?? 120) || 120);
+    limiter = new RateLimiter(60_000, max);
+    oauthLimiters.set(env, limiter);
+  }
+  return !limiter.allow(clientKey(request));
 }
 
 async function handleRegister(request: Request, env: Env): Promise<Response> {
@@ -906,6 +920,12 @@ export async function handleOAuth(
   cfg: { fleetOperatorEmails?: string[] } = {},
 ): Promise<Response | null> {
   const path = url.pathname;
+
+  // The broker endpoints touch Durable Object state; bound how often one address
+  // can make those calls (metadata and JWKS stay free and cacheable).
+  if ((path === "/oauth/authorize" || path === "/oauth/token" || path === "/oauth/revoke" || path === "/oauth/introspect") && request.method !== "OPTIONS" && oauthLimited(env, request)) {
+    return json({ error: "temporarily_unavailable", error_description: "too many OAuth requests from this address" }, 429, { ...CORS_HEADERS, "retry-after": "60" });
+  }
 
   if (path.startsWith("/.well-known/oauth-protected-resource")) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
