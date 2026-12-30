@@ -74,6 +74,8 @@ export function hostedClaimsOf(token: string): HostedClaims | undefined {
 export class HostedAuthVerifier {
   readonly config: HostedAuthConfig;
   private keys: { at: number; list: Jwk[] } | null = null;
+  private lastAttemptAt = 0;
+  private failure: { at: number; code: string; message: string } | null = null;
 
   constructor(config: HostedAuthConfig) {
     this.config = config;
@@ -94,18 +96,31 @@ export class HostedAuthVerifier {
     if (this.config.publicJwk) return [this.config.publicJwk];
     const now = (this.config.now ?? Date.now)();
     if (!refresh && this.keys && now - this.keys.at < 5 * 60_000) return this.keys.list;
-    let body: { keys?: Jwk[] };
-    if (this.config.fetchJwks) body = await this.config.fetchJwks();
-    else {
-      if (!this.config.jwksUrl) throw new HostedAuthError("no-jwks", "no JWKS URL is configured for hosted OAuth verification");
-      const res = await (globalThis.fetch)(this.config.jwksUrl, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
-      if (!res.ok) throw new HostedAuthError("jwks-unavailable", "the gateway's JWKS answered HTTP " + res.status);
-      body = (await res.json()) as { keys?: Jwk[] };
+    if (this.failure && now - this.failure.at < 30_000) throw new HostedAuthError(this.failure.code, this.failure.message);
+    // An unknown kid may force one refresh, but not one network request per call: a
+    // gateway that forwards many bad tokens cannot make this device fetch without bound.
+    if (refresh && this.lastAttemptAt > 0 && now - this.lastAttemptAt < 10_000 && this.keys) return this.keys.list;
+    this.lastAttemptAt = now;
+    try {
+      let body: { keys?: Jwk[] };
+      if (this.config.fetchJwks) body = await this.config.fetchJwks();
+      else {
+        if (!this.config.jwksUrl) throw new HostedAuthError("no-jwks", "no JWKS URL is configured for hosted OAuth verification");
+        const res = await (globalThis.fetch)(this.config.jwksUrl, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) throw new HostedAuthError("jwks-unavailable", "the gateway's JWKS answered HTTP " + res.status);
+        body = (await res.json()) as { keys?: Jwk[] };
+      }
+      const list = Array.isArray(body.keys) ? body.keys : [];
+      if (list.length === 0) throw new HostedAuthError("jwks-empty", "the gateway's JWKS lists no keys");
+      this.keys = { at: now, list };
+      this.failure = null;
+      return list;
+    } catch (err) {
+      const code = err instanceof HostedAuthError ? err.code : "jwks-unavailable";
+      const message = err instanceof Error ? err.message : String(err);
+      this.failure = { at: now, code, message };
+      throw err instanceof HostedAuthError ? err : new HostedAuthError(code, message);
     }
-    const list = Array.isArray(body.keys) ? body.keys : [];
-    if (list.length === 0) throw new HostedAuthError("jwks-empty", "the gateway's JWKS lists no keys");
-    this.keys = { at: now, list };
-    return list;
   }
 
   private async verifySignature(token: string): Promise<void> {

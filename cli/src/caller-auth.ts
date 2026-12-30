@@ -315,6 +315,8 @@ export class CallerAuth {
       const reason = err instanceof HostedAuthError ? err.code : "invalid";
       const detail = err instanceof Error ? err.message : String(err);
       if (mode === "warn") {
+        const policyRefusal = this.hostedPolicyRefusal(request);
+        if (policyRefusal) return reject(policyRefusal as CallerFailure, "this device's hosted policy refused this call (" + policyRefusal + ")");
         if (!this.said.has("hosted:" + reason)) {
           this.said.add("hosted:" + reason);
           this.opts.log?.(`hosted-auth (warn): ran a call whose OAuth token was not verified (${reason}: ${detail})`);

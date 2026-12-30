@@ -121,5 +121,35 @@ describe("HostedAuthVerifier", () => {
     expect((await off.admitHosted(frame, "bad")).action).toBe("run");
     const warn = new CallerAuth({ deviceId: "laptop", callersFile: join(dir, "callers.json"), stateDir: join(dir, "s2"), hostedMode: "warn", log: () => {} });
     expect((await warn.admitHosted(frame, "bad")).action).toBe("run");
+    // The warning mode does not turn off the hosted tool/read-only policy.
+    const readOnly = new CallerAuth({ deviceId: "laptop", callersFile: join(dir, "callers.json"), stateDir: join(dir, "s3"), hostedMode: "warn", hostedReadOnly: true, log: () => {} });
+    const write = { request: { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "bash", arguments: {} } } };
+    const refused = await readOnly.admitHosted(write, "bad");
+    expect(refused.action).toBe("refuse");
+    if (refused.action === "refuse") expect(refused.response.error.data?.reason).toBe("hosted-read-only");
+  });
+
+  test("repeated invalid tokens do not force a JWKS fetch per call", async () => {
+    const { publicJwk } = await keyPair();
+    const other = await keyPair();
+    let fetches = 0;
+    let now = 1_000_000;
+    const verifier = new HostedAuthVerifier({
+      deviceId: "laptop",
+      issuer: "https://prime.example",
+      now: () => now,
+      fetchJwks: async () => {
+        fetches++;
+        return { keys: [publicJwk] };
+      },
+    });
+    const bad = await signJwt(other.pair.privateKey, baseClaims({ iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 600 }));
+    await expect(verifier.verify(bad)).rejects.toMatchObject({ code: "bad-signature" });
+    expect(fetches).toBe(1);
+    await expect(verifier.verify(bad)).rejects.toMatchObject({ code: "bad-signature" });
+    expect(fetches).toBe(1);
+    now += 11_000;
+    await expect(verifier.verify(bad)).rejects.toMatchObject({ code: "bad-signature" });
+    expect(fetches).toBe(2);
   });
 });
