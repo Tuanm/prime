@@ -26,6 +26,7 @@
 // of crashing, so the gateway deploys even without them.
 
 import type { Env } from "./config";
+import { readBoundedText } from "./body";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -201,8 +202,8 @@ function jsonRpc(id: number | string | null, body: Record<string, unknown>): Res
 
 // Entry point: handle one JSON-RPC POST for a virtual device.
 export async function handleCloudMcp(env: Env, request: Request): Promise<Response> {
-  const raw = await request.text();
-  if (raw.length > MAX_BODY_BYTES) {
+  const raw = await readBoundedText(request, MAX_BODY_BYTES);
+  if (raw instanceof Response) {
     return jsonRpc(null, { error: { code: -32600, message: "request too large" } });
   }
   let msg: JsonRpcRequest;
@@ -377,6 +378,39 @@ function need<T>(v: T | undefined, label: string): T {
   return v;
 }
 
+/** Read at most `max` bytes of a response body as text, cancelling the rest. */
+async function readTextLimited(res: Response, max: number): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const take = Math.min(value.byteLength, max - total);
+      if (take > 0) {
+        chunks.push(value.subarray(0, take));
+        total += take;
+      }
+      if (total >= max) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } catch {
+    // Return what was read; the caller sees a short body rather than an exception.
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return new TextDecoder().decode(out);
+}
+
 async function toolFetch(args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const url = String(args.url || "");
   if (!/^https?:\/\//i.test(url)) return text("url must start with http:// or https://", true);
@@ -387,10 +421,10 @@ async function toolFetch(args: Record<string, unknown>): Promise<Record<string, 
       if (typeof v === "string") headers[k] = v;
     }
   }
-  const init: RequestInit = { method, headers, redirect: "follow" };
+  const init: RequestInit = { method, headers, redirect: "follow", signal: AbortSignal.timeout(30_000) };
   if (method === "POST" && typeof args.body === "string") init.body = args.body;
   const res = await fetch(url, init);
-  const bodyText = truncate(await res.text());
+  const bodyText = truncate(await readTextLimited(res, 256 * 1024));
   return {
     status: res.status,
     statusText: res.statusText,
@@ -457,9 +491,10 @@ async function toolSearch(args: Record<string, unknown>): Promise<Record<string,
     const res = await fetch("https://html.duckduckgo.com/html/?q=" + encodeURIComponent(q), {
       headers: { "user-agent": "Mozilla/5.0 (compatible; code-mcp-cloud/1.0)" },
       redirect: "follow",
+      signal: AbortSignal.timeout(15_000),
     });
     if (res.ok) {
-      const results = parseDdg(await res.text()).slice(0, max);
+      const results = parseDdg(await readTextLimited(res, 512 * 1024)).slice(0, max);
       if (results.length > 0) return { query: q, engine: "duckduckgo", results };
     }
   } catch {}
@@ -468,7 +503,7 @@ async function toolSearch(args: Record<string, unknown>): Promise<Record<string,
   try {
     const res = await fetch(
       "https://api.duckduckgo.com/?q=" + encodeURIComponent(q) + "&format=json&no_html=1&skip_disambig=1",
-      { headers: { "user-agent": "code-mcp-cloud/1.0" } },
+      { headers: { "user-agent": "code-mcp-cloud/1.0" }, signal: AbortSignal.timeout(15_000) },
     );
     const j = (await res.json()) as {
       AbstractText?: string;
@@ -488,7 +523,7 @@ async function toolSearch(args: Record<string, unknown>): Promise<Record<string,
         "&format=json&srlimit=" +
         max +
         "&origin=*",
-      { headers: { "user-agent": "code-mcp-cloud/1.0" } },
+      { headers: { "user-agent": "code-mcp-cloud/1.0" }, signal: AbortSignal.timeout(15_000) },
     );
     const j = (await res.json()) as { query?: { search?: Array<{ title: string; snippet: string }> } };
     const results = (j.query?.search || []).map((r) => ({

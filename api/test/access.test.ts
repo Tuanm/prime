@@ -74,5 +74,8 @@ describe("Cloudflare Access verification", () => {
     expect((await verifyAccessJwt(at(hs), { team: TEAM, aud: AUD, certs })).ok).toBe(false);
     const v = await verifyAccessJwt(at(await token(good)), { team: TEAM, aud: AUD, certs: async () => { throw new Error("offline"); } });
     expect(v.ok).toBe(false);
+    // A malformed base64 signature is a refusal, not an exception.
+    const broken = await verifyAccessJwt(at("e30.e30.%%%"), { team: TEAM, aud: AUD, certs });
+    expect(broken.ok).toBe(false);
   });
 });

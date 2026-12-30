@@ -560,6 +560,15 @@ export class RegistryDO extends DurableObject<Env> {
       if (/^[A-Za-z0-9_-]{8,128}$/.test(clientId) && (await check("oauth_revoked:client:" + clientId))) {
         return Response.json({ revoked: true });
       }
+      // Access tokens issued for a device before its credential was rotated, disabled or removed.
+      const deviceId = url.searchParams.get("did") || "";
+      const issuedMs = Number(url.searchParams.get("iat_ms") || 0);
+      if (validDeviceId(deviceId) && Number.isFinite(issuedMs) && issuedMs > 0) {
+        const rec = await this.storage.get<{ at?: number; until?: number }>("oauth_revoked:device:" + deviceId);
+        if (rec && Number(rec.until) > now && Number(rec.at) >= issuedMs) {
+          return Response.json({ revoked: true });
+        }
+      }
       return Response.json({ revoked: false });
     }
 
@@ -604,6 +613,9 @@ export class RegistryDO extends DurableObject<Env> {
     if (request.method === "POST" && path === "/oauth/revoke-device") {
       const id = url.searchParams.get("id") || "";
       if (!validDeviceId(id)) return Response.json({ error: "invalid deviceId" }, { status: 400 });
+      const now = Date.now();
+      const accessTtlMs = Math.max(60, Number(this.env.OAUTH_ACCESS_TTL_S ?? 3600) || 3600) * 1000;
+      await this.storage.put("oauth_revoked:device:" + id, { at: now, until: now + accessTtlMs + 60_000 });
       let removed = 0;
       try {
         const all = await this.storage.list<Record<string, unknown>>({ prefix: "oauth_refresh:" });

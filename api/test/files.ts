@@ -379,6 +379,12 @@ async function main(): Promise<void> {
   const withCookieHtml = await withCookie.text();
   check("the cookie renders the real page", withCookie.status === 200 && withCookieHtml.includes("__FILES__"), String(withCookie.status));
   check("...and the files API accepts it too", (await fetch(BASE + "/api/files", { headers: { cookie } })).status === 200);
+  check(
+    "a cross-site mutation with the session cookie is refused",
+    (await fetch(BASE + "/api/files?name=csrf.txt", { method: "POST", headers: { cookie, "sec-fetch-site": "cross-site", "content-type": "application/octet-stream" }, body: "x" })).status === 403 &&
+      (await fetch(BASE + "/api/files/" + "a".repeat(32), { method: "DELETE", headers: { cookie, origin: "https://evil.example" } })).status === 403 &&
+      (await fetch(BASE + "/api/session", { method: "POST", headers: { "content-type": "application/json", "sec-fetch-site": "cross-site" }, body: JSON.stringify({ device: "demo", token: "demo" }) })).status === 403,
+  );
   check("a wrong pair -> 401", (await fetch(BASE + "/api/session", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ device: "demo", token: "nope" }) })).status === 401);
   check("an unknown device -> 401", (await fetch(BASE + "/api/session", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ device: "ghost", token: "x" }) })).status === 401);
   check("a disabled device -> 403", (await (async () => {

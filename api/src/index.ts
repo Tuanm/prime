@@ -628,6 +628,7 @@ async function revokeAnonymousDevice(
   if (!removed || !removed.ok) return { ok: false, status: 503, error: "the registry did not take the revocation: try again" };
   mapCache = null;
   invalidateDisabledCache();
+  await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(deviceId), { method: "POST" }).catch(() => null);
   return { ok: true, tunnelDropped: await kickDeviceTunnel(env, deviceId) };
 }
 
@@ -1077,6 +1078,9 @@ async function rotateAnonymous(
   }
   const { token, previousValidMs, repeated } = (await made.json()) as { token: string; previousValidMs: number; repeated?: boolean };
   mapCache = null;
+  if (ask.revoke_previous === true) {
+    await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(deviceId), { method: "POST" }).catch(() => null);
+  }
   const wsScheme = url.protocol === "https:" ? "wss:" : "ws:";
   return Response.json(
     {
@@ -1224,7 +1228,9 @@ const worker = {
       if (bodyText instanceof Response) return bodyText;
       let proposed: unknown;
       try {
-        proposed = (JSON.parse(bodyText || "{}") as { proposed?: unknown }).proposed;
+        const parsed: unknown = JSON.parse(bodyText || "{}");
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return Response.json({ error: "invalid json" }, { status: 400 });
+        proposed = (parsed as { proposed?: unknown }).proposed;
       } catch {
         return Response.json({ error: "invalid json" }, { status: 400 });
       }
@@ -1253,7 +1259,9 @@ const worker = {
       if (bodyText instanceof Response) return bodyText;
       let parsed: { proposed?: unknown; revoke_previous?: unknown };
       try {
-        parsed = JSON.parse(bodyText || "{}") as { proposed?: unknown; revoke_previous?: unknown };
+        const value: unknown = JSON.parse(bodyText || "{}");
+        if (!value || typeof value !== "object" || Array.isArray(value)) return Response.json({ error: "invalid json" }, { status: 400 });
+        parsed = value as { proposed?: unknown; revoke_previous?: unknown };
       } catch {
         return Response.json({ error: "invalid json" }, { status: 400 });
       }
@@ -1468,7 +1476,14 @@ const worker = {
     // the admin token (defense in depth, also works for local dev).
     if (request.method === "GET" && url.pathname === "/admin") {
       return new Response(ADMIN_HTML, {
-        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "no-referrer",
+          "x-frame-options": "DENY",
+          "content-security-policy": "frame-ancestors 'none'; base-uri 'none'",
+        },
       });
     }
 
@@ -1532,12 +1547,15 @@ const worker = {
             body: JSON.stringify({ deviceId }),
           }));
           await kickDeviceTunnel(env, deviceId);
+          await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(deviceId), { method: "POST" }).catch(() => null);
           return Response.json({ ok: true });
         }
         if (request.method === "POST" && action === "state") {
+          const text = await readBoundedText(request, 8192);
+          if (text instanceof Response) return text;
           let body: unknown;
           try {
-            body = await request.json();
+            body = JSON.parse(text);
           } catch {
             return Response.json({ error: "invalid json" }, { status: 400 });
           }
@@ -1550,6 +1568,9 @@ const worker = {
             body: JSON.stringify({ deviceId, disabled }),
           }));
           const dropped = disabled ? await kickDeviceTunnel(env, deviceId) : false;
+          if (disabled) {
+            await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(deviceId), { method: "POST" }).catch(() => null);
+          }
           return Response.json({ ok: true, disabled, tunnelDropped: dropped });
         }
         if (request.method === "POST" && action === "rotate") {
@@ -1719,36 +1740,47 @@ const worker = {
         return reg.fetch("https://registry/full");
       }
       if (request.method === "POST" && url.pathname === "/admin/api/devices") {
+        const sent = await readBoundedText(request, 256 * 1024);
+        if (sent instanceof Response) return sent;
+        let peek: { deviceId?: unknown; replaces?: unknown } = {};
+        try {
+          const parsed: unknown = JSON.parse(sent);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) peek = parsed as { deviceId?: unknown; replaces?: unknown };
+        } catch {}
+        const wanted = typeof peek.deviceId === "string" ? peek.deviceId.trim() : "";
         // A fleet answers to its own name as a device, so a device cannot
         // take the name of a fleet.
-        try {
-          const peek = (await request.clone().json()) as { deviceId?: unknown };
-          const wanted = typeof peek.deviceId === "string" ? peek.deviceId : "";
-          if (wanted) {
+        if (wanted) {
+          try {
             const r = await reg.fetch("https://registry/name-taken?kind=device&id=" + encodeURIComponent(wanted));
             const answered = r.ok ? ((await r.json()) as { taken?: boolean }) : {};
             if (answered.taken) {
               return Response.json({ error: "a fleet already has that id", hint: "give the device another id" }, { status: 409 });
             }
-          }
-        } catch {}
+          } catch {}
+        }
         mapCache = null;
-        const sent = await request.text();
         const upstream = new Request("https://registry/upsert", {
           method: "POST",
-          headers: { "content-type": request.headers.get("content-type") || "application/json" },
+          headers: { "content-type": "application/json" },
           body: sent,
         });
         const res = await reg.fetch(upstream);
         // A new token must invalidate a tunnel opened with the old one. The
         // registry is the one that can tell: it compares the verifiers.
         const answer = (await res.json().catch(() => ({}))) as { rotated?: unknown };
-        if (res.ok && answer.rotated === true) {
-          let id: unknown;
-          try {
-            id = (JSON.parse(sent) as { deviceId?: unknown }).deviceId;
-          } catch {}
-          if (typeof id === "string" && validDeviceId(id.trim())) await kickDeviceTunnel(env, id.trim());
+        if (res.ok) {
+          const oldId = typeof peek.replaces === "string" ? peek.replaces.trim() : "";
+          if (oldId && oldId !== wanted && validDeviceId(oldId)) {
+            // A rename removes the old device id; drop its tunnel and any OAuth
+            // grants tied to it so they cannot reach a later device of that id.
+            await kickDeviceTunnel(env, oldId);
+            await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(oldId), { method: "POST" }).catch(() => null);
+          }
+          if (answer.rotated === true && validDeviceId(wanted)) {
+            await kickDeviceTunnel(env, wanted);
+            await reg.fetch("https://registry/oauth/revoke-device?id=" + encodeURIComponent(wanted), { method: "POST" }).catch(() => null);
+          }
         }
         return Response.json(answer, { status: res.status });
       }
@@ -1797,9 +1829,11 @@ const worker = {
       if (request.method === "POST" && url.pathname.startsWith("/admin/api/devices/") && url.pathname.endsWith("/state")) {
         const deviceId = url.pathname.slice("/admin/api/devices/".length, -"/state".length);
         if (!validDeviceId(deviceId)) return Response.json({ error: "invalid deviceId" }, { status: 400 });
+        const text = await readBoundedText(request, 8192);
+        if (text instanceof Response) return text;
         let body: unknown;
         try {
-          body = await request.json();
+          body = JSON.parse(text);
         } catch {
           return Response.json({ error: "invalid json" }, { status: 400 });
         }

@@ -41,6 +41,8 @@ export interface OAuthClaims {
   device_id: string;
   scope: string;
   iat: number;
+  /** Issue time in milliseconds, so a device credential rotation can cut off older tokens without waiting a second. */
+  iat_ms?: number;
   exp: number;
   jti: string;
   nbf?: number;
@@ -196,6 +198,11 @@ export async function verifyOAuthAccessToken(
     const params = new URLSearchParams();
     if (jti) params.set("jti", jti);
     params.set("cid", claims.client_id);
+    const issuedMs = typeof claims.iat_ms === "number" && Number.isFinite(claims.iat_ms) ? claims.iat_ms : typeof claims.iat === "number" ? claims.iat * 1000 : Number.NaN;
+    if (validDeviceId(claims.device_id) && Number.isFinite(issuedMs)) {
+      params.set("did", claims.device_id);
+      params.set("iat_ms", String(issuedMs));
+    }
     try {
       const check = await registryJson<{ revoked?: boolean }>(env, "/oauth/revoked?" + params.toString());
       if (check.status !== 200 || check.body.revoked === true) return null;
@@ -266,9 +273,17 @@ function protectedResourceMetadata(restPath: string, url: URL): Response {
   const origin = url.origin;
   const clean = restPath.replace(/^\/+/, "").replace(/\/+$/, "");
   const m = /^(?:device|mcp)\/([^/]+)$/.exec(clean);
-  const resource = m && validDeviceId(decodeURIComponent(m[1]!)) ? origin + "/" + clean : origin + "/";
-  const id = m ? decodeURIComponent(m[1]!) : undefined;
-  const scopes = id ? ["mcp:device:" + id, "offline_access"] : ["mcp", "offline_access"];
+  let id: string | undefined;
+  if (m) {
+    try {
+      id = decodeURIComponent(m[1]!);
+    } catch {
+      id = undefined;
+    }
+  }
+  const valid = id !== undefined && validDeviceId(id) ? id : undefined;
+  const resource = valid ? origin + "/" + clean : origin + "/";
+  const scopes = valid ? ["mcp:device:" + valid, "offline_access"] : ["mcp", "offline_access"];
   return json(
     {
       resource,
@@ -276,7 +291,7 @@ function protectedResourceMetadata(restPath: string, url: URL): Response {
       scopes_supported: scopes,
       bearer_methods_supported: ["header"],
       resource_name: "Prime Gateway",
-      ...(id ? { resource_documentation: origin + "/" } : {}),
+      ...(valid ? { resource_documentation: origin + "/" } : {}),
     },
     200,
     CORS_HEADERS,
@@ -369,9 +384,127 @@ async function authorizeOwner(
   };
 }
 
+/** Hosted MCP connectors the operator already expects: their redirects go straight through after login. Any other redirect origin asks for an explicit approval. */
+const TRUSTED_REDIRECT_SUFFIXES = [
+  "chatgpt.com", "chat.openai.com", "openai.com",
+  "claude.ai", "claude.com", "anthropic.com",
+  "gemini.google.com", "aistudio.google.com", "google.com", "googleusercontent.com", "g.co",
+  "copilot.microsoft.com", "microsoft.com",
+  "cursor.com", "cursor.sh", "perplexity.ai", "deepseek.com", "grok.com", "x.ai",
+];
+
+function oauthRedirectTrusted(redirectUri: string): boolean {
+  try {
+    const u = new URL(redirectUri);
+    if (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]") return true;
+    if (u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase();
+    return TRUSTED_REDIRECT_SUFFIXES.some((suffix) => host === suffix || host.endsWith("." + suffix));
+  } catch {
+    return false;
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+function consentPage(input: {
+  clientName: string;
+  clientId: string;
+  redirectUri: string;
+  deviceId: string;
+  scope: string;
+  state: string | null;
+  resource: string | null;
+  codeChallenge: string;
+  cancelHref: string;
+}): Response {
+  const hidden = (name: string, value: string) => `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
+  const fields = [
+    hidden("response_type", "code"),
+    hidden("client_id", input.clientId),
+    hidden("redirect_uri", input.redirectUri),
+    hidden("code_challenge", input.codeChallenge),
+    hidden("code_challenge_method", "S256"),
+    hidden("scope", input.scope),
+    ...(input.state !== null ? [hidden("state", input.state)] : []),
+    ...(input.resource !== null ? [hidden("resource", input.resource)] : []),
+  ].join("\n        ");
+  const body = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Authorize - Prime</title>
+    <style>
+      body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #111; background: #fff; margin: 40px auto; padding: 0 16px; max-width: 560px; font-size: 13px; line-height: 1.55; }
+      h1 { font-size: 18px; margin: 0 0 16px; }
+      .box { border: 1px solid #111; padding: 16px; margin: 16px 0; }
+      .field { margin: 6px 0; word-break: break-all; }
+      .label { color: #666; display: inline-block; min-width: 90px; }
+      .warn { color: #b91c1c; }
+      button, a.btn { font: inherit; padding: 8px 16px; border: 1px solid #111; background: #111; color: #fff; text-decoration: none; cursor: pointer; display: inline-block; }
+      a.btn { background: #fff; color: #111; margin-left: 10px; }
+      .actions { margin-top: 18px; }
+    </style>
+  </head>
+  <body>
+    <h1>Authorize a connector</h1>
+    <p>This application asks to call a device through this gateway. Only approve it if you started this connection and know the application.</p>
+    <div class="box">
+      <div class="field"><span class="label">Application</span>${escapeHtml(input.clientName)}</div>
+      <div class="field"><span class="label">Device</span>${escapeHtml(input.deviceId)}</div>
+      <div class="field"><span class="label">Scope</span>${escapeHtml(input.scope)}</div>
+      <div class="field"><span class="label">Redirect</span>${escapeHtml(input.redirectUri)}</div>
+      <div class="field warn">The authorization code will be sent to the redirect address above, which is not a known connector host.</div>
+    </div>
+    <form method="POST" action="/oauth/authorize">
+        ${fields}
+      <div class="actions">
+        <button type="submit">Authorize</button>
+        <a class="btn" href="${escapeHtml(input.cancelHref)}">Cancel</a>
+      </div>
+    </form>
+  </body>
+</html>`;
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    },
+  });
+}
+
 async function handleAuthorize(request: Request, env: Env, url: URL, cfg: { fleetOperatorEmails?: string[] }): Promise<Response> {
-  if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405, { allow: "GET", ...CORS_HEADERS });
-  const q = url.searchParams;
+  let q: URLSearchParams;
+  if (request.method === "GET") {
+    q = url.searchParams;
+  } else if (request.method === "POST") {
+    // The consent form posts back here. Refuse cross-site posts before anything else; the
+    // Access cookie or cached Basic credentials are otherwise attached by the browser itself.
+    const site = request.headers.get("sec-fetch-site");
+    const origin = request.headers.get("origin");
+    if ((site !== null && site !== "same-origin" && site !== "none") || (origin !== null && origin !== url.origin)) {
+      request.body?.cancel().catch(() => {});
+      return oauthError("invalid_request", "cross-site request refused", 403);
+    }
+    const contentType = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    if (contentType !== "application/x-www-form-urlencoded") {
+      request.body?.cancel().catch(() => {});
+      return oauthError("invalid_request", "expected a form submission", 415);
+    }
+    const body = await readBoundedText(request, 64 * 1024);
+    if (body instanceof Response) return oauthError("invalid_request", "request too large", 413);
+    q = new URLSearchParams(body);
+  } else {
+    return json({ error: "method_not_allowed" }, 405, { allow: "GET, POST", ...CORS_HEADERS });
+  }
   const responseType = q.get("response_type") ?? "";
   const clientId = q.get("client_id") ?? "";
   const redirectUri = q.get("redirect_uri") ?? "";
@@ -417,6 +550,25 @@ async function handleAuthorize(request: Request, env: Env, url: URL, cfg: { flee
 
   const owner = await authorizeOwner(request, env, cfg, deviceId);
   if (!owner.ok) return owner.response;
+
+  if (request.method === "GET" && !oauthRedirectTrusted(redirectUri)) {
+    const cancel = new URL(redirectUri);
+    cancel.searchParams.set("error", "access_denied");
+    cancel.searchParams.set("error_description", "the user declined");
+    if (state !== null) cancel.searchParams.set("state", state);
+    cancel.searchParams.set("iss", url.origin);
+    return consentPage({
+      clientName: typeof record.client_name === "string" && record.client_name.trim() ? record.client_name.trim().slice(0, 120) : "OAuth application",
+      clientId,
+      redirectUri,
+      deviceId,
+      scope: scopes.join(" "),
+      state,
+      resource,
+      codeChallenge,
+      cancelHref: cancel.toString(),
+    });
+  }
 
   const code = randomToken(32);
   const codeHash = await sha256Hex(code);
@@ -516,6 +668,7 @@ async function issueTokens(
     device_id: fields.device_id,
     scope: fields.scope,
     iat,
+    iat_ms: now,
     exp: iat + accessTtl,
     jti: randomToken(16),
   };
@@ -712,7 +865,7 @@ async function handleIntrospect(request: Request, env: Env, url: URL): Promise<R
   if (!authed.ok) return authed.response;
   if (body.token.split(".").length !== 3) return json({ active: false }, 200, CORS_HEADERS);
   const claims = await verifyOAuthAccessToken(env, body.token, url.origin);
-  if (!claims) return json({ active: false }, 200, CORS_HEADERS);
+  if (!claims || claims.client_id !== authed.client.client_id) return json({ active: false }, 200, CORS_HEADERS);
   return json(
     {
       active: true,

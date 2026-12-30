@@ -15,6 +15,7 @@ import type { FileRecord, FileUsage } from "./files-do";
 import { renderDownloadPage, renderFilesPage, type FileView } from "./files-ui";
 import { clientIp, type RateLimiter } from "./rate-limit";
 import { timingSafeEq } from "./config";
+import { readBoundedText } from "./body";
 import { pepperFrom, pepperMissingResponse, tokenVerifies } from "./token-hash";
 import { effectiveDisabledSet } from "./device-state";
 import { gateResponse } from "./gate-ui";
@@ -63,6 +64,11 @@ export function parseBasicAuth(request: Request): { deviceId: string; token: str
   const colon = decoded.indexOf(":");
   if (colon <= 0) return undefined;
   return { deviceId: decoded.slice(0, colon), token: decoded.slice(colon + 1) };
+}
+
+function usesSessionCookie(request: Request): boolean {
+  if (parseBasicAuth(request) || (request.headers.get("x-device-id") && request.headers.get("x-device-token"))) return false;
+  return sessionFrom(request) !== null;
 }
 
 export interface DeviceAuth {
@@ -246,6 +252,25 @@ export interface FilesRouteContext {
 export async function handleFiles(ctx: FilesRouteContext): Promise<Response | null> {
   const { request, env, url, cfg, limiter } = ctx;
 
+  // A browser says when a request was started by a page of another site; nothing here is for such a page,
+  // and a change made with the page's session cookie must come from this origin (SameSite=Strict still lets
+  // a sibling subdomain send it). A script that signs each request itself is let through.
+  const sessionRoute = url.pathname === "/api/session" || url.pathname === "/api/files" || url.pathname.startsWith("/api/files/");
+  if (sessionRoute && request.method !== "GET" && request.method !== "HEAD") {
+    const site = request.headers.get("sec-fetch-site");
+    if (site === "cross-site") {
+      request.body?.cancel().catch(() => {});
+      return jsonError(403, "cross-site");
+    }
+    if (usesSessionCookie(request)) {
+      const origin = request.headers.get("origin");
+      if ((origin !== null && origin !== url.origin) || (site !== null && site !== "same-origin" && site !== "none")) {
+        request.body?.cancel().catch(() => {});
+        return jsonError(403, "cross-site");
+      }
+    }
+  }
+
   // ---- page sign-in ------------------------------------------------------
   // The pages no longer rely on the browser's Basic-auth prompt: the form posts
   // here, the pair is checked once, and an HttpOnly cookie carries it for the
@@ -273,9 +298,11 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
     }
     if (request.method !== "POST") return jsonError(405, "method not allowed", { allow: "POST, DELETE" });
     if (!limiter.allow(clientIp(request))) return jsonError(429, "rate limited");
+    const raw = await readBoundedText(request, 8192);
+    if (raw instanceof Response) return jsonError(413, "payload too large");
     let body: { device?: unknown; token?: unknown };
     try {
-      const parsed: unknown = await request.json();
+      const parsed: unknown = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return jsonError(400, "invalid json");
       body = parsed as { device?: unknown; token?: unknown };
     } catch {
@@ -368,9 +395,11 @@ export async function handleFiles(ctx: FilesRouteContext): Promise<Response | nu
     if (request.method === "PATCH") {
       const auth = await authorizeDevice(env, request);
       if (auth instanceof Response) return auth;
+      const rawBody = await readBoundedText(request, 8192);
+      if (rawBody instanceof Response) return jsonError(413, "payload too large");
       let body: Record<string, unknown>;
       try {
-        const parsed: unknown = await request.json();
+        const parsed: unknown = JSON.parse(rawBody);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return jsonError(400, "invalid json");
         body = parsed as Record<string, unknown>;
       } catch {
@@ -432,31 +461,48 @@ async function uploadFile(
   limits: ReturnType<typeof fileLimits>,
   origin: string,
 ): Promise<Response> {
+  const cancelBody = (): void => {
+    void request.body?.cancel().catch(() => {});
+  };
   const name = url.searchParams.get("name") ?? url.searchParams.get("filename") ?? "";
-  if (!name.trim()) return jsonError(400, "missing ?name=<filename>");
+  if (!name.trim()) {
+    cancelBody();
+    return jsonError(400, "missing ?name=<filename>");
+  }
 
   const now = Date.now();
   const expiry = parseExpiry(url, limits, now);
-  if (typeof expiry !== "number") return jsonError(400, expiry.error, expiry);
+  if (typeof expiry !== "number") {
+    cancelBody();
+    return jsonError(400, expiry.error, expiry);
+  }
 
   const e2ee = request.headers.get(FILE_E2EE_HEADER.toLowerCase()) === "1";
   const e2eeMeta = e2ee ? (request.headers.get(FILE_E2EE_META_HEADER.toLowerCase()) ?? "") : "";
   if (e2ee && (!/^[A-Za-z0-9_-]{1,8192}$/.test(e2eeMeta))) {
+    cancelBody();
     return jsonError(400, "missing or invalid E2EE metadata", { hint: "send the encrypted metadata in " + FILE_E2EE_META_HEADER });
   }
 
   const declaredRaw = request.headers.get("content-length");
   const declared = declaredRaw === null ? Number.NaN : Number(declaredRaw);
   if (Number.isFinite(declared) && declared > limits.maxUploadBytes) {
+    cancelBody();
     return jsonError(413, "file too large", { limit_bytes: limits.maxUploadBytes, size: declared });
   }
-  if (!request.body || declared === 0) return jsonError(400, "empty request body");
+  if (!request.body || declared === 0) {
+    cancelBody();
+    return jsonError(400, "empty request body");
+  }
 
   // Reserve the declared size against the account's monthly R2 budget before a
   // single byte is stored, then reconcile with the real size once it is written.
-  const admitted = Number.isFinite(declared) ? declared : 0;
+  const admitted = Number.isFinite(declared) && declared > 0 ? declared : 0;
   const overBudget = await budgetAdmit(env, admitted, 1);
-  if (overBudget) return overBudget;
+  if (overBudget) {
+    cancelBody();
+    return overBudget;
+  }
 
   // The protection key may arrive as the X-File-Key header, which is preferred: a
   // query string is written to access logs. ?key= still works for existing
@@ -479,6 +525,7 @@ async function uploadFile(
     }),
   });
   if (reserved.status !== 201) {
+    cancelBody();
     await budgetRelease(env, admitted);
     return jsonError(reserved.status, reserved.body.error ?? "upload rejected", reserved.body);
   }
@@ -531,12 +578,29 @@ async function uploadFile(
     await budgetRelease(env, admitted - written);
   }
 
-  const completed = await doJson(stub, "/complete", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ id: record.id, size: written }),
-  });
+  let completed: { status: number; body: any };
+  try {
+    completed = await doJson(stub, "/complete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: record.id, size: written }),
+    });
+  } catch (err) {
+    completed = { status: 500, body: { error: "could not complete the upload", detail: err instanceof Error ? err.message : String(err) } };
+  }
   if (completed.status !== 200) {
+    // The reservation never became a stored file: remove what is under its key, drop the record and
+    // give the admitted bytes back to the monthly budget.
+    try {
+      await env.BUCKET!.delete(objectKey);
+    } catch {}
+    await doJson(stub, "/abort", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: record.id }),
+    }).catch(() => ({ status: 0, body: {} }));
+    await unindexFile(env, record.id);
+    await budgetRelease(env, written);
     return jsonError(completed.status, completed.body.error ?? "upload rejected", completed.body);
   }
 
@@ -649,8 +713,8 @@ async function downloadFile(
   if (record.status !== "ready") return asPage ? notFoundPage() : jsonError(409, "upload not complete");
   if (Date.now() >= record.expiresAt) return asPage ? notFoundPage() : jsonError(410, "file expired");
 
-  const owner = await authorizeDevice(env, request);
-  const ownerOk = !(owner instanceof Response) && owner.deviceId === record.deviceId;
+  const owner = record.key ? await authorizeDevice(env, request) : null;
+  const ownerOk = owner !== null && !(owner instanceof Response) && owner.deviceId === record.deviceId;
   const headerKey = request.headers.get(FILE_KEY_HEADER.toLowerCase()) ?? "";
 
   if (asPage) {
@@ -808,7 +872,7 @@ function budgetReads(env: Env, classB: number): void {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ classB }),
-    });
+    }).catch(() => {});
   } catch {}
 }
 
@@ -855,6 +919,8 @@ function html(body: string): Response {
       // The page URL can carry ?key=..., so it must not travel as a Referer.
       "referrer-policy": "no-referrer",
       "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "content-security-policy": "frame-ancestors 'none'; base-uri 'none'",
       ...NO_STORE,
     },
   });
@@ -863,7 +929,14 @@ function html(body: string): Response {
 function notFoundPage(): Response {
   return new Response(renderDownloadPage({ file: null }), {
     status: 404,
-    headers: { "content-type": "text/html; charset=utf-8", ...NO_STORE },
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "content-security-policy": "frame-ancestors 'none'; base-uri 'none'",
+      ...NO_STORE,
+    },
   });
 }
 

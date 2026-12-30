@@ -13,7 +13,10 @@
 export async function readBounded(request: Request, max: number): Promise<ArrayBuffer | Response> {
   if (!request.body) return new ArrayBuffer(0);
   const tooLarge = () => Response.json({ error: "payload too large" }, { status: 413 });
-  if (Number(request.headers.get("content-length") || 0) > max) return tooLarge();
+  if (Number(request.headers.get("content-length") || 0) > max) {
+    void request.body?.cancel().catch(() => {});
+    return tooLarge();
+  }
 
   // The sender says how long the body is. Believed only for what it saves: a buffer of that size is made
   // up front (the cap bounds it) and each chunk is copied into it as it arrives, so the body is never held

@@ -41,7 +41,7 @@ async function teamCerts(team: string, refresh = false): Promise<Jwk[]> {
   if (!refresh && certCache && certCache.team === team && now - certCache.at < CERT_TTL_MS) return certCache.keys;
   if (certFailure && certFailure.team === team && now - certFailure.at < CERT_FAILURE_MS) throw new Error(certFailure.message);
   try {
-    const r = await fetch("https://" + team + "/cdn-cgi/access/certs", { headers: { accept: "application/json" } });
+    const r = await fetch("https://" + team + "/cdn-cgi/access/certs", { headers: { accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
     if (!r.ok) throw new Error("could not fetch Access certificates (HTTP " + r.status + ")");
     const body = (await r.json()) as { keys?: Jwk[] };
     const keys = Array.isArray(body.keys) ? body.keys : [];
@@ -112,7 +112,12 @@ export async function verifyAccessJwt(request: Request, config: AccessConfig, no
   if (!candidates.length) return { ok: false, reason: "no key matches the token" };
 
   const data = new TextEncoder().encode(parts[0] + "." + parts[1]);
-  const signature = b64urlToBytes(parts[2]);
+  let signature: Uint8Array;
+  try {
+    signature = b64urlToBytes(parts[2]);
+  } catch {
+    return { ok: false, reason: "malformed token" };
+  }
   let verified = false;
   for (const jwk of candidates) {
     try {

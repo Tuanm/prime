@@ -20,6 +20,11 @@ import { jsonError, jsonOk, viewMessage, type View } from "./mail-view";
 import { readBoundedText } from "./body";
 import { admitTemp, resetTempCache, sweepTemp, tempAvailable } from "./mail-temp";
 
+function usesSessionCookie(request: Request): boolean {
+  if (parseBasicAuth(request) || (request.headers.get("x-device-id") && request.headers.get("x-device-token"))) return false;
+  return sessionFrom(request) !== null;
+}
+
 export { VIEW_MAX_BYTES } from "./mail-view";
 const NO_STORE_HEADER = { "cache-control": "no-store" } as const;
 const FILTER_MAX = 200;
@@ -180,12 +185,6 @@ export function readView(url: URL, sub: string, attachment?: string): View | Res
   const format = url.searchParams.get("format") ?? "meta";
   if (format !== "meta" && format !== "text" && format !== "full") return jsonError(400, "invalid format");
   return { kind: format };
-}
-
-/** Whether the credential of this request is the page's session cookie (and not a header a script set on purpose). */
-function usesSessionCookie(request: Request): boolean {
-  if (parseBasicAuth(request) || (request.headers.get("x-device-id") && request.headers.get("x-device-token"))) return false;
-  return sessionFrom(request) !== null;
 }
 
 const PAGE_HEADERS = {

@@ -664,6 +664,7 @@ export async function markSeen(env: Env, deviceId: string, everyMs = 60_000): Pr
   const now = Date.now();
   const previous = lastSeen.get(deviceId) ?? 0;
   if (now - previous < everyMs) return;
+  if (lastSeen.size >= 2000) lastSeen.clear();
   lastSeen.set(deviceId, now);
   try {
     const reg = env.REGISTRY.get(env.REGISTRY.idFromName("global"));

@@ -143,6 +143,9 @@ describe("OAuth 2.1 broker", () => {
     expect(as.token_endpoint).toBe(ORIGIN + "/oauth/token");
     expect(as.registration_endpoint).toBe(ORIGIN + "/oauth/register");
     expect(as.code_challenge_methods_supported).toEqual(["S256"]);
+    const malformed = await call("/.well-known/oauth-protected-resource/device/%E0%A4%A");
+    expect(malformed.status).toBe(200);
+    expect(((await malformed.json()) as Record<string, unknown>).resource).toBe(ORIGIN + "/");
     const jwks = (await (await call("/oauth/jwks.json")).json()) as { keys: any[] };
     expect(jwks.keys.length).toBe(1);
     expect(jwks.keys[0].alg).toBe("ES256");
@@ -432,6 +435,113 @@ describe("OAuth 2.1 broker", () => {
       body: "{}",
     });
     expect(bWorks.status).toBe(200);
+    const peek = await call("/oauth/introspect", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: a.tokens.access_token, client_id: b.client.client_id }).toString(),
+    });
+    expect(((await peek.json()) as { active: boolean }).active).toBe(false);
+  });
+
+  test("rotating a device credential cuts off its old OAuth access and refresh tokens", async () => {
+    const { call, relayed } = await world();
+    const { tokens, client } = await authorizeAndToken(call);
+    const rotated = await call("/admin/api/devices", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ deviceId: "dev-1", token: "new-device-token-1" }),
+    });
+    expect(rotated.status).toBe(200);
+    relayed.length = 0;
+    const oldAccess = await call("/device/dev-1", {
+      method: "POST",
+      headers: { authorization: "Bearer " + tokens.access_token, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(oldAccess.status).toBe(401);
+    expect(relayed.length).toBe(0);
+    const oldRefresh = await call("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: client.client_id }).toString(),
+    });
+    expect(oldRefresh.status).toBe(400);
+    // A token minted after the rotation works.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const fresh = await authorizeAndToken(call);
+    const ok = await call("/device/dev-1", {
+      method: "POST",
+      headers: { authorization: "Bearer " + fresh.tokens.access_token, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(ok.status).toBe(200);
+  });
+
+  test("renaming a device cuts off OAuth grants bound to the old id", async () => {
+    const { call } = await world();
+    const old = await authorizeAndToken(call);
+    const renamed = await call("/admin/api/devices", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ deviceId: "dev-renamed", replaces: "dev-1", token: "renamed-token-1" }),
+    });
+    expect(renamed.status).toBe(200);
+    const oldAccess = await call("/device/dev-1", {
+      method: "POST",
+      headers: { authorization: "Bearer " + old.tokens.access_token, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(oldAccess.status).toBe(401);
+    const oldRefresh = await call("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: old.tokens.refresh_token, client_id: old.client.client_id }).toString(),
+    });
+    expect(oldRefresh.status).toBe(400);
+  });
+
+  test("an unknown redirect origin asks for consent and refuses cross-site approval", async () => {
+    const { call } = await world();
+    const redirect = "https://client.example/cb";
+    const reg = await call("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [redirect], client_name: "Unknown Client" }) });
+    const client = (await reg.json()) as { client_id: string };
+    const verifier = "v".repeat(48);
+    const params = {
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: redirect,
+      code_challenge: await pkce(verifier),
+      code_challenge_method: "S256",
+      scope: "mcp:device:dev-1",
+      state: "consent-state",
+    };
+    const url = new URL(ORIGIN + "/oauth/authorize");
+    Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
+    const page = await call(url.pathname + url.search);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("form-action 'self'");
+    const html = await page.text();
+    expect(html).toContain("client.example");
+    expect(html).toContain("Unknown Client");
+    expect(html).not.toContain("<script");
+
+    const cross = await call("/oauth/authorize", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", "sec-fetch-site": "cross-site" },
+      body: new URLSearchParams(params).toString(),
+    });
+    expect(cross.status).toBe(403);
+
+    const approved = await call("/oauth/authorize", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, "sec-fetch-site": "same-origin" },
+      body: new URLSearchParams(params).toString(),
+    });
+    expect(approved.status).toBe(302);
+    const location = new URL(approved.headers.get("location")!);
+    expect(location.origin + location.pathname).toBe(redirect);
+    expect(location.searchParams.get("code")).toBeTruthy();
+    expect(location.searchParams.get("state")).toBe("consent-state");
   });
 
   test("with ADMIN_ACCESS=enforce, authorize accepts the device's HTTP Basic credentials when Access is not in front", async () => {
