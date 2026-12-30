@@ -27,6 +27,11 @@ describe("security guardrails", () => {
     expect(scanSource("api/src/safe-route.ts", good)).toEqual([]);
   });
 
+  test("flags request.json().catch(() => ({})) because a literal null slips through", () => {
+    const problems = scanSource("api/src/route.ts", 'const body = await request.json().catch(() => ({}));');
+    expect(problems.map((p) => p.rule)).toContain("json-null-body");
+  });
+
   test("requires CLI fetches to carry a signal", () => {
     expect(scanSource("cli/src/unsafe.ts", 'fetch("https://example.test")')).toHaveLength(1);
     expect(scanSource("cli/src/unsafe.ts", 'fetch("https://example.test", { method: "POST" })')).toHaveLength(1);

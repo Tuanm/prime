@@ -33,6 +33,10 @@ const INTERNAL_BODY_READERS = new Set([
   "api/src/mail-do.ts",
   "api/src/mail-temp-do.ts",
   "api/src/registry-do.ts",
+  // Internal helper used only by Durable Object routes (their bodies are bounded at the Worker).
+  "api/src/do-body.ts",
+  // The public witness Worker uses readCapped; only its internal DO-to-DO calls use req.text().
+  "api/witness/src/witness.ts",
 ]);
 
 export interface Problem {
@@ -198,6 +202,18 @@ export function scanSource(path: string, source: string): Problem[] {
     }
   }
 
+  if (normalized.startsWith("api/src/") || normalized.startsWith("cli/src/")) {
+    const re = /\b(?:request|req)\s*\.\s*json\s*\(\s*\)\s*\.\s*catch\s*\(/g;
+    for (const match of masked.matchAll(re)) {
+      problems.push({
+        file: normalized,
+        line: lineAt(masked, match.index ?? 0),
+        rule: "json-null-body",
+        message: "request.json().catch(() => ({})) still accepts a literal null body; parse and require a plain object (readJsonObject in a DO)",
+      });
+    }
+  }
+
   if (normalized.startsWith("api/src/")) {
     const re = /\.\s*(?:allow|check)\s*\(\s*clientIp\s*\(/g;
     for (const match of masked.matchAll(re)) {
@@ -236,7 +252,7 @@ function walk(dir: string, out: string[] = []): string[] {
 }
 
 function main(): void {
-  const files = [...walk(join(ROOT, "api", "src")), ...walk(join(ROOT, "cli", "src"))];
+  const files = [...walk(join(ROOT, "api", "src")), ...walk(join(ROOT, "api", "witness", "src")), ...walk(join(ROOT, "cli", "src"))];
   const problems: Problem[] = [];
   for (const file of files) {
     const rel = relative(ROOT, file);
