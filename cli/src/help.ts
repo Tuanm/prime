@@ -518,7 +518,9 @@ No credential is written into the service definition or onto a command line.
            logs: code-mcp.log next to the config
 
 It starts at login and is restarted if it crashes. On Linux it stops at logout
-unless lingering is on: loginctl enable-linger USER.
+unless lingering is on: loginctl enable-linger USER. If the systemd user manager
+is not running (for example after a su/sudo shell), restart it with
+sudo systemctl start user@$(id -u).service and run 'prime service install' again.
 
 EXAMPLES
   prime service install                         # the config's service options as is

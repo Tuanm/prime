@@ -751,7 +751,8 @@ export const SERVICE_CALL_MS = 60_000;
 export const SERVICE_POWERSHELL_MS = 120_000;
 
 function run(cmd: string[], opts: { timeoutMs?: number } = {}): RunResult {
-  const result = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: opts.timeoutMs ?? SERVICE_CALL_MS, env: process.env });
+  const env = process.platform === "linux" ? systemdUserEnv() : process.env;
+  const result = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: opts.timeoutMs ?? SERVICE_CALL_MS, env });
   return { code: result.exitCode ?? 1, out: result.stdout.toString(), err: result.stderr.toString() };
 }
 
@@ -765,6 +766,50 @@ function must(result: RunResult, what: string, hint?: string): RunResult {
     throw new CliError(what + " failed (exit " + result.code + ")" + (result.err.trim() ? ": " + result.err.trim().slice(0, 400) : ""), hint);
   }
   return result;
+}
+
+/**
+ * The environment a systemd user-manager command needs. A shell reached through `su` / `sudo` / an
+ * IDE can have no XDG_RUNTIME_DIR, or an ad-hoc dbus-launch bus holds DBUS_SESSION_BUS_ADDRESS; then
+ * `systemctl --user` tries to activate org.freedesktop.systemd1 on the wrong bus and fails with
+ * "Process org.freedesktop.systemd1 exited with status 1" even when the manager is running. Use the
+ * user's real runtime directory and systemd's own bus when they exist (as podmanEnv does for podman).
+ */
+export function systemdUserEnv(
+  env: Record<string, string | undefined> = process.env,
+  uidValue: number | undefined = typeof process.getuid === "function" ? process.getuid() : undefined,
+  exists: (path: string) => boolean = existsSync,
+): Record<string, string | undefined> {
+  if (uidValue === undefined) return env;
+  const runtime = "/run/user/" + uidValue;
+  if (!exists(runtime)) return env;
+  const bus = runtime + "/bus";
+  const out: Record<string, string | undefined> = { ...env, XDG_RUNTIME_DIR: runtime };
+  if (exists(bus)) out.DBUS_SESSION_BUS_ADDRESS = "unix:path=" + bus;
+  else delete out.DBUS_SESSION_BUS_ADDRESS;
+  return out;
+}
+
+/** The command that restarts the user manager when systemctl --user has nobody to talk to. */
+export function linuxUserManagerHint(uidValue: number | undefined = typeof process.getuid === "function" ? process.getuid() : undefined, userName?: string): string {
+  const uid = uidValue ?? userInfo().uid;
+  const user = userName || userInfo().username || process.env.USER || String(uid);
+  return (
+    "The systemd user manager for " + user + " (uid " + uid + ") is not running, so a user service cannot be installed or started. " +
+    "Restart it with: sudo systemctl start user@" + uid + ".service (or log out and back in), then run 'prime service install' again. " +
+    "If it keeps exiting, check: journalctl -u user@" + uid + ".service -n 50"
+  );
+}
+
+/** Fail before writing a unit when the user manager cannot be reached at all. */
+function requireLinuxUserManager(): void {
+  const probe = run(["systemctl", "--user", "show", "-p", "Version"], { timeoutMs: 10_000 });
+  if (probe.code === 0 && /^Version=/m.test(probe.out)) return;
+  const detail = (probe.err || probe.out).trim();
+  throw new CliError(
+    "the systemd user manager is not reachable" + (detail ? ": " + detail.slice(0, 400) : ""),
+    linuxUserManagerHint(),
+  );
 }
 
 /**
@@ -935,11 +980,12 @@ export function serviceSpecFor(platform: Platform, configPath: string): ServiceS
 export function installService(platform: Platform, spec: ServiceSpec, shell: Shell = realShell): string {
   if (platform === "linux") {
     if (!Bun.which("systemctl")) throw new CliError("systemctl not found: 'prime service' needs systemd on Linux");
+    requireLinuxUserManager();
     const unit = systemdUnitPath(process.env, homedir(), spec.name ?? SERVICE_NAME);
     mkdirSync(dirname(unit), { recursive: true });
     writeFileSync(unit, renderSystemdUnit(spec), { mode: 0o644 });
     const unitName = (spec.name ?? SERVICE_NAME) + ".service";
-    const hint = "Is a systemd user session running? (systemctl --user status). Over SSH: loginctl enable-linger $USER, then log in again.";
+    const hint = linuxUserManagerHint();
     must(run(["systemctl", "--user", "daemon-reload"]), "systemctl --user daemon-reload", hint);
     must(run(["systemctl", "--user", "enable", unitName]), "systemctl --user enable", hint);
     // restart, not start: a reinstall must pick up the new definition.

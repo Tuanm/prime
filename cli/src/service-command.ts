@@ -1,7 +1,7 @@
 // 'prime service install [code-mcp options...]', 'prime service uninstall',
 // 'prime service status' - see service.ts for what each platform gets.
 
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describeOptions, mergeOptions, type OptionMap, optionsFromConfig, parseCodeMcpArgs } from "./code-mcp-options.ts";
 import { withDefaultGateway } from "./code-mcp-host.ts";
@@ -17,6 +17,7 @@ import {
   saveOverrides,
   serviceSpecFor,
   serviceStatus,
+  systemdUserEnv,
   uninstallService,
 } from "./service.ts";
 
@@ -53,7 +54,7 @@ const LOOK_MS = 10_000;
 function recentLog(platform: Platform, logPath: string): string {
   try {
     if (platform === "linux") {
-      const r = Bun.spawnSync(["journalctl", "--user", "-u", "code-mcp.service", "-n", "25", "--no-pager", "-o", "cat"], { stdout: "pipe", stderr: "pipe", timeout: LOOK_MS });
+      const r = Bun.spawnSync(["journalctl", "--user", "-u", "code-mcp.service", "-n", "25", "--no-pager", "-o", "cat"], { stdout: "pipe", stderr: "pipe", timeout: LOOK_MS, env: systemdUserEnv() });
       if (r.exitedDueToTimeout) console.error(`prime: journalctl did not answer within ${LOOK_MS / 1000} s; no log lines are shown`);
       return r.stdout.toString().trim();
     }
@@ -125,8 +126,20 @@ export async function serviceInstall(args: string[], opts: ServiceCommandOptions
 
   const spec = serviceSpecFor(platform, configPath);
   const networkEnv = captureNetworkEnv();
-  saveOverrides(overridesPath(configPath), passed, networkEnv);
-  const where = installService(platform, spec);
+  const overridesFile = overridesPath(configPath);
+  const previousOverrides = existsSync(overridesFile) ? readFileSync(overridesFile, "utf8") : null;
+  saveOverrides(overridesFile, passed, networkEnv);
+  let where: string;
+  try {
+    where = installService(platform, spec);
+  } catch (err) {
+    // A failed install (for example a user manager that is not running) must not leave options it never applied.
+    try {
+      if (previousOverrides === null) rmSync(overridesFile, { force: true });
+      else writeFileSync(overridesFile, previousOverrides, { mode: 0o600 });
+    } catch {}
+    throw err;
+  }
   const running = await waitRunning(platform, configPath);
   const status = serviceStatus(platform, configPath);
 

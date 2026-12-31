@@ -34,6 +34,8 @@ import {
   saveOverrides,
   systemdQuote,
   systemdUserDirs,
+  systemdUserEnv,
+  linuxUserManagerHint,
   windowsQuote,
   type ServiceSpec,
 } from "../src/service.ts";
@@ -617,5 +619,29 @@ describe("the fleet agent an earlier Windows build registered as the buddy's tas
     const s = scheduler(undefined, true);
     expect(serviceStatus("win32", "C:\\cfg\\config.yaml", { name: FLEET_AGENT_NAME }, s.shell).where).toBe("Task Scheduler \\prime\\prime-fleet-agent");
     expect(s.calls.some((c) => c.includes("\\prime\\code-mcp"))).toBe(false);
+  });
+});
+
+describe("systemd user manager environment", () => {
+  test("systemctl commands use the real runtime dir and manager bus, not a stale shell environment", () => {
+    const env = { HOME: "/h", XDG_RUNTIME_DIR: "/run/user/1000", DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/other" };
+    const exists = (p: string) => p === "/run/user/2001" || p === "/run/user/2001/bus";
+    expect(systemdUserEnv(env, 2001, exists)).toEqual({
+      HOME: "/h",
+      XDG_RUNTIME_DIR: "/run/user/2001",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/2001/bus",
+    });
+    const noBus = systemdUserEnv(env, 2001, (p) => p === "/run/user/2001");
+    expect(noBus.XDG_RUNTIME_DIR).toBe("/run/user/2001");
+    expect(noBus.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+    expect(systemdUserEnv(env, 2001, () => false)).toBe(env);
+    expect(systemdUserEnv(env, undefined, exists)).toBe(env);
+  });
+
+  test("a dead user manager error says how to restart it", () => {
+    const hint = linuxUserManagerHint(2001, "tuan");
+    expect(hint).toContain("sudo systemctl start user@2001.service");
+    expect(hint).toContain("journalctl -u user@2001.service");
+    expect(hint).not.toContain("only loginctl enable-linger");
   });
 });
